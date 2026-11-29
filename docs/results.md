@@ -2,7 +2,7 @@
 
 This page explains what `run_isovar` returns, what each result and table column
 means, and how filters mark results. Read it after the
-[quick start](https://github.com/openvax/isovar/blob/master/README.md#quick-start), before relying on Isovar's output.
+[quick start](README.md#quick-start), before relying on Isovar's output.
 
 ## Reading the results
 

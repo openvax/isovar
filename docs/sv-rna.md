@@ -47,17 +47,17 @@ isovar sv-rna --bam rna.bam --input event.json --output candidates.json
 }
 ```
 
-- **`donor` and `acceptor`** are the breakpoints: the last retained base boundary
+- `donor` and `acceptor` are the breakpoints: the last retained base boundary
   of each partner, oriented so the donor is 5′ of the join. Coordinates are
   0-based.
-- **`references`** lists every transcript model that might be involved, with
+- `references` lists every transcript model that might be involved, with
   exons, spliced sequence and CDS. Include noncoding isoforms too, so they can
   compete. Use `"references": []` for an intergenic event. Junctions and
   start-codon ORFs are still found, but annotated frames and splice assessment
   are unavailable, and the result says `reference_models_unavailable`.
-- **`regions`** (optional) adds search intervals. Both breakpoint neighbourhoods
+- `regions` (optional) adds search intervals. Both breakpoint neighbourhoods
   and the reference exons are always searched.
-- **`event_provenance`** is required and is copied into the output verbatim:
+- `event_provenance` is required and is copied into the output verbatim:
   record where the DNA call came from and why it is considered somatic.
 
 Unknown keys are rejected, so a misspelled field fails immediately. From Python,
@@ -122,7 +122,7 @@ without live annotation or data downloads.
 
 ## Reading the result
 
-Start at the top-level **`status`**:
+Start at the top-level `status`:
 
 | `status` | Meaning |
 |---|---|
@@ -131,16 +131,16 @@ Start at the top-level **`status`**:
 | `regional_candidates_only` | Only unannotated junctions near the event that do not cross it |
 | `no_candidate_paths` | No path was assembled. This is not evidence against the event: check `limitations` and `acquisition` |
 
-Then look at each entry in **`paths`**. A path is one assembled RNA sequence:
+Then look at each entry in `paths`. A path is one assembled RNA sequence:
 
-- **`sequence`** is the RNA sequence in 5′→3′ path orientation.
-- **`junctions`** lists every non-reference join in it, with its `relation` to the
+- `sequence` is the RNA sequence in 5′→3′ path orientation.
+- `junctions` lists every non-reference join in it, with its `relation` to the
   event (below) and its direct read support.
-- **`frame_status` and `translations`** give proteins from annotated reading
+- `frame_status` and `translations` give proteins from annotated reading
   frames carried across the junction.
-- **`exploratory_orfs`** lists start-codon-to-stop ORFs that cross an
+- `exploratory_orfs` lists start-codon-to-stop ORFs that cross an
   event-related junction, in any frame.
-- **`end_reasons`** says whether each end of the path is a real end of the
+- `end_reasons` says whether each end of the path is a real end of the
   observed RNA or was cut short by a limit.
 
 ### Junction relations
@@ -247,22 +247,22 @@ truncation. Non-ATG starts are not searched. An ORF without a stop is partial.
 
 For each candidate:
 
-- **`junction_crossings`** says which boundary of the junction the ORF crosses:
+- `junction_crossings` says which boundary of the junction the ORF crosses:
   `donor_to_unplaced`, `unplaced_to_acceptor`, or `flank_to_flank` for a direct
   join. `termination_only` is set when only the stop codon crosses; such an ORF
   may add no new amino acids. Unplaced bases can be an insertion, homology or
   clipped sequence.
-- **`start_context`** shows the bases around the ATG, including −3 and +4. This is
+- `start_context` shows the bases around the ATG, including −3 and +4. This is
   not a Kozak score.
-- **`reference_comparisons`** translates from the same ATG in each supplied
+- `reference_comparisons` translates from the same ATG in each supplied
   model and reports the shared amino-acid prefix. A partial RNA ORF can differ
   from a complete reference ORF simply because it is truncated.
-- **`start_evidence`** ranks where the start lies, per transcript: 1 for the
+- `start_evidence` ranks where the start lies, per transcript: 1 for the
   annotated CDS start, 2 for a 5′-UTR ATG, 3 for an intronic ATG with a
   splice-linked inclusion witness, and 4 for anything else. Models that disagree
   leave the overall priority null. Priorities are an annotation prior, not a
   probability of translation. See [ORF start evidence](orf-start-evidence.md).
-- **`full_interval_support`** counts only observations that contain the whole
+- `full_interval_support` counts only observations that contain the whole
   ORF, including its stop when present, and also make a crossed junction, with
   compatible placements on both sides. Two partial reads never add up to a full
   witness. `witnesses[]` lists the observation IDs and intervals, including a

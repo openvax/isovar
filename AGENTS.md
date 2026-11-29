@@ -36,6 +36,7 @@ Before telling the user a change is "complete":
 - Python 3.11+
 - Lint: ruff (config in `pyproject.toml`)
 - Docstrings: numpy style
+- Documentation: follow `docs/dev/documentation-style.md` (mhctools style); run `./docs.sh` and `tests/test_docs.py` on doc changes
 - Bugfixes include a regression test where feasible
 - isovar feeds vaxrank — breaking API changes require a coordinated downstream bump.
 

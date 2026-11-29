@@ -8,7 +8,7 @@ include examples/osteosarc_sv_validation.py
 include examples/benchmark_antigen_isoforms.py
 include examples/benchmark_viral_sequences.py
 include examples/wlos0001_tp53.py
-recursive-include docs *.md
+recursive-include docs *.md *.css
 include tests/__init__.py
 include tests/osteosarc_protein_helpers.py
 include tests/reference_identity.py
