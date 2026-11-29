@@ -147,7 +147,9 @@ lists every guide in reading order. Start with:
 [`.github/scripts/install_ensembl_data.sh`](https://github.com/openvax/isovar/blob/master/.github/scripts/install_ensembl_data.sh)
 installs (human 75, 87 and 95, mouse 102). See
 [RELEASING.md](https://github.com/openvax/isovar/blob/master/RELEASING.md) for
-version bumps and releases.
+version bumps and releases, and the
+[documentation style guide](https://openvax.github.io/isovar/dev/documentation-style/)
+when writing or updating docs.
 
 The development installer uses `python` from the active environment. Set
 `PYTHON=/path/to/python ./develop.sh` to select an interpreter explicitly;

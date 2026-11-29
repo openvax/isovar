@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.97.2
+
+- Adopt the mhctools documentation style (`#432`):
+  - Updated `mkdocs.yml` to the quiet Material white/blue palette with system
+    fonts (`font: false`), added `docs/stylesheets/docs.css`, enabled
+    `search.suggest`, and added `workflow_dispatch` and read-only default
+    permissions to `.github/workflows/docs.yml`.
+  - Replaced the sidebar-duplicating index in `docs/README.md` with a concise
+    entry page covering installation, a B16 VCF/BAM-to-protein quick start with
+    support and empty-result interpretation, CLI usage, and a compact guide
+    table.
+  - Added `docs/dev/documentation-style.md` and linked contributor documentation
+    conventions from `AGENTS.md` and `README.md`, cleaned bold inline code in
+    `docs/fusion.md` and `docs/sv-rna.md`, included `docs/**/*.css` in
+    `MANIFEST.in`, and expanded `tests/test_docs.py` to check nested docs pages.
+
 ## 1.97.0
 
 - Adopt `varcode>=13.0.2,<14` (#741):

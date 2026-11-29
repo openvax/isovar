@@ -65,12 +65,12 @@ A minimal `fusion`:
 - **Coordinates** are 0-based and half-open. Genomic intervals are ascending,
   even on the minus strand. Positions within the transcript (`query_*`, CDS
   offsets) run 5′→3′ along the supplied RNA.
-- **`junction_start:junction_end`** is the inserted sequence between the partners;
+- `junction_start:junction_end` is the inserted sequence between the partners;
   it is empty for a direct join.
-- **`blocks`** align the two partner sequences to the genome. They must reach the
+- `blocks` align the two partner sequences to the genome. They must reach the
   junction and agree with the `donor`/`acceptor` breakpoints, which are each
   partner's retained boundary, not a VCF position.
-- **`provenance`** must name the sample, method, version, parameters, input source
+- `provenance` must name the sample, method, version, parameters, input source
   and contig ID. It is kept verbatim.
 
 Each **read** gives `sample_id`, `library_id`, `fragment_id`, `read_id`, `source`,
@@ -104,10 +104,10 @@ supplied transcript, in the same structure as `isovar sv-rna`:
 
 ### Status
 
-- **`insufficient_support`**: fewer than `--min-fragments` (2) distinct fragments
+- `insufficient_support`: fewer than `--min-fragments` (2) distinct fragments
   directly span the junction, or some transcript bases are not covered by any
   read. A supplied sequence alone is never a validated protein.
-- **`unresolved`**: the RNA is supported, but no annotated ORF source can be
+- `unresolved`: the RNA is supported, but no annotated ORF source can be
   extended across the junction. Typical reasons are `no_orf_source` (no
   annotated coding transcript matches the upstream window collinearly) and
   `junction_before_orf_source:<transcript>` (the junction lies upstream of that
@@ -117,9 +117,9 @@ supplied transcript, in the same structure as `isovar sv-rna`:
   earlier versions, `normalize_fusion_reason` maps the legacy strings
   `no_exact_collinear_annotated_donor` and
   `junction_before_donor_CDS:<transcript>` to their current names.
-- **`ambiguous`**: more than one protein hypothesis, or coding and noncoding donor
+- `ambiguous`: more than one protein hypothesis, or coding and noncoding donor
   models both fit. Downstream tools must not silently pick one.
-- **`translated`**: one protein hypothesis across the compatible donor models.
+- `translated`: one protein hypothesis across the compatible donor models.
   This is not a uniquely chosen isoform or proof of protein expression. Check
   `complete_5prime` and the frame evidence before use.
 
