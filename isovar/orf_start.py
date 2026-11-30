@@ -30,6 +30,107 @@ def summarize_orf_start_evidence(annotations):
     return dict(status="consistent", tier=tier, priority=priority)
 
 
+def _spliced_exon_region(reference, offset):
+    if reference.cds_start is None:
+        return "noncoding_transcript"
+    if offset == reference.cds_start:
+        return "annotated_CDS_start"
+    if offset + 3 <= reference.cds_start:
+        return "five_prime_UTR"
+    if offset >= reference.cds_end:
+        return "three_prime_UTR"
+    if offset < reference.cds_start:
+        return "UTR_CDS_boundary"
+    return "internal_CDS"
+
+
+def _reference_orf_type(reference, offset, ref_aa, ref_stop):
+    if ref_stop and offset + 3 * (len(ref_aa) + 1) <= reference.cds_start:
+        return "upstream_ORF"
+    if (reference.cds_start - offset) % 3 == 0:
+        return "in_frame_extension"
+    return "overlapping_ORF" if ref_stop else "stop_unresolved"
+
+
+def _find_intron_interval(reference, placed):
+    step = 1 if reference.strand == "+" else -1
+    if not all(b[1] - a[1] == step for a, b in zip(placed, placed[1:])):
+        return None
+    for (_, left), (right, _) in zip(reference.exons, reference.exons[1:]):
+        if all(p[0] == reference.contig and p[2] == reference.strand and left <= p[1] < right
+               for p in placed):
+            return [left, right]
+    return None
+
+
+def _classify_reference_overlap(reference, codon_positions, placed, aa, stop):
+    """Classify one overlapping transcript model for an observed ATG start."""
+    row = dict(transcript_id=reference.transcript_id, annotation=reference.annotation,
+               reference_name=reference.reference_name, transcript_strand=reference.strand,
+               transcript_offset=None, annotated_cds_start=reference.cds_start,
+               tier="sequence_only", priority=4, region="junction_created",
+               reference_start_codon=None, reference_orf_type=None,
+               transcript_inclusion="unresolved", splice_inference="not_assessed")
+    if len(placed) < 3:
+        row["region"] = "partially_unplaced"
+        return row, None
+    if all(p[0] == reference.contig and p[2] != reference.strand for p in placed):
+        row["region"] = "antisense"
+        return row, None
+    offsets = [reference.spliced_offset(p[1]) if p is not None and p[0] == reference.contig
+               and p[2] == reference.strand else None for p in codon_positions]
+    offset = offsets[0]
+    if offset is None or offsets != [offset, offset + 1, offset + 2]:
+        intron_interval = _find_intron_interval(reference, placed)
+        if intron_interval is not None:
+            row.update(region="intronic", intron_interval=intron_interval,
+                       transcript_inclusion="not_established")
+        return row, None
+
+    region = _spliced_exon_region(reference, offset)
+    row.update(transcript_offset=offset, reference_start_codon=reference.sequence[offset:offset + 3],
+               transcript_inclusion="supplied_transcript_exon", region=region)
+    if region == "five_prime_UTR":
+        row.update(tier="five_prime_UTR_ATG", priority=2)
+    if row["reference_start_codon"] != "ATG":
+        return row, None
+
+    ref_aa, ref_stop = standard_genetic_code.translate(
+        reference.sequence[offset:], first_codon_is_start=True)
+    shared = 0
+    for a, b in zip(aa, ref_aa):
+        if a != b:
+            break
+        shared += 1
+    if region == "annotated_CDS_start":
+        row.update(tier="annotated_CDS_start", priority=1)
+    elif region == "five_prime_UTR":
+        row["reference_orf_type"] = _reference_orf_type(reference, offset, ref_aa, ref_stop)
+    comparison = dict(
+        transcript_id=reference.transcript_id, annotation=reference.annotation,
+        transcript_offset=offset,
+        start_kind=region,
+        annotated_cds_start=reference.cds_start, amino_acids=ref_aa, ends_with_stop_codon=ref_stop,
+        shared_prefix_amino_acids=shared, differs_from_reference_orf=(aa, stop) != (ref_aa, ref_stop))
+    return row, comparison
+
+
+def _classify_unmatched_start(placed):
+    """Build the fallback assessment when no supplied transcript overlaps the start."""
+    if not placed:
+        region = "unplaced"
+    elif len(placed) < 3:
+        region = "partially_unplaced"
+    elif any(a[0] != b[0] or a[2] != b[2] or b[1] - a[1] != (1 if a[2] == "+" else -1)
+             for a, b in zip(placed, placed[1:])):
+        region = "junction_created"
+    else:
+        region = "outside_supplied_transcripts"
+    return dict(transcript_id=None, annotation=None, reference_name=None,
+                region=region, tier="sequence_only", priority=4,
+                transcript_inclusion="unresolved", splice_inference="not_assessed")
+
+
 def annotate_orf_start(sequence, positions, start, references):
     """Annotate an observed ATG against each supplied transcript it overlaps.
 
@@ -78,83 +179,12 @@ def annotate_orf_start(sequence, positions, start, references):
         if not any(p[0] == reference.contig and reference.exons[0][0] <= p[1] < reference.exons[-1][1]
                    for p in placed):
             continue
-        row = dict(transcript_id=reference.transcript_id, annotation=reference.annotation,
-                   reference_name=reference.reference_name, transcript_strand=reference.strand,
-                   transcript_offset=None, annotated_cds_start=reference.cds_start,
-                   tier="sequence_only", priority=4, region="junction_created",
-                   reference_start_codon=None, reference_orf_type=None,
-                   transcript_inclusion="unresolved", splice_inference="not_assessed")
-        offsets = [reference.spliced_offset(p[1]) if p is not None and p[0] == reference.contig
-                   and p[2] == reference.strand else None for p in codon_positions]
-        offset = offsets[0]
-        if len(placed) < 3:
-            row["region"] = "partially_unplaced"
-        elif all(p[0] == reference.contig and p[2] != reference.strand for p in placed):
-            row["region"] = "antisense"
-        elif offset is not None and offsets == [offset, offset + 1, offset + 2]:
-            row.update(transcript_offset=offset, reference_start_codon=reference.sequence[offset:offset + 3],
-                       transcript_inclusion="supplied_transcript_exon")
-            if reference.cds_start is None:
-                region = "noncoding_transcript"
-            elif offset == reference.cds_start:
-                region = "annotated_CDS_start"
-            elif offset + 3 <= reference.cds_start:
-                region = "five_prime_UTR"
-            elif offset >= reference.cds_end:
-                region = "three_prime_UTR"
-            elif offset < reference.cds_start:
-                region = "UTR_CDS_boundary"
-            else:
-                region = "internal_CDS"
-            row["region"] = region
-            if region == "five_prime_UTR":
-                row.update(tier="five_prime_UTR_ATG", priority=2)
-            if row["reference_start_codon"] == "ATG":
-                ref_aa, ref_stop = standard_genetic_code.translate(
-                    reference.sequence[offset:], first_codon_is_start=True)
-                shared = 0
-                for a, b in zip(aa, ref_aa):
-                    if a != b:
-                        break
-                    shared += 1
-                if region == "annotated_CDS_start":
-                    row.update(tier="annotated_CDS_start", priority=1)
-                if region == "five_prime_UTR":
-                    if ref_stop and offset + 3 * (len(ref_aa) + 1) <= reference.cds_start:
-                        row["reference_orf_type"] = "upstream_ORF"
-                    elif (reference.cds_start - offset) % 3 == 0:
-                        row["reference_orf_type"] = "in_frame_extension"
-                    else:
-                        row["reference_orf_type"] = "overlapping_ORF" if ref_stop else "stop_unresolved"
-                comparisons.append(dict(
-                    transcript_id=reference.transcript_id, annotation=reference.annotation,
-                    transcript_offset=offset,
-                    start_kind=region,
-                    annotated_cds_start=reference.cds_start, amino_acids=ref_aa, ends_with_stop_codon=ref_stop,
-                    shared_prefix_amino_acids=shared, differs_from_reference_orf=(aa, stop) != (ref_aa, ref_stop)))
-        else:
-            for (_, left), (right, _) in zip(reference.exons, reference.exons[1:]):
-                if all(p[0] == reference.contig and p[2] == reference.strand and left <= p[1] < right
-                       for p in placed) and all(
-                           b[1] - a[1] == (1 if reference.strand == "+" else -1)
-                           for a, b in zip(placed, placed[1:])):
-                    row.update(region="intronic", intron_interval=[left, right],
-                               transcript_inclusion="not_established")
-                    break
+        row, comparison = _classify_reference_overlap(reference, codon_positions, placed, aa, stop)
         assessments.append(row)
+        if comparison is not None:
+            comparisons.append(comparison)
     if not assessments:
-        if not placed:
-            region = "unplaced"
-        elif len(placed) < 3:
-            region = "partially_unplaced"
-        elif any(a[0] != b[0] or a[2] != b[2] or b[1] - a[1] != (1 if a[2] == "+" else -1)
-                 for a, b in zip(placed, placed[1:])):
-            region = "junction_created"
-        else:
-            region = "outside_supplied_transcripts"
-        assessments.append(dict(transcript_id=None, annotation=None, reference_name=None,
-                                region=region, tier="sequence_only", priority=4,
-                                transcript_inclusion="unresolved", splice_inference="not_assessed"))
+        assessments.append(_classify_unmatched_start(placed))
     result = dict(policy="isovar.orf_start.v1", query_offset=start,
                   genomic_positions=[list(p) if p is not None else None for p in codon_positions],
                   assessments=assessments, reference_comparisons=comparisons,

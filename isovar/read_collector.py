@@ -10,7 +10,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections import defaultdict
+"""Collect, filter, trim, and merge SAM/BAM reads overlapping genomic loci."""
+
 from collections.abc import Iterable, Iterator, Mapping
 from itertools import groupby
 from pathlib import Path
@@ -38,7 +39,16 @@ from .allele_read import AlleleRead
 from .allele_read_helpers import allele_reads_from_locus_reads
 from .variant_helpers import LiteralVariantLocus, require_literal_variant
 from .read_evidence import ReadEvidence
-from .read_identity import read_group, source_alignments_from_pysam, source_read_ids
+from .read_identity import read_group, source_alignments_from_pysam
+from .read_merging import (
+    CompactLocusRead,
+    base_tokens_from_compact_locus_read,
+    base_tokens_from_locus_read,
+    locus_read_sort_key,
+    merge_locus_read_pair,
+    merge_overlapping_locus_reads,
+    translate_read_interval,
+)
 from .chimeric_alignment import source_alignment_paths_from_pysam
 from .read_end_inference import (
     ReadEndProfile, ReadEndInferenceCache, ReadSequenceView, infer_read_ends, read_sequence_view_from_alignment,
@@ -50,85 +60,10 @@ from .contig_resolution import (
 
 logger = get_logger(__name__)
 
+_CompactLocusRead = CompactLocusRead
 
-class _CompactLocusRead(object):
-    """Internal locus read with aligned blocks instead of per-base positions."""
-    __slots__ = [
-        "name",
-        "sequence",
-        "reference_blocks",
-        "quality_scores",
-        "source_read_count",
-        "reference_base0_start_inclusive",
-        "reference_base0_end_exclusive",
-        "read_base0_start_inclusive",
-        "read_base0_end_exclusive",
-        "splice_junctions",
-        "source_alignments",
-        "is_primary",
-        "is_secondary",
-        "source_alignment_paths",
-        "source_read_views",
-        "source_allele_qualities",
-    ]
 
-    def __init__(
-            self,
-            name,
-            sequence,
-            reference_blocks,
-            quality_scores,
-            reference_base0_start_inclusive,
-            reference_base0_end_exclusive,
-            read_base0_start_inclusive,
-            read_base0_end_exclusive,
-            source_read_count=1,
-            splice_junctions=(),
-            source_alignments=(),
-            is_primary=False,
-            is_secondary=None,
-            source_alignment_paths=(),
-            source_read_views=(),
-            source_allele_qualities=()):
-        self.name = name
-        self.sequence = sequence
-        self.reference_blocks = tuple(reference_blocks)
-        self.quality_scores = quality_scores
-        self.source_read_count = source_read_count
-        self.reference_base0_start_inclusive = reference_base0_start_inclusive
-        self.reference_base0_end_exclusive = reference_base0_end_exclusive
-        self.read_base0_start_inclusive = read_base0_start_inclusive
-        self.read_base0_end_exclusive = read_base0_end_exclusive
-        self.splice_junctions = tuple(splice_junctions)
-        self.source_alignments = tuple(source_alignments)
-        self.is_primary = is_primary
-        self.is_secondary = is_secondary
-        self.source_alignment_paths = tuple(source_alignment_paths)
-        self.source_read_views = tuple(source_read_views)
-        self.source_allele_qualities = tuple(source_allele_qualities)
-
-    @classmethod
-    def from_locus_read(cls, read):
-        return cls(
-            name=read.name,
-            sequence=read.sequence,
-            reference_blocks=AlleleRead._reference_blocks(read.reference_positions),
-            quality_scores=read.quality_scores,
-            reference_base0_start_inclusive=read.reference_base0_start_inclusive,
-            reference_base0_end_exclusive=read.reference_base0_end_exclusive,
-            read_base0_start_inclusive=read.read_base0_start_inclusive,
-            read_base0_end_exclusive=read.read_base0_end_exclusive,
-            source_read_count=read.source_read_count,
-            splice_junctions=read.splice_junctions,
-            source_alignments=read.source_alignments,
-            is_primary=read.is_primary,
-            is_secondary=getattr(read, "is_secondary", None),
-            source_alignment_paths=read.source_alignment_paths,
-            source_read_views=read.source_read_views,
-            source_allele_qualities=getattr(read, "source_allele_qualities", ()),
-        )
-
-class ReadCollector(object):
+class ReadCollector:
     """
     ReadCollector holds options related to extracting reads from SAM/BAM alignment files
     and provides methods for different ways to create LocusRead objects.
@@ -531,6 +466,147 @@ class ReadCollector(object):
                         positions[index] = shared
         return read_or_positions
 
+    @staticmethod
+    def _build_reference_position_map(base0_reference_positions, shared_positions):
+        """Map 0-based reference coordinates to read indices, optionally interning ints."""
+        if shared_positions is not None and type(base0_reference_positions) is list:
+            share_position = shared_positions.setdefault
+            reference_position_to_read_position = {}
+            for read_pos, ref_pos in enumerate(base0_reference_positions):
+                if ref_pos is not None:
+                    if type(ref_pos) is int:
+                        shared = share_position(ref_pos, ref_pos)
+                        if shared is not ref_pos:
+                            base0_reference_positions[read_pos] = shared
+                            ref_pos = shared
+                    reference_position_to_read_position[ref_pos] = read_pos
+            return reference_position_to_read_position
+        return {
+            ref_pos: read_pos
+            for read_pos, ref_pos in enumerate(base0_reference_positions)
+            if ref_pos is not None
+        }
+
+    def _resolve_read_interval_for_locus(
+        self,
+        pysam_aligned_segment,
+        base0_start_inclusive,
+        base0_end_exclusive,
+        reference_position_to_read_position,
+        trimmed_base1_start,
+        trimmed_ref,
+        trimmed_alt,
+    ):
+        """Resolve a 0-based half-open reference interval to read query indices.
+
+        Returns ``(read_start, read_end, normalized_indel_interval)`` or ``None``
+        if a non-empty reference interval cannot be mapped on this read.
+        """
+        reference_interval_size = base0_end_exclusive - base0_start_inclusive
+        if reference_interval_size < 0:
+            raise ValueError("Unexpected interval start after interval end")
+
+        normalized_indel_interval = None
+        if (
+            trimmed_base1_start is not None
+            and trimmed_ref is not None
+            and trimmed_alt is not None
+        ):
+            normalized_indel_interval = self._left_aligned_indel_intervals_for_variant(
+                pysam_aligned_segment=pysam_aligned_segment,
+                trimmed_base1_start=trimmed_base1_start,
+                trimmed_ref=trimmed_ref,
+                trimmed_alt=trimmed_alt,
+            )
+
+        if normalized_indel_interval is not None:
+            start, end = normalized_indel_interval[0]
+            return start, end, normalized_indel_interval
+
+        if reference_interval_size == 0:
+            # Only CIGAR I supplies inserted bases. Missing anchors can be a
+            # read end, clipping or D; none makes mapped flanks an insertion.
+            # This also retains terminal/adjacent I operations without MD.
+            read_start = read_end = None
+            query_position = 0
+            reference_position = pysam_aligned_segment.reference_start
+            for operation, length in pysam_aligned_segment.cigartuples or ():
+                if operation == 1 and reference_position == base0_start_inclusive:
+                    if read_start is None:
+                        read_start = query_position
+                    read_end = query_position + length
+                if operation in (0, 1, 4, 7, 8):
+                    query_position += length
+                if operation in (0, 2, 3, 7, 8):
+                    reference_position += length
+            if read_start is None:
+                before = reference_position_to_read_position.get(base0_start_inclusive - 1)
+                after = reference_position_to_read_position.get(base0_start_inclusive)
+                if before is not None and after == before + 1:
+                    read_start = read_end = after
+            return read_start, read_end, None
+
+        # Reference bases are selected for match or deletion.
+        # Map the inclusive start and exclusive end (falling back one base left
+        # when a boundary base is deleted in the read).
+        if base0_start_inclusive in reference_position_to_read_position:
+            read_start = reference_position_to_read_position[base0_start_inclusive]
+        elif base0_start_inclusive - 1 in reference_position_to_read_position:
+            read_start = reference_position_to_read_position[base0_start_inclusive - 1] + 1
+        else:
+            return None
+
+        if base0_end_exclusive in reference_position_to_read_position:
+            read_end = reference_position_to_read_position[base0_end_exclusive]
+        elif (base0_end_exclusive - 1) in reference_position_to_read_position:
+            read_end = reference_position_to_read_position[base0_end_exclusive - 1] + 1
+        else:
+            return None
+
+        return read_start, read_end, None
+
+    def _apply_read_end_and_clip_trimming(
+        self,
+        pysam_aligned_segment,
+        sequence,
+        base0_reference_positions,
+        base_qualities,
+        query_interval,
+    ):
+        """Apply optional read-end barrier/trimming and soft-clip exclusion.
+
+        Returns ``(sequence, base0_reference_positions, base_qualities, retained_start, view)``
+        or ``None`` when an internal read-end barrier excludes the allele.
+        """
+        view = None
+        retained_start, retained_end = 0, len(sequence)
+        if (self.infer_read_ends or self.read_end_profile is not None
+                or self.trim_adapters or self.trim_poly_a):
+            view = self.read_sequence_view(pysam_aligned_segment)
+            retained_start, retained_end = view.start, view.end
+            if view.barrier_intervals:
+                # One observed allele must fit wholly on one usable side. An
+                # insertion at a barrier cannot be rescued by joining its flanks.
+                if query_interval is None:
+                    return None
+                candidates = [(start, end) for start, end in view.usable_intervals
+                              if start <= query_interval[0] <= query_interval[1] <= end]
+                if len(candidates) != 1:
+                    return None
+                retained_start, retained_end = candidates[0]
+        if not self.use_soft_clipped_bases:
+            retained_start = max(retained_start, pysam_aligned_segment.query_alignment_start)
+            retained_end = min(retained_end, pysam_aligned_segment.query_alignment_end)
+        # One slice and one coordinate shift for both policies. Allele and SA
+        # intervals came from the unchanged original CIGAR/SEQ.
+        if retained_start != 0 or retained_end != len(sequence):
+            sequence = sequence[retained_start:retained_end]
+            base0_reference_positions = base0_reference_positions[retained_start:retained_end]
+            base_qualities = base_qualities[retained_start:retained_end]
+        if view is not None:
+            view = view._replace(start=retained_start, end=retained_end)
+        return sequence, base0_reference_positions, base_qualities, retained_start, view
+
     def locus_read_from_pysam_aligned_segment(
         self,
         pysam_aligned_segment,
@@ -591,7 +667,6 @@ class ReadCollector(object):
         base0_reference_positions = pysam_aligned_segment.get_reference_positions(
             full_length=True
         )
-
         if len(base0_reference_positions) != len(base_qualities):
             logger.warning(
                 "Skipping read '%s' due to mismatch in length of positions (%d) and qualities (%d)"
@@ -599,121 +674,21 @@ class ReadCollector(object):
             )
             return None
 
-        if shared_positions is not None and type(base0_reference_positions) is list:
-            share_position = shared_positions.setdefault
-            reference_position_to_read_position = {}
-            for read_pos, ref_pos in enumerate(base0_reference_positions):
-                if ref_pos is not None:
-                    if type(ref_pos) is int:
-                        shared = share_position(ref_pos, ref_pos)
-                        if shared is not ref_pos:
-                            base0_reference_positions[read_pos] = shared
-                            ref_pos = shared
-                    reference_position_to_read_position[ref_pos] = read_pos
-        else:
-            reference_position_to_read_position = {
-                ref_pos: read_pos
-                for read_pos, ref_pos in enumerate(base0_reference_positions)
-                if ref_pos is not None
-            }
-
-        aligned_subsequence_start = pysam_aligned_segment.query_alignment_start
-        aligned_subsequence_end = pysam_aligned_segment.query_alignment_end
-
-        reference_interval_size = base0_end_exclusive - base0_start_inclusive
-        if reference_interval_size < 0:
-            raise ValueError("Unexpected interval start after interval end")
-
-        normalized_indel_interval = None
-        if (
-            trimmed_base1_start is not None
-            and trimmed_ref is not None
-            and trimmed_alt is not None
-        ):
-            normalized_indel_interval = self._left_aligned_indel_intervals_for_variant(
-                pysam_aligned_segment=pysam_aligned_segment,
-                trimmed_base1_start=trimmed_base1_start,
-                trimmed_ref=trimmed_ref,
-                trimmed_alt=trimmed_alt,
-            )
-
-        # we have a dictionary mapping base-1 reference positions to base-0
-        # read indices and we need to use that to convert the reference
-        # half-open interval into a half-open interval on the read.
-        if normalized_indel_interval is not None:
-            read_base0_start_inclusive, read_base0_end_exclusive = (
-                normalized_indel_interval[0]
-            )
-        elif reference_interval_size == 0:
-            # Only CIGAR I supplies inserted bases. Missing anchors can be a
-            # read end, clipping or D; none makes mapped flanks an insertion.
-            # This also retains terminal/adjacent I operations without MD.
-            read_base0_start_inclusive = read_base0_end_exclusive = None
-            query_position = 0
-            reference_position = pysam_aligned_segment.reference_start
-            for operation, length in pysam_aligned_segment.cigartuples or ():
-                if operation == 1 and reference_position == base0_start_inclusive:
-                    if read_base0_start_inclusive is None:
-                        read_base0_start_inclusive = query_position
-                    read_base0_end_exclusive = query_position + length
-                if operation in (0, 1, 4, 7, 8):
-                    query_position += length
-                if operation in (0, 2, 3, 7, 8):
-                    reference_position += length
-            if read_base0_start_inclusive is None:
-                before = reference_position_to_read_position.get(base0_start_inclusive - 1)
-                after = reference_position_to_read_position.get(base0_start_inclusive)
-                if before is not None and after == before + 1:
-                    read_base0_start_inclusive = read_base0_end_exclusive = after
-        else:
-            # Reference bases are selected for match or deletion.
-            #
-            # What happens if the reference bases are interspersed with insertions?
-            # Reference:
-            #   10000 10001 10002 10003 10004 10005 10006 10007
-            #     A     T     G     C     A     A     A     A
-            #
-            # Read:
-            #   00000 00001 00002 00003 00004 00005 00006 00007
-            #     A    *A*     T     G     C     A     A     A
-            #
-            # ...and our reference interval is base-1 inclusive 10000:10001
-            # but the read has an inserted 'A' in between the two bases.
-            #
-            # In this case we need to figure out the first and last positions
-            # which match the inclusive interval and then convert it to a half-open
-            # interval. One possibly more obvious alternative is just to
-            # figure out which read indices correspond to base0_start_inclusive and
-            # base0_end_exclusive but this would fail if base0_end_exclusive is
-            # after the end the end of the read.
-            if base0_start_inclusive in reference_position_to_read_position:
-                read_base0_start_inclusive = reference_position_to_read_position[
-                    base0_start_inclusive
-                ]
-            elif base0_start_inclusive - 1 in reference_position_to_read_position:
-                # if first base of reference locus isn't mapped, try getting the base
-                # before it and then adding one to its corresponding base index
-                read_base0_position_before_locus = reference_position_to_read_position[
-                    base0_start_inclusive - 1
-                ]
-                read_base0_start_inclusive = read_base0_position_before_locus + 1
-            else:
-                return None
-
-            if base0_end_exclusive in reference_position_to_read_position:
-                read_base0_end_exclusive = reference_position_to_read_position[
-                    base0_end_exclusive
-                ]
-            elif (base0_end_exclusive - 1) in reference_position_to_read_position:
-                # if exclusive last index of reference interval doesn't have a corresponding
-                # base position then try getting the base position of the reference
-                # position before it and then adding one
-                read_base0_end_inclusive = reference_position_to_read_position[
-                    base0_end_exclusive - 1
-                ]
-                read_base0_end_exclusive = read_base0_end_inclusive + 1
-            else:
-                return None
+        reference_position_to_read_position = self._build_reference_position_map(
+            base0_reference_positions, shared_positions
+        )
+        resolved = self._resolve_read_interval_for_locus(
+            pysam_aligned_segment=pysam_aligned_segment,
+            base0_start_inclusive=base0_start_inclusive,
+            base0_end_exclusive=base0_end_exclusive,
+            reference_position_to_read_position=reference_position_to_read_position,
+            trimmed_base1_start=trimmed_base1_start,
+            trimmed_ref=trimmed_ref,
+            trimmed_alt=trimmed_alt,
+        )
+        if resolved is None:
+            return None
+        read_base0_start_inclusive, read_base0_end_exclusive, normalized_indel_interval = resolved
 
         if isinstance(sequence, bytes):
             sequence = sequence.decode("ascii")
@@ -724,37 +699,16 @@ class ReadCollector(object):
         footprint = AlleleQualityFootprint.from_alignment(
             source_alignments[0], sequence, base_qualities, base0_reference_positions, query_interval,
             None if normalized_indel_interval is None else normalized_indel_interval[1])
-        view = None
-        retained_start, retained_end = 0, len(sequence)
-        if (self.infer_read_ends or self.read_end_profile is not None
-                or self.trim_adapters or self.trim_poly_a):
-            view = self.read_sequence_view(pysam_aligned_segment)
-            retained_start, retained_end = view.start, view.end
-            if view.barrier_intervals:
-                # One observed allele must fit wholly on one usable side. An
-                # insertion at a barrier cannot be rescued by joining its flanks.
-                if query_interval is None:
-                    return None
-                candidates = [(start, end) for start, end in view.usable_intervals
-                              if start <= query_interval[0] <= query_interval[1] <= end]
-                if len(candidates) != 1:
-                    return None
-                retained_start, retained_end = candidates[0]
-        if not self.use_soft_clipped_bases:
-            retained_start = max(retained_start, aligned_subsequence_start)
-            retained_end = min(retained_end, aligned_subsequence_end)
-        # One slice and one coordinate shift for both policies. Allele and SA
-        # intervals above came from the unchanged original CIGAR/SEQ.
-        if retained_start != 0 or retained_end != len(sequence):
-            sequence = sequence[retained_start:retained_end]
-            base0_reference_positions = base0_reference_positions[retained_start:retained_end]
-            base_qualities = base_qualities[retained_start:retained_end]
+        trimmed = self._apply_read_end_and_clip_trimming(
+            pysam_aligned_segment, sequence, base0_reference_positions, base_qualities, query_interval
+        )
+        if trimmed is None:
+            return None
+        sequence, base0_reference_positions, base_qualities, retained_start, view = trimmed
         if read_base0_start_inclusive is not None:
             read_base0_start_inclusive -= retained_start
         if read_base0_end_exclusive is not None:
             read_base0_end_exclusive -= retained_start
-        if view is not None:
-            view = view._replace(start=retained_start, end=retained_end)
         return LocusRead(
             name=name,
             sequence=sequence,
@@ -778,313 +732,36 @@ class ReadCollector(object):
 
     @staticmethod
     def _locus_read_sort_key(locus_read):
-        if isinstance(locus_read, _CompactLocusRead):
-            if locus_read.reference_blocks:
-                return (
-                    locus_read.reference_blocks[0][2],
-                    locus_read.reference_blocks[-1][3] - 1,
-                    len(locus_read.sequence),
-                )
-            return (float("inf"), float("inf"), len(locus_read.sequence))
-        mapped_reference_positions = [
-            ref_pos for ref_pos in locus_read.reference_positions if ref_pos is not None
-        ]
-        if mapped_reference_positions:
-            return (
-                mapped_reference_positions[0],
-                mapped_reference_positions[-1],
-                len(locus_read.sequence),
-            )
-        return (float("inf"), float("inf"), len(locus_read.sequence))
+        return locus_read_sort_key(locus_read)
 
     @staticmethod
     def _base_tokens_from_locus_read(locus_read):
-        if isinstance(locus_read, _CompactLocusRead):
-            return ReadCollector._base_tokens_from_compact_locus_read(locus_read)
-
-        sequence = locus_read.sequence
-        reference_positions = locus_read.reference_positions
-        quality_scores = list(locus_read.quality_scores)
-        index_to_key = {}
-        tokens = []
-
-        i = 0
-        n = len(sequence)
-        while i < n:
-            reference_position = reference_positions[i]
-            if reference_position is not None:
-                key = (2 * reference_position, 0)
-                tokens.append((key, reference_position, sequence[i], quality_scores[i]))
-                index_to_key[i] = key
-                i += 1
-                continue
-
-            j = i
-            while j < n and reference_positions[j] is None:
-                j += 1
-
-            previous_reference_position = None
-            for k in range(i - 1, -1, -1):
-                if reference_positions[k] is not None:
-                    previous_reference_position = reference_positions[k]
-                    break
-
-            next_reference_position = None
-            for k in range(j, n):
-                if reference_positions[k] is not None:
-                    next_reference_position = reference_positions[k]
-                    break
-
-            if previous_reference_position is None and next_reference_position is None:
-                return None, None
-
-            if previous_reference_position is None:
-                anchor = 2 * next_reference_position - 1
-            else:
-                anchor = 2 * previous_reference_position + 1
-
-            for offset, k in enumerate(range(i, j)):
-                key = (anchor, offset)
-                tokens.append((key, None, sequence[k], quality_scores[k]))
-                index_to_key[k] = key
-            i = j
-
-        return tokens, index_to_key
+        return base_tokens_from_locus_read(locus_read)
 
     @staticmethod
     def _base_tokens_from_compact_locus_read(locus_read):
-        """Tokenize aligned blocks without reconstructing a coordinate list."""
-        sequence = locus_read.sequence
-        quality_scores = locus_read.quality_scores
-        tokens = []
-        index_to_key = {}
-        query_position = 0
-        previous_reference_position = None
-
-        for query_start, query_end, reference_start, reference_end in (
-                locus_read.reference_blocks):
-            if query_position < query_start:
-                anchor = (
-                    2 * previous_reference_position + 1
-                    if previous_reference_position is not None
-                    else 2 * reference_start - 1)
-                for offset, index in enumerate(range(query_position, query_start)):
-                    key = (anchor, offset)
-                    tokens.append((
-                        key, None, sequence[index], quality_scores[index]))
-                    index_to_key[index] = key
-
-            for index, reference_position in zip(
-                    range(query_start, query_end),
-                    range(reference_start, reference_end)):
-                key = (2 * reference_position, 0)
-                tokens.append((
-                    key,
-                    reference_position,
-                    sequence[index],
-                    quality_scores[index],
-                ))
-                index_to_key[index] = key
-            query_position = query_end
-            previous_reference_position = reference_end - 1
-
-        if query_position < len(sequence):
-            if previous_reference_position is None:
-                return None, None
-            anchor = 2 * previous_reference_position + 1
-            for offset, index in enumerate(range(query_position, len(sequence))):
-                key = (anchor, offset)
-                tokens.append((key, None, sequence[index], quality_scores[index]))
-                index_to_key[index] = key
-        return tokens, index_to_key
+        return base_tokens_from_compact_locus_read(locus_read)
 
     @staticmethod
     def _translate_read_interval(locus_read, index_to_key, merged_index_by_key):
-        start = locus_read.read_base0_start_inclusive
-        end = locus_read.read_base0_end_exclusive
-
-        if start is None or end is None:
-            return None
-
-        if start < end:
-            merged_indices = [
-                merged_index_by_key[index_to_key[i]]
-                for i in range(start, end)
-            ]
-            return min(merged_indices), max(merged_indices) + 1
-
-        if start == 0:
-            boundary = 0
-        elif start == len(locus_read.sequence):
-            boundary = len(merged_index_by_key)
-        else:
-            boundary = merged_index_by_key[index_to_key[start]]
-        return boundary, boundary
+        return translate_read_interval(locus_read, index_to_key, merged_index_by_key)
 
     @classmethod
     def _merge_locus_read_pair(cls, first, second):
-        # QNAME alone also identifies secondary/supplementary placements of
-        # ONE segment. Only complementary primary mates can be collapsed.
-        first_ids, second_ids = source_read_ids(first), source_read_ids(second)
-        if not (first.is_primary and second.is_primary
-                and len(first_ids) == len(second_ids) == 1):
-            return None
-        first_id, second_id = next(iter(first_ids)), next(iter(second_ids))
-        if first_id[:2] != second_id[:2] or {first_id[2], second_id[2]} != {64, 128}:
-            return None
-        if (
-            first.name != second.name
-            or first.reference_base0_start_inclusive != second.reference_base0_start_inclusive
-            or first.reference_base0_end_exclusive != second.reference_base0_end_exclusive
-        ):
-            return None
-
-        first_tokens, first_index_to_key = cls._base_tokens_from_locus_read(first)
-        second_tokens, second_index_to_key = cls._base_tokens_from_locus_read(second)
-        if first_tokens is None or second_tokens is None:
-            return None
-
-        first_keys = {key for key, _, _, _ in first_tokens}
-        second_keys = {key for key, _, _, _ in second_tokens}
-        if not first_keys.intersection(second_keys):
-            return None
-
-        # Both reads must describe the same alignment path where they overlap.
-        # Unioning discordant paths can fill a deletion or invent an insertion.
-        overlap_start = max(min(first_keys), min(second_keys))
-        overlap_end = min(max(first_keys), max(second_keys))
-        if any(overlap_start <= key <= overlap_end for key in first_keys ^ second_keys):
-            return None
-        # A splice skip and a deletion can omit exactly the same base tokens.
-        for start, end in set(first.splice_junctions) ^ set(second.splice_junctions):
-            if overlap_start[0] <= 2 * (start - 1) and 2 * end <= overlap_end[0]:
-                return None
-
-        merged_tokens = {}
-        for token in first_tokens + second_tokens:
-            key, reference_position, base, quality_score = token
-            existing = merged_tokens.get(key)
-            if existing is None:
-                merged_tokens[key] = token
-                continue
-
-            _, existing_reference_position, existing_base, existing_quality_score = existing
-            if existing_reference_position != reference_position:
-                return None
-
-            if base == existing_base:
-                merged_tokens[key] = (
-                    key,
-                    reference_position,
-                    base,
-                    (quality_score if existing_quality_score is None else
-                     existing_quality_score if quality_score is None else
-                     max(existing_quality_score, quality_score)),
-                )
-            elif quality_score is None or existing_quality_score is None:
-                return None
-            elif quality_score > existing_quality_score:
-                merged_tokens[key] = token
-            elif quality_score == existing_quality_score:
-                return None
-
-        merged_sequence = []
-        merged_reference_positions = []
-        merged_quality_scores = []
-        merged_index_by_key = {}
-
-        for merged_index, key in enumerate(sorted(merged_tokens)):
-            _, reference_position, base, quality_score = merged_tokens[key]
-            merged_sequence.append(base)
-            merged_reference_positions.append(reference_position)
-            merged_quality_scores.append(quality_score)
-            merged_index_by_key[key] = merged_index
-
-        translated_intervals = [
-            translated_interval
-            for translated_interval in [
-                cls._translate_read_interval(first, first_index_to_key, merged_index_by_key),
-                cls._translate_read_interval(second, second_index_to_key, merged_index_by_key),
-            ]
-            if translated_interval is not None
-        ]
-        if not translated_intervals:
-            return None
-
-        non_empty_intervals = [
-            interval for interval in translated_intervals if interval[0] != interval[1]
-        ]
-        if non_empty_intervals:
-            read_base0_start_inclusive = min(start for start, _ in non_empty_intervals)
-            read_base0_end_exclusive = max(end for _, end in non_empty_intervals)
-        else:
-            read_base0_start_inclusive = read_base0_end_exclusive = translated_intervals[0][0]
-
-        read_kwargs = dict(
-            name=first.name,
-            sequence="".join(merged_sequence),
-            quality_scores=merged_quality_scores,
-            reference_base0_start_inclusive=first.reference_base0_start_inclusive,
-            reference_base0_end_exclusive=first.reference_base0_end_exclusive,
-            read_base0_start_inclusive=read_base0_start_inclusive,
-            read_base0_end_exclusive=read_base0_end_exclusive,
-            source_read_count=first.source_read_count + second.source_read_count,
-            splice_junctions=tuple(sorted(set(
-                first.splice_junctions + second.splice_junctions))),
-            source_alignments=tuple(sorted(first.source_alignments + second.source_alignments)),
-            source_alignment_paths=tuple(sorted(first.source_alignment_paths + second.source_alignment_paths)),
-            source_read_views=first.source_read_views + second.source_read_views,
-            source_allele_qualities=(getattr(first, "source_allele_qualities", ())
-                                     + getattr(second, "source_allele_qualities", ())),
-            is_primary=True,
-            is_secondary=False,
-        )
-        if isinstance(first, _CompactLocusRead) and isinstance(second, _CompactLocusRead):
-            return _CompactLocusRead(
-                reference_blocks=AlleleRead._reference_blocks(
-                    merged_reference_positions),
-                **read_kwargs,
-            )
-        return LocusRead(
-            reference_positions=merged_reference_positions,
-            **read_kwargs,
+        return merge_locus_read_pair(
+            first,
+            second,
+            tokenize=cls._base_tokens_from_locus_read,
+            translate_interval=cls._translate_read_interval,
         )
 
     @classmethod
     def _merge_overlapping_locus_reads(cls, reads):
-        grouped_reads = defaultdict(list)
-        for read in reads:
-            grouped_reads[read.name].append(read)
-
-        merged_reads = []
-        for grouped_read_list in grouped_reads.values():
-            if len(grouped_read_list) == 1:
-                merged_reads.extend(grouped_read_list)
-                continue
-            pending_reads = sorted(grouped_read_list, key=cls._locus_read_sort_key)
-            changed = True
-            while changed and len(pending_reads) > 1:
-                changed = False
-                next_round = []
-                used = [False] * len(pending_reads)
-                for i, read in enumerate(pending_reads):
-                    if used[i]:
-                        continue
-                    merged_read = read
-                    for j in range(i + 1, len(pending_reads)):
-                        if used[j]:
-                            continue
-                        candidate = cls._merge_locus_read_pair(merged_read, pending_reads[j])
-                        if candidate is None:
-                            continue
-                        merged_read = candidate
-                        used[j] = True
-                        changed = True
-                    used[i] = True
-                    next_round.append(merged_read)
-                pending_reads = sorted(next_round, key=cls._locus_read_sort_key)
-            merged_reads.extend(pending_reads)
-        return merged_reads
+        return merge_overlapping_locus_reads(
+            reads,
+            sort_key=cls._locus_read_sort_key,
+            merge_pair=cls._merge_locus_read_pair,
+        )
 
     def get_locus_reads(
         self,
