@@ -1,5 +1,6 @@
 [![Tests](https://github.com/openvax/isovar/actions/workflows/tests.yml/badge.svg)](https://github.com/openvax/isovar/actions/workflows/tests.yml)
 [![Coverage Status](https://coveralls.io/repos/openvax/isovar/badge.svg?branch=master&service=github)](https://coveralls.io/github/openvax/isovar?branch=master)
+[![Docs](https://github.com/openvax/isovar/actions/workflows/docs.yml/badge.svg)](https://openvax.github.io/isovar/)
 [![PyPI](https://img.shields.io/pypi/v/isovar.svg?maxAge=1000)](https://pypi.org/project/isovar/)
 
 # Isovar
