@@ -1,28 +1,22 @@
-# Common RNA feature support implementation
+# Common RNA feature support
 
-Implements the producer part of openvax/vaxrank#757. Isovar owns read/fragment
-identity, local RNA-path observation predicates and sampling geometry. The
-public contract must work for allele intervals, junctions and coding intervals
-without dispatching on antigen category. Preserve existing producer exports and
-legacy counts; attach explicit new measurement records and retain unavailable
-values when old inputs do not establish the required feature or geometry.
+Isovar measures local RNA support for explicit nucleotide features — allele
+intervals, diagnostic junctions, and peptide-coding intervals — using one
+shared schema and normalization contract across antigen categories. Isovar owns
+read and fragment identity, local RNA-path observation predicates, and sampling
+geometry without dispatching on antigen category.
 
-Implement in order:
+Existing workflow exports and native counts remain unchanged. Local
+feature-support measurements are recorded separately, and normalized fields
+remain explicitly unavailable whenever inputs do not establish the required
+feature coordinates, whole-library denominator, or sampling geometry.
 
-1. Validated feature, sampling-profile and support records; exact SE/PE
-   opportunity calculation and read/fragment/depth/length-normalized values.
-2. Count from existing Isovar read/path evidence with explicit complete versus
-   partial predicates, and expose a public API for all source adapters.
-3. Carry measurement identity, observed unit identities, model assumptions and
-   unavailable reasons through source exports. No gene/transcript TPM conversion.
-4. Exercise event/category equivalence, SE equality, PE joint/overlap behavior,
-   complex-path uncertainty and normalization under simulation. Lint, full
-   tests, CI, release; coordinate the Vaxrank dependency floor.
-
-The mathematical and category-specific acceptance contract is recorded at
-https://github.com/openvax/vaxrank/issues/757. It extends the effective fragment
-start-position principle in https://doi.org/10.1186/1471-2105-12-323; geometric
-normalization is an explicitly named experimental measurement model.
+This guide documents the producer contract defined in
+[openvax/vaxrank#757](https://github.com/openvax/vaxrank/issues/757). The
+opportunity calculation extends the effective fragment start-position model of
+[Li & Dewey (2011)](https://doi.org/10.1186/1471-2105-12-323); geometric
+normalization is an explicitly named experimental measurement model and does
+not claim to correct unmodeled mapping, sequence, or capture biases.
 
 ## Common measurement record
 
@@ -53,7 +47,7 @@ Denominators describe the original whole library under a recorded eligibility po
 
 For a feature `F`, a particular RNA path/occurrence `h`, a library `s`, and counting unit `u` (read or fragment), define an explicit observation-acceptance rule `A_u`. It specifies the bases/junctions/phase required, anchor lengths, permitted alignments, quality and mapping filters, ambiguity treatment, and whether evidence is complete or partial.
 
-The proposed normalization is:
+The geometric normalization is:
 
 `L_eff_u(F, h, s) = sum_g p_s,u(g) * sum_x a_u(F, h, x, g)`
 

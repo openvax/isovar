@@ -21,12 +21,12 @@ from .allele_read_helpers import group_unique_sequences
 from .assembly import merge_identical_sequences
 from .logging import get_logger
 from .read_identity import partition_read_alignments
-from .shared_read_support import FlankIndex, SharedReadSupportIndex
+from .shared_read_support import SharedReadSupportIndex
 from .variant_sequence import VariantSequence
 
 logger = get_logger(__name__)
 
-_FlankIndex = FlankIndex
+_FlankIndex = SharedReadSupportIndex.flank_index_class
 
 
 def _group_unique_sequences_and_transcript_paths(

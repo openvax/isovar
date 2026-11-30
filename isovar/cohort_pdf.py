@@ -4,8 +4,10 @@ import gzip
 import json
 import math
 from collections import Counter, defaultdict
+from dataclasses import dataclass
 from html import escape
 from pathlib import Path
+from typing import Any
 
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import letter
@@ -602,8 +604,23 @@ def _build_cohort_styles():
     return styles, paragraph, table, footer
 
 
-def _fusion_panel_story(panel, p):
+@dataclass(slots=True)
+class _CohortReportContext:
+    """Shared styling and sample metadata passed across cohort PDF section builders."""
+
+    manifest: dict[str, Any]
+    summary: dict[str, Any]
+    sample: dict[str, Any]
+    sample_id: str
+    figures: Path
+    p: Any
+    table: Any
+    styles: Any
+
+
+def _fusion_panel_story(panel, ctx: _CohortReportContext):
     """Build narrative and wrapped sequence-panel flowables for one fusion candidate."""
+    p = ctx.p
     translation = panel['translation']
     protein = translation['amino_acids']
     items = [p(f"<b>{len(protein)} aa</b>; " +
@@ -633,8 +650,9 @@ def _fusion_panel_story(panel, p):
     return items
 
 
-def _fusion_section(manifest, summary, task, data, heading, figures, p, fusion_summary):
+def _fusion_section(ctx: _CohortReportContext, task, data, heading, fusion_summary):
     """Render one supplied-fusion section for the cohort PDF."""
+    p = ctx.p
     story = []
     counts = fusion_summary(data)
     if counts['translated_candidates']:
@@ -653,11 +671,11 @@ def _fusion_section(manifest, summary, task, data, heading, figures, p, fusion_s
           escape(task['source_id'])),
         p(escape(data['reference_name'] + ' IGV anchors: ' + coords), 'Small'),
     ])
-    descriptor = manifest['files'][task['input']]
-    input_path = Path(summary['manifest']).parent / descriptor['path']
+    descriptor = ctx.manifest['files'][task['input']]
+    input_path = Path(ctx.summary['manifest']).parent / descriptor['path']
     if file_sha256(input_path) != descriptor['sha256']:
         raise ValueError('Fusion reference input digest mismatch')
-    task_figures = figures / 'fusions' / task['id']
+    task_figures = ctx.figures / 'fusions' / task['id']
     task_figures.mkdir(parents=True, exist_ok=True)
     plot, panels = _fusion_display(data, read_json(input_path), task_figures)
     block.append(Image(str(plot), width=510, height=226))
@@ -666,7 +684,7 @@ def _fusion_section(manifest, summary, task, data, heading, figures, p, fusion_s
                        escape('; '.join(data.get('reasons', []))), 'Small'))
     story.append(KeepTogether(block))
     for panel in panels:
-        story.extend(_fusion_panel_story(panel, p))
+        story.extend(_fusion_panel_story(panel, ctx))
     return story
 
 
@@ -692,8 +710,10 @@ def _select_strongest_sv_runs(runs, path):
     return sorted(strongest.values(), key=lambda x: (-x[0][0], -x[0][1], x[1]['event_id']))[:5]
 
 
-def _sv_candidate_block(display_index, row, candidate, assessed, reference_name, annotations, task, figures, p):
+def _sv_candidate_block(ctx: _CohortReportContext, display_index, selected_run, annotations, task):
     """Render one selected SV candidate path with coverage plot and caption."""
+    p = ctx.p
+    _, row, candidate, assessed, reference_name = selected_run
     junctions = [j for j in candidate['junctions'] if j['relation'] in ADJACENCY_JOIN_RELATIONS]
     coord = [
         f"chr{point[0].removeprefix('chr')}:{point[1] + 1}-{point[1] + 1}"
@@ -713,7 +733,7 @@ def _sv_candidate_block(display_index, row, candidate, assessed, reference_name,
         p('Reference reading models: ' + escape(', '.join(transcripts) or 'unresolved') +
           '. All retained paths and alternatives remain in the SV audit export.', 'Small'),
     ]
-    plot = _sv_path_figure(candidate, assessed, figures, task['id'] + '-path-' + str(display_index + 1))
+    plot = _sv_path_figure(candidate, assessed, ctx.figures, task['id'] + '-path-' + str(display_index + 1))
     block.extend([
         Image(str(plot), width=510, height=191),
         p('Orange marks the event-associated junction. Coverage counts exact sequence matches '
@@ -725,14 +745,15 @@ def _sv_candidate_block(display_index, row, candidate, assessed, reference_name,
     return KeepTogether(block)
 
 
-def _sv_audit_section(manifest, summary, task, data, path, heading, figures, p, table):
+def _sv_audit_section(ctx: _CohortReportContext, task, data, path, heading):
     """Render one SV audit summary table and top candidate path figures."""
+    p, table = ctx.p, ctx.table
     story = [PageBreak(), heading]
     runs = data['runs']
     annotations = {}
     if task.get('locus_annotations'):
-        descriptor = manifest['files'][task['locus_annotations']]
-        annotation_path = Path(summary['manifest']).parent / descriptor['path']
+        descriptor = ctx.manifest['files'][task['locus_annotations']]
+        annotation_path = Path(ctx.summary['manifest']).parent / descriptor['path']
         if file_sha256(annotation_path) != descriptor['sha256']:
             raise ValueError('SV locus annotation digest mismatch')
         annotations = read_json(annotation_path)
@@ -755,19 +776,19 @@ def _sv_audit_section(manifest, summary, task, data, path, heading, figures, p, 
               rows, (170, 70, 90, 95, 85)),
     ])
     selected = _select_strongest_sv_runs(runs, path)
-    for display_index, (_, row, candidate, assessed, reference_name) in enumerate(selected):
-        story.append(_sv_candidate_block(
-            display_index, row, candidate, assessed, reference_name, annotations, task, figures, p))
+    for display_index, selected_run in enumerate(selected):
+        story.append(_sv_candidate_block(ctx, display_index, selected_run, annotations, task))
     return story
 
 
-def _additional_sections(manifest, summary, sample_id, figures, p, table, styles):
+def _additional_sections(ctx: _CohortReportContext):
     from .antigen_report import fusion_summary, isoform_summary, viral_summary
 
+    p, table, styles = ctx.p, ctx.table, ctx.styles
     story = []
-    for entry in summary.get('additional', []):
+    for entry in ctx.summary.get('additional', []):
         task = entry['task']
-        if task.get('sample_id') != sample_id:
+        if task.get('sample_id') != ctx.sample_id:
             continue
         heading = Paragraph(escape(task.get("title", task["id"])), styles["Heading2"])
         if entry['status'] != 'recorded':
@@ -780,13 +801,13 @@ def _additional_sections(manifest, summary, sample_id, figures, p, table, styles
         data = read_json(path)
         family = entry['family']
         if family == 'fusions':
-            story.extend(_fusion_section(manifest, summary, task, data, heading, figures, p, fusion_summary))
+            story.extend(_fusion_section(ctx, task, data, heading, fusion_summary))
         elif family == 'sv_audits':
-            story.extend(_sv_audit_section(manifest, summary, task, data, path, heading, figures, p, table))
+            story.extend(_sv_audit_section(ctx, task, data, path, heading))
         elif family == 'variant_rna_paths':
             from .variant_path_report import variant_path_sections
 
-            story.extend(variant_path_sections(data, task, figures, p, table, styles))
+            story.extend(variant_path_sections(data, task, ctx.figures, p, table, styles))
         elif family in ('viral', 'isoforms'):
             counts = viral_summary(data) if family == 'viral' else isoform_summary(data)
             story.append(KeepTogether([heading, p(escape(json.dumps(counts, sort_keys=True)))]))
@@ -797,16 +818,17 @@ def _additional_sections(manifest, summary, sample_id, figures, p, table, styles
     return story
 
 
-def _source_coverage_section(manifest, summary, sample, sample_id, sources, results, p, table, styles):
+def _source_coverage_section(ctx: _CohortReportContext, sources, results):
     """Build title, scope, interim status, and source-coverage table."""
+    p, table, styles = ctx.p, ctx.table, ctx.styles
     story = [
-        Paragraph(escape(sample.get("title", sample_id)) + "<br/>RNA evidence report", styles["Title"]),
-        p(escape(manifest.get("description", "Source-separated Isovar cohort analysis."))),
+        Paragraph(escape(ctx.sample.get("title", ctx.sample_id)) + "<br/>RNA evidence report", styles["Title"]),
+        p(escape(ctx.manifest.get("description", "Source-separated Isovar cohort analysis."))),
         p("<b>Scope.</b> Each library and analysis pass retains its own denominator. Alternative "
           "transcripts, processing products and sensitivity passes are not independent replication."),
         Paragraph("Source coverage", styles["Heading2"]),
     ]
-    pending = [r for r in manifest.get("pending_inputs", []) if r.get("sample_id") == sample_id]
+    pending = [r for r in ctx.manifest.get("pending_inputs", []) if r.get("sample_id") == ctx.sample_id]
     if pending or any(r.get("status") == "in_progress" for r in results):
         story.append(p("<b>Interim report.</b> Processing and source acquisition are still in progress. "
                        "The figures count only evaluated observations; pending data cannot establish absence."))
@@ -818,7 +840,7 @@ def _source_coverage_section(manifest, summary, sample, sample_id, sources, resu
         status = "; ".join(r["pass_id"] + ": " + r["status"] for r in matching)
         if not status:
             status = '; '.join(entry['family'] + ': artifact available'
-                for entry in summary.get('additional', [])
+                for entry in ctx.summary.get('additional', [])
                 if entry['task'].get('source_id') == source['source_id'] and entry['status'] == 'recorded')
         source_rows.append((source.get("label", source["source_id"]), source["sample_id"],
                             status or source.get("unavailable_reason", "Not yet run"), source["scope"]))
@@ -827,13 +849,14 @@ def _source_coverage_section(manifest, summary, sample, sample_id, sources, resu
     return story
 
 
-def _summary_tables_section(sample_id, analyses, figures, p, table):
+def _summary_tables_section(ctx: _CohortReportContext, analyses):
     """Build the RNA evidence funnel figures and per-pass summary tables."""
     if not analyses:
         return []
+    p, table = ctx.p, ctx.table
     story = []
     for index in range(0, len(analyses), 8):
-        path, size = _landscape(sample_id, analyses[index:index + 8], figures, index=index // 8 + 1)
+        path, size = _landscape(ctx.sample_id, analyses[index:index + 8], ctx.figures, index=index // 8 + 1)
         story.append(Image(str(path), width=510, height=510 * size[1] / size[0]))
     story.extend([
         p("Counts remain per library and pass. A protein context is a reconstructed "
@@ -859,8 +882,9 @@ def _summary_tables_section(sample_id, analyses, figures, p, table):
     return story
 
 
-def _exemplar_candidate_details(row, event, alt, nc_candidate, intro, p):
+def _exemplar_candidate_details(ctx: _CohortReportContext, row, event, alt, nc_candidate, intro):
     """Extract display fields and append model-specific intro paragraphs for one exemplar."""
+    p = ctx.p
     if nc_candidate is not None:
         candidate = nc_candidate
         intro.append(p(escape(candidate["orf_id"] + " | " + candidate["sequence_extent"]), "Small"))
@@ -912,8 +936,9 @@ def _exemplar_candidate_details(row, event, alt, nc_candidate, intro, p):
     )
 
 
-def _exemplar_story(category, exemplar_index, row, nc_candidate, p, styles):
+def _exemplar_story(ctx: _CohortReportContext, category, exemplar_index, row, nc_candidate):
     """Build flowables for one small-variant or ncORF exemplar."""
+    p, styles = ctx.p, ctx.styles
     event, alt = _counts(row)
     title = ("/".join(row["gene_names"]) or "Unassigned gene") + " | " + row["igv"]
     intro = [p("<b>" + escape(title) + "</b>"),
@@ -930,7 +955,7 @@ def _exemplar_story(category, exemplar_index, row, nc_candidate, p, styles):
     if row['nomination'].get('normal_evidence_status'):
         intro.append(p(escape(row['nomination']['normal_evidence_status']), 'Small'))
 
-    details = _exemplar_candidate_details(row, event, alt, nc_candidate, intro, p)
+    details = _exemplar_candidate_details(ctx, row, event, alt, nc_candidate, intro)
     if details is None:
         return [KeepTogether(intro)]
 
@@ -971,8 +996,10 @@ def _exemplar_story(category, exemplar_index, row, nc_candidate, p, styles):
     return items
 
 
-def _analysis_section(analysis_index, result, counts, categories, depths, examples, figures, p, table, styles):
+def _analysis_section(ctx: _CohortReportContext, analysis_index, analysis):
     """Build the per-pass landscape, category breakdown, and exemplar sections."""
+    result, counts, categories, depths, examples = analysis
+    p, table, styles = ctx.p, ctx.table, ctx.styles
     story = []
     if analysis_index and counts['processed'] > 1:
         story.append(PageBreak())
@@ -985,7 +1012,7 @@ def _analysis_section(analysis_index, result, counts, categories, depths, exampl
     ])
     if counts['processed'] > 1:
         story.extend([
-            Image(str(_category_landscape(result, categories, depths, figures)), width=510, height=255),
+            Image(str(_category_landscape(result, categories, depths, ctx.figures)), width=510, height=255),
             p("Variant categories use the DNA allele and its selected annotation effect, independently of RNA "
               "support. Other non-SNV includes indels without resolved coding consequences. "
               "Unprocessed calls have no inferred support state." if counts["dna_categorized"] == sum(categories.values()) else
@@ -1004,12 +1031,13 @@ def _analysis_section(analysis_index, result, counts, categories, depths, exampl
             selected = [entry for entry in selected if entry[1]['igv'] not in displayed_variants]
         for exemplar_index, (_, row, nc_candidate) in enumerate(selected):
             displayed_variants.add(row['igv'])
-            story.extend(_exemplar_story(category, exemplar_index, row, nc_candidate, p, styles))
+            story.extend(_exemplar_story(ctx, category, exemplar_index, row, nc_candidate))
     return story
 
 
-def _reproducibility_and_provenance_sections(manifest, summary, sample, sample_id, sources, results, p, table, styles):
+def _reproducibility_and_provenance_sections(ctx: _CohortReportContext, sources, results):
     """Build interpretation notes, source provenance, matched-normal scopes, inputs, and inventory."""
+    p, table, styles = ctx.p, ctx.table, ctx.styles
     story = [
         Spacer(1, 12), Paragraph("Evidence interpretation and reproducibility", styles["Heading2"]),
         p(f'<font color="{MUTANT}">&#9632;</font> Focal difference / deletion boundary &nbsp; '
@@ -1036,13 +1064,14 @@ def _reproducibility_and_provenance_sections(manifest, summary, sample, sample_i
         story.append(p("<b>" + escape(source.get("label", source["source_id"])) + "</b>", "Small"))
         story.append(table(("Field", "Recorded value"), _provenance_rows(source["provenance"]),
                            (170, 340), split_rows=True))
-    story.extend(_matched_normal_sections(results, p, table, styles))
-    story.extend(_inputs_and_inventory_sections(manifest, summary, sample, sample_id, results, p, table, styles))
+    story.extend(_matched_normal_sections(ctx, results))
+    story.extend(_inputs_and_inventory_sections(ctx, results))
     return story
 
 
-def _matched_normal_sections(results, p, table, styles):
+def _matched_normal_sections(ctx: _CohortReportContext, results):
     """Build matched-normal evidence scope tables when recorded in small-variant results."""
+    p, table, styles = ctx.p, ctx.table, ctx.styles
     story = []
     normal_scopes = {result['matched_normal_scope']['receipt_sha256']: result['matched_normal_scope']
                      for result in results if result.get('matched_normal_scope')}
@@ -1078,14 +1107,15 @@ def _matched_normal_sections(results, p, table, styles):
     return story
 
 
-def _inputs_and_inventory_sections(manifest, summary, sample, sample_id, results, p, table, styles):
+def _inputs_and_inventory_sections(ctx: _CohortReportContext, results):
     """Build pinned input digest tables and optional complete source inventory."""
+    p, table, styles = ctx.p, ctx.table, ctx.styles
     story = []
     input_keys = set()
     for result in results:
         input_keys.update(result.get('identity', {}).get('inputs', {}))
-    for entry in summary.get('additional', []):
-        if entry['task'].get('sample_id') == sample_id and entry['status'] == 'recorded':
+    for entry in ctx.summary.get('additional', []):
+        if entry['task'].get('sample_id') == ctx.sample_id and entry['status'] == 'recorded':
             input_keys.update(entry['identity']['inputs'])
             if entry['task'].get('locus_annotations'):
                 input_keys.add(entry['task']['locus_annotations'])
@@ -1095,12 +1125,12 @@ def _inputs_and_inventory_sections(manifest, summary, sample, sample_id, results
             p('SHA-256 prefixes identify the pinned files. Full digests, original source records '
               'and paths are retained in the cohort manifest and per-source receipts.', 'Small'),
             table(('Input', 'Description', 'SHA-256 prefix'),
-                  [(key, manifest['files'][key].get('description', Path(manifest['files'][key]['path']).name),
-                    manifest['files'][key]['sha256'][:16]) for key in sorted(input_keys)], (150, 260, 100)),
+                  [(key, ctx.manifest['files'][key].get('description', Path(ctx.manifest['files'][key]['path']).name),
+                    ctx.manifest['files'][key]['sha256'][:16]) for key in sorted(input_keys)], (150, 260, 100)),
         ])
-    if sample.get('source_inventory'):
-        descriptor = manifest['files'][sample['source_inventory']]
-        inventory_path = Path(summary['manifest']).parent / descriptor['path']
+    if ctx.sample.get('source_inventory'):
+        descriptor = ctx.manifest['files'][ctx.sample['source_inventory']]
+        inventory_path = Path(ctx.summary['manifest']).parent / descriptor['path']
         if file_sha256(inventory_path) != descriptor['sha256']:
             raise ValueError('Source inventory digest mismatch')
         inventory = read_json(inventory_path)
@@ -1138,14 +1168,22 @@ def write_cohort_reports(manifest, summary, output):
         write_json(figures / "summary.json", [dict(source_id=r["source_id"], pass_id=r["pass_id"],
                    counts=dict(c), categories=dict(categories)) for r, c, categories, _, _ in analyses])
         report = directory / (sample_id + "_RNA_evidence.pdf")
-        story = _source_coverage_section(manifest, summary, sample, sample_id, sources, results, p, table, styles)
-        story.extend(_summary_tables_section(sample_id, analyses, figures, p, table))
-        for analysis_index, (result, counts, categories, depths, examples) in enumerate(analyses):
-            story.extend(_analysis_section(
-                analysis_index, result, counts, categories, depths, examples, figures, p, table, styles))
-        story.extend(_additional_sections(manifest, summary, sample_id, figures, p, table, styles))
-        story.extend(_reproducibility_and_provenance_sections(
-            manifest, summary, sample, sample_id, sources, results, p, table, styles))
+        ctx = _CohortReportContext(
+            manifest=manifest,
+            summary=summary,
+            sample=sample,
+            sample_id=sample_id,
+            figures=figures,
+            p=p,
+            table=table,
+            styles=styles,
+        )
+        story = _source_coverage_section(ctx, sources, results)
+        story.extend(_summary_tables_section(ctx, analyses))
+        for analysis_index, analysis in enumerate(analyses):
+            story.extend(_analysis_section(ctx, analysis_index, analysis))
+        story.extend(_additional_sections(ctx))
+        story.extend(_reproducibility_and_provenance_sections(ctx, sources, results))
         doc = SimpleDocTemplate(str(report), pagesize=letter, leftMargin=42, rightMargin=42,
                                 topMargin=42, bottomMargin=48, title=sample_id + " RNA evidence", invariant=1)
         doc.build(story, onFirstPage=footer, onLaterPages=footer)

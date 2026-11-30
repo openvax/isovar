@@ -10,7 +10,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Compact locus-read storage and conservative paired-mate merging helpers."""
+"""Internal support module for compact locus-read storage and paired-mate merging.
+
+Used internally by :mod:`isovar.read_collector`; not part of the stable public
+API.
+"""
 
 from collections import defaultdict
 

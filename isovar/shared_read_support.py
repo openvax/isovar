@@ -10,7 +10,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Reusable flank-and-alignment support index for VariantSequence candidates."""
+"""Internal support module providing flank-and-alignment indexing for VariantSequence candidates.
+
+Used internally by :mod:`isovar.variant_sequence_helpers`; not part of the
+stable public API.
+"""
 
 from bisect import bisect_left
 from collections import defaultdict
@@ -20,8 +24,10 @@ import numpy as np
 from .read_identity import observation_groups, read_sort_key
 from .variant_sequence import VariantSequence
 
+__all__ = ["SharedReadSupportIndex"]
 
-class FlankIndex:
+
+class _FlankIndex:
     """Linear-space index of strings compatible with an anchored flank.
 
     Longer matches occupy one contiguous lexicographic range. Shorter matches
@@ -72,6 +78,8 @@ class SharedReadSupportIndex:
     groups can reconcile compatible read support without repeating read
     grouping or binary-search indexing.
     """
+
+    flank_index_class = _FlankIndex
 
     def __init__(self, read_groups, max_prefix, max_suffix, *, extra_reads=()):
         self.max_prefix = max_prefix
@@ -193,8 +201,8 @@ class SharedReadSupportIndex:
         self.by_allele = by_allele
         self.indexes = {
             alt: (
-                FlankIndex([(g[0], g[1], g[2], g[3]) for g in groups], True),
-                FlankIndex([(g[0], g[1], g[2], g[3]) for g in groups], False),
+                _FlankIndex([(g[0], g[1], g[2], g[3]) for g in groups], True),
+                _FlankIndex([(g[0], g[1], g[2], g[3]) for g in groups], False),
             )
             for alt, groups in by_allele.items()
         }
@@ -280,10 +288,10 @@ class SharedReadSupportIndex:
         # Build lightweight flank indexes over distinct prefixes/suffixes only.
         distinct_prefixes = sorted(prefix_to_mask.keys() | prefix_to_multi_mask.keys())
         distinct_suffixes = sorted(suffix_to_mask.keys() | suffix_to_multi_mask.keys())
-        prefix_index = FlankIndex(
+        prefix_index = _FlankIndex(
             [(p, "", (), None) for p in distinct_prefixes], True
         )
-        suffix_index = FlankIndex(
+        suffix_index = _FlankIndex(
             [("", s, (), None) for s in distinct_suffixes], False
         )
         return {
@@ -869,11 +877,12 @@ class SharedReadSupportIndex:
             if added_any and not preserve_candidate_transcript_ids:
                 result_tx_ids = self._intersect_transcript_ids(result_tx_ids, transcript_ids)
 
-        for obs_group in observation_groups(multi_occ_reads):
-            b_start = max(0, variant_start - max(len(read.prefix) for read in obs_group))
-            b_end = min(seq_len, variant_end + max(len(read.suffix) for read in obs_group))
-            boundaries[b_start] += 1
-            boundaries[b_end] -= 1
+        if multi_occ_reads:
+            for obs_group in observation_groups(multi_occ_reads):
+                b_start = max(0, variant_start - max(len(read.prefix) for read in obs_group))
+                b_end = min(seq_len, variant_end + max(len(read.suffix) for read in obs_group))
+                boundaries[b_start] += 1
+                boundaries[b_end] -= 1
 
         coverage_array = np.cumsum(boundaries, dtype="int32")[:-1]
         final_tx_ids = seq_tx_ids if preserve_candidate_transcript_ids else result_tx_ids
