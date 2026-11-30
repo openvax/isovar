@@ -111,7 +111,9 @@ variants; use [SV RNA reconstruction](sv-rna.md),
 
 ## Start here
 
-Read [library responsibilities](library-responsibilities.md) and
+Read the [Isovar white paper](white-paper.md) for a high-level overview with
+architecture diagrams and public-data benchmarks across antigen categories, or
+see [library responsibilities](library-responsibilities.md) and
 [internal design](internal-design.md) for how reads become protein sequences.
 Project records and contributor guides:
 
