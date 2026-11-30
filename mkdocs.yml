@@ -36,6 +36,7 @@ nav:
       - Collecting and counting RNA reads: read-collection.md
       - Read eligibility across platforms: read-processing-audit.md
       - Shared RNA reconstruction and support: rna-reconstruction.md
+      - Common RNA feature support: rna-feature-support.md
       - Nuclear versus mitochondrial RNA origin: rna-origin.md
       - Assembly and translation: assembly-and-translation.md
       - Protein context selection: protein-selection.md
