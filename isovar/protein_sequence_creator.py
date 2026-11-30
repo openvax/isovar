@@ -11,6 +11,8 @@
 # limitations under the License.
 
 
+"""Translate assembled variant cDNA sequences into ranked ProteinSequence contexts."""
+
 from __future__ import annotations
 
 import inspect
@@ -67,7 +69,7 @@ logger = get_logger(__name__)
 _STOCK_READS_TO_VARIANT_SEQUENCES = VariantSequenceCreator.reads_to_variant_sequences
 
 
-class ProteinSequenceCreator(object):
+class ProteinSequenceCreator:
     """
     Creates ProteinSequence objects for each variant by translating
     cDNA into one or more Translation objects and then grouping them

@@ -13,7 +13,7 @@ def _variant_key(variant):
     return (variant.contig, variant.start, variant.ref, variant.alt)
 
 
-class KnownVariants(object):
+class KnownVariants:
     """
     Supplied somatic variants and an optional matched germline collection.
 

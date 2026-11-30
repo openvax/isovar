@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Command-line interface subpackage for Isovar."""
+
 from importlib import import_module
 
 _LAZY_EXPORTS = {

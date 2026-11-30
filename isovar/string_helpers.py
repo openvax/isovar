@@ -11,6 +11,8 @@
 # limitations under the License.
 
 
+"""String-trimming helpers for ambiguous nucleotide bases."""
+
 from .logging import get_logger
 
 logger = get_logger(__name__)

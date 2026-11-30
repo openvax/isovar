@@ -15,7 +15,7 @@ Cooperative initializer base for adapters backed by IsovarResult iterables.
 """
 
 
-class IsovarResultProvider(object):
+class IsovarResultProvider:
     """
     Terminal cooperative base for providers initialized from IsovarResult
     collections.

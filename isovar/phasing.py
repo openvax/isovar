@@ -10,6 +10,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""In-cis read phasing and binomial error-rate testing across nearby variants."""
+
 from collections import defaultdict
 from collections.abc import Mapping
 from itertools import combinations

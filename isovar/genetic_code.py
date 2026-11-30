@@ -29,7 +29,7 @@ def genetic_code_by_id(translation_table):
                        table.forward_table)
 
 
-class GeneticCode(object):
+class GeneticCode:
     """
     Represents distinct translation tables to go from cDNA triplets to amino
     acids.

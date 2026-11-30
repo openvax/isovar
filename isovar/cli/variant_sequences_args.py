@@ -11,6 +11,8 @@
 # limitations under the License.
 
 
+"""CLI argument helpers for variant cDNA sequence assembly and filtering."""
+
 from ..default_parameters import (
     MIN_VARIANT_SEQUENCE_COVERAGE,
     VARIANT_SEQUENCE_ASSEMBLY,

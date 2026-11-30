@@ -10,6 +10,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Tabular DataFrame builder for variant-keyed Isovar result records."""
+
 from collections import OrderedDict
 
 from varcode import Variant
@@ -22,7 +24,7 @@ VALID_ELEMENT_TYPES = (int, str, bytes, float, bool)
 COLLECTION_TYPES = (tuple, list, set, frozenset)
 
 
-class DataFrameBuilder(object):
+class DataFrameBuilder:
     """
     Helper class for constructing a DataFrame which always has fields
     of a variant (variant/chr/pos/ref/alt) as well as some subset of the fields

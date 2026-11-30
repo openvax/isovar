@@ -14,6 +14,8 @@ if TYPE_CHECKING:
 
 
 class ObservedEdit(TypedDict):
+    """One transcript-coordinate nucleotide edit with its attributed variant origin."""
+
     transcript_id: str
     cdna_interval: list[int]
     alt_bases: str

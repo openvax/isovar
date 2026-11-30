@@ -10,6 +10,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Construct and deduplicate ReferenceContext objects for coding transcripts overlapping a variant."""
+
 from collections import defaultdict
 
 from .default_parameters import REFERENCE_CONTEXT_SIZE
