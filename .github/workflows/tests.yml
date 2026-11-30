@@ -32,7 +32,7 @@ jobs:
           python -m pip install --upgrade pip "setuptools>=77"
           python -m pip install pytest pytest-cov coveralls ruff
           pip install -r requirements.txt
-          pip install '.[data,test]'
+          pip install '.[test]'
           python -m pip check
           isovar --help >/dev/null
       - name: Run default linting script

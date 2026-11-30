@@ -1,7 +1,7 @@
 """Verify the complete selected recovery scope against original BAM records.
 
 Native samtools recounts every input and its requested regional records.
-Biopython translates every ORF; the best-supported candidate per pair also
+Biotite translates every ORF; the best-supported candidate per pair also
 gets an independent SAM sequence/fragment recount. This does not establish
 translation, tumor specificity, RNA polarity or independent cell abundance.
 """
@@ -13,12 +13,12 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from Bio.Seq import Seq
 import pysam
 
 from examples.check_sid_sv_pilot import check_candidate
 from examples.recover_sid_sv_pilot import coverage
 from examples.sid_sv_audit import acquisition, reconstruct, references
+from examples.sid_sv_audit.biotite_verify import translate_dna
 from examples.sid_sv_audit.inventory import digest, identity, load_inventory, read_json, write_json
 from examples.sid_sv_audit.json_projection import candidate_evidence
 
@@ -138,7 +138,7 @@ def verify(directory, output, *, allow_unresolved=False):
             views[orientation]["reconstructed"] = True
             for candidate in result["candidates"]:
                 nt = candidate["nucleotide_sequence"]
-                aa = str(Seq(nt[:len(nt) // 3 * 3]).translate(table=1))
+                aa = translate_dna(nt, table=1)
                 assert aa.rstrip("*") == candidate["amino_acids"]
                 assert aa.endswith("*") == candidate["ends_with_stop_codon"]
                 translations += 1

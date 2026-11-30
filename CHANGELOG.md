@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.97.5
+
+Fixes #579.
+
+- Migrate independent sequence translation, reverse-complement, and proteome
+  FASTA checks in `examples/` (`check_sid_sv_pilot.py`,
+  `check_sid_coding_windows.py`, `check_sid_sv_recovery.py`,
+  `screen_sid_non_snv_orfs.py`, `screen_sid_orf_candidates.py`) and
+  `tests/test_antigen_isoforms.py` from Biopython to Biotite (`biotite>=1.0,<3`),
+  with explicit NCBI standard/mitochondrial genetic codes, partial-codon
+  handling, stop retention/truncation, and IUPAC ambiguity handling.
+- Add `biotite>=1.0,<3` to `requirements.txt` and remove the misleading
+  `isovar[data]` Biopython extra from `pyproject.toml`.
+
 ## 1.97.4
 
 Fixes #668 (usability improvements across `calibrate-phasing`, `isoforms`, and `viral-rna`).

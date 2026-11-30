@@ -77,9 +77,14 @@ def test_two_isoform_mixture_reconstructs_exact_sequences_and_counts_once(tmp_pa
     for row in by_id.values():
         assert row["sequence_status"] == "whole_path_observed"
         assert row["coding"][0]["status"] == "complete_CDS"
-        # Independent BioPython translation, including the observed start/stop.
-        from Bio.Seq import Seq
-        assert row["coding"][0]["amino_acids"] == str(Seq(row["sequence"][30:-30]).translate(to_stop=True))
+        # Independent Biotite translation, including the observed start/stop.
+        from biotite.sequence import CodonTable, NucleotideSequence
+        expected_aa = str(
+            NucleotideSequence(row["sequence"][30:-30]).translate(
+                complete=True, codon_table=CodonTable.load(1)
+            )
+        ).split("*", 1)[0]
+        assert row["coding"][0]["amino_acids"] == expected_aa
     quant = estimates(tmp_path, result, [0.8 if r["id"] == by_id["T1"]["id"] else 0.2 for r in result["isoforms"]])
     add_isoform_abundances(result, quant, provenance={"fixture": "known-mixture"})
     gene, = result["quantification"]["genes"]
@@ -243,8 +248,13 @@ def test_novel_splice_path_preserves_observed_coding_sequence(tmp_path):
     result = reconstruct(tmp_path, aligned("novel-splice", seq, positions), [targets[0]])
     novel, = [row for row in result["isoforms"] if row["origin"] == "observed_assembly"]
     assert novel["sequence"] == seq and novel["reaches_annotated_transcript_ends"]
-    from Bio.Seq import Seq
-    assert novel["coding"][0]["amino_acids"] == str(Seq(seq[30:-30]).translate(to_stop=True))
+    from biotite.sequence import CodonTable, NucleotideSequence
+    expected_aa = str(
+        NucleotideSequence(seq[30:-30]).translate(
+            complete=True, codon_table=CodonTable.load(1)
+        )
+    ).split("*", 1)[0]
+    assert novel["coding"][0]["amino_acids"] == expected_aa
 
 
 @pytest.mark.parametrize("bad", ["nan", "-1", "inf"])

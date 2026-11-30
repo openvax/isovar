@@ -6,11 +6,9 @@ The exact and I/L-collapsed comparisons cover a pinned Ensembl protein FASTA.
 
 import argparse
 from collections import defaultdict
-import gzip
 from pathlib import Path
 
-from Bio import SeqIO
-
+from examples.sid_sv_audit.biotite_verify import iter_fasta_records
 from examples.sid_sv_audit.inventory import digest, identity, load_inventory, read_json, write_json
 
 
@@ -27,28 +25,25 @@ def proteome_screen(sequences, path, length=8):
             prefixes[s[:length]].add(s)
             il_prefixes[collapse(s[:length])].add(s)
     proteins = bases = 0
-    opener = gzip.open if Path(path).suffix == ".gz" else open
-    with opener(path, "rt") as handle:
-        for record in SeqIO.parse(handle, "fasta"):
-            proteins += 1
-            protein = str(record.seq)
-            bases += len(protein)
-            collapsed = collapse(protein)
-            hits, il_hits = set(), set()
-            for i in range(len(protein) - length + 1):
-                peptide, normalized = protein[i:i + length], collapsed[i:i + length]
-                if peptide in queries:
-                    exact.add(peptide)
-                    hits.add(peptide)
-                if normalized in il_queries:
-                    il.add(normalized)
-                    il_hits.add(normalized)
-            for s in {s for h in hits for s in prefixes[h]}:
-                if s in protein and len(full[s]) < 5:
-                    full[s].append(record.id)
-            for s in {s for h in il_hits for s in il_prefixes[h]}:
-                if collapse(s) in collapsed and len(il_full[s]) < 5:
-                    il_full[s].append(record.id)
+    for record_id, protein in iter_fasta_records(path):
+        proteins += 1
+        bases += len(protein)
+        collapsed = collapse(protein)
+        hits, il_hits = set(), set()
+        for i in range(len(protein) - length + 1):
+            peptide, normalized = protein[i:i + length], collapsed[i:i + length]
+            if peptide in queries:
+                exact.add(peptide)
+                hits.add(peptide)
+            if normalized in il_queries:
+                il.add(normalized)
+                il_hits.add(normalized)
+        for s in {s for h in hits for s in prefixes[h]}:
+            if s in protein and len(full[s]) < 5:
+                full[s].append(record_id)
+        for s in {s for h in il_hits for s in il_prefixes[h]}:
+            if collapse(s) in collapsed and len(il_full[s]) < 5:
+                il_full[s].append(record_id)
     if proteins == 0:
         raise ValueError("Empty annotated proteome")
     return dict(proteome_sha256=digest(path), proteins_scanned=proteins, amino_acids_scanned=bases,

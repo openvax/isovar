@@ -20,3 +20,6 @@ argcomplete>=3
 # Figures and PDF reports are part of the standard CLI installation.
 matplotlib>=3.6,<4
 reportlab>=4,<6
+
+# Independent sequence translation and FASTA verification.
+biotite>=1.0,<3
