@@ -297,7 +297,7 @@ def audit_identity(inventory_path, reference_dir, timeout=None):
         sources={str(p.relative_to(ROOT)): digest(p) for p in paths},
         inventory_sha256=digest(inventory_path), reference_manifest_sha256=digest(reference_dir / "manifest.json"),
         software=dict(isovar=__version__, python=platform.python_version(), pysam=pysam.__version__,
-                      dependencies={name: installed_version(name) for name in ("varcode", "pyensembl", "numpy", "biopython")}),
+                      dependencies={name: installed_version(name) for name in ("varcode", "pyensembl", "numpy", "biotite")}),
         time_limit_seconds_per_mode=timeout,
         ranking_capture="observe all pre-cap ranked proteins; return exactly the configured public cap",
         settings=dict(read_collector=vars(ReadCollector(merge_overlapping_fragments=True)),

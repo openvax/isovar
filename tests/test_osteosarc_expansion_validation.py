@@ -277,7 +277,7 @@ def test_absent_optional_distribution_metadata_does_not_abort_audit(monkeypatch)
         raise runner.PackageNotFoundError(package)
 
     monkeypatch.setattr(runner, "version", missing)
-    assert runner.installed_version("biopython") is None
+    assert runner.installed_version("biotite") is None
 
 
 @pytest.mark.parametrize("cigar,position,expected", [

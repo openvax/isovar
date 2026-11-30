@@ -1,7 +1,7 @@
 """Independently recount representative pilot witnesses from original SAM text.
 
 Usage: python examples/check_sid_sv_pilot.py AUDIT REPORT OUTPUT.json
-Requires Biopython for translation independently of Isovar's genetic-code code.
+Requires Biotite for translation independently of Isovar's genetic-code code.
 This checks sequence/count evidence, not RNA polarity, SV origin or translation.
 SAM orientation and hard clipping follow https://samtools.github.io/hts-specs/SAMv1.pdf.
 Translation uses NCBI standard genetic code 1.
@@ -14,7 +14,7 @@ import json
 from pathlib import Path
 import re
 
-from Bio.Seq import Seq
+from examples.sid_sv_audit.biotite_verify import reverse_complement, translate_dna
 
 
 def load(path):
@@ -24,7 +24,7 @@ def load(path):
 
 def check_candidate(candidate, details, references):
     dna = candidate["nucleotide_sequence"]
-    protein = str(Seq(dna[:len(dna) // 3 * 3]).translate(table=1))
+    protein = translate_dna(dna, table=1)
     assert protein.rstrip("*") == candidate["amino_acids"]
     assert protein.endswith("*") == candidate["ends_with_stop_codon"]
     fragments, segments, cells, missing, original_records = set(), set(), set(), set(), {}
@@ -32,7 +32,7 @@ def check_candidate(candidate, details, references):
     for occurrence in candidate["occurrences"]:
         for reference in occurrence["reference_comparisons"]:
             sequence = references["models"][reference["transcript_id"]]["sequence"][reference["transcript_offset"]:]
-            protein = str(Seq(sequence[:len(sequence) // 3 * 3]).translate(table=1))
+            protein = translate_dna(sequence, table=1)
             assert protein.split("*")[0] == reference["amino_acids"]
             reference_count += 1
         for witness in occurrence["witnesses"]:
@@ -45,7 +45,7 @@ def check_candidate(candidate, details, references):
                 flag = int(fields[1])
                 cigar = re.findall(r"(\d+)([MIDNSHP=X])", fields[5])
                 reverse = bool(flag & 16)
-                sequence = str(Seq(fields[9]).reverse_complement()) if reverse else fields[9]
+                sequence = reverse_complement(fields[9]) if reverse else fields[9]
                 hard = cigar[-1] if reverse else cigar[0]
                 offset = int(hard[0]) if hard[1] == "H" else 0
                 for query_position, base in enumerate(sequence, offset):
@@ -58,7 +58,7 @@ def check_candidate(candidate, details, references):
                 qualities_missing |= fields[10] == "*"
             start, end = witness["original_query_interval"]
             native_sequence = "".join(bases[q] for q in range(start, end))
-            observed = (str(Seq(native_sequence).reverse_complement())
+            observed = (reverse_complement(native_sequence)
                         if observation["reverse_complement"] else native_sequence)
             assert observed == dna
             assert qualities_missing == observation["missing_qualities"]

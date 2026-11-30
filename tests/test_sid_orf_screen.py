@@ -92,3 +92,40 @@ def test_full_window_witness_retains_the_nt_that_earned_quality_support():
     support = full_window_support(protein)
     assert support["full_window_fragments"] == support["q20_full_window_fragments"] == 1
     assert support["witnesses"][0]["nucleotide_sha256"] == sha256(b"ATGGCTTAA").hexdigest()
+
+
+def test_biotite_verify_codes_partial_codons_ambiguity_and_fasta(tmp_path):
+    import gzip
+    from examples.sid_sv_audit.biotite_verify import (
+        iter_fasta_records,
+        reverse_complement,
+        translate_dna,
+    )
+
+    # Standard nuclear (table 1) vs vertebrate mitochondrial (table 2):
+    # AGA is Arg in table 1 and stop in table 2; TGA is stop in table 1 and Trp in table 2.
+    assert translate_dna("ATGAGATGATAA", table=1) == "MR**"
+    assert translate_dna("ATGAGATGATAA", table=1, to_stop=True) == "MR"
+    assert translate_dna("ATGAGATGATAA", table=2) == "M*W*"
+    assert translate_dna("ATGAGATGATAA", table=2, to_stop=True) == "M"
+
+    # Partial trailing codons dropped by default, or rejected when requested.
+    assert translate_dna("ATGGCTAA", drop_partial_codon=True) == "MA"
+    with pytest.raises(ValueError, match="Incomplete trailing codon"):
+        translate_dna("ATGGCTAA", drop_partial_codon=False)
+
+    # Ambiguous IUPAC bases translate to X by default or raise when strict.
+    assert translate_dna("ATGNNNGCT", table=1) == "MXA"
+    with pytest.raises(ValueError, match="Ambiguous nucleotide"):
+        translate_dna("ATGNNNGCT", table=1, allow_ambiguous=False)
+    assert reverse_complement("ATGNNNGCT") == "AGCNNNCAT"
+    assert reverse_complement("") == ""
+
+    # Plain and gzipped FASTA streaming retain record IDs (before whitespace) and sequences.
+    plain = tmp_path / "proteome.fa"
+    plain.write_text(">ENSP001 description text\nMKPGF\n>ENSP002\nACDEF\n")
+    assert list(iter_fasta_records(plain)) == [("ENSP001", "MKPGF"), ("ENSP002", "ACDEF")]
+    gz = tmp_path / "proteome.fa.gz"
+    with gzip.open(gz, "wt") as handle:
+        handle.write(">ENSP001 desc\nMKPGF\n")
+    assert list(iter_fasta_records(gz)) == [("ENSP001", "MKPGF")]

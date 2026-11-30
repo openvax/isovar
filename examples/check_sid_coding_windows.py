@@ -4,9 +4,9 @@ import argparse
 from hashlib import sha256
 from pathlib import Path
 
-from Bio.Seq import Seq
 import pysam
 
+from examples.sid_sv_audit.biotite_verify import reverse_complement, translate_dna
 from examples.sid_sv_audit.inventory import digest, read_json, write_json
 
 
@@ -23,11 +23,11 @@ def check_window(protein, bam_path):
             sequence = read.query_sequence
             quality = None if read.query_qualities is None else list(read.query_qualities)
             for reverse in (False, True):
-                seq = str(Seq(sequence).reverse_complement()) if reverse else sequence
+                seq = reverse_complement(sequence) if reverse else sequence
                 scores = quality[::-1] if reverse and quality is not None else quality
                 for frame in range(3):
                     coding = seq[frame:frame + ((len(seq) - frame) // 3) * 3]
-                    translation = str(Seq(coding).translate())
+                    translation = translate_dna(coding, table=1)
                     offset = translation.find(aa)
                     while offset >= 0:
                         start = frame + offset * 3

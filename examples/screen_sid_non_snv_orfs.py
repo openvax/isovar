@@ -9,13 +9,13 @@ from hashlib import sha256
 import logging
 from pathlib import Path
 
-from Bio.Seq import Seq
 import pysam
 from pyensembl import EnsemblRelease
 from varcode import Variant
 
 from isovar import ProteinSequenceCreator, ReadCollector, run_isovar
 from isovar.read_identity import fragment_ids, count_reads
+from examples.sid_sv_audit.biotite_verify import reverse_complement, translate_dna
 from examples.sid_sv_audit.inventory import digest, identity, read_json, write_json
 from examples.sid_sv_audit.reconstruct import reconstruction_deadline, implementation_identity
 
@@ -27,14 +27,14 @@ def full_window_support(protein):
         orf = translation.variant_orf
         offset = orf.offset_to_first_complete_codon
         nt = orf.cdna_sequence[offset:offset + 3 * (len(protein.amino_acids) + int(protein.ends_with_stop_codon))]
-        aa = str(Seq(nt).translate(table=2 if translation.reference_context.mitochondrial else 1))
+        aa = translate_dna(nt, table=2 if translation.reference_context.mitochondrial else 1, drop_partial_codon=False)
         expected = protein.amino_acids + ("*" if protein.ends_with_stop_codon else "")
         if aa != expected:
             raise ValueError("Independent translation disagrees")
         checked += 1
         for read in translation.reads:
             reverse = translation.reference_context.strand == "-"
-            sequence = str(Seq(read.sequence).reverse_complement()) if reverse else read.sequence
+            sequence = reverse_complement(read.sequence) if reverse else read.sequence
             start = (len(read.suffix) if reverse else len(read.prefix)) - (orf.variant_cdna_interval_start - offset)
             if start < 0 or sequence[start:start + len(nt)] != nt:
                 continue
