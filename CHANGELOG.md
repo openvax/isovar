@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.97.6
+
+Fixes #120 and #88.
+
+- Clarify paired-end sequencing depth units (read pairs/fragments vs individual
+  mate reads, with 100M pairs = 200M mates) and separate sequencing yield,
+  mapped alignments, eligible fragments, and callable locus support in
+  `docs/sequencing-recommendations.md` (#120).
+- Clarify raw allele/protein support counts versus normalized abundance
+  (RPKM/FPKM/TPM, Salmon isoform quantification, and local feature counts) in
+  `docs/results.md`, and document BAM/annotation compatibility verification and
+  the warning against transcriptome-coordinate BAMs in
+  `docs/reference-annotation.md` (#88).
+
 ## 1.97.5
 
 Fixes #579.
