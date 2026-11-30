@@ -438,3 +438,70 @@ def test_published_gdc_dictionary_keeps_human_and_viral_contigs():
     assert len(manifest["contigs"]) == 2779
     assert next(r for r in manifest["contigs"] if r["name"] == "chr1")["length"] == 248956422
     assert {"chrEBV", "HPV16", "HPV18"}.issubset({row["name"] for row in manifest["contigs"]})
+
+
+def test_isoform_fastas_include_provenance_skip_unobserved_and_compact_zero_coverage(tmp_path):
+    targets, paths = target_models()
+    # Observe only T1; T2 stays unobserved.
+    result = reconstruct(tmp_path, aligned("only-t1", targets[0].reference.sequence, paths[0]), targets)
+    by_tx = {row["annotated_transcript_ids"][0]: row for row in result["isoforms"]}
+    assert by_tx["T1"]["sequence_status"] == "whole_path_observed"
+    assert len(by_tx["T1"]["coverage"]) == len(by_tx["T1"]["sequence"])
+    assert by_tx["T2"]["sequence_status"] == "not_observed"
+    assert by_tx["T2"]["coverage"] == []
+
+    tx_fa, prot_fa = tmp_path / "transcripts.fa", tmp_path / "proteins.fa"
+    write_isoform_fastas(result, tx_fa, prot_fa)
+    tx_lines = [line for line in tx_fa.read_text().splitlines() if line.startswith(">")]
+    assert len(tx_lines) == 1
+    assert "genes=CTA" in tx_lines[0] and "transcripts=T1" in tx_lines[0]
+    assert "status=whole_path_observed" in tx_lines[0] and "supporting_fragments=1" in tx_lines[0]
+
+    prot_lines = [line for line in prot_fa.read_text().splitlines() if line.startswith(">")]
+    assert len(prot_lines) == 1
+    assert "genes=CTA" in prot_lines[0] and "transcripts=T1" in prot_lines[0]
+    assert "supporting_fragments=1" in prot_lines[0] and "whole_cds_reads=1" in prot_lines[0]
+
+    # Filtering by min_supporting_fragments or min_protein_length excludes low-support/short proteins.
+    write_isoform_fastas(result, tx_fa, prot_fa, min_supporting_fragments=2)
+    assert prot_fa.read_text() == ""
+    write_isoform_fastas(result, tx_fa, prot_fa, include_unobserved=True)
+    assert sum(line.startswith(">") for line in tx_fa.read_text().splitlines()) == 2
+
+
+def test_isoforms_assembly_mismatch_annotation_inference_and_sample_warning(tmp_path, caplog):
+    from isovar.antigen_targets import _check_assembly_contig_lengths
+    from isovar.cli.isovar_isoforms import _infer_annotation_name
+
+    # GRCh38 chr1 length must conflict with --assembly GRCh37 (and vice versa).
+    grch38_bam = tmp_path / "grch38.bam"
+    header = {"HD": {"VN": "1.0"}, "SQ": [{"SN": "chr1", "LN": 248956422}]}
+    with pysam.AlignmentFile(grch38_bam, "wb", header=header):
+        pass
+    with pysam.AlignmentFile(grch38_bam) as bam:
+        _check_assembly_contig_lengths(bam, "GRCh38")
+        with pytest.raises(ValueError, match="matches GRCh38.*--assembly GRCh37"):
+            _check_assembly_contig_lengths(bam, "GRCh37")
+
+    ensembl_gtf = tmp_path / "ensembl.gtf"
+    ensembl_gtf.write_text("#!genome-build GRCh38.p14\n#!genebuild-version 115\n")
+    assert _infer_annotation_name(ensembl_gtf) == "Ensembl"
+    gencode_gtf = tmp_path / "gencode.gtf"
+    gencode_gtf.write_text("##description: evidence-based annotation of the human genome (GRCh38), version 47 (Ensembl 113)\n##provider: GENCODE\n")
+    assert _infer_annotation_name(gencode_gtf) == "GENCODE"
+
+    fasta, gtf, bam_path = reference_fixture(tmp_path)
+    sm_bam = tmp_path / "with_sm.bam"
+    with pysam.AlignmentFile(bam_path) as source:
+        sm_header = source.header.to_dict()
+        sm_header["RG"] = [dict(ID="a", SM="declared-sample")]
+        with pysam.AlignmentFile(sm_bam, "wb", header=sm_header) as destination:
+            for item in source:
+                destination.write(item)
+    output = tmp_path / "sample-warn"
+    with caplog.at_level("WARNING", logger="isovar"):
+        run(["isoforms", "reconstruct", "--bam", str(sm_bam), "--gene", "CTA",
+             "--sample-id", "different-sample", "--genome-fasta", str(fasta), "--gtf", str(gtf),
+             "--annotation-version", "test", "--alignment-reference", "custom",
+             "--reference-cache", str(tmp_path / "cache-warn"), "--output-dir", str(output)])
+    assert any("differs from BAM @RG SM" in entry.getMessage() for entry in caplog.records)

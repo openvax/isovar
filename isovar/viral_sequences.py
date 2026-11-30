@@ -154,7 +154,15 @@ def reconstruct_viral_sequences(
         raise ValueError("Selected contig is not in GDC's published viral panel")
     lengths = dict(zip(bam.references, bam.lengths))
     if set(contigs).difference(lengths):
-        raise ValueError("Selected viral contigs are missing from the BAM; competitive realignment is required")
+        hint = (
+            " (or use --alignment-reference custom --contig NAME for a custom reference)"
+            if panel is not None
+            else ""
+        )
+        raise ValueError(
+            "Selected viral contigs are missing from the BAM; competitive realignment is required"
+            + hint
+        )
     fasta_path = Path(genome_fasta).expanduser().resolve()
     if not fasta_path.is_file():
         raise ValueError("A local alignment FASTA is required")

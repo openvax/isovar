@@ -185,5 +185,37 @@ def test_command_exports_predicted_proteins_without_a_gtf(tmp_path, hpv_inputs):
          "--reference-cache", str(tmp_path / "cache"), "--output-dir", str(output)])
     result = json.loads((output / "viral.json").read_text())
     assert e7_prediction(result["sequences"][0])["status"] == "complete_CDS"
-    assert "status=complete_CDS" in (output / "proteins.fa").read_text()
+    proteins_text = (output / "proteins.fa").read_text()
+    assert "status=complete_CDS" in proteins_text
+    assert "length=98" in proteins_text and "supporting_fragments=1" in proteins_text
     assert (output / "sequences.fa").is_file()
+
+
+def test_write_viral_proteins_skips_tiny_fragments_by_default(tmp_path):
+    model = synthetic_model()
+    sequence = model.coding_sequence[:6] + "TAA" + model.coding_sequence[9:]
+    coding_rows = viral_coding_predictions(
+        "early-stop", sequence, [("fixture", p, "+") for p in range(len(sequence))], [model]
+    )
+    assert coding_rows[0]["amino_acids"] == "MK"
+    result = dict(sequences=[dict(id="seq1", supporting_fragments=3, coding=coding_rows)])
+    default_out = tmp_path / "default.fa"
+    write_viral_proteins(result, default_out)
+    assert default_out.read_text() == ""
+    all_out = tmp_path / "all.fa"
+    write_viral_proteins(result, all_out, min_amino_acids=1)
+    text = all_out.read_text()
+    assert "MK\n" in text and "length=2" in text and "supporting_fragments=3" in text
+
+
+def test_viral_cli_warns_on_sample_mismatch_and_gdc_hint(tmp_path, hpv_inputs, caplog):
+    reconstruct(tmp_path, hpv_inputs, [read(hpv_inputs, "E7", "HPV16", 538, length=344)], contigs=["HPV16"])
+    output = tmp_path / "out-warn"
+    with caplog.at_level("WARNING", logger="isovar"):
+        run(["viral-rna", "--bam", str(tmp_path / "rna.bam"), "--genome-fasta", str(hpv_inputs[1]),
+             "--sample-id", "wrong-sample", "--contig", "HPV16", "--alignment-reference", "custom",
+             "--reference-cache", str(tmp_path / "cache"), "--output-dir", str(output)])
+    assert any("differs from BAM @RG SM" in record.getMessage() for record in caplog.records)
+
+    with pytest.raises(ValueError, match="--alignment-reference custom"):
+        reconstruct(tmp_path, hpv_inputs, [], reference_profile="GRCh38.d1.vd1", contigs=None)

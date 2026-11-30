@@ -56,6 +56,7 @@ def _group_evidence(evidence, group=None):
 def _calibrate(manifest, base_path=Path(".")):
     from pysam import AlignmentFile, FastaFile
     from varcode import Variant
+    from ..file_identity import file_sha256
     from ..phasing_calibration import PhasingControl, calibrate_phasing_error_rates
     from ..read_collector import ReadCollector
 
@@ -75,7 +76,7 @@ def _calibrate(manifest, base_path=Path(".")):
     with ExitStack() as stack:
         reference_path = str((base_path / manifest["reference_fasta"]).resolve())
         reference_fasta = stack.enter_context(FastaFile(reference_path))
-        bams, evidence_cache = {}, {}
+        bams, evidence_cache, hashes = {}, {}, {}
         for target in manifest["targets"]:
             locus = target["variant"]
             variant = Variant(locus["contig"], locus["start"], locus["ref"],
@@ -103,6 +104,7 @@ def _calibrate(manifest, base_path=Path(".")):
             target_path = str((base_path / target["target_bam"]).resolve())
             if target_path not in bams:
                 bams[target_path] = stack.enter_context(AlignmentFile(target_path))
+            target_hash = hashes.setdefault(target_path, file_sha256(target_path))
             target_bam = bams[target_path]
             if set(_read_groups(target_bam)) != set(target["read_groups"]):
                 raise ValueError("Target BAM read groups differ from the manifest")
@@ -120,6 +122,11 @@ def _calibrate(manifest, base_path=Path(".")):
                 path = str((base_path / entry["bam"]).resolve())
                 if path == target_path:
                     raise ValueError("A control BAM must be independent of the target BAM")
+                control_hash = hashes.setdefault(path, file_sha256(path))
+                if control_hash == target_hash:
+                    raise ValueError(
+                        "A control BAM must be independent of the target BAM (identical file content)"
+                    )
                 if path not in bams:
                     bams[path] = stack.enter_context(AlignmentFile(path))
                 control_bam = bams[path]

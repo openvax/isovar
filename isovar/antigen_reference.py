@@ -116,9 +116,15 @@ def validate_alignment_reference(bam, genome, *, profile=None, contigs=()):
             raise ValueError("The GDC profile requires GRCh38 annotation")
         expected = {row["name"]: row for row in gdc_reference_dictionary()["contigs"]}
         if lengths != {name: row["length"] for name, row in expected.items()}:
-            raise ValueError("BAM sequence dictionary does not match GDC GRCh38.d1.vd1")
+            raise ValueError(
+                "BAM sequence dictionary does not match GDC GRCh38.d1.vd1; "
+                "use --alignment-reference custom for non-GDC alignments"
+            )
         if set(fasta.keys()) != set(expected):
-            raise ValueError("FASTA contigs do not match GDC GRCh38.d1.vd1")
+            raise ValueError(
+                "FASTA contigs do not match GDC GRCh38.d1.vd1; "
+                "use --alignment-reference custom for non-GDC alignments"
+            )
     fasta_resolver = ContigResolver(fasta.keys(), reference_name=genome.reference_name)
     fasta_names, resolutions = {}, []
     bam_names_by_fasta = {}
