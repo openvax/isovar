@@ -31,6 +31,31 @@ template, so both mates of a pair count once. Fragment counts are usually the
 ones to filter on. Neither is a molecule count; see
 [collecting and counting RNA reads](read-collection.md).
 
+## Support counts versus transcript abundance
+
+The ordinary variant workflow (`run_isovar` / `isovar run`) reports observed
+locus-level read and fragment support, not normalized gene or transcript
+expression. Columns such as `num_alt_reads`, `num_alt_fragments`, and
+`num_supporting_fragments` (or legacy protein-support read counts) measure how
+many eligible RNA segments or templates at that locus support the allele or
+reconstructed protein sequence; they are **not** RPKM, FPKM, or TPM values and
+do not divide by library size or effective transcript length.
+
+Raw counts are intentionally preserved in all variant exports:
+
+- For **competitive transcript abundance (TPM)** across full reconstructed and
+  annotated isoforms, use the separate
+  [antigen isoform quantification](antigen-isoforms.md#estimate-abundance-with-salmon)
+  workflow (`isovar isoforms quantify`), which runs Salmon against a complete
+  competing transcriptome.
+- For **local RNA feature counts and effective-length normalization** across
+  antigen categories, see [common RNA feature support](rna-feature-support.md)
+  (`isovar rna-features`).
+- Optional [base-quality evidence](base-quality.md) and
+  [cell/UMI evidence](cell-umi-evidence.md) add provenance categories alongside
+  raw read and fragment counts without replacing them with library-normalized
+  abundance.
+
 ## Filtering results
 
 `run_isovar` evaluates filters on each result; a failing result is kept, with

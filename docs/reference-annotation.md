@@ -58,9 +58,35 @@ isovar_results = run_isovar(variants=variants, alignment_file="tumor-rna.bam")
 A `pyensembl.Genome` built from your own GTF and transcript FASTA files works
 the same way, and gene and transcript names then come from that annotation.
 
+## Inspecting and verifying alignment compatibility
+
+Compatibility between a BAM, a VCF, and a transcript annotation depends on
+whether they share the same underlying genomic coordinate system and contig
+sequences — not simply whether files are labelled Ensembl, GENCODE, UCSC, or
+RefSeq. Before running Isovar, inspect the BAM header and verify contig names,
+lengths, and (when present) MD5 checksums:
+
+```sh
+samtools view -H tumor-rna.bam | grep '^@SQ' | head
+```
+
+Pin the matching assembly and release explicitly (for example
+`--genome GRCh38:93` or a local `pyensembl.Genome` built from your exact GTF
+and genomic FASTA). When a BAM omits `@SQ` `M5` checksums or uses a custom
+annotation without verified digests, Isovar treats sequence identity as
+unverified rather than assuming compatibility from contig names alone.
+
+!!! warning "Do not pass transcriptome-coordinate BAMs to genomic variant workflows"
+    `run_isovar`, `isovar run`, and the variant table commands expect
+    **genomic-coordinate** alignments (for example STAR `Aligned.sortedByCoord.out.bam`),
+    not transcriptome-coordinate alignments (such as `Aligned.toTranscriptome.out.bam`
+    or alignments against a cDNA/RefSeq transcript FASTA). A transcript FASTA
+    uses per-transcript coordinates rather than genomic chromosome coordinates,
+    so genomic variant positions cannot be fetched from it.
+
 ## Prediction comparisons
 
-Isovar requires Varcode 11.8 or later (below 12) and uses its default transcript-model
+Isovar requires Varcode 13.0.2 or later (below 14) and uses its default transcript-model
 annotator. A selected ordinary effect can carry protein-changing alternatives
 even when its own classification is intronic or synonymous. Isovar keeps the
 original result and all candidate evidence when selecting potentially coding
