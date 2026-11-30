@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.97.7
+
+- Add the Isovar white paper (`docs/white-paper.md`) covering Isovar's
+  scientific purpose, Mermaid architecture and mechanism diagrams across the
+  small-variant and unified RNA-path engines, evidence-unit and confounder
+  safeguards, and verified public-data benchmarks across somatic SNVs/indels,
+  cross-species calls, structural variants and fusions, viral RNA, CTA
+  isoforms, and non-canonical/mitochondrial ORFs.
+- Enable Mermaid diagram rendering via `pymdownx.superfences` in `mkdocs.yml`
+  and link the white paper from `docs/README.md`.
+
 ## 1.97.6
 
 Fixes #120 and #88.
