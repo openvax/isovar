@@ -192,8 +192,96 @@ def test_reference_sequence_key_from_weird_deletion():
 
     variant = Variant("11", 106262686, "GTGAAGG", "", grcm38)
     transcript = grcm38.transcript_by_id("ENSMUST00000021049")
-    sequence_key = ReferenceSequenceKey.from_variant_and_transcript(
+    sequence_key, exclusion = ReferenceSequenceKey.from_variant_and_transcript_with_reason(
         variant=variant,
         transcript=transcript,
         context_size=10)
     assert sequence_key is None, '%s\n%s' % (sequence_key, transcript)
+    assert exclusion is not None
+    assert exclusion.reason == "spans_splice_junction"
+    assert exclusion.transcript_id == "ENSMUST00000021049"
+    assert exclusion.strand == "+"
+    assert exclusion.reference_name == "GRCm38"
+    assert exclusion.variant_contig == "11"
+    assert exclusion.variant_start == 106262686
+    assert exclusion.variant_ref == "GTGAAGG"
+    assert exclusion.variant_ref_length == 7
+    assert 0 < exclusion.exonic_overlap_bases < 7
+    assert ReferenceSequenceKey.from_variant_and_transcript(
+        variant=variant, transcript=transcript, context_size=10) is None
+
+
+def test_excluded_reference_context_distinguishes_splice_junction_mismatch_and_intronic():
+    from isovar import reference_contexts_and_exclusions_for_variant
+    from isovar.dna import reverse_complement_dna
+
+    # 1. Minus-strand exon/intron boundary deletion on TP53-001 (GRCh38).
+    tp53 = grch38.transcripts_by_name("TP53-001")[0]
+    assert tp53.strand == "-"
+    # Find an exon boundary (start of an exon where start-1 is intronic).
+    exon = tp53.exons[1]
+    exonic_part_cdna = tp53.sequence[tp53.spliced_offset(exon.start + 2):tp53.spliced_offset(exon.start) + 1]
+    exonic_part_dna = reverse_complement_dna(exonic_part_cdna)
+    # Deletion starting 2 bp into the intron and crossing 3 bp into the exon.
+    minus_junction_del = Variant("17", exon.start - 2, "AA" + exonic_part_dna, "", grch38)
+    key, excl = ReferenceSequenceKey.from_variant_and_transcript_with_reason(
+        minus_junction_del, tp53, context_size=10)
+    assert key is None and excl is not None
+    assert excl.reason == "spans_splice_junction"
+    assert excl.strand == "-"
+    assert excl.exonic_overlap_bases == 3 and excl.variant_ref_length == 5
+    assert excl.reference_name == "GRCh38"
+    assert excl.to_dict()["reason"] == "spans_splice_junction"
+
+    # 2. Junction-spanning deletion whose exonic bases ALSO disagree with transcript -> true mismatch.
+    wrong_base = "C" if exonic_part_dna[0] != "C" else "T"
+    bad_junction_del = Variant("17", exon.start - 2, "AA" + wrong_base + exonic_part_dna[1:], "", grch38)
+    key_bad, excl_bad = ReferenceSequenceKey.from_variant_and_transcript_with_reason(
+        bad_junction_del, tp53, context_size=10)
+    assert key_bad is None and excl_bad is not None
+    assert excl_bad.reason == "reference_sequence_mismatch"
+
+    # 3. True exonic reference allele mismatch on + strand (BRCA2-001 5' UTR pos 32315479 is 'T').
+    brca2 = grch38.transcripts_by_name("BRCA2-001")[0]
+    wrong_ref_snv = Variant("13", 32315479, "G", "A", grch38)
+    key_mm, excl_mm = ReferenceSequenceKey.from_variant_and_transcript_with_reason(
+        wrong_ref_snv, brca2, context_size=10)
+    assert key_mm is None and excl_mm is not None
+    assert excl_mm.reason == "reference_sequence_mismatch"
+    assert excl_mm.observed_transcript_ref == "T"
+    assert excl_mm.expected_ref_on_transcript == "G"
+
+    # 4. Intronic variant with zero exonic reference bases -> no_exonic_reference_bases.
+    intronic_pos = exon.start - 10
+    intronic_var = Variant("17", intronic_pos, "A", "G", grch38)
+    key_in, excl_in = ReferenceSequenceKey.from_variant_and_transcript_with_reason(
+        intronic_var, tp53, context_size=10)
+    assert key_in is None and excl_in is not None
+    assert excl_in.reason == "no_exonic_reference_bases"
+    assert excl_in.exonic_overlap_bases == 0
+
+    # 5. End-to-end helper exposes coding exclusions (start-codon & splice-junction) without losing variant.
+    from isovar.reference_coding_sequence_key import ReferenceCodingSequenceKey
+
+    utr_var = Variant("13", 32315479, "T", "A", grch38)
+    ckey, cexcl = ReferenceCodingSequenceKey.from_variant_and_transcript_with_reason(
+        utr_var, brca2, context_size=10)
+    assert ckey is None and cexcl is not None
+    assert cexcl.reason == "variant_before_or_in_start_codon"
+    assert cexcl.transcript_id == brca2.id
+
+    start_loss_var = Variant("17", 7676592, "CAT", "GGG", grch38)
+    contexts, exclusions = reference_contexts_and_exclusions_for_variant(
+        start_loss_var, context_size=10, transcript_id_whitelist={tp53.id})
+    assert contexts == []
+    assert len(exclusions) == 1
+    assert exclusions[0].reason == "variant_before_or_in_start_codon"
+    assert exclusions[0].transcript_id == tp53.id
+
+    splice_del = Variant("11", 106262686, "GTGAAGG", "", grcm38)
+    sp_contexts, sp_exclusions = reference_contexts_and_exclusions_for_variant(
+        splice_del, context_size=10, transcript_id_whitelist={"ENSMUST00000021049"})
+    assert sp_contexts == []
+    assert len(sp_exclusions) == 1
+    assert sp_exclusions[0].reason == "spans_splice_junction"
+    assert sp_exclusions[0].reference_name == "GRCm38"

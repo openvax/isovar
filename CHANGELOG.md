@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.98.0
+
+Fixes #84.
+
+- Add `ExcludedReferenceContext`,
+  `ReferenceSequenceKey.from_variant_and_transcript_with_reason`,
+  `ReferenceCodingSequenceKey.from_variant_and_transcript_with_reason`, and
+  `reference_contexts_and_exclusions_for_variant` to expose structured
+  per-transcript exclusion diagnostics (distinguishing
+  `spans_splice_junction`, `reference_sequence_mismatch`,
+  `no_exonic_reference_bases`, `variant_before_or_in_start_codon`, and
+  `variant_in_three_prime_utr`) while preserving source coordinates and
+  reference provenance.
+- Document how to inspect excluded reference contexts in
+  `docs/reference-annotation.md`.
+
 ## 1.97.7
 
 - Add the Isovar white paper (`docs/white-paper.md`) covering Isovar's

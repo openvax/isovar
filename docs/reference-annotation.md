@@ -84,6 +84,37 @@ unverified rather than assuming compatibility from contig names alone.
     uses per-transcript coordinates rather than genomic chromosome coordinates,
     so genomic variant positions cannot be fetched from it.
 
+## Inspecting excluded reference contexts
+
+When building coding reference contexts for a variant, an overlapping transcript
+can be excluded for distinct reasons:
+
+- `spans_splice_junction`: the variant's reference bases match the overlapping
+  exon sequence, but the edit extends across an exon/intron boundary. Isovar
+  does not clip the edit to exons or assume an unchanged splice path; use an
+  explicit RNA-path workflow such as `isovar variant-rna-paths` or
+  `isovar sv-rna` to reconstruct the spliced RNA sequence.
+- `reference_sequence_mismatch`: the variant's reference allele disagrees with
+  the transcript's exonic sequence (for example an incompatible assembly or
+  incorrect REF allele).
+- `no_exonic_reference_bases`: none of the variant's affected reference bases
+  (or insertion anchor) fall in an exon of that transcript.
+- `variant_before_or_in_start_codon` / `variant_in_three_prime_utr`: the variant
+  lies outside the coding interval after the start codon.
+
+Call `reference_contexts_and_exclusions_for_variant(variant)` (or
+`ReferenceSequenceKey.from_variant_and_transcript_with_reason`) to inspect
+structured `ExcludedReferenceContext` records alongside built contexts without
+silently losing the variant:
+
+```python
+from isovar import reference_contexts_and_exclusions_for_variant
+
+contexts, exclusions = reference_contexts_and_exclusions_for_variant(variant)
+for item in exclusions:
+    print(item.transcript_id, item.reason, item.exonic_overlap_bases, item.variant_ref_length)
+```
+
 ## Prediction comparisons
 
 Isovar requires Varcode 13.0.2 or later (below 14) and uses its default transcript-model

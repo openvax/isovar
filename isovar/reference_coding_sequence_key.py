@@ -13,7 +13,7 @@
 """Coding-frame reference sequence keys anchoring variant cDNA translation."""
 
 from .logging import get_logger
-from .reference_sequence_key import ReferenceSequenceKey
+from .reference_sequence_key import ReferenceSequenceKey, _make_exclusion
 from .variant_helpers import interbase_range_affected_by_variant_on_transcript
 
 logger = get_logger(__name__)
@@ -72,13 +72,9 @@ class ReferenceCodingSequenceKey(ReferenceSequenceKey):
         self.translation_table = translation_table
 
     @classmethod
-    def from_variant_and_transcript_and_sequence_key(
+    def from_variant_and_transcript_and_sequence_key_with_reason(
             cls, variant, transcript, sequence_key):
-        """
-        Assuming that the transcript has a coding sequence, take a
-        ReferenceSequenceKey (region of the transcript around the variant) and
-        return a ReferenceCodingSequenceKey (or None).
-        """
+        """Return ``(ReferenceCodingSequenceKey | None, ExcludedReferenceContext | None)``."""
         from varcode.effects.codon_tables import codon_table_for_transcript
         # get the interbase range of offsets which capture all reference
         # bases modified by the variant
@@ -99,7 +95,15 @@ class ReferenceCodingSequenceKey(ReferenceSequenceKey):
                 "Skipping transcript %s for variant %s, must be after start codon",
                 transcript.name,
                 variant)
-            return None
+            return None, _make_exclusion(
+                variant,
+                transcript,
+                reason="variant_before_or_in_start_codon",
+                detail="Variant %s falls in 5' UTR or overlaps start codon of %s"
+                % (variant, transcript.name),
+                exonic_overlap_bases=len(variant.ref),
+                variant_ref_length=len(variant.ref),
+            )
 
         stop_codon_idx = min(transcript.stop_codon_spliced_offsets)
 
@@ -110,7 +114,14 @@ class ReferenceCodingSequenceKey(ReferenceSequenceKey):
                 "Skipping transcript %s for variant %s, occurs in 3' UTR",
                 transcript,
                 variant)
-            return None
+            return None, _make_exclusion(
+                variant,
+                transcript,
+                reason="variant_in_three_prime_utr",
+                detail="Variant %s falls in 3' UTR of %s" % (variant, transcript.name),
+                exonic_overlap_bases=len(variant.ref),
+                variant_ref_length=len(variant.ref),
+            )
 
         n_prefix = len(sequence_key.sequence_before_variant_locus)
         prefix_start_idx = variant_start_offset - n_prefix
@@ -149,7 +160,84 @@ class ReferenceCodingSequenceKey(ReferenceSequenceKey):
             overlaps_start_codon=overlaps_start_codon,
             contains_five_prime_utr=contains_five_prime_utr,
             amino_acids_before_variant=amino_acids_before_variant,
-            translation_table=codon_table_for_transcript(transcript).ncbi_id)
+            translation_table=codon_table_for_transcript(transcript).ncbi_id), None
+
+    @classmethod
+    def from_variant_and_transcript_and_sequence_key(
+            cls, variant, transcript, sequence_key):
+        """
+        Assuming that the transcript has a coding sequence, take a
+        ReferenceSequenceKey (region of the transcript around the variant) and
+        return a ReferenceCodingSequenceKey (or None).
+        """
+        key, _ = cls.from_variant_and_transcript_and_sequence_key_with_reason(
+            variant=variant,
+            transcript=transcript,
+            sequence_key=sequence_key)
+        return key
+
+    @classmethod
+    def from_variant_and_transcript_with_reason(
+            cls,
+            variant,
+            transcript,
+            context_size):
+        """Extract a ReferenceCodingSequenceKey or a structured ExcludedReferenceContext."""
+        if not transcript.contains_start_codon:
+            logger.info(
+                "Expected transcript %s for variant %s to have start codon",
+                transcript.name,
+                variant)
+            return None, _make_exclusion(
+                variant,
+                transcript,
+                reason="missing_start_codon",
+                detail="Transcript %s has no annotated start codon" % transcript.name,
+                variant_ref_length=len(variant.ref),
+            )
+
+        if not transcript.contains_stop_codon:
+            logger.info(
+                "Expected transcript %s for variant %s to have stop codon",
+                transcript.name,
+                variant)
+            return None, _make_exclusion(
+                variant,
+                transcript,
+                reason="missing_stop_codon",
+                detail="Transcript %s has no annotated stop codon" % transcript.name,
+                variant_ref_length=len(variant.ref),
+            )
+
+        if not transcript.protein_sequence:
+            logger.info(
+                "Expected transript %s for variant %s to have protein sequence",
+                transcript.name,
+                variant)
+            return None, _make_exclusion(
+                variant,
+                transcript,
+                reason="missing_protein_sequence",
+                detail="Transcript %s has no annotated protein sequence" % transcript.name,
+                variant_ref_length=len(variant.ref),
+            )
+
+        sequence_key, exclusion = ReferenceSequenceKey.from_variant_and_transcript_with_reason(
+            variant=variant,
+            transcript=transcript,
+            context_size=context_size)
+
+        if sequence_key is None:
+            logger.debug(
+                "No sequence key for variant %s on transcript %s",
+                variant,
+                transcript.name)
+            return None, exclusion
+
+        return cls.from_variant_and_transcript_and_sequence_key_with_reason(
+            variant=variant,
+            transcript=transcript,
+            sequence_key=sequence_key)
 
     @classmethod
     def from_variant_and_transcript(
@@ -173,43 +261,11 @@ class ReferenceCodingSequenceKey(ReferenceSequenceKey):
         Returns SequenceKeyWithReadingFrame object or None if Transcript lacks
         coding sequence, protein sequence or annotated start/stop codons.
         """
-        if not transcript.contains_start_codon:
-            logger.info(
-                "Expected transcript %s for variant %s to have start codon",
-                transcript.name,
-                variant)
-            return None
-
-        if not transcript.contains_stop_codon:
-            logger.info(
-                "Expected transcript %s for variant %s to have stop codon",
-                transcript.name,
-                variant)
-            return None
-
-        if not transcript.protein_sequence:
-            logger.info(
-                "Expected transript %s for variant %s to have protein sequence",
-                transcript.name,
-                variant)
-            return None
-
-        sequence_key = ReferenceSequenceKey.from_variant_and_transcript(
+        key, _ = cls.from_variant_and_transcript_with_reason(
             variant=variant,
             transcript=transcript,
             context_size=context_size)
-
-        if sequence_key is None:
-            logger.debug(
-                "No sequence key for variant %s on transcript %s",
-                variant,
-                transcript.name)
-            return None
-
-        return cls.from_variant_and_transcript_and_sequence_key(
-            variant=variant,
-            transcript=transcript,
-            sequence_key=sequence_key)
+        return key
 
 
 def reading_frame_to_offset(reading_frame_at_start_of_sequence):
