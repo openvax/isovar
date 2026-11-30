@@ -10,6 +10,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Varcode effect-prediction wrappers and coding transcript selection helpers."""
+
 from collections.abc import Iterator
 
 from varcode import MutationEffect, iter_candidate_effects, iter_candidate_paths

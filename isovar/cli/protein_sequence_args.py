@@ -11,6 +11,8 @@
 # limitations under the License.
 
 
+"""CLI argument helpers for grouping and selecting candidate protein sequences."""
+
 from ..default_parameters import MAX_PROTEIN_SEQUENCES_PER_VARIANT
 
 from .rna_args import read_evidence_generator_from_args

@@ -13,6 +13,8 @@ from .rna_evidence import RNASupport
 
 
 class CodingIntervalSupport(TypedDict):
+    """Per-base depth and spanning RNA support over one translated coding interval."""
+
     scope: str
     coding_interval: list[int]
     fragment_depth: list[int]

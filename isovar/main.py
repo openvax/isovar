@@ -11,6 +11,8 @@
 # limitations under the License.
 
 
+"""Top-level ``run_isovar`` pipeline entry point combining read collection, assembly, translation, and filtering."""
+
 from collections import OrderedDict
 
 from pysam import AlignmentFile

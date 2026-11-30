@@ -10,6 +10,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Convert Isovar reads, sequences, translations, and results into pandas DataFrames."""
+
 import pandas as pd
 from varcode.errors import InvalidContigError
 

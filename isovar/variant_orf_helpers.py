@@ -10,6 +10,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Match assembled variant cDNA sequences against reference transcript reading frames."""
+
 from .logging import get_logger
 from .variant_orf import VariantORF
 

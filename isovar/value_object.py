@@ -10,6 +10,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Slot-backed value-object base class and metaclass."""
+
 from itertools import chain
 
 

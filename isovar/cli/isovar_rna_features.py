@@ -16,7 +16,7 @@ def make_parser(prog="isovar rna-features"):
     add_rna_path_args(parser)
     add_genome_fasta_arg(parser, help="Reference FASTA when needed to read CRAM")
     parser.add_argument("--features", required=True,
-                        help="JSON with paths (sequence, positions, features); see RNA_FEATURE_SUPPORT.md")
+                        help="JSON with paths (sequence, positions, features); see docs/rna-feature-support.md")
     add_sample_id_arg(parser, required=True, help="Sample providing the RNA")
     add_source_arg(
         parser,

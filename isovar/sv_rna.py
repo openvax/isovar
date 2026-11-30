@@ -17,9 +17,9 @@ placement exists (insertions, soft clips, junction homology).
 """
 
 from collections import defaultdict
-from dataclasses import asdict
+from dataclasses import asdict, dataclass, field, fields
 from hashlib import sha256
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from .read_identity import sam_record_id
 from .rna_observation import ObservationIndex, alignment_gaps
@@ -68,6 +68,504 @@ from .sv_rna_orfs import exploratory_orfs
 from .sv_rna_relations import EVENT_LINKED_RELATIONS, LINKAGE_STATUSES
 from .transcript_path_frames import TranscriptPathModel as TranscriptPathModel
 from .transcript_path_frames import sv_frame_evidence as sv_frame_evidence
+
+
+@dataclass(slots=True)
+class _SvConfig:
+    """Validated configuration for one ``reconstruct_sv_rna`` invocation."""
+
+    event_id: Any
+    reference_name: Any
+    donor: Any
+    acceptor: Any
+    regions: Any
+    references: Any
+    sample_id: Any
+    source: Any
+    event_provenance: Any
+    read_collector: Any
+    min_anchor_bases: int
+    min_overlap: int
+    min_alternative_fragments: int
+    min_alternative_fraction: float
+    min_local_variant_fraction: float
+    max_records: int
+    max_queries: int
+    max_paths: int
+    max_extension_segments: int
+    assemble: bool
+    include_regional_candidates: bool
+    exon_anchored_clips: bool
+    breakpoint_window: int
+    max_breakpoint_shift: int
+    annotated_junction_tolerance: int
+    peptide_lengths: Any
+    min_orf_amino_acids: int
+    max_orf_candidates: int
+    inclusion_min_splice_anchor_bases: int
+    inclusion_min_base_quality: int
+    inclusion_min_mapping_quality: int
+    inclusion_mapq_255_is_unique: bool
+    dense_support: bool
+    scratch_dir: Any
+    max_evidence_groups: Any
+    library_index: Any
+    read_filter_identity: Any
+
+    @property
+    def thresholds(self) -> tuple[int, float, float]:
+        return (
+            self.min_alternative_fragments,
+            self.min_alternative_fraction,
+            self.min_local_variant_fraction,
+        )
+
+    @property
+    def inclusion_thresholds(self) -> dict[str, Any]:
+        return dict(
+            min_splice_anchor_bases=self.inclusion_min_splice_anchor_bases,
+            min_base_quality=self.inclusion_min_base_quality,
+            min_mapping_quality=self.inclusion_min_mapping_quality,
+            mapq_255_is_unique=self.inclusion_mapq_255_is_unique,
+        )
+
+    def dense_options(self) -> dict[str, Any]:
+        options = {item.name: getattr(self, item.name) for item in fields(self)}
+        options["regions"] = tuple(self.regions)
+        return options
+
+    def parameters_dict(self) -> dict[str, Any]:
+        return dict(
+            min_anchor_bases=self.min_anchor_bases,
+            min_overlap=self.min_overlap,
+            min_alternative_fragments=self.min_alternative_fragments,
+            min_alternative_fraction=self.min_alternative_fraction,
+            min_local_variant_fraction=self.min_local_variant_fraction,
+            max_records=self.max_records,
+            max_queries=self.max_queries,
+            max_paths=self.max_paths,
+            max_extension_segments=self.max_extension_segments,
+            assemble=self.assemble,
+            include_regional_candidates=self.include_regional_candidates,
+            exon_anchored_clips=self.exon_anchored_clips,
+            breakpoint_window=self.breakpoint_window,
+            max_breakpoint_shift=self.max_breakpoint_shift,
+            annotated_junction_tolerance=self.annotated_junction_tolerance,
+            peptide_lengths=self.peptide_lengths,
+            genetic_code=1,
+            min_orf_amino_acids=self.min_orf_amino_acids,
+            max_orf_candidates=self.max_orf_candidates,
+            inclusion=dict(self.inclusion_thresholds),
+            read_collection=self.read_collector.collection_parameters(),
+        )
+
+
+@dataclass(slots=True)
+class _SvCollected:
+    """Regional alignments, observation store, and classified junctions."""
+
+    models: list[Any]
+    annotated: set[Any]
+    reference_peptides: set[str]
+    event: OrientedAdjacency
+    anchored: Any
+    exonic: Any
+    acquisition: dict[str, Any]
+    header: dict[str, Any]
+    store: SvObservationStore
+    inclusion_splices: list[dict[str, Any]]
+    mapq_255_excluded: bool
+    now: Any
+    lazy: Any
+    competing: Any
+
+
+@dataclass(slots=True)
+class _SeedSearchState:
+    """Mutable state accumulated while seeding and extending SV candidate paths."""
+
+    paths: dict[Any, Any] = field(default_factory=dict)
+    pruned: list[Any] = field(default_factory=list)
+    notes: set[str] = field(default_factory=set)
+    seed_rows: list[dict[str, Any]] = field(default_factory=list)
+    reconstruction_scopes: defaultdict[Any, set[str]] = field(
+        default_factory=lambda: defaultdict(set)
+    )
+    end_reasons: defaultdict[Any, set[Any]] = field(
+        default_factory=lambda: defaultdict(set)
+    )
+
+
+@dataclass(slots=True)
+class _SvPathResults:
+    """Scored candidate paths together with cited observations and SAM records."""
+
+    results: list[dict[str, Any]]
+    used: dict[Any, Any]
+    cited_reads: dict[str, Any]
+
+
+def _validate_sv_rna_inputs(config: _SvConfig) -> _SvConfig:
+    """Validate ``reconstruct_sv_rna`` parameters and normalize derived inputs."""
+    if not isinstance(config.dense_support, bool):
+        raise ValueError("dense_support must be True or False")
+    if config.scratch_dir is not None and not config.dense_support:
+        raise ValueError("scratch_dir requires dense_support")
+    if not config.dense_support and (
+            config.library_index is not None or config.read_filter_identity is not None):
+        raise ValueError("library_index and read_filter_identity require dense_support")
+    if config.max_evidence_groups is not None:
+        if not config.dense_support:
+            raise ValueError("max_evidence_groups requires dense_support")
+        if type(config.max_evidence_groups) is not int or config.max_evidence_groups < 1:
+            raise ValueError("max_evidence_groups must be a positive integer")
+    if (not all((config.event_id, config.reference_name, config.sample_id, config.source))
+            or not isinstance(config.event_provenance, dict) or not config.event_provenance):
+        raise ValueError("SV reconstruction requires event, reference, sample, source and event provenance")
+    if (not isinstance(config.donor, FusionBreakpoint)
+            or not isinstance(config.acceptor, FusionBreakpoint)):
+        raise TypeError("Expected oriented FusionBreakpoint inputs")
+    for value in (
+        config.min_anchor_bases, config.min_overlap, config.min_alternative_fragments,
+        config.max_records, config.max_queries, config.max_paths,
+        config.max_extension_segments, config.breakpoint_window,
+        config.min_orf_amino_acids, config.max_orf_candidates,
+        config.inclusion_min_splice_anchor_bases, config.inclusion_min_base_quality,
+        config.inclusion_min_mapping_quality,
+    ):
+        if type(value) is not int or value < 1:
+            raise ValueError("SV evidence thresholds and search limits must be positive integers")
+    if not isinstance(config.inclusion_mapq_255_is_unique, bool):
+        raise ValueError("inclusion_mapq_255_is_unique must be True or False")
+    for value in (config.max_breakpoint_shift, config.annotated_junction_tolerance):
+        if type(value) is not int or value < 0:
+            raise ValueError("Breakpoint shift and annotated-junction tolerance must be nonnegative integers")
+    for value in (config.min_alternative_fraction, config.min_local_variant_fraction):
+        if isinstance(value, bool) or not 0 <= value <= 1:
+            raise ValueError("Alternative-support fractions must be between 0 and 1")
+    if config.min_anchor_bases < 3:
+        raise ValueError("A frame anchor needs at least one codon")
+    lengths = tuple(sorted(set(config.peptide_lengths)))
+    if not lengths or any(type(n) is not int or n < 1 for n in lengths):
+        raise ValueError("Peptide lengths must be positive integers")
+    if type(config.include_regional_candidates) is not bool:
+        raise ValueError("include_regional_candidates must be a boolean")
+    if type(config.exon_anchored_clips) is not bool:
+        raise ValueError("exon_anchored_clips must be a boolean")
+    references = tuple(config.references)
+    if any(not isinstance(r, FusionReference) or r.reference_name != config.reference_name
+           for r in references):
+        raise ValueError("Matching, explicitly versioned reference models are required")
+    if len({(r.annotation, r.transcript_id) for r in references}) != len(references):
+        raise ValueError("Duplicate reference transcript identity")
+    collector = ReadCollector() if config.read_collector is None else config.read_collector
+    if config.exon_anchored_clips and (not references or not collector.use_soft_clipped_bases):
+        raise ValueError("Exon-anchored clips require reference models and soft-clipped bases")
+    config.peptide_lengths = lengths
+    config.references = references
+    config.read_collector = collector
+    return config
+
+
+def _collect_inclusion_splices(store: SvObservationStore, config: _SvConfig):
+    """Collect MAPQ-gated splice junctions for intronic ORF inclusion assessment."""
+    inclusion_splices, mapq_255_excluded = defaultdict(set), False
+    for identity, members in store.groups.items():
+        for read in members:
+            if read.mapping_quality == 255 and not config.inclusion_mapq_255_is_unique:
+                mapq_255_excluded = True
+                continue
+            if read.mapping_quality != 255 and read.mapping_quality < config.inclusion_min_mapping_quality:
+                continue
+            for left, right, kind, _ in alignment_gaps(read, config.read_collector):
+                if kind == "N":
+                    inclusion_splices[left, right].add(identity[:2])
+                    inclusion_splices[reverse_position(right), reverse_position(left)].add(identity[:2])
+    splices = [dict(left=list(left), right=list(right), fragments=len(fragments))
+               for (left, right), fragments in sorted(inclusion_splices.items())]
+    return splices, mapq_255_excluded
+
+
+def _collect_sv_observations(bam, config: _SvConfig) -> _SvCollected:
+    """Acquire regional alignments, build the observation store, and classify junctions."""
+    models = [TranscriptPathModel(r) for r in config.references]
+    annotated = set().union(*(m.junctions() for m in models))
+    reference_peptides = {m.protein[i:i + k] for m in models if m.protein
+                          for k in config.peptide_lengths for i in range(len(m.protein) - k + 1)}
+    event = OrientedAdjacency(
+        config.donor, config.acceptor, config.max_breakpoint_shift,
+        annotated, config.annotated_junction_tolerance,
+    )
+    spans = defaultdict(list)
+    exon_spans = defaultdict(list)
+    for r in config.references:
+        spans[r.contig, r.strand].append((r.exons[0][0], r.exons[-1][1]))
+        exon_spans[r.contig, r.strand].extend(r.exons)
+    if config.exon_anchored_clips:
+        exon_spans = {key: merge_intervals(intervals) for key, intervals in exon_spans.items()}
+
+    def anchored(position):
+        """Within an annotated gene span, on its strand."""
+        return any(a <= position[1] < b for a, b in spans.get((position[0], position[2]), ()))
+
+    def exonic(position):
+        return interval_contains(exon_spans.get((position[0], position[2]), ()), position[1])
+
+    records, acquisition = collect_sv_records(
+        bam, config.regions, config.references, config.max_records, config.max_queries,
+        (config.donor, config.acceptor), config.breakpoint_window,
+    )
+    header = bam.header.to_dict()
+    store = SvObservationStore(
+        records, config.read_collector, config.max_extension_segments,
+        header, config.sample_id, config.source,
+    )
+    store.sequence_overlaps = config.exon_anchored_clips
+    inclusion_splices, mapq_255_excluded = _collect_inclusion_splices(store, config)
+    now, lazy, competing = store.classify(
+        event, annotated, anchored, exonic if config.exon_anchored_clips else None
+    )
+    return _SvCollected(
+        models=models, annotated=annotated, reference_peptides=reference_peptides, event=event,
+        anchored=anchored, exonic=exonic, acquisition=acquisition, header=header, store=store,
+        inclusion_splices=inclusion_splices, mapq_255_excluded=mapq_255_excluded,
+        now=now, lazy=lazy, competing=competing,
+    )
+
+
+def _extend_seed_paths(
+        core: tuple[str, tuple[Any, ...]],
+        seed: dict[str, Any],
+        row: dict[str, Any],
+        *,
+        store: SvObservationStore,
+        config: _SvConfig,
+        state: _SeedSearchState,
+) -> None:
+    """Extend one accepted seed across regional and/or seed-spanning scopes."""
+    core_sequence, core_positions = core
+    spanning = [o for o, _ in seed["observations"]]
+    mirrors = {o.key: m for o in spanning for m in store.built[o.identity]
+               if m.key[:-1] == o.key[:-1] and m.key != o.key}
+    pool = ObservationIndex(spanning + [mirrors[o.key] for o in spanning])
+    # Regional assembly must not erase a seed-spanning reconstruction:
+    # e.g. a 3' extender can occupy an upstream placement and the cycle
+    # guard then prevents recovering the witnessed 5' sequence. Keep
+    # both hypotheses when neither contains the other, without letting
+    # one long junction read veto a well-supported regional isoform.
+    scopes = [("regional", store), ("seed_spanning", pool)] if config.assemble else [("seed_spanning", pool)]
+    for scope, index in scopes:
+        scope_pruned = []
+        for sequence, positions, voters, ends in extend_path_both_directions(
+                core_sequence, core_positions, index, config.min_overlap, config.thresholds,
+                max(1, config.max_paths - len(state.paths)), scope_pruned, state.notes):
+            path = sequence, positions
+            represented = [existing for existing in state.paths if contains_seed(existing, path)]
+            if represented:
+                for existing in represented:
+                    state.paths[existing][0].append(row)
+                    state.paths[existing][1].update(voters)
+                    state.reconstruction_scopes[existing].add(scope)
+                continue
+            if path not in state.paths and len(state.paths) >= config.max_paths:
+                state.notes.add("path_limit")
+                break
+            rows, contributors = state.paths.setdefault(path, ([], set()))
+            rows.append(row)
+            contributors.update(voters)
+            state.reconstruction_scopes[path].add(scope)
+            state.end_reasons[path].update(ends.items())
+        # Both scopes can prune exactly the same alternative. These
+        # are descriptions of decisions, not additional evidence.
+        for branch in scope_pruned:
+            if branch not in state.pruned:
+                state.pruned.append(branch)
+
+
+def _seed_and_extend_paths(collected: _SvCollected, config: _SvConfig) -> _SeedSearchState:
+    """Seed candidate paths from event/regional junctions and extend through overlaps."""
+    store = collected.store
+    initial = [o for identity in sorted(collected.now) for o in store.build(identity)]
+    first = sv_path_seeds(
+        initial, collected.event, collected.annotated, collected.anchored, collected.competing,
+        deferred=collected.lazy,
+        exonic=collected.exonic if config.exon_anchored_clips else None,
+        exon_clipped=store.exon_clipped,
+    )
+    queue = [(relation, key, ids) for relation in ("splice_ambiguous_event_junction", "regional_novel_junction")
+             for key, ids in sorted(collected.lazy[relation].items(),
+                                    key=lambda item: (-len({i[:2] for i in item[1]}), repr(item[0])))
+             if len({i[:2] for i in ids}) >= config.min_alternative_fragments]
+    state = _SeedSearchState(notes=set(collected.acquisition["limitations"]))
+    strongest, seen = {}, set()
+    if not config.include_regional_candidates:
+        state.seed_rows.extend(dict(relation=relation, left=list(left), right=list(right),
+                                    fragments=len({i[:2] for i in ids}), unexplored=True, paths=[],
+                                    reason="regional_candidate_search_disabled")
+                               for relation, (left, right), ids in queue if relation == "regional_novel_junction")
+        queue = [row for row in queue if row[0] != "regional_novel_junction"]
+    if not config.references:
+        state.notes.add("reference_models_unavailable")
+    if collected.mapq_255_excluded:
+        state.notes.add("mapq_255_excluded_from_inclusion")
+
+    def batches():
+        """(seeds, gated): event seeds first; other joins are built only if reached."""
+        yield first, False
+        for k, (_, key, ids) in enumerate(queue):
+            if len(state.paths) >= config.max_paths:
+                state.notes.add("path_limit")
+                state.seed_rows.extend(dict(relation=relation, left=list(left), right=list(right),
+                                            fragments=len({i[:2] for i in ids}), unexplored=True, paths=[])
+                                       for relation, (left, right), ids in queue[k:])
+                return
+            if len(ids) > config.max_extension_segments:
+                state.notes.add("seed_segment_limit")
+            chosen = sorted(ids)[:config.max_extension_segments]
+            yield sv_path_seeds(
+                [o for identity in chosen for o in store.build(identity)],
+                collected.event, collected.annotated, collected.anchored,
+                collected.competing, key=key,
+            ), True
+
+    thresholds = config.thresholds
+    for batch, gated in batches():
+        for (core_sequence, core_positions), seed in batch:
+            core = (core_sequence, core_positions)
+            if core in seen:
+                continue
+            seen.add(core)
+            row = dict(relation=seed["relation"], kinds=sorted(seed["kinds"]),
+                       left=list(core_positions[0]) if core_positions[0] else None,
+                       right=list(core_positions[-1]) if core_positions[-1] else None,
+                       unplaced_bases=core_sequence[1:-1], fragments=len(seed["fragments"]),
+                       reads=len({o.identity for o, _ in seed["observations"]}), paths=[])
+            if seed["relation"] == "exon_anchored_clip_partner_unplaced":
+                row["core_sequence"] = core_sequence
+            state.seed_rows.append(row)
+            # Joins at or across the event may rest on one fragment; ordinary
+            # splices and regional joins need support.
+            if gated and row["fragments"] < config.min_alternative_fragments:
+                row["below_min_fragments"] = True
+                continue
+            # Seeds come strongest first. A base variant of a seeded junction is
+            # pruned like a weak extension branch (only against a supported
+            # best). Another placement of the nominated adjacency (a different
+            # junction-base assignment or noisy near-miss) is the same event:
+            # it seeds only if it is itself supported.
+            variant = "adjacency" if seed["near_breakpoint"] else core_positions
+            if variant in strongest:
+                best, best_positions = strongest[variant]
+                strong = supported_alternatives({("", None): best, ("", "this"): row["fragments"]}, *thresholds)
+                if ("", "this") not in strong and (("", None) in strong or core_positions != best_positions):
+                    row["minor_variant_of_seeded_junction"] = True
+                    continue
+            strongest.setdefault(variant, (row["fragments"], core_positions))
+            if any(contains_seed(path, core) for path in state.paths):
+                row["represented_by_earlier_path"] = True
+                continue
+            if len(state.paths) >= config.max_paths:
+                state.notes.add("path_limit")
+                row["unexplored"] = True
+                continue
+            _extend_seed_paths(core, seed, row, store=store, config=config, state=state)
+    if store.limited:
+        state.notes.add("extension_segment_limit")
+    return state
+
+
+def _build_sv_path_results(
+        collected: _SvCollected,
+        state: _SeedSearchState,
+        config: _SvConfig,
+) -> _SvPathResults:
+    """Score, annotate, and rank reconstructed SV paths and gather cited original reads."""
+    store = collected.store
+    event = collected.event
+    inclusion_thresholds = config.inclusion_thresholds
+    adjacency = [entry for (left, right), entries in store.joins.items() for entry in entries
+                 if event.relation(left, right, entry[2] - entry[1] - 1)[0] == "breakpoint_junction"]
+    clip_support = defaultdict(list)
+    for o in store.observations.values():
+        for i, j, assignment in event.clips(o.positions, len(o.sequence)):
+            clip_support["donor" if assignment[0] == 0 else "acceptor"].append((o, i, j, "clip"))
+    results, used, junction_cache, witness_groups = [], {}, {}, {}
+    for (sequence, positions), (rows, voters) in state.paths.items():
+        result, evidence = build_sv_path_result(
+            sequence, positions, voters, store, event, collected.annotated, adjacency, clip_support,
+            lambda *path: sv_frame_evidence(
+                *path, collected.models, config.min_anchor_bases,
+                collected.reference_peptides, config.peptide_lengths,
+            ),
+            lambda *path: exploratory_orfs(
+                *path, config.references, store.cell_umi.support,
+                config.min_orf_amino_acids, config.max_orf_candidates,
+                lineage=store.lineage.support, competing_splices=collected.inclusion_splices,
+                inclusion_thresholds=inclusion_thresholds,
+                witness_groups=witness_groups,
+            ),
+            junction_cache=junction_cache,
+        )
+        results.append(result)
+        result["reconstruction_scopes"] = sorted(state.reconstruction_scopes[sequence, positions])
+        # One path can be reached from several seeds or scopes, so an end can
+        # have more than one reason; a natural end is not a truncation.
+        result["end_reasons"] = {end: sorted(r for e, r in state.end_reasons[sequence, positions] if e == end)
+                                 for end in ("5prime", "3prime")}
+        for row in rows:
+            if result["path_id"] not in row["paths"]:
+                row["paths"].append(result["path_id"])
+        used.update(evidence)
+    rank = {status: i for i, status in enumerate(LINKAGE_STATUSES)}
+    results.sort(key=lambda r: (rank.get(r["event_linkage"]["status"], len(rank)),
+                                -max([j["direct_support"]["fragments"] for j in r["junctions"]], default=0),
+                                r["sequence"], r["path_id"]))
+    record_ids = {rid for o in used.values() for rid in o.records}
+    cited_reads = {rid: r for identity in {o.identity for o in used.values()}
+                   for r in store.groups[identity] if (rid := sam_record_id(r)) in record_ids}
+    return _SvPathResults(results=results, used=used, cited_reads=cited_reads)
+
+
+def _build_sv_result(
+        config: _SvConfig,
+        collected: _SvCollected,
+        state: _SeedSearchState,
+        path_results: _SvPathResults,
+) -> dict[str, Any]:
+    """Assemble the serialized ``isovar.sv_rna_candidates.v5`` result dictionary."""
+    store = collected.store
+    results = path_results.results
+    best = next((s for s in LINKAGE_STATUSES if s in {r["event_linkage"]["status"] for r in results}), None)
+    return dict(
+        schema="isovar.sv_rna_candidates.v5",
+        status=("event_linked_candidates" if best in EVENT_LINKED_RELATIONS
+                else "splice_ambiguous_candidates" if best == "splice_ambiguous_event_junction"
+                else "regional_candidates_only" if results else "no_candidate_paths"),
+        event_id=config.event_id, reference_name=config.reference_name,
+        sample_id=config.sample_id, source=config.source,
+        alignment_metadata=dict(read_groups=collected.header.get("RG", []),
+                                programs=collected.header.get("PG", [])),
+        read_lineage=dict(scope="eligible_records_within_input_read_group", reads=store.lineage.evidence()),
+        cell_umi_evidence=store.cell_umi.evidence(),
+        event_provenance=config.event_provenance,
+        donor=asdict(config.donor), acceptor=asdict(config.acceptor),
+        reference_models=[dict(transcript_id=r.transcript_id, annotation=r.annotation, contig=r.contig,
+                               strand=r.strand, sequence_sha256=sha256(r.sequence.encode()).hexdigest())
+                          for r in config.references],
+        acquisition=collected.acquisition, limitations=sorted(state.notes),
+        parameters=config.parameters_dict(),
+        seeds=state.seed_rows,
+        competing_annotated_junctions=[dict(left=list(left), right=list(right), fragments=len(fragments))
+                                       for (left, right), fragments in sorted(collected.competing.items())],
+        pruned_branches=state.pruned, paths=results,
+        observations={key: dict(identity=list(o.identity), records=list(o.records), reverse_complement=o.reverse_complement,
+                                original_query_interval=list(o.query_interval),
+                                missing_qualities=o.missing_qualities, secondary=o.secondary)
+                      for key, o in sorted(path_results.used.items())},
+        observation_counts=dict(eligible_reads=len(store.groups), built_reads=len(store.built)),
+        excluded_records=dict(store.excluded), read_path_notes=dict(store.reasons),
+        record_evidence={rid: record_evidence(read) for rid, read in sorted(path_results.cited_reads.items())},
+        original_records={rid: read.to_string() for rid, read in sorted(path_results.cited_reads.items())})
 
 
 def reconstruct_sv_rna(bam, *, event_id, reference_name, donor, acceptor, regions, references,
@@ -214,294 +712,41 @@ def reconstruct_sv_rna(bam, *, event_id, reference_name, donor, acceptor, region
         frame and event-linkage evidence, original records and limitations.
         This is not the validated supplied-fusion result consumed by Vaxrank.
     """
-    options = locals().copy()
-    if not isinstance(dense_support, bool):
-        raise ValueError("dense_support must be True or False")
-    if scratch_dir is not None and not dense_support:
-        raise ValueError("scratch_dir requires dense_support")
-    if not dense_support and (library_index is not None or read_filter_identity is not None):
-        raise ValueError("library_index and read_filter_identity require dense_support")
-    if max_evidence_groups is not None:
-        if not dense_support:
-            raise ValueError("max_evidence_groups requires dense_support")
-        if type(max_evidence_groups) is not int or max_evidence_groups < 1:
-            raise ValueError("max_evidence_groups must be a positive integer")
-    if not all((event_id, reference_name, sample_id, source)) or not isinstance(event_provenance, dict) \
-            or not event_provenance:
-        raise ValueError("SV reconstruction requires event, reference, sample, source and event provenance")
-    if not isinstance(donor, FusionBreakpoint) or not isinstance(acceptor, FusionBreakpoint):
-        raise TypeError("Expected oriented FusionBreakpoint inputs")
-    for value in (min_anchor_bases, min_overlap, min_alternative_fragments, max_records, max_queries, max_paths,
-                  max_extension_segments, breakpoint_window, min_orf_amino_acids, max_orf_candidates,
-                  inclusion_min_splice_anchor_bases, inclusion_min_base_quality, inclusion_min_mapping_quality):
-        if type(value) is not int or value < 1:
-            raise ValueError("SV evidence thresholds and search limits must be positive integers")
-    if not isinstance(inclusion_mapq_255_is_unique, bool):
-        raise ValueError("inclusion_mapq_255_is_unique must be True or False")
-    inclusion_thresholds = dict(min_splice_anchor_bases=inclusion_min_splice_anchor_bases,
-                                min_base_quality=inclusion_min_base_quality,
-                                min_mapping_quality=inclusion_min_mapping_quality,
-                                mapq_255_is_unique=inclusion_mapq_255_is_unique)
-    for value in (max_breakpoint_shift, annotated_junction_tolerance):
-        if type(value) is not int or value < 0:
-            raise ValueError("Breakpoint shift and annotated-junction tolerance must be nonnegative integers")
-    for value in (min_alternative_fraction, min_local_variant_fraction):
-        if isinstance(value, bool) or not 0 <= value <= 1:
-            raise ValueError("Alternative-support fractions must be between 0 and 1")
-    if min_anchor_bases < 3:
-        raise ValueError("A frame anchor needs at least one codon")
-    lengths = tuple(sorted(set(peptide_lengths)))
-    if not lengths or any(type(n) is not int or n < 1 for n in lengths):
-        raise ValueError("Peptide lengths must be positive integers")
-    if type(include_regional_candidates) is not bool:
-        raise ValueError("include_regional_candidates must be a boolean")
-    if type(exon_anchored_clips) is not bool:
-        raise ValueError("exon_anchored_clips must be a boolean")
-    references = tuple(references)
-    if any(not isinstance(r, FusionReference) or r.reference_name != reference_name
-           for r in references):
-        raise ValueError("Matching, explicitly versioned reference models are required")
-    if len({(r.annotation, r.transcript_id) for r in references}) != len(references):
-        raise ValueError("Duplicate reference transcript identity")
-    collector = ReadCollector() if read_collector is None else read_collector
-    if exon_anchored_clips and (not references or not collector.use_soft_clipped_bases):
-        raise ValueError("Exon-anchored clips require reference models and soft-clipped bases")
-    if dense_support:
+    config = _validate_sv_rna_inputs(_SvConfig(
+        event_id=event_id, reference_name=reference_name, donor=donor, acceptor=acceptor,
+        regions=regions, references=references, sample_id=sample_id, source=source,
+        event_provenance=event_provenance, read_collector=read_collector,
+        min_anchor_bases=min_anchor_bases, min_overlap=min_overlap,
+        min_alternative_fragments=min_alternative_fragments,
+        min_alternative_fraction=min_alternative_fraction,
+        min_local_variant_fraction=min_local_variant_fraction,
+        max_records=max_records, max_queries=max_queries, max_paths=max_paths,
+        max_extension_segments=max_extension_segments, assemble=assemble,
+        include_regional_candidates=include_regional_candidates,
+        exon_anchored_clips=exon_anchored_clips,
+        breakpoint_window=breakpoint_window,
+        max_breakpoint_shift=max_breakpoint_shift,
+        annotated_junction_tolerance=annotated_junction_tolerance,
+        peptide_lengths=peptide_lengths,
+        min_orf_amino_acids=min_orf_amino_acids,
+        max_orf_candidates=max_orf_candidates,
+        inclusion_min_splice_anchor_bases=inclusion_min_splice_anchor_bases,
+        inclusion_min_base_quality=inclusion_min_base_quality,
+        inclusion_min_mapping_quality=inclusion_min_mapping_quality,
+        inclusion_mapq_255_is_unique=inclusion_mapq_255_is_unique,
+        dense_support=dense_support, scratch_dir=scratch_dir,
+        max_evidence_groups=max_evidence_groups,
+        library_index=library_index, read_filter_identity=read_filter_identity,
+    ))
+    if config.dense_support:
         from .sv_rna_dense import reconstruct_dense_sv_rna
 
-        options.pop("bam")
-        options.update(references=references, regions=tuple(regions), read_collector=collector,
-                       peptide_lengths=lengths)
-        return reconstruct_dense_sv_rna(bam, options)
-    models = [TranscriptPathModel(r) for r in references]
-    annotated = set().union(*(m.junctions() for m in models))
-    reference_peptides = {m.protein[i:i + k] for m in models if m.protein
-                          for k in lengths for i in range(len(m.protein) - k + 1)}
-    event = OrientedAdjacency(donor, acceptor, max_breakpoint_shift, annotated, annotated_junction_tolerance)
-    spans = defaultdict(list)
-    exon_spans = defaultdict(list)
-    for r in references:
-        spans[r.contig, r.strand].append((r.exons[0][0], r.exons[-1][1]))
-        exon_spans[r.contig, r.strand].extend(r.exons)
-    if exon_anchored_clips:
-        exon_spans = {key: merge_intervals(intervals) for key, intervals in exon_spans.items()}
+        return reconstruct_dense_sv_rna(bam, config.dense_options())
 
-    def anchored(position):
-        """Within an annotated gene span, on its strand."""
-        return any(a <= position[1] < b for a, b in spans.get((position[0], position[2]), ()))
-
-    def exonic(position):
-        return interval_contains(exon_spans.get((position[0], position[2]), ()), position[1])
-
-    records, acquisition = collect_sv_records(bam, regions, references, max_records, max_queries,
-                                              (donor, acceptor), breakpoint_window)
-    header = bam.header.to_dict()
-    store = SvObservationStore(records, collector, max_extension_segments, header, sample_id, source)
-    store.sequence_overlaps = exon_anchored_clips
-    inclusion_splices, mapq_255_excluded = defaultdict(set), False
-    for identity, members in store.groups.items():
-        for read in members:
-            if read.mapping_quality == 255 and not inclusion_mapq_255_is_unique:
-                mapq_255_excluded = True
-                continue
-            if read.mapping_quality != 255 and read.mapping_quality < inclusion_min_mapping_quality:
-                continue
-            for left, right, kind, _ in alignment_gaps(read, collector):
-                if kind == "N":
-                    inclusion_splices[left, right].add(identity[:2])
-                    inclusion_splices[reverse_position(right), reverse_position(left)].add(identity[:2])
-    inclusion_splices = [dict(left=list(left), right=list(right), fragments=len(fragments))
-                         for (left, right), fragments in sorted(inclusion_splices.items())]
-    now, lazy, competing = store.classify(event, annotated, anchored,
-                                         exonic if exon_anchored_clips else None)
-    initial = [o for identity in sorted(now) for o in store.build(identity)]
-    first = sv_path_seeds(initial, event, annotated, anchored, competing, deferred=lazy,
-                   exonic=exonic if exon_anchored_clips else None,
-                   exon_clipped=store.exon_clipped)
-    queue = [(relation, key, ids) for relation in ("splice_ambiguous_event_junction", "regional_novel_junction")
-             for key, ids in sorted(lazy[relation].items(),
-                                    key=lambda item: (-len({i[:2] for i in item[1]}), repr(item[0])))
-             if len({i[:2] for i in ids}) >= min_alternative_fragments]
-    thresholds = (min_alternative_fragments, min_alternative_fraction, min_local_variant_fraction)
-    paths, pruned, notes, seed_rows, strongest, seen = {}, [], set(acquisition["limitations"]), [], {}, set()
-    if not include_regional_candidates:
-        seed_rows.extend(dict(relation=relation, left=list(left), right=list(right),
-                              fragments=len({i[:2] for i in ids}), unexplored=True, paths=[],
-                              reason="regional_candidate_search_disabled")
-                         for relation, (left, right), ids in queue if relation == "regional_novel_junction")
-        queue = [row for row in queue if row[0] != "regional_novel_junction"]
-    if not references:
-        notes.add("reference_models_unavailable")
-    if mapq_255_excluded:
-        notes.add("mapq_255_excluded_from_inclusion")
-    reconstruction_scopes = defaultdict(set)
-    end_reasons = defaultdict(set)
-
-    def batches():
-        """(seeds, gated): event seeds first; other joins are built only if reached."""
-        yield first, False
-        for k, (_, key, ids) in enumerate(queue):
-            if len(paths) >= max_paths:
-                notes.add("path_limit")
-                seed_rows.extend(dict(relation=relation, left=list(left), right=list(right),
-                                      fragments=len({i[:2] for i in ids}), unexplored=True, paths=[])
-                                 for relation, (left, right), ids in queue[k:])
-                return
-            if len(ids) > max_extension_segments:
-                notes.add("seed_segment_limit")
-            chosen = sorted(ids)[:max_extension_segments]
-            yield sv_path_seeds([o for identity in chosen for o in store.build(identity)], event, annotated, anchored,
-                         competing, key=key), True
-
-    for batch, gated in batches():
-        for (core_sequence, core_positions), seed in batch:
-            if (core_sequence, core_positions) in seen:
-                continue
-            seen.add((core_sequence, core_positions))
-            row = dict(relation=seed["relation"], kinds=sorted(seed["kinds"]),
-                       left=list(core_positions[0]) if core_positions[0] else None,
-                       right=list(core_positions[-1]) if core_positions[-1] else None,
-                       unplaced_bases=core_sequence[1:-1], fragments=len(seed["fragments"]),
-                       reads=len({o.identity for o, _ in seed["observations"]}), paths=[])
-            if seed["relation"] == "exon_anchored_clip_partner_unplaced":
-                row["core_sequence"] = core_sequence
-            seed_rows.append(row)
-            # Joins at or across the event may rest on one fragment; ordinary
-            # splices and regional joins need support.
-            if gated and row["fragments"] < min_alternative_fragments:
-                row["below_min_fragments"] = True
-                continue
-            # Seeds come strongest first. A base variant of a seeded junction is
-            # pruned like a weak extension branch (only against a supported
-            # best). Another placement of the nominated adjacency (a different
-            # junction-base assignment or noisy near-miss) is the same event:
-            # it seeds only if it is itself supported.
-            variant = "adjacency" if seed["near_breakpoint"] else core_positions
-            if variant in strongest:
-                best, best_positions = strongest[variant]
-                strong = supported_alternatives({("", None): best, ("", "this"): row["fragments"]}, *thresholds)
-                if ("", "this") not in strong and (("", None) in strong or core_positions != best_positions):
-                    row["minor_variant_of_seeded_junction"] = True
-                    continue
-            strongest.setdefault(variant, (row["fragments"], core_positions))
-            if any(contains_seed(path, (core_sequence, core_positions)) for path in paths):
-                row["represented_by_earlier_path"] = True
-                continue
-            if len(paths) >= max_paths:
-                notes.add("path_limit")
-                row["unexplored"] = True
-                continue
-            spanning = [o for o, _ in seed["observations"]]
-            mirrors = {o.key: m for o in spanning for m in store.built[o.identity]
-                       if m.key[:-1] == o.key[:-1] and m.key != o.key}
-            pool = ObservationIndex(spanning + [mirrors[o.key] for o in spanning])
-            # Regional assembly must not erase a seed-spanning reconstruction:
-            # e.g. a 3' extender can occupy an upstream placement and the cycle
-            # guard then prevents recovering the witnessed 5' sequence. Keep
-            # both hypotheses when neither contains the other, without letting
-            # one long junction read veto a well-supported regional isoform.
-            for scope, index in ([("regional", store), ("seed_spanning", pool)] if assemble
-                                 else [("seed_spanning", pool)]):
-                scope_pruned = []
-                for sequence, positions, voters, ends in extend_path_both_directions(
-                        core_sequence, core_positions, index, min_overlap, thresholds,
-                        max(1, max_paths - len(paths)), scope_pruned, notes):
-                    path = sequence, positions
-                    represented = [existing for existing in paths if contains_seed(existing, path)]
-                    if represented:
-                        for existing in represented:
-                            paths[existing][0].append(row)
-                            paths[existing][1].update(voters)
-                            reconstruction_scopes[existing].add(scope)
-                        continue
-                    if path not in paths and len(paths) >= max_paths:
-                        notes.add("path_limit")
-                        break
-                    rows, contributors = paths.setdefault(path, ([], set()))
-                    rows.append(row)
-                    contributors.update(voters)
-                    reconstruction_scopes[path].add(scope)
-                    end_reasons[path].update(ends.items())
-                # Both scopes can prune exactly the same alternative. These
-                # are descriptions of decisions, not additional evidence.
-                for branch in scope_pruned:
-                    if branch not in pruned:
-                        pruned.append(branch)
-    if store.limited:
-        notes.add("extension_segment_limit")
-    adjacency = [entry for (left, right), entries in store.joins.items() for entry in entries
-                 if event.relation(left, right, entry[2] - entry[1] - 1)[0] == "breakpoint_junction"]
-    clip_support = defaultdict(list)
-    for o in store.observations.values():
-        for i, j, assignment in event.clips(o.positions, len(o.sequence)):
-            clip_support["donor" if assignment[0] == 0 else "acceptor"].append((o, i, j, "clip"))
-    results, used, junction_cache, witness_groups = [], {}, {}, {}
-    for (sequence, positions), (rows, voters) in paths.items():
-        result, evidence = build_sv_path_result(
-            sequence, positions, voters, store, event, annotated, adjacency, clip_support,
-            lambda *path: sv_frame_evidence(*path, models, min_anchor_bases, reference_peptides, lengths),
-            lambda *path: exploratory_orfs(*path, references, store.cell_umi.support, min_orf_amino_acids, max_orf_candidates,
-                                           lineage=store.lineage.support, competing_splices=inclusion_splices,
-                                           inclusion_thresholds=inclusion_thresholds,
-                                           witness_groups=witness_groups), junction_cache=junction_cache)
-        results.append(result)
-        result["reconstruction_scopes"] = sorted(reconstruction_scopes[sequence, positions])
-        # One path can be reached from several seeds or scopes, so an end can
-        # have more than one reason; a natural end is not a truncation.
-        result["end_reasons"] = {end: sorted(r for e, r in end_reasons[sequence, positions] if e == end)
-                                 for end in ("5prime", "3prime")}
-        for row in rows:
-            if result["path_id"] not in row["paths"]:
-                row["paths"].append(result["path_id"])
-        used.update(evidence)
-    rank = {status: i for i, status in enumerate(LINKAGE_STATUSES)}
-    results.sort(key=lambda r: (rank.get(r["event_linkage"]["status"], len(rank)),
-                                -max([j["direct_support"]["fragments"] for j in r["junctions"]], default=0),
-                                r["sequence"], r["path_id"]))
-    record_ids = {rid for o in used.values() for rid in o.records}
-    cited_reads = {rid: r for identity in {o.identity for o in used.values()}
-             for r in store.groups[identity] if (rid := sam_record_id(r)) in record_ids}
-    best = next((s for s in LINKAGE_STATUSES if s in {r["event_linkage"]["status"] for r in results}), None)
-    return dict(
-        schema="isovar.sv_rna_candidates.v5",
-        status=("event_linked_candidates" if best in EVENT_LINKED_RELATIONS
-                else "splice_ambiguous_candidates" if best == "splice_ambiguous_event_junction"
-                else "regional_candidates_only" if results else "no_candidate_paths"),
-        event_id=event_id, reference_name=reference_name, sample_id=sample_id, source=source,
-        alignment_metadata=dict(read_groups=header.get("RG", []), programs=header.get("PG", [])),
-        read_lineage=dict(scope="eligible_records_within_input_read_group", reads=store.lineage.evidence()),
-        cell_umi_evidence=store.cell_umi.evidence(),
-        event_provenance=event_provenance, donor=asdict(donor), acceptor=asdict(acceptor),
-        reference_models=[dict(transcript_id=r.transcript_id, annotation=r.annotation, contig=r.contig,
-                               strand=r.strand, sequence_sha256=sha256(r.sequence.encode()).hexdigest())
-                          for r in references],
-        acquisition=acquisition, limitations=sorted(notes),
-        parameters=dict(min_anchor_bases=min_anchor_bases, min_overlap=min_overlap,
-                        min_alternative_fragments=min_alternative_fragments,
-                        min_alternative_fraction=min_alternative_fraction,
-                        min_local_variant_fraction=min_local_variant_fraction, max_records=max_records,
-                        max_queries=max_queries, max_paths=max_paths,
-                        max_extension_segments=max_extension_segments, assemble=assemble,
-                        include_regional_candidates=include_regional_candidates,
-                        exon_anchored_clips=exon_anchored_clips,
-                        breakpoint_window=breakpoint_window, max_breakpoint_shift=max_breakpoint_shift,
-                        annotated_junction_tolerance=annotated_junction_tolerance,
-                        peptide_lengths=lengths, genetic_code=1,
-                        min_orf_amino_acids=min_orf_amino_acids, max_orf_candidates=max_orf_candidates,
-                        inclusion=dict(inclusion_thresholds),
-                        read_collection=collector.collection_parameters()),
-        seeds=seed_rows,
-        competing_annotated_junctions=[dict(left=list(left), right=list(right), fragments=len(fragments))
-                                       for (left, right), fragments in sorted(competing.items())],
-        pruned_branches=pruned, paths=results,
-        observations={key: dict(identity=list(o.identity), records=list(o.records), reverse_complement=o.reverse_complement,
-                                original_query_interval=list(o.query_interval),
-                                missing_qualities=o.missing_qualities, secondary=o.secondary)
-                      for key, o in sorted(used.items())},
-        observation_counts=dict(eligible_reads=len(store.groups), built_reads=len(store.built)),
-        excluded_records=dict(store.excluded), read_path_notes=dict(store.reasons),
-        record_evidence={rid: record_evidence(read) for rid, read in sorted(cited_reads.items())},
-        original_records={rid: read.to_string() for rid, read in sorted(cited_reads.items())})
+    collected = _collect_sv_observations(bam, config)
+    state = _seed_and_extend_paths(collected, config)
+    path_results = _build_sv_path_results(collected, state, config)
+    return _build_sv_result(config, collected, state, path_results)
 
 
 SV_RNA_INPUT_KEYS = frozenset((

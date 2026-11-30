@@ -10,6 +10,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""CLI argument helpers for extracting reference transcript contexts."""
+
 from ..default_parameters import REFERENCE_CONTEXT_SIZE
 from .help import HelpArgumentParser
 from .validation import positive_int, variant_collection_from_args

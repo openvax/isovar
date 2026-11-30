@@ -10,9 +10,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Determine mutant protein sequences from RNA using assembly around variants."""
+
 from importlib import import_module
 
-__version__ = "1.97.2"
+__version__ = "1.97.3"
 
 # Lazily resolved top-level public API so importing ``isovar`` (or its CLI)
 # stays fast and avoids loading heavy runtime dependencies until needed.

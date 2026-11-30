@@ -10,6 +10,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Reference transcript context and reading-frame metadata around a variant locus."""
+
 from .reference_coding_sequence_key import ReferenceCodingSequenceKey
 from .logging import get_logger
 

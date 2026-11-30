@@ -14,6 +14,8 @@ AMBIGUOUS_RESIDUES = frozenset("XBZJ?-")
 
 
 class ProteinColumn(TypedDict):
+    """One aligned display column pairing a reference residue with an observed RNA residue."""
+
     reference: str
     protein: str
     position: int | None
@@ -22,6 +24,8 @@ class ProteinColumn(TypedDict):
 
 
 class ProteinComparison(TypedDict):
+    """Structured summary of residue and stop-codon differences between two protein windows."""
+
     status: ComparisonStatus
     changed_residue_count: int | None
     substituted_positions: list[int]

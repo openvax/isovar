@@ -50,7 +50,7 @@ def _positional_mismatches(protein, sequence, start):
                for i, aa in enumerate(protein))
 
 
-class IsovarResult(object):
+class IsovarResult:
     """
     This object represents all information gathered about a variant,
     which includes the AlleleReads supporting any allele at this variant's

@@ -10,6 +10,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Assemble overlapping AlleleReads into candidate VariantSequence objects."""
+
 from numbers import Integral
 
 from .allele_read_helpers import get_single_allele_from_reads
@@ -30,7 +32,7 @@ from .variant_sequence_helpers import (
 logger = get_logger(__name__)
 
 
-class VariantSequenceCreator(object):
+class VariantSequenceCreator:
     """
     Assemble AlleleReads into candidate VariantSequence objects based on
     overlap, retaining contained candidates with their compatible read

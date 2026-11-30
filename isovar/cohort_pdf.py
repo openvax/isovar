@@ -4,8 +4,10 @@ import gzip
 import json
 import math
 from collections import Counter, defaultdict
+from dataclasses import dataclass
 from html import escape
 from pathlib import Path
+from typing import Any
 
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import letter
@@ -565,169 +567,8 @@ def _sv_path_figure(candidate, assessment, directory, identifier):
     return Path(str(prefix) + '.png')
 
 
-def _additional_sections(manifest, summary, sample_id, figures, p, table, styles):
-    from .antigen_report import fusion_summary, isoform_summary, viral_summary
-
-    story = []
-    for entry in summary.get('additional', []):
-        task = entry['task']
-        if task.get('sample_id') != sample_id:
-            continue
-        heading = Paragraph(escape(task.get("title", task["id"])), styles["Heading2"])
-        if entry['status'] != 'recorded':
-            story.append(KeepTogether([heading, p('This analysis has not completed. '
-                'No absence conclusion is available. ' + escape(entry.get('reason', '')))]))
-            continue
-        path = Path(entry['path'])
-        if file_sha256(path) != entry['sha256']:
-            raise ValueError('Additional report input digest mismatch')
-        data = read_json(path)
-        family = entry['family']
-        if family == 'fusions':
-            counts = fusion_summary(data)
-            if counts['translated_candidates']:
-                story.append(PageBreak())
-            block = [heading]
-            if not data['paths']:
-                block.append(p('No retained RNA path. ' + escape('; '.join(data.get('reasons', [])))))
-                story.append(KeepTogether(block))
-                continue
-            j = data['paths'][0]['junctions'][0]
-            coords = ' | '.join(f"chr{point[0].removeprefix('chr')}:{point[1] + 1}-{point[1] + 1}"
-                                for point in (j['left'], j['right']))
-            block.extend([p(f"{counts['direct_junction_fragments']:,} direct-junction fragments; "
-                            f"{counts['translated_candidates']} coding candidates. Original RNA library: " +
-                            escape(task['source_id'])),
-                          p(escape(data['reference_name'] + ' IGV anchors: ' + coords), 'Small')])
-            descriptor = manifest['files'][task['input']]
-            input_path = Path(summary['manifest']).parent / descriptor['path']
-            if file_sha256(input_path) != descriptor['sha256']:
-                raise ValueError('Fusion reference input digest mismatch')
-            task_figures = figures / 'fusions' / task['id']
-            task_figures.mkdir(parents=True, exist_ok=True)
-            plot, panels = _fusion_display(data, read_json(input_path), task_figures)
-            block.append(Image(str(plot), width=510, height=226))
-            if not panels:
-                block.append(p('Coding frame unresolved; no protein sequence is inferred. ' +
-                               escape('; '.join(data.get('reasons', []))), 'Small'))
-            story.append(KeepTogether(block))
-            for panel in panels:
-                translation = panel['translation']
-                protein = translation['amino_acids']
-                story.append(p(f"<b>{len(protein)} aa</b>; " +
-                               ('annotated start observed' if translation['complete_5prime'] else 'partial 5-prime sequence') +
-                               ('; observed stop.' if translation['ends_with_stop_codon'] else '; stop not reached.') +
-                               f" Minimum coding depth: {min(panel['depth'], default=0)} fragments per codon. "
-                               f"{panel['whole_fragments']} original fragments individually span the entire assembled cDNA. "
-                               "A fully tiled coding candidate is not a single observed full-length molecule."))
-                acceptor_label = (panel['acceptor'] + ' (' + panel['acceptor_annotation'] + ')' if panel['acceptor'] else
-                                  'ambiguous (transcript ID occurs in multiple annotations)' if panel['acceptor_status'] == 'ambiguous' else
-                                  'unavailable (no supported coding acceptor model)')
-                if panel['acceptor_in_frame'] is False:
-                    acceptor_label += ' (shifted reading frame)'
-                story.append(p('REF D: ' + escape(panel['donor'] + ' (' + panel['donor_annotation'] + ')') + '; REF A: ' +
-                               escape(acceptor_label) +
-                               '. Each available parental protein is shown only on its contributing side. Dashed boundaries mark '
-                               'the novel adjacency or inserted interval; matching parental residues remain neutral. Available parental proteins '
-                               'and the complete candidate are in the companion FASTA.', 'Small'))
-                if panel['acceptor_in_frame'] is False:
-                    story.append(p('Reference rows follow source codons; a split reference codon can span two '
-                                   'columns when the reading frames differ.', 'Small'))
-                for start in range(0, len(protein), 80):
-                    story.append(FusionSequencePanel(protein[start:start + 80], panel['parents'],
-                                                     panel['depth'], panel['junction'], start,
-                                                     acceptor_in_frame=panel['acceptor_in_frame']))
-                    story.append(Spacer(1, 7))
-        elif family == 'sv_audits':
-            story.extend([PageBreak(), heading])
-            runs = data['runs']
-            annotations = {}
-            if task.get('locus_annotations'):
-                descriptor = manifest['files'][task['locus_annotations']]
-                annotation_path = Path(summary['manifest']).parent / descriptor['path']
-                if file_sha256(annotation_path) != descriptor['sha256']:
-                    raise ValueError('SV locus annotation digest mismatch')
-                annotations = read_json(annotation_path)
-            if data.get('status') == 'in_progress':
-                story.append(p('<b>Interim SV snapshot.</b> Only completed event/source/orientation views are shown.'))
-            by_source = defaultdict(list)
-            for row in runs:
-                by_source[row['source_id']].append(row)
-            rows = []
-            for source, values in by_source.items():
-                ids = {r['event_id'] for r in values}
-                linked = {r['event_id'] for r in values if r['paths_with_direct_junction']}
-                coding = {r['event_id'] for r in values if r['paths_with_event_linked_protein']}
-                unavailable = {r['event_id'] for r in values if r['status'] in ('unavailable', 'unassessed')}
-                rows.append((source, len(ids), len(linked), len(coding), len(unavailable)))
-            story.extend([p('Source VCF records and orientation views remain separate. Different records can describe '
-                            'the same biological event. Direct junction, exon linkage and coding frame are independent evidence states.'),
-                          table(('Source', 'Records', 'Direct junction', 'Event-linked protein', 'Unassessed'),
-                                rows, (170, 70, 90, 95, 85))])
-            strongest = {}
-            for row in (r for r in runs if r['paths_with_direct_junction']):
-                snapshot = read_json(path.parent / row['artifact'])
-                reconstruction = snapshot['reconstruction']
-                supported = sorted(reconstruction['paths'], key=lambda x: -max(
-                    (j['direct_support'].get('fragments', 0) for j in x['junctions']
-                     if j['relation'] in ADJACENCY_JOIN_RELATIONS), default=0))
-                if not supported:
-                    continue
-                candidate = supported[0]
-                assessed = next(p for p in snapshot['assessment']['paths'] if p['path_id'] == candidate['path_id'])
-                count = max((j['direct_support'].get('fragments', 0) for j in candidate['junctions']
-                             if j['relation'] in ADJACENCY_JOIN_RELATIONS), default=0)
-                score = (any(p['event_linked'] for p in assessed['proteins']), count)
-                key = (row['event_id'], row['source_id'])
-                if key not in strongest or score > strongest[key][0]:
-                    strongest[key] = (score, row, candidate, assessed, reconstruction.get('reference_name', ''))
-            selected = sorted(strongest.values(), key=lambda x: (-x[0][0], -x[0][1], x[1]['event_id']))[:5]
-            for display_index, (_, row, candidate, assessed, reference_name) in enumerate(selected):
-                junctions = [j for j in candidate['junctions'] if j['relation'] in
-                             ADJACENCY_JOIN_RELATIONS]
-                coord = []
-                for j in junctions:
-                    for point in (j.get('left'), j.get('right')):
-                        if point:
-                            coord.append(f"chr{point[0].removeprefix('chr')}:{point[1] + 1}-{point[1] + 1}")
-                transcripts = sorted({t for model in candidate.get('reference_readings', [])
-                                      for t in model.get('transcript_ids', [])})
-                count = max((j['direct_support'].get('fragments', 0) for j in junctions), default=0)
-                locus = annotations.get(row['event_id'], {})
-                title = (' / '.join(locus.get('genes', [])) or 'Unassigned gene') + ' | ' + row['event_id']
-                block = [p('<b>' + escape(title) + '</b>'),
-                    p('Nominated GRCh38 event: ' + escape(' | '.join(locus.get('nominal_igv', []))), 'Small'),
-                    p(escape(row['source_id'] + ' / ' + row['view_id']) + f'; strongest event-linked junction: {count} fragments. '
-                      + 'Frame state: ' + escape(candidate['frame_status']), 'Small'),
-                    p(escape(reference_name + ' IGV: ' + ' | '.join(dict.fromkeys(coord))), 'Small'),
-                    p('Reference reading models: ' + escape(', '.join(transcripts) or 'unresolved') +
-                      '. All retained paths and alternatives remain in the SV audit export.', 'Small')]
-                plot = _sv_path_figure(candidate, assessed, figures, task['id'] + '-path-' + str(display_index + 1))
-                block.extend([Image(str(plot), width=510, height=191),
-                              p('Orange marks the event-associated junction. Coverage counts exact sequence matches '
-                                'from distinct fragments at each position; tiling does not establish long-range phase. '
-                                f"{len(assessed['full_sequence_support']['complete_fragments'])} fragments span the entire selected path; "
-                                f"{len(assessed['exact_exon_anchors'])} exact reference-exon anchors. "
-                                'Orientation views are consolidated for display only.', 'Small')])
-                story.append(KeepTogether(block))
-        elif family == 'variant_rna_paths':
-            from .variant_path_report import variant_path_sections
-
-            story.extend(variant_path_sections(data, task, figures, p, table, styles))
-        elif family in ('viral', 'isoforms'):
-            counts = viral_summary(data) if family == 'viral' else isoform_summary(data)
-            story.append(KeepTogether([heading, p(escape(json.dumps(counts, sort_keys=True)))]))
-        else:
-            story.append(KeepTogether([heading,
-                p('Prior assessment retained with its original source scope; this is not a new whole-library screen.'),
-                p(escape(task.get('summary', json.dumps(data, sort_keys=True)[:1200])))]))
-    return story
-
-def write_cohort_reports(manifest, summary, output):
-    """Render per-sample PDFs and standalone figures without rerunning analysis."""
-    output = Path(output)
-    directory = output / "pdf"
-    directory.mkdir(exist_ok=True)
+def _build_cohort_styles():
+    """Create shared ReportLab paragraph styles, table builder, and page footer."""
     styles = getSampleStyleSheet()
     for name, size, leading in [("Body", 9, 13), ("Small", 7.5, 10), ("Cell", 7.2, 9.5)]:
         styles.add(ParagraphStyle(name="Cohort" + name, fontName="Helvetica", fontSize=size,
@@ -736,12 +577,12 @@ def write_cohort_reports(manifest, summary, output):
     styles["Heading2"].textColor = colors.HexColor(TEAL)
     styles["Heading2"].keepWithNext = True
 
-    def p(text, style="Body"):
+    def paragraph(text, style="Body"):
         return Paragraph(str(text), styles["Cohort" + style])
 
     def table(headers, rows, widths, *, split_rows=False):
-        values = [[p("<b>" + escape(str(x)) + "</b>", "Cell") for x in headers]]
-        values.extend([[p(escape(str(x)), "Cell") for x in row] for row in rows])
+        values = [[paragraph("<b>" + escape(str(x)) + "</b>", "Cell") for x in headers]]
+        values.extend([[paragraph(escape(str(x)), "Cell") for x in row] for row in rows])
         result = Table(values, colWidths=widths, repeatRows=1, hAlign="LEFT", splitInRow=int(split_rows))
         result.setStyle(TableStyle([
             ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor(PALE)),
@@ -760,6 +601,559 @@ def write_cohort_reports(manifest, summary, output):
         canvas.drawString(42, 24, "RNA-supported sequence hypotheses; translation and presentation are not established.")
         canvas.drawRightString(570, 24, str(doc.page))
 
+    return styles, paragraph, table, footer
+
+
+@dataclass(slots=True)
+class _CohortReportContext:
+    """Shared styling and sample metadata passed across cohort PDF section builders."""
+
+    manifest: dict[str, Any]
+    summary: dict[str, Any]
+    sample: dict[str, Any]
+    sample_id: str
+    figures: Path
+    p: Any
+    table: Any
+    styles: Any
+
+
+def _fusion_panel_story(panel, ctx: _CohortReportContext):
+    """Build narrative and wrapped sequence-panel flowables for one fusion candidate."""
+    p = ctx.p
+    translation = panel['translation']
+    protein = translation['amino_acids']
+    items = [p(f"<b>{len(protein)} aa</b>; " +
+               ('annotated start observed' if translation['complete_5prime'] else 'partial 5-prime sequence') +
+               ('; observed stop.' if translation['ends_with_stop_codon'] else '; stop not reached.') +
+               f" Minimum coding depth: {min(panel['depth'], default=0)} fragments per codon. "
+               f"{panel['whole_fragments']} original fragments individually span the entire assembled cDNA. "
+               "A fully tiled coding candidate is not a single observed full-length molecule.")]
+    acceptor_label = (panel['acceptor'] + ' (' + panel['acceptor_annotation'] + ')' if panel['acceptor'] else
+                      'ambiguous (transcript ID occurs in multiple annotations)' if panel['acceptor_status'] == 'ambiguous' else
+                      'unavailable (no supported coding acceptor model)')
+    if panel['acceptor_in_frame'] is False:
+        acceptor_label += ' (shifted reading frame)'
+    items.append(p('REF D: ' + escape(panel['donor'] + ' (' + panel['donor_annotation'] + ')') + '; REF A: ' +
+                   escape(acceptor_label) +
+                   '. Each available parental protein is shown only on its contributing side. Dashed boundaries mark '
+                   'the novel adjacency or inserted interval; matching parental residues remain neutral. Available parental proteins '
+                   'and the complete candidate are in the companion FASTA.', 'Small'))
+    if panel['acceptor_in_frame'] is False:
+        items.append(p('Reference rows follow source codons; a split reference codon can span two '
+                       'columns when the reading frames differ.', 'Small'))
+    for start in range(0, len(protein), 80):
+        items.append(FusionSequencePanel(protein[start:start + 80], panel['parents'],
+                                         panel['depth'], panel['junction'], start,
+                                         acceptor_in_frame=panel['acceptor_in_frame']))
+        items.append(Spacer(1, 7))
+    return items
+
+
+def _fusion_section(ctx: _CohortReportContext, task, data, heading, fusion_summary):
+    """Render one supplied-fusion section for the cohort PDF."""
+    p = ctx.p
+    story = []
+    counts = fusion_summary(data)
+    if counts['translated_candidates']:
+        story.append(PageBreak())
+    block = [heading]
+    if not data['paths']:
+        block.append(p('No retained RNA path. ' + escape('; '.join(data.get('reasons', [])))))
+        story.append(KeepTogether(block))
+        return story
+    j = data['paths'][0]['junctions'][0]
+    coords = ' | '.join(f"chr{point[0].removeprefix('chr')}:{point[1] + 1}-{point[1] + 1}"
+                        for point in (j['left'], j['right']))
+    block.extend([
+        p(f"{counts['direct_junction_fragments']:,} direct-junction fragments; "
+          f"{counts['translated_candidates']} coding candidates. Original RNA library: " +
+          escape(task['source_id'])),
+        p(escape(data['reference_name'] + ' IGV anchors: ' + coords), 'Small'),
+    ])
+    descriptor = ctx.manifest['files'][task['input']]
+    input_path = Path(ctx.summary['manifest']).parent / descriptor['path']
+    if file_sha256(input_path) != descriptor['sha256']:
+        raise ValueError('Fusion reference input digest mismatch')
+    task_figures = ctx.figures / 'fusions' / task['id']
+    task_figures.mkdir(parents=True, exist_ok=True)
+    plot, panels = _fusion_display(data, read_json(input_path), task_figures)
+    block.append(Image(str(plot), width=510, height=226))
+    if not panels:
+        block.append(p('Coding frame unresolved; no protein sequence is inferred. ' +
+                       escape('; '.join(data.get('reasons', []))), 'Small'))
+    story.append(KeepTogether(block))
+    for panel in panels:
+        story.extend(_fusion_panel_story(panel, ctx))
+    return story
+
+
+def _select_strongest_sv_runs(runs, path):
+    """Pick the strongest supported candidate path per (event_id, source_id)."""
+    strongest = {}
+    for row in (r for r in runs if r['paths_with_direct_junction']):
+        snapshot = read_json(path.parent / row['artifact'])
+        reconstruction = snapshot['reconstruction']
+        supported = sorted(reconstruction['paths'], key=lambda x: -max(
+            (j['direct_support'].get('fragments', 0) for j in x['junctions']
+             if j['relation'] in ADJACENCY_JOIN_RELATIONS), default=0))
+        if not supported:
+            continue
+        candidate = supported[0]
+        assessed = next(p for p in snapshot['assessment']['paths'] if p['path_id'] == candidate['path_id'])
+        count = max((j['direct_support'].get('fragments', 0) for j in candidate['junctions']
+                     if j['relation'] in ADJACENCY_JOIN_RELATIONS), default=0)
+        score = (any(p['event_linked'] for p in assessed['proteins']), count)
+        key = (row['event_id'], row['source_id'])
+        if key not in strongest or score > strongest[key][0]:
+            strongest[key] = (score, row, candidate, assessed, reconstruction.get('reference_name', ''))
+    return sorted(strongest.values(), key=lambda x: (-x[0][0], -x[0][1], x[1]['event_id']))[:5]
+
+
+def _sv_candidate_block(ctx: _CohortReportContext, display_index, selected_run, annotations, task):
+    """Render one selected SV candidate path with coverage plot and caption."""
+    p = ctx.p
+    _, row, candidate, assessed, reference_name = selected_run
+    junctions = [j for j in candidate['junctions'] if j['relation'] in ADJACENCY_JOIN_RELATIONS]
+    coord = [
+        f"chr{point[0].removeprefix('chr')}:{point[1] + 1}-{point[1] + 1}"
+        for j in junctions for point in (j.get('left'), j.get('right')) if point
+    ]
+    transcripts = sorted({t for model in candidate.get('reference_readings', [])
+                          for t in model.get('transcript_ids', [])})
+    count = max((j['direct_support'].get('fragments', 0) for j in junctions), default=0)
+    locus = annotations.get(row['event_id'], {})
+    title = (' / '.join(locus.get('genes', [])) or 'Unassigned gene') + ' | ' + row['event_id']
+    block = [
+        p('<b>' + escape(title) + '</b>'),
+        p('Nominated GRCh38 event: ' + escape(' | '.join(locus.get('nominal_igv', []))), 'Small'),
+        p(escape(row['source_id'] + ' / ' + row['view_id']) + f'; strongest event-linked junction: {count} fragments. '
+          + 'Frame state: ' + escape(candidate['frame_status']), 'Small'),
+        p(escape(reference_name + ' IGV: ' + ' | '.join(dict.fromkeys(coord))), 'Small'),
+        p('Reference reading models: ' + escape(', '.join(transcripts) or 'unresolved') +
+          '. All retained paths and alternatives remain in the SV audit export.', 'Small'),
+    ]
+    plot = _sv_path_figure(candidate, assessed, ctx.figures, task['id'] + '-path-' + str(display_index + 1))
+    block.extend([
+        Image(str(plot), width=510, height=191),
+        p('Orange marks the event-associated junction. Coverage counts exact sequence matches '
+          'from distinct fragments at each position; tiling does not establish long-range phase. '
+          f"{len(assessed['full_sequence_support']['complete_fragments'])} fragments span the entire selected path; "
+          f"{len(assessed['exact_exon_anchors'])} exact reference-exon anchors. "
+          'Orientation views are consolidated for display only.', 'Small'),
+    ])
+    return KeepTogether(block)
+
+
+def _sv_audit_section(ctx: _CohortReportContext, task, data, path, heading):
+    """Render one SV audit summary table and top candidate path figures."""
+    p, table = ctx.p, ctx.table
+    story = [PageBreak(), heading]
+    runs = data['runs']
+    annotations = {}
+    if task.get('locus_annotations'):
+        descriptor = ctx.manifest['files'][task['locus_annotations']]
+        annotation_path = Path(ctx.summary['manifest']).parent / descriptor['path']
+        if file_sha256(annotation_path) != descriptor['sha256']:
+            raise ValueError('SV locus annotation digest mismatch')
+        annotations = read_json(annotation_path)
+    if data.get('status') == 'in_progress':
+        story.append(p('<b>Interim SV snapshot.</b> Only completed event/source/orientation views are shown.'))
+    by_source = defaultdict(list)
+    for row in runs:
+        by_source[row['source_id']].append(row)
+    rows = []
+    for source, values in by_source.items():
+        ids = {r['event_id'] for r in values}
+        linked = {r['event_id'] for r in values if r['paths_with_direct_junction']}
+        coding = {r['event_id'] for r in values if r['paths_with_event_linked_protein']}
+        unavailable = {r['event_id'] for r in values if r['status'] in ('unavailable', 'unassessed')}
+        rows.append((source, len(ids), len(linked), len(coding), len(unavailable)))
+    story.extend([
+        p('Source VCF records and orientation views remain separate. Different records can describe '
+          'the same biological event. Direct junction, exon linkage and coding frame are independent evidence states.'),
+        table(('Source', 'Records', 'Direct junction', 'Event-linked protein', 'Unassessed'),
+              rows, (170, 70, 90, 95, 85)),
+    ])
+    selected = _select_strongest_sv_runs(runs, path)
+    for display_index, selected_run in enumerate(selected):
+        story.append(_sv_candidate_block(ctx, display_index, selected_run, annotations, task))
+    return story
+
+
+def _additional_sections(ctx: _CohortReportContext):
+    from .antigen_report import fusion_summary, isoform_summary, viral_summary
+
+    p, table, styles = ctx.p, ctx.table, ctx.styles
+    story = []
+    for entry in ctx.summary.get('additional', []):
+        task = entry['task']
+        if task.get('sample_id') != ctx.sample_id:
+            continue
+        heading = Paragraph(escape(task.get("title", task["id"])), styles["Heading2"])
+        if entry['status'] != 'recorded':
+            story.append(KeepTogether([heading, p('This analysis has not completed. '
+                'No absence conclusion is available. ' + escape(entry.get('reason', '')))]))
+            continue
+        path = Path(entry['path'])
+        if file_sha256(path) != entry['sha256']:
+            raise ValueError('Additional report input digest mismatch')
+        data = read_json(path)
+        family = entry['family']
+        if family == 'fusions':
+            story.extend(_fusion_section(ctx, task, data, heading, fusion_summary))
+        elif family == 'sv_audits':
+            story.extend(_sv_audit_section(ctx, task, data, path, heading))
+        elif family == 'variant_rna_paths':
+            from .variant_path_report import variant_path_sections
+
+            story.extend(variant_path_sections(data, task, ctx.figures, p, table, styles))
+        elif family in ('viral', 'isoforms'):
+            counts = viral_summary(data) if family == 'viral' else isoform_summary(data)
+            story.append(KeepTogether([heading, p(escape(json.dumps(counts, sort_keys=True)))]))
+        else:
+            story.append(KeepTogether([heading,
+                p('Prior assessment retained with its original source scope; this is not a new whole-library screen.'),
+                p(escape(task.get('summary', json.dumps(data, sort_keys=True)[:1200])))]))
+    return story
+
+
+def _source_coverage_section(ctx: _CohortReportContext, sources, results):
+    """Build title, scope, interim status, and source-coverage table."""
+    p, table, styles = ctx.p, ctx.table, ctx.styles
+    story = [
+        Paragraph(escape(ctx.sample.get("title", ctx.sample_id)) + "<br/>RNA evidence report", styles["Title"]),
+        p(escape(ctx.manifest.get("description", "Source-separated Isovar cohort analysis."))),
+        p("<b>Scope.</b> Each library and analysis pass retains its own denominator. Alternative "
+          "transcripts, processing products and sensitivity passes are not independent replication."),
+        Paragraph("Source coverage", styles["Heading2"]),
+    ]
+    pending = [r for r in ctx.manifest.get("pending_inputs", []) if r.get("sample_id") == ctx.sample_id]
+    if pending or any(r.get("status") == "in_progress" for r in results):
+        story.append(p("<b>Interim report.</b> Processing and source acquisition are still in progress. "
+                       "The figures count only evaluated observations; pending data cannot establish absence."))
+    for item in pending:
+        story.append(p(escape(item.get("source", "Additional sources") + ": " + item["state"]), "Small"))
+    source_rows = []
+    for source in sources:
+        matching = [r for r in results if r["source_id"] == source["source_id"]]
+        status = "; ".join(r["pass_id"] + ": " + r["status"] for r in matching)
+        if not status:
+            status = '; '.join(entry['family'] + ': artifact available'
+                for entry in ctx.summary.get('additional', [])
+                if entry['task'].get('source_id') == source['source_id'] and entry['status'] == 'recorded')
+        source_rows.append((source.get("label", source["source_id"]), source["sample_id"],
+                            status or source.get("unavailable_reason", "Not yet run"), source["scope"]))
+    story.append(table(("RNA source", "Sample / timepoint", "Analysis state", "Input scope"),
+                       source_rows, (130, 100, 130, 150)))
+    return story
+
+
+def _summary_tables_section(ctx: _CohortReportContext, analyses):
+    """Build the RNA evidence funnel figures and per-pass summary tables."""
+    if not analyses:
+        return []
+    p, table = ctx.p, ctx.table
+    story = []
+    for index in range(0, len(analyses), 8):
+        path, size = _landscape(ctx.sample_id, analyses[index:index + 8], ctx.figures, index=index // 8 + 1)
+        story.append(Image(str(path), width=510, height=510 * size[1] / size[0]))
+    story.extend([
+        p("Counts remain per library and pass. A protein context is a reconstructed "
+          "local sequence; it is not automatically a complete mutant protein."),
+        table(("Source / pass", "Calls", "ALT", "ALT >=20", "Changed protein", "Changed ncORF", "Errors"),
+              [(r["source_id"] + " / " + r["pass_id"], c["nominated"], c["alt"], c["alt20"],
+                c["changed_protein"], _ncorf_count(c, "changed_nc"), c["errors"])
+               for r, c, _, _, _ in analyses], (150, 55, 50, 60, 55, 85, 55)),
+        p("<b>At least 20 supporting fragments.</b> ALT support counts the focal allele. "
+          "Exact spans additionally support the displayed coding path; single-read spans exclude merged mates."),
+        table(("Source / pass", "ALT", "Changed protein spans", "Single-read spans", "Changed ncORF spans"),
+              [(r["source_id"] + " / " + r["pass_id"], c["alt20"],
+                c["changed_protein_span20"], c["changed_protein_single20"], _ncorf_count(c, "changed_nc_span20"))
+               for r, c, _, _, _ in analyses], (170, 55, 95, 95, 95)),
+        p("<b>Reference comparisons of retained protein contexts.</b> A context with "
+          "conflicting or unavailable reference comparisons remains unresolved. "
+          "Reference divergence and a focal-allele change are separate measurements."),
+        table(("Source / pass", "Reference-identical", "Divergent", "Unresolved"),
+              [(r["source_id"] + " / " + r["pass_id"], c["reference_identical_contexts"],
+                c["amino_acid_divergent_contexts"], c["unresolved_contexts"])
+               for r, c, _, _, _ in analyses], (210, 100, 100, 100)),
+    ])
+    return story
+
+
+def _exemplar_candidate_details(ctx: _CohortReportContext, row, event, alt, nc_candidate, intro):
+    """Extract display fields and append model-specific intro paragraphs for one exemplar."""
+    p = ctx.p
+    if nc_candidate is not None:
+        candidate = nc_candidate
+        intro.append(p(escape(candidate["orf_id"] + " | " + candidate["sequence_extent"]), "Small"))
+        evidence = candidate["reference_evidence"]
+        studies = evidence.get("ribosome_studies", [])
+        summaries = evidence.get("summaries", [])
+        evidence_sources = sorted({s.get("source", "") for s in summaries} - {""})
+        intro.append(p("Reference ORF: " + escape(candidate["reference_source"] +
+            ("; Ribo-seq: " + ", ".join(studies) if studies else "")) +
+            ("; catalogue evidence: " + escape(", ".join(evidence_sources)) if evidence_sources else "") +
+            f"; {len(evidence.get('peptides', []))} imported peptide evidence records. "
+            "These support the reference ORF in other experiments; mutant translation is untested.", "Small"))
+        v = row["nomination"]
+        return dict(
+            candidate=candidate, comparison=candidate,
+            protein=candidate["protein_sequence"], interval=candidate["mutation_interval"],
+            reference=candidate["reference_protein_window"], stop=candidate["ends_with_stop_codon"],
+            coverage=candidate["coding_support"], contributors=candidate["rna_support"]["fragments"],
+            delta=len(v["ref"]) - len(v["alt"]),
+        )
+    proteins = event["protein_hypotheses"]
+    if not proteins:
+        intro.append(p(("RNA ALT is observed" if alt else "No RNA ALT support was observed under these settings") +
+                       "; no protein sequence was reconstructed.", "Small"))
+        intro.append(p(escape(_unframed_rna_description(event)), "Small"))
+        intro.append(p("The full result retains ncORF model outcomes and original RNA evidence. "
+                       "RNA depth alone does not establish initiation or translation.", "Small"))
+        return None
+    candidate = next((x for x in proteins if
+        protein_comparison_status(x, focal=True) == "amino_acid_divergent"), proteins[0])
+    translation = best_supported_translation(candidate)
+    comparison = translation["reference_comparison"]
+    intro.append(p(escape(", ".join(candidate["transcript_ids"])) + " | " +
+                   escape(candidate["n_terminus"] + "; " + candidate["c_terminus"]), "Small"))
+    if "model_translation_count" in candidate:
+        intro.append(p(f"Across {candidate['model_translation_count']} retained translation models: "
+            "annotation comparison " + escape(candidate["model_comparison_status"]) +
+            "; focal comparison " + escape(candidate["model_focal_comparison_status"]) + ".", "Small"))
+    if candidate.get("model_focal_comparison_status") == "unresolved":
+        intro.append(p("The focal comparison across retained reference models is unresolved; "
+                       "this alignment shows one path, not a resolved model choice.", "Small"))
+    return dict(
+        candidate=candidate, comparison=comparison,
+        protein=candidate["amino_acids"], interval=candidate["mutation_interval"],
+        reference=comparison["reference_protein_window"] if comparison else "",
+        stop=candidate["ends_with_stop_codon"], coverage=translation["coding_support"],
+        contributors=candidate["rna_support"]["fragments"],
+        delta=comparison["reference_allele_length"] - comparison["observed_allele_length"],
+    )
+
+
+def _exemplar_story(ctx: _CohortReportContext, category, exemplar_index, row, nc_candidate):
+    """Build flowables for one small-variant or ncORF exemplar."""
+    p, styles = ctx.p, ctx.styles
+    event, alt = _counts(row)
+    title = ("/".join(row["gene_names"]) or "Unassigned gene") + " | " + row["igv"]
+    intro = [p("<b>" + escape(title) + "</b>"),
+             p(escape(event["variant"]["description"]) + f" | {alt:,} ALT fragments", "Small")]
+    if exemplar_index == 0:
+        intro.insert(0, Paragraph(escape(category) + " exemplars", styles["Heading2"]))
+    prediction = event.get('reference_prediction')
+    if prediction:
+        intro.append(p('Annotation prediction: ' + escape(prediction['effect_class'] + ' ' +
+            (prediction.get('description') or '')), 'Small'))
+    if row["nomination"].get("origin_conflict"):
+        intro.append(p("<b>Normal-call overlap:</b> " + escape(row["nomination"]["origin_conflict"]) +
+                       ". Tumor specificity is unresolved.", "Small"))
+    if row['nomination'].get('normal_evidence_status'):
+        intro.append(p(escape(row['nomination']['normal_evidence_status']), 'Small'))
+
+    details = _exemplar_candidate_details(ctx, row, event, alt, nc_candidate, intro)
+    if details is None:
+        return [KeepTogether(intro)]
+
+    coverage = details["coverage"]
+    comparison = details["comparison"]
+    protein = details["protein"]
+    interval = details["interval"]
+    spans = coverage["allele_observation_span_support"]["fragments"]
+    single = coverage["single_read_span_support"]["fragments"]
+    strength = ("High coverage of the displayed interval" if spans >= 20 else
+                "Limited full-window support" if spans >= 2 else
+                "Single-fragment full-window support" if spans == 1 else
+                "Tiling only: no exact full-window observation")
+    intro.append(p("<b>" + strength + "</b>", "Small"))
+    intro.append(p(f"{len(protein)} aa; {details['contributors']:,} context contributors; "
+                   f"{spans:,} exact spans for the displayed nucleotide path, "
+                   f"including {single:,} single-original-read spans.", "Small"))
+    paired = coverage.get("paired_template_span_support")
+    if paired is not None:
+        intro.append(p(f"{paired['fragments']:,} merged paired-template spans; "
+                       "these count observed mate sequence, not the unsequenced insert.", "Small"))
+    columns = aligned_protein_columns(
+        details["reference"], protein, interval, allele_length_delta=details["delta"],
+        frameshift=details["candidate"]["frameshift"], stop=details["stop"],
+        reference_stop=comparison.get("reference_stop_in_context", False))
+    sequence_panels = [SequencePanel(columns[start:start + 80], interval,
+                                     coverage["fragment_depth"],
+                                     origins=comparison.get("amino_acid_origins"))
+                       for start in range(0, len(columns), 80)]
+    if comparison and comparison["focal_amino_acid_change"] is False:
+        intro.append(p("The focal allele does not change this displayed amino-acid context.", "Small"))
+    elif comparison and comparison["focal_amino_acid_change"] is None:
+        intro.append(p("The focal amino-acid comparison remains unresolved.", "Small"))
+    items = [KeepTogether(intro + sequence_panels[:1])]
+    for panel in sequence_panels[1:]:
+        items.append(panel)
+        items.append(Spacer(1, 7))
+    return items
+
+
+def _analysis_section(ctx: _CohortReportContext, analysis_index, analysis):
+    """Build the per-pass landscape, category breakdown, and exemplar sections."""
+    result, counts, categories, depths, examples = analysis
+    p, table, styles = ctx.p, ctx.table, ctx.styles
+    story = []
+    if analysis_index and counts['processed'] > 1:
+        story.append(PageBreak())
+    story.extend([
+        Paragraph(escape(result["source_id"] + " / " + result["pass_id"]), styles["Heading2"]),
+        p(f"{counts['processed']:,}/{counts['nominated']:,} nominations evaluated; {counts['alt']:,} RNA ALT-supported. " +
+          _ncorf_scope_description(counts) +
+          f"{counts['unresolved_chromosomes']:,} nominations have unresolved chromosomes: "
+          "their RNA support is unmeasured and excluded from depth distributions."),
+    ])
+    if counts['processed'] > 1:
+        story.extend([
+            Image(str(_category_landscape(result, categories, depths, ctx.figures)), width=510, height=255),
+            p("Variant categories use the DNA allele and its selected annotation effect, independently of RNA "
+              "support. Other non-SNV includes indels without resolved coding consequences. "
+              "Unprocessed calls have no inferred support state." if counts["dna_categorized"] == sum(categories.values()) else
+              "These saved categories include older RNA-dependent assignments. Recompute the analysis "
+              "to obtain DNA categories independent of RNA support.", "Small"),
+            table(("Variant category", "Evaluated calls"), sorted(categories.items()), (330, 180)),
+        ])
+    displayed_variants = set()
+    category_order = (
+        "SNV", "Frameshift", "In-frame indel", "Other non-SNV",
+        "ncORF", "ALT without changed protein", "Normal-call overlap", "Highlighted loci",
+    )
+    for category in category_order:
+        selected = sorted(examples.get(category, []), key=lambda row: -row[0])[:3 if category == "SNV" else 5]
+        if category == 'Highlighted loci':
+            selected = [entry for entry in selected if entry[1]['igv'] not in displayed_variants]
+        for exemplar_index, (_, row, nc_candidate) in enumerate(selected):
+            displayed_variants.add(row['igv'])
+            story.extend(_exemplar_story(ctx, category, exemplar_index, row, nc_candidate))
+    return story
+
+
+def _reproducibility_and_provenance_sections(ctx: _CohortReportContext, sources, results):
+    """Build interpretation notes, source provenance, matched-normal scopes, inputs, and inventory."""
+    p, table, styles = ctx.p, ctx.table, ctx.styles
+    story = [
+        Spacer(1, 12), Paragraph("Evidence interpretation and reproducibility", styles["Heading2"]),
+        p(f'<font color="{MUTANT}">&#9632;</font> Focal difference / deletion boundary &nbsp; '
+          f'<font color="{GERMLINE}">&#9632;</font> Supplied germline &nbsp; '
+          f'<font color="{COSOMATIC}">&#9632;</font> Co-somatic &nbsp; '
+          f'<font color="{UNKNOWN}">&#9632;</font> Unclassified difference'),
+        p("Reference-matching residues remain neutral. Context contributors need not span the "
+          "displayed coding window. Exact allele-observation spans can use overlapping merged mates; "
+          "single-original-read spans are reported separately. Coverage is measured on the selected "
+          "nucleotide path; it is not summed over alternatives."),
+        p("Reference ORF translation evidence comes from other experiments and does not establish "
+          "translation of this sample's mutant sequence. No unobserved RNA sequence is filled from reference."),
+        p("Every call, alternative, error, original support identity, input hash and parameter is retained "
+          "in the companion source exports and receipts. Reproduce with the same cohort manifest; "
+          "use --render-only to regenerate figures and PDFs from verified results."),
+    ]
+    for index, source in enumerate(sources):
+        if index == 0:
+            story.extend([
+                Paragraph("Source provenance", styles["Heading2"]),
+                p("Source fields are listed below. Full provenance and complete checksums remain in the "
+                  "cohort manifest and recorded receipts.", "Small"),
+            ])
+        story.append(p("<b>" + escape(source.get("label", source["source_id"])) + "</b>", "Small"))
+        story.append(table(("Field", "Recorded value"), _provenance_rows(source["provenance"]),
+                           (170, 340), split_rows=True))
+    story.extend(_matched_normal_sections(ctx, results))
+    story.extend(_inputs_and_inventory_sections(ctx, results))
+    return story
+
+
+def _matched_normal_sections(ctx: _CohortReportContext, results):
+    """Build matched-normal evidence scope tables when recorded in small-variant results."""
+    p, table, styles = ctx.p, ctx.table, ctx.styles
+    story = []
+    normal_scopes = {result['matched_normal_scope']['receipt_sha256']: result['matched_normal_scope']
+                     for result in results if result.get('matched_normal_scope')}
+    for digest, scope in normal_scopes.items():
+        story.extend([
+            Paragraph('Matched-normal evidence scope', styles['Heading2']),
+            p(escape(scope['interpretation']), 'Small'),
+            p('Assessment receipt: ' + escape(scope['receipt_input']) + ' [' + digest[:16] + ']. '
+              'Unavailable territory and absent variant-only calls do not establish reference. '
+              'Caller products from the same library are not independent specimens.', 'Small'),
+            table(('Allele state', 'Nominations'), sorted(scope['allele_states'].items()), (410, 100)),
+        ])
+        selected = [row for row in scope['source_inventory'] if row['selected']]
+        if selected:
+            story.append(table(('Source / specimen / library', 'Caller / evidence', 'Confidence policy'),
+                [(row['source_id'] + '\n' + row['specimen_id'] + '\n' + row['library_id'],
+                  row['caller'] + '\n' + row['evidence_kind'],
+                  row['policy']['genotype_quality_field'] + ' >= ' + str(row['policy']['minimum_genotype_quality']) +
+                  '; DP / indel ' + row['policy'].get('indel_depth_field', 'DP') +
+                  ' / block MIN_DP >= ' + str(row['policy']['minimum_depth']) +
+                  ('; unfiltered accepted' if row['policy']['allow_unfiltered'] else '; PASS required'))
+                 for row in selected], (230, 130, 150)))
+        excluded = Counter(row['selection_reason'] for row in scope['source_inventory'] if not row['selected'])
+        if excluded:
+            story.append(table(('Excluded or unavailable product: reason', 'Files'), sorted(excluded.items()), (450, 60)))
+        story.append(p(f"{scope['background_alleles']:,} genotype-indexed background alleles; "
+                       f"query flank {scope['background_flank']:,} bases; "
+                       f"{scope.get('background_region_count', 0):,} explicitly requested background regions. "
+                       'Region overlap selects complete observed genotype records; it does not establish '
+                       'reference confidence throughout those regions. The pinned normal receipt contains '
+                       'every source ID, exact VCF sample, processing relationship, acquisition interval, '
+                       'file/index digest, rejected record and background-allele provenance.', 'Small'))
+    return story
+
+
+def _inputs_and_inventory_sections(ctx: _CohortReportContext, results):
+    """Build pinned input digest tables and optional complete source inventory."""
+    p, table, styles = ctx.p, ctx.table, ctx.styles
+    story = []
+    input_keys = set()
+    for result in results:
+        input_keys.update(result.get('identity', {}).get('inputs', {}))
+    for entry in ctx.summary.get('additional', []):
+        if entry['task'].get('sample_id') == ctx.sample_id and entry['status'] == 'recorded':
+            input_keys.update(entry['identity']['inputs'])
+            if entry['task'].get('locus_annotations'):
+                input_keys.add(entry['task']['locus_annotations'])
+    if input_keys:
+        story.extend([
+            Paragraph('Reference and analysis inputs', styles['Heading2']),
+            p('SHA-256 prefixes identify the pinned files. Full digests, original source records '
+              'and paths are retained in the cohort manifest and per-source receipts.', 'Small'),
+            table(('Input', 'Description', 'SHA-256 prefix'),
+                  [(key, ctx.manifest['files'][key].get('description', Path(ctx.manifest['files'][key]['path']).name),
+                    ctx.manifest['files'][key]['sha256'][:16]) for key in sorted(input_keys)], (150, 260, 100)),
+        ])
+    if ctx.sample.get('source_inventory'):
+        descriptor = ctx.manifest['files'][ctx.sample['source_inventory']]
+        inventory_path = Path(ctx.summary['manifest']).parent / descriptor['path']
+        if file_sha256(inventory_path) != descriptor['sha256']:
+            raise ValueError('Source inventory digest mismatch')
+        inventory = read_json(inventory_path)
+        story.extend([Paragraph('Complete source inventory', styles['Heading2']),
+                      p(escape(inventory['scope']), 'Small')])
+        for kind in dict.fromkeys(row['kind'] for row in inventory['sources']):
+            selected = [row for row in inventory['sources'] if row['kind'] == kind]
+            story.append(Paragraph(escape(kind) + f' ({len(selected)} files)', styles['Heading2']))
+            story.append(table(('Source / source identifier', 'Timepoint', 'Assessment state'),
+                [(row['label'] + ' [' + row['source_id'][:12] + ']', row.get('timepoint', ''), row['state'])
+                 for row in selected], (250, 55, 205)))
+        story.append(p('Original URLs, full source IDs, available checksums and snapshot identities are in the '
+                       'pinned source-inventory JSON beside the cohort manifest.', 'Small'))
+    return story
+
+
+def write_cohort_reports(manifest, summary, output):
+    """Render per-sample PDFs and standalone figures without rerunning analysis."""
+    output = Path(output)
+    directory = output / "pdf"
+    directory.mkdir(exist_ok=True)
+    styles, p, table, footer = _build_cohort_styles()
+
     paths = []
     for sample in manifest["samples"]:
         sample_id = sample["sample_id"]
@@ -774,258 +1168,22 @@ def write_cohort_reports(manifest, summary, output):
         write_json(figures / "summary.json", [dict(source_id=r["source_id"], pass_id=r["pass_id"],
                    counts=dict(c), categories=dict(categories)) for r, c, categories, _, _ in analyses])
         report = directory / (sample_id + "_RNA_evidence.pdf")
-        story = [Paragraph(escape(sample.get("title", sample_id)) + "<br/>RNA evidence report", styles["Title"]),
-                 p(escape(manifest.get("description", "Source-separated Isovar cohort analysis."))),
-                 p("<b>Scope.</b> Each library and analysis pass retains its own denominator. Alternative "
-                   "transcripts, processing products and sensitivity passes are not independent replication."),
-                 Paragraph("Source coverage", styles["Heading2"])]
-        pending = [r for r in manifest.get("pending_inputs", []) if r.get("sample_id") == sample_id]
-        if pending or any(r.get("status") == "in_progress" for r in results):
-            story.append(p("<b>Interim report.</b> Processing and source acquisition are still in progress. "
-                           "The figures count only evaluated observations; pending data cannot establish absence."))
-        for item in pending:
-            story.append(p(escape(item.get("source", "Additional sources") + ": " + item["state"]), "Small"))
-        source_rows = []
-        for source in sources:
-            matching = [r for r in results if r["source_id"] == source["source_id"]]
-            status = "; ".join(r["pass_id"] + ": " + r["status"] for r in matching)
-            if not status:
-                status = '; '.join(entry['family'] + ': artifact available'
-                    for entry in summary.get('additional', [])
-                    if entry['task'].get('source_id') == source['source_id'] and entry['status'] == 'recorded')
-            source_rows.append((source.get("label", source["source_id"]), source["sample_id"],
-                                status or source.get("unavailable_reason", "Not yet run"), source["scope"]))
-        story.append(table(("RNA source", "Sample / timepoint", "Analysis state", "Input scope"),
-                           source_rows, (130, 100, 130, 150)))
-        if analyses:
-            for index in range(0, len(analyses), 8):
-                path, size = _landscape(sample_id, analyses[index:index + 8], figures, index=index // 8 + 1)
-                story.append(Image(str(path), width=510, height=510 * size[1] / size[0]))
-            story.extend([p("Counts remain per library and pass. A protein context is a reconstructed "
-                            "local sequence; it is not automatically a complete mutant protein."),
-                          table(("Source / pass", "Calls", "ALT", "ALT >=20", "Changed protein", "Changed ncORF", "Errors"),
-                                [(r["source_id"] + " / " + r["pass_id"], c["nominated"], c["alt"], c["alt20"],
-                                  c["changed_protein"], _ncorf_count(c, "changed_nc"), c["errors"])
-                                 for r, c, _, _, _ in analyses], (150, 55, 50, 60, 55, 85, 55))])
-            story.extend([p("<b>At least 20 supporting fragments.</b> ALT support counts the focal allele. "
-                            "Exact spans additionally support the displayed coding path; single-read spans exclude merged mates."),
-                          table(("Source / pass", "ALT", "Changed protein spans", "Single-read spans", "Changed ncORF spans"),
-                                [(r["source_id"] + " / " + r["pass_id"], c["alt20"],
-                                  c["changed_protein_span20"], c["changed_protein_single20"], _ncorf_count(c, "changed_nc_span20"))
-                                 for r, c, _, _, _ in analyses], (170, 55, 95, 95, 95))])
-            story.extend([p("<b>Reference comparisons of retained protein contexts.</b> A context with "
-                            "conflicting or unavailable reference comparisons remains unresolved. "
-                            "Reference divergence and a focal-allele change are separate measurements."),
-                          table(("Source / pass", "Reference-identical", "Divergent", "Unresolved"),
-                                [(r["source_id"] + " / " + r["pass_id"], c["reference_identical_contexts"],
-                                  c["amino_acid_divergent_contexts"], c["unresolved_contexts"])
-                                 for r, c, _, _, _ in analyses], (210, 100, 100, 100))])
-        for analysis_index, (result, counts, categories, depths, examples) in enumerate(analyses):
-            if analysis_index and counts['processed'] > 1:
-                story.append(PageBreak())
-            story.extend([Paragraph(escape(result["source_id"] + " / " + result["pass_id"]),
-                                                styles["Heading2"]),
-                          p(f"{counts['processed']:,}/{counts['nominated']:,} nominations evaluated; {counts['alt']:,} RNA ALT-supported. " +
-                            _ncorf_scope_description(counts) +
-                            f"{counts['unresolved_chromosomes']:,} nominations have unresolved chromosomes: "
-                            "their RNA support is unmeasured and excluded from depth distributions.")])
-            if counts['processed'] > 1:
-                story.extend([Image(str(_category_landscape(result, categories, depths, figures)), width=510, height=255),
-                          p("Variant categories use the DNA allele and its selected annotation effect, independently of RNA "
-                            "support. Other non-SNV includes indels without resolved coding consequences. "
-                            "Unprocessed calls have no inferred support state." if counts["dna_categorized"] == sum(categories.values()) else
-                            "These saved categories include older RNA-dependent assignments. Recompute the analysis "
-                            "to obtain DNA categories independent of RNA support.", "Small"),
-                              table(("Variant category", "Evaluated calls"), sorted(categories.items()), (330, 180))])
-            displayed_variants = set()
-            for category in ("SNV", "Frameshift", "In-frame indel", "Other non-SNV", "ncORF", "ALT without changed protein", "Normal-call overlap", "Highlighted loci"):
-                selected = sorted(examples.get(category, []), key=lambda row: -row[0])[:3 if category == "SNV" else 5]
-                if category == 'Highlighted loci':
-                    selected = [entry for entry in selected if entry[1]['igv'] not in displayed_variants]
-                if not selected:
-                    continue
-                for exemplar_index, (_, row, nc_candidate) in enumerate(selected):
-                    displayed_variants.add(row['igv'])
-                    event, alt = _counts(row)
-                    title = "/".join(row["gene_names"]) or "Unassigned gene"
-                    title += " | " + row["igv"]
-                    intro = [p("<b>" + escape(title) + "</b>"),
-                             p(escape(event["variant"]["description"]) + f" | {alt:,} ALT fragments", "Small")]
-                    if exemplar_index == 0:
-                        intro.insert(0, Paragraph(escape(category) + " exemplars", styles["Heading2"]))
-                    prediction = event.get('reference_prediction')
-                    if prediction:
-                        intro.append(p('Annotation prediction: ' + escape(prediction['effect_class'] + ' ' +
-                            (prediction.get('description') or '')), 'Small'))
-                    if row["nomination"].get("origin_conflict"):
-                        intro.append(p("<b>Normal-call overlap:</b> " + escape(row["nomination"]["origin_conflict"]) +
-                                       ". Tumor specificity is unresolved.", "Small"))
-                    if row['nomination'].get('normal_evidence_status'):
-                        intro.append(p(escape(row['nomination']['normal_evidence_status']), 'Small'))
-                    proteins = event["protein_hypotheses"]
-                    comparison = {}
-                    if nc_candidate is not None:
-                        candidate = nc_candidate
-                        comparison = candidate
-                        protein, interval = candidate["protein_sequence"], candidate["mutation_interval"]
-                        reference, stop = candidate["reference_protein_window"], candidate["ends_with_stop_codon"]
-                        coverage = candidate["coding_support"]
-                        contributors = candidate["rna_support"]["fragments"]
-                        intro.append(p(escape(candidate["orf_id"] + " | " + candidate["sequence_extent"]), "Small"))
-                        evidence = candidate["reference_evidence"]
-                        studies = evidence.get("ribosome_studies", [])
-                        summaries = evidence.get("summaries", [])
-                        evidence_sources = sorted({s.get("source", "") for s in summaries} - {""})
-                        intro.append(p("Reference ORF: " + escape(candidate["reference_source"] +
-                            ("; Ribo-seq: " + ", ".join(studies) if studies else "")) +
-                            ("; catalogue evidence: " + escape(", ".join(evidence_sources)) if evidence_sources else "") +
-                            f"; {len(evidence.get('peptides', []))} imported peptide evidence records. "
-                            "These support the reference ORF in other experiments; mutant translation is untested.", "Small"))
-                    elif proteins:
-                        candidate = next((x for x in proteins if
-                            protein_comparison_status(x, focal=True) == "amino_acid_divergent"), proteins[0])
-                        translation = best_supported_translation(candidate)
-                        protein, interval = candidate["amino_acids"], candidate["mutation_interval"]
-                        coverage = translation["coding_support"]
-                        comparison = translation["reference_comparison"]
-                        reference = comparison["reference_protein_window"] if comparison else ""
-                        stop = candidate["ends_with_stop_codon"]
-                        contributors = candidate["rna_support"]["fragments"]
-                        intro.append(p(escape(", ".join(candidate["transcript_ids"])) + " | " +
-                                       escape(candidate["n_terminus"] + "; " + candidate["c_terminus"]), "Small"))
-                        if "model_translation_count" in candidate:
-                            intro.append(p(f"Across {candidate['model_translation_count']} retained translation models: "
-                                "annotation comparison " + escape(candidate["model_comparison_status"]) +
-                                "; focal comparison " + escape(candidate["model_focal_comparison_status"]) + ".", "Small"))
-                        if candidate.get("model_focal_comparison_status") == "unresolved":
-                            intro.append(p("The focal comparison across retained reference models is unresolved; "
-                                           "this alignment shows one path, not a resolved model choice.", "Small"))
-                    else:
-                        intro.append(p(("RNA ALT is observed" if alt else "No RNA ALT support was observed under these settings") +
-                                       "; no protein sequence was reconstructed.", "Small"))
-                        intro.append(p(escape(_unframed_rna_description(event)), "Small"))
-                        intro.append(p("The full result retains ncORF model outcomes and original RNA evidence. "
-                                       "RNA depth alone does not establish initiation or translation.", "Small"))
-                        story.append(KeepTogether(intro))
-                        continue
-                    spans = coverage["allele_observation_span_support"]["fragments"]
-                    single = coverage["single_read_span_support"]["fragments"]
-                    strength = ("High coverage of the displayed interval" if spans >= 20 else
-                                "Limited full-window support" if spans >= 2 else
-                                "Single-fragment full-window support" if spans == 1 else
-                                "Tiling only: no exact full-window observation")
-                    intro.append(p("<b>" + strength + "</b>", "Small"))
-                    intro.append(p(f"{len(protein)} aa; {contributors:,} context contributors; "
-                                   f"{spans:,} exact spans for the displayed nucleotide path, "
-                                   f"including {single:,} single-original-read spans.", "Small"))
-                    paired = coverage.get("paired_template_span_support")
-                    if paired is not None:
-                        intro.append(p(f"{paired['fragments']:,} merged paired-template spans; "
-                                       "these count observed mate sequence, not the unsequenced insert.", "Small"))
-                    if nc_candidate is not None:
-                        v = row["nomination"]
-                        delta = len(v["ref"]) - len(v["alt"])
-                    else:
-                        delta = comparison["reference_allele_length"] - comparison["observed_allele_length"]
-                    columns = aligned_protein_columns(reference, protein, interval, allele_length_delta=delta,
-                                              frameshift=candidate["frameshift"], stop=stop,
-                                              reference_stop=comparison.get("reference_stop_in_context", False))
-                    sequence_panels = [SequencePanel(columns[start:start + 80], interval,
-                                                     coverage["fragment_depth"],
-                                                     origins=comparison.get("amino_acid_origins"))
-                                       for start in range(0, len(columns), 80)]
-                    if comparison and comparison["focal_amino_acid_change"] is False:
-                        intro.append(p("The focal allele does not change this displayed amino-acid context.", "Small"))
-                    elif comparison and comparison["focal_amino_acid_change"] is None:
-                        intro.append(p("The focal amino-acid comparison remains unresolved.", "Small"))
-                    story.append(KeepTogether(intro + sequence_panels[:1]))
-                    for panel in sequence_panels[1:]:
-                        story.append(panel)
-                        story.append(Spacer(1, 7))
-        story.extend(_additional_sections(manifest, summary, sample_id, figures, p, table, styles))
-        story.extend([Spacer(1, 12), Paragraph("Evidence interpretation and reproducibility", styles["Heading2"]),
-                      p(f'<font color="{MUTANT}">&#9632;</font> Focal difference / deletion boundary &nbsp; '
-                        f'<font color="{GERMLINE}">&#9632;</font> Supplied germline &nbsp; '
-                        f'<font color="{COSOMATIC}">&#9632;</font> Co-somatic &nbsp; '
-                        f'<font color="{UNKNOWN}">&#9632;</font> Unclassified difference'),
-                      p("Reference-matching residues remain neutral. Context contributors need not span the "
-                        "displayed coding window. Exact allele-observation spans can use overlapping merged mates; "
-                        "single-original-read spans are reported separately. Coverage is measured on the selected "
-                        "nucleotide path; it is not summed over alternatives."),
-                      p("Reference ORF translation evidence comes from other experiments and does not establish "
-                        "translation of this sample's mutant sequence. No unobserved RNA sequence is filled from reference."),
-                      p("Every call, alternative, error, original support identity, input hash and parameter is retained "
-                        "in the companion source exports and receipts. Reproduce with the same cohort manifest; "
-                        "use --render-only to regenerate figures and PDFs from verified results.")])
-        for index, source in enumerate(sources):
-            if index == 0:
-                story.extend([Paragraph("Source provenance", styles["Heading2"]),
-                    p("Source fields are listed below. Full provenance and complete checksums remain in the "
-                      "cohort manifest and recorded receipts.", "Small")])
-            story.append(p("<b>" + escape(source.get("label", source["source_id"])) + "</b>", "Small"))
-            story.append(table(("Field", "Recorded value"), _provenance_rows(source["provenance"]),
-                               (170, 340), split_rows=True))
-        normal_scopes = {result['matched_normal_scope']['receipt_sha256']: result['matched_normal_scope']
-                         for result in results if result.get('matched_normal_scope')}
-        for digest, scope in normal_scopes.items():
-            story.extend([Paragraph('Matched-normal evidence scope', styles['Heading2']),
-                          p(escape(scope['interpretation']), 'Small'),
-                          p('Assessment receipt: ' + escape(scope['receipt_input']) + ' [' + digest[:16] + ']. '
-                            'Unavailable territory and absent variant-only calls do not establish reference. '
-                            'Caller products from the same library are not independent specimens.', 'Small')])
-            story.append(table(('Allele state', 'Nominations'),
-                sorted(scope['allele_states'].items()), (410, 100)))
-            selected = [row for row in scope['source_inventory'] if row['selected']]
-            if selected:
-                story.append(table(('Source / specimen / library', 'Caller / evidence', 'Confidence policy'),
-                    [(row['source_id'] + '\n' + row['specimen_id'] + '\n' + row['library_id'],
-                      row['caller'] + '\n' + row['evidence_kind'],
-                      row['policy']['genotype_quality_field'] + ' >= ' + str(row['policy']['minimum_genotype_quality']) +
-                      '; DP / indel ' + row['policy'].get('indel_depth_field', 'DP') +
-                      ' / block MIN_DP >= ' + str(row['policy']['minimum_depth']) +
-                      ('; unfiltered accepted' if row['policy']['allow_unfiltered'] else '; PASS required'))
-                     for row in selected], (230, 130, 150)))
-            excluded = Counter(row['selection_reason'] for row in scope['source_inventory'] if not row['selected'])
-            if excluded:
-                story.append(table(('Excluded or unavailable product: reason', 'Files'), sorted(excluded.items()), (450, 60)))
-            story.append(p(f"{scope['background_alleles']:,} genotype-indexed background alleles; "
-                           f"query flank {scope['background_flank']:,} bases; "
-                           f"{scope.get('background_region_count', 0):,} explicitly requested background regions. "
-                           'Region overlap selects complete observed genotype records; it does not establish '
-                           'reference confidence throughout those regions. The pinned normal receipt contains '
-                           'every source ID, exact VCF sample, processing relationship, acquisition interval, '
-                           'file/index digest, rejected record and background-allele provenance.', 'Small'))
-        input_keys = set()
-        for result in results:
-            input_keys.update(result.get('identity', {}).get('inputs', {}))
-        for entry in summary.get('additional', []):
-            if entry['task'].get('sample_id') == sample_id and entry['status'] == 'recorded':
-                input_keys.update(entry['identity']['inputs'])
-                if entry['task'].get('locus_annotations'):
-                    input_keys.add(entry['task']['locus_annotations'])
-        if input_keys:
-            story.append(Paragraph('Reference and analysis inputs', styles['Heading2']))
-            story.append(p('SHA-256 prefixes identify the pinned files. Full digests, original source records '
-                           'and paths are retained in the cohort manifest and per-source receipts.', 'Small'))
-            story.append(table(('Input', 'Description', 'SHA-256 prefix'),
-                [(key, manifest['files'][key].get('description', Path(manifest['files'][key]['path']).name),
-                  manifest['files'][key]['sha256'][:16]) for key in sorted(input_keys)], (150, 260, 100)))
-        if sample.get('source_inventory'):
-            descriptor = manifest['files'][sample['source_inventory']]
-            inventory_path = Path(summary['manifest']).parent / descriptor['path']
-            if file_sha256(inventory_path) != descriptor['sha256']:
-                raise ValueError('Source inventory digest mismatch')
-            inventory = read_json(inventory_path)
-            story.extend([Paragraph('Complete source inventory', styles['Heading2']),
-                          p(escape(inventory['scope']), 'Small')])
-            for kind in dict.fromkeys(row['kind'] for row in inventory['sources']):
-                selected = [row for row in inventory['sources'] if row['kind'] == kind]
-                story.append(Paragraph(escape(kind) + f' ({len(selected)} files)', styles['Heading2']))
-                story.append(table(('Source / source identifier', 'Timepoint', 'Assessment state'),
-                    [(row['label'] + ' [' + row['source_id'][:12] + ']', row.get('timepoint', ''), row['state'])
-                     for row in selected], (250, 55, 205)))
-            story.append(p('Original URLs, full source IDs, available checksums and snapshot identities are in the '
-                           'pinned source-inventory JSON beside the cohort manifest.', 'Small'))
+        ctx = _CohortReportContext(
+            manifest=manifest,
+            summary=summary,
+            sample=sample,
+            sample_id=sample_id,
+            figures=figures,
+            p=p,
+            table=table,
+            styles=styles,
+        )
+        story = _source_coverage_section(ctx, sources, results)
+        story.extend(_summary_tables_section(ctx, analyses))
+        for analysis_index, analysis in enumerate(analyses):
+            story.extend(_analysis_section(ctx, analysis_index, analysis))
+        story.extend(_additional_sections(ctx))
+        story.extend(_reproducibility_and_provenance_sections(ctx, sources, results))
         doc = SimpleDocTemplate(str(report), pagesize=letter, leftMargin=42, rightMargin=42,
                                 topMargin=42, bottomMargin=48, title=sample_id + " RNA evidence", invariant=1)
         doc.build(story, onFirstPage=footer, onLaterPages=footer)

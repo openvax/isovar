@@ -101,7 +101,7 @@ def _covers(block_start, block_end, start, end):
     return start < block_end and block_start < end
 
 
-class _GermlineIndex(object):
+class _GermlineIndex:
     """Germline variants by alignment reference name, sorted by start."""
 
     def __init__(self, germline_variants, alignment_file, read_collector):

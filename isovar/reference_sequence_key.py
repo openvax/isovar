@@ -10,6 +10,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Sequence key identifying distinct reference transcript contexts around a variant locus."""
+
 from .logging import get_logger
 from .value_object import ValueObject
 from .variant_helpers import (

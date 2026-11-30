@@ -26,7 +26,7 @@ ALLELES = ("ref", "alt", "other")
 _LABEL_TAGS = ("CB", "UB", "XM", "CR", "XC", "UR", "RX", "OX", "PG")
 
 
-class _Tags(object):
+class _Tags:
     """The label-relevant tags of one record, with pysam's has_tag/get_tag."""
 
     __slots__ = ("tags",)
@@ -45,7 +45,7 @@ def _identities(reads):
     return sorted({key for read in reads for key in source_read_ids(read)})
 
 
-class CellUmiAlleles(object):
+class CellUmiAlleles:
     """
     Resolve cell/UMI labels for reads at variant loci in one alignment file.
 

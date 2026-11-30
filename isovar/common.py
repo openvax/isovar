@@ -10,6 +10,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Small general-purpose helpers for grouping, formatting, and safe division."""
+
 from collections import defaultdict
 import numpy as np
 
