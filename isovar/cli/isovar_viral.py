@@ -32,6 +32,8 @@ def make_parser(prog="isovar viral-rna"):
                              "(default: %(default)s)")
     parser.add_argument("--max-paths", type=int, default=256, help="Assembled paths per viral contig (default: %(default)s)")
     parser.add_argument("--min-overlap", type=int, default=30, help="Minimum exact overlap for assembly (default: %(default)s)")
+    parser.add_argument("--min-protein-length", type=int, default=8,
+                        help="Minimum amino-acid length written to proteins.fa (default: %(default)s)")
     add_scratch_dir_arg(parser, help="Temporary disk-index directory")
     parser.add_argument("--reference-cache", help="PyEnsembl genomic-FASTA cache directory")
     add_log_level_arg(parser)
@@ -51,10 +53,19 @@ def run(args=None, prog=None):
         output = Path(options.output_dir).expanduser()
         if output.exists() and not options.force:
             raise ValueError("Output directory already exists: " + str(output))
+        if options.min_protein_length < 1:
+            raise ValueError("--min-protein-length must be a positive integer")
         fasta = Path(options.genome_fasta).expanduser().resolve()
         bam_path = Path(options.bam).expanduser().resolve()
         reference_name = "GRCh38" if options.alignment_reference == GDC_REFERENCE else None
         with rna_path_context(options, reference_name=reference_name) as (bam, collector, library):
+            bam_samples = {row["SM"] for row in bam.header.to_dict().get("RG", []) if row.get("SM")}
+            if len(bam_samples) == 1 and options.sample_id not in bam_samples:
+                logger.warning(
+                    "Provided --sample-id %r differs from BAM @RG SM %r",
+                    options.sample_id,
+                    next(iter(bam_samples)),
+                )
             result = reconstruct_viral_sequences(
                 bam, genome_fasta=fasta, sample_id=options.sample_id, source=str(bam_path),
                 contigs=options.contig,
@@ -66,7 +77,21 @@ def run(args=None, prog=None):
         output.mkdir(parents=True, exist_ok=options.force)
         publish_json(output / "viral.json", result)
         write_viral_fasta(result, output / "sequences.fa")
-        write_viral_proteins(result, output / "proteins.fa")
-        logger.info("Wrote viral.json, sequences.fa and proteins.fa to %s", output)
+        write_viral_proteins(result, output / "proteins.fa", min_amino_acids=options.min_protein_length)
+        num_sequences = len(result["sequences"])
+        target_fragments = result["support"]["target_fragments"]
+        logger.info(
+            "Wrote viral.json, sequences.fa and proteins.fa to %s "
+            "(%d viral sequences from %d target fragments)",
+            output,
+            num_sequences,
+            target_fragments,
+        )
+        if not num_sequences:
+            logger.info("No viral RNA sequences were reconstructed (%d target fragments)", target_fragments)
+        if result["discovery"]["truncated"]:
+            logger.warning(
+                "Viral discovery was truncated; increase --max-discovery-reads or --max-paths"
+            )
     except (OSError, ValueError, KeyError, TypeError) as error:
         input_error(parser, error)

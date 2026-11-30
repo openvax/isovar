@@ -12,21 +12,93 @@ from .file_identity import file_sha256 as digest
 from .json_files import publish_json
 
 
-def write_isoform_fastas(result, transcript_path, protein_path):
-    """Export competitors and complete encoded proteins, retaining provenance IDs.
+def _coding_all_bases_observed(row, coding):
+    observed = coding.get("all_bases_observed")
+    if observed is not None:
+        return bool(observed)
+    coverage = row.get("coverage", ())
+    return bool(coverage) and all(coverage[coding["query_start"]:coding["query_end"]])
 
-    Reference competitors can contain uncovered bases and are labelled as such
-    in the JSON result. Partial observed sequences have their own result table
-    and are not treated as full transcripts during abundance estimation.
+
+def write_isoform_fastas(
+    result,
+    transcript_path,
+    protein_path,
+    *,
+    include_unobserved=False,
+    min_protein_length=1,
+    min_supporting_fragments=1,
+):
+    """Export observed isoforms and complete encoded proteins with provenance headers.
+
+    Unobserved reference models (``sequence_status == "not_observed"``) remain
+    in the JSON result for competitive quantification and are omitted from
+    ``transcript_path`` unless ``include_unobserved=True``. Partial observed
+    sequences are not written to ``transcript_path``, but complete covered CDSs
+    on them are exported to ``protein_path`` when they meet length and support
+    thresholds.
     """
+    if type(min_protein_length) is not int or min_protein_length < 1:
+        raise ValueError("min_protein_length must be a positive integer")
+    if type(min_supporting_fragments) is not int or min_supporting_fragments < 1:
+        raise ValueError("min_supporting_fragments must be a positive integer")
+    gene_names = {
+        target["gene_id"]: target.get("gene_name") or target["gene_id"]
+        for target in result.get("targets", ())
+    }
+
+    def _genes(row):
+        return ",".join(gene_names.get(gid, gid) for gid in row.get("gene_ids", ())) or "none"
+
     with Path(transcript_path).open("w") as out:
         for row in result["isoforms"]:
-            out.write(">%s %s\n%s\n" % (row["id"], row["origin"], row["sequence"]))
+            status = row.get("sequence_status", "unknown")
+            if not include_unobserved and status == "not_observed":
+                continue
+            transcripts = ",".join(row.get("annotated_transcript_ids", ())) or "none"
+            out.write(
+                ">%s origin=%s genes=%s transcripts=%s status=%s supporting_fragments=%d unique_fragments=%d\n%s\n"
+                % (
+                    row["id"],
+                    row["origin"],
+                    _genes(row),
+                    transcripts,
+                    status,
+                    row.get("supporting_fragments", 0),
+                    row.get("unique_fragments", 0),
+                    row["sequence"],
+                )
+            )
     with Path(protein_path).open("w") as out:
         for row in result["isoforms"] + result["partial_sequences"]:
+            supporting = row.get("supporting_fragments", 0)
+            if supporting < min_supporting_fragments:
+                continue
             for i, coding in enumerate(row["coding"]):
-                if coding["status"] == "complete_CDS" and all(row["coverage"][coding["query_start"]:coding["query_end"]]):
-                    out.write(">%s.protein%d %s\n%s\n" % (row["id"], i + 1, row["origin"], coding["amino_acids"]))
+                amino_acids = coding["amino_acids"]
+                if (
+                    coding["status"] == "complete_CDS"
+                    and _coding_all_bases_observed(row, coding)
+                    and len(amino_acids) >= min_protein_length
+                ):
+                    transcripts = ",".join(
+                        coding.get("transcript_ids") or row.get("annotated_transcript_ids", ())
+                    ) or "none"
+                    out.write(
+                        ">%s.protein%d origin=%s genes=%s transcripts=%s status=%s length=%d supporting_fragments=%d whole_cds_reads=%d\n%s\n"
+                        % (
+                            row["id"],
+                            i + 1,
+                            row["origin"],
+                            _genes(row),
+                            transcripts,
+                            coding["status"],
+                            len(amino_acids),
+                            supporting,
+                            len(coding.get("whole_cds_segments", ())),
+                            amino_acids,
+                        )
+                    )
 
 
 def _indistinguishable(result):
@@ -127,7 +199,7 @@ def add_isoform_abundances(result, quant_sf, *, provenance):
         group["isoform_ids"].append(row["id"])
         group["tpm"] += estimates[row["id"]]["TPM"]
         group["estimated_fragments"] += estimates[row["id"]]["NumReads"]
-        observed = all(all(row["coverage"][c["query_start"]:c["query_end"]]) for c in row["coding"])
+        observed = all(_coding_all_bases_observed(row, c) for c in row["coding"])
         group["observed_coding_tpm" if observed else "uncovered_reference_coding_tpm"] += estimates[row["id"]]["TPM"]
     result["quantification"] = dict(
         method="Salmon", provenance=provenance, quant_sf_sha256=digest(quant_sf),

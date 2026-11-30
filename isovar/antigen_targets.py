@@ -113,6 +113,31 @@ def _annotation_genes(
     return sorted(resolved), decisions
 
 
+_PRIMARY_CONTIG_LENGTHS = {
+    "GRCh37": {"1": 249250621, "2": 243199373, "3": 198022430},
+    "GRCh38": {"1": 248956422, "2": 242193529, "3": 198295559},
+}
+
+
+def _check_assembly_contig_lengths(bam: pysam.AlignmentFile, assembly: str) -> None:
+    """Reject obvious GRCh37/GRCh38 mismatches against BAM primary chromosome lengths."""
+    expected = _PRIMARY_CONTIG_LENGTHS.get(assembly)
+    if expected is None:
+        return
+    lengths = dict(zip(bam.references, bam.lengths))
+    for other_assembly, other_lengths in _PRIMARY_CONTIG_LENGTHS.items():
+        if other_assembly == assembly:
+            continue
+        for bare, other_length in other_lengths.items():
+            for name in (bare, "chr" + bare):
+                observed = lengths.get(name)
+                if observed == other_length and observed != expected[bare]:
+                    raise ValueError(
+                        "BAM contig %s has length %d (matches %s), conflicting with --assembly %s"
+                        % (name, observed, other_assembly, assembly)
+                    )
+
+
 def prepare_antigen_reference(
         bam: pysam.AlignmentFile, *, genome_fasta: str | Path, gtf: str | Path,
         annotation_version: str | int, genes: Iterable[str] | None = None,
@@ -145,6 +170,7 @@ def prepare_antigen_reference(
         models are competitors; reconstruction does not fill RNA gaps with them.
     """
     selection = antigen_gene_selection(genes=genes, gene_set=gene_set)
+    _check_assembly_contig_lengths(bam, assembly)
     if gene_set is not None and assembly not in {"GRCh37", "GRCh38"}:
         raise ValueError("The OncoRef human CTA catalogue requires GRCh37 or GRCh38")
     if alignment_reference == GDC_REFERENCE:

@@ -1,5 +1,32 @@
 # Changelog
 
+## 1.97.4
+
+Fixes #668 (usability improvements across `calibrate-phasing`, `isoforms`, and `viral-rna`).
+
+- `isovar calibrate-phasing`: check control BAM SHA-256 content hashes against
+  the target BAM in addition to resolved paths so copies of the target BAM
+  cannot pass as independent controls.
+- `isovar isoforms`:
+  - Include gene, transcript, status, length, and fragment-support metadata in
+    `transcripts.fa` and `proteins.fa` headers, omit unobserved reference models
+    from `transcripts.fa` by default (`include_unobserved=False`), and add
+    `--min-protein-length` (default 8) and `--min-protein-fragments` (default 1)
+    FASTA export filters while preserving all models in `isoforms.json`.
+  - Compact all-zero per-base `coverage` arrays to `[]` for unobserved
+    reference models (`sequence_status == "not_observed"`).
+  - Reject obvious GRCh37/GRCh38 primary chromosome length conflicts against
+    `--assembly`, infer `--annotation-name` (`Ensembl` vs `GENCODE`) from GTF
+    headers when omitted, warn when `--sample-id` differs from BAM `@RG SM`,
+    and log run summaries and truncation warnings.
+- `isovar viral-rna`:
+  - Suggest `--alignment-reference custom` (and `--contig`) when default GDC
+    reference/contig validation fails.
+  - Exclude tiny coding fragments below `--min-protein-length` (default 8 aa)
+    from `proteins.fa` while keeping them in `viral.json`, include `length` and
+    `supporting_fragments` in `proteins.fa` headers, warn on `--sample-id` vs
+    BAM `@RG SM` mismatch, and log summaries for empty or truncated runs.
+
 ## 1.97.2
 
 - Adopt the mhctools documentation style (`#432`):

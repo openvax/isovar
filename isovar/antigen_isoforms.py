@@ -242,6 +242,8 @@ def reconstruct_antigen_isoforms(
         # Compact placed runs leave insertions explicitly unplaced; query
         # sequence length remains available to reconstruct the placement map.
         row["mapping"] = [list(run) for run in position_runs(row.pop("placements"))]
+        if row.get("sequence_status") == "not_observed":
+            row["coverage"] = []
     return dict(schema="isovar.antigen_isoforms.v1", sample_id=sample_id, source=source,
                 collection=dict(collector.collection_parameters(), read_filter_identity=read_filter_identity),
                 reference=reference_identity or {}, targets=[asdict(t) for t in targets],

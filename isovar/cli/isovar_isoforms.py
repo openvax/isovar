@@ -1,5 +1,6 @@
 """Reconstruct antigen isoforms, then optionally estimate short-read abundance."""
 
+import gzip
 import json
 from pathlib import Path
 
@@ -20,6 +21,36 @@ from .validation import input_error
 logger = get_logger(__name__)
 
 
+def _infer_annotation_name(gtf_path):
+    """Infer Ensembl vs GENCODE from GTF header comments, defaulting to GENCODE."""
+    path = Path(gtf_path).expanduser()
+    opener = gzip.open if path.suffix == ".gz" else open
+    try:
+        with opener(path, "rt", encoding="utf-8", errors="replace") as handle:
+            for _ in range(30):
+                line = handle.readline()
+                if not line or not line.startswith("#"):
+                    break
+                lower = line.lower()
+                if "gencode" in lower:
+                    return "GENCODE"
+                if line.startswith(("#!genome-build", "#!genebuild")):
+                    return "Ensembl"
+    except OSError:
+        pass
+    return "GENCODE"
+
+
+def _warn_sample_id_mismatch(bam, sample_id):
+    bam_samples = {row["SM"] for row in bam.header.to_dict().get("RG", []) if row.get("SM")}
+    if len(bam_samples) == 1 and sample_id not in bam_samples:
+        logger.warning(
+            "Provided --sample-id %r differs from BAM @RG SM %r",
+            sample_id,
+            next(iter(bam_samples)),
+        )
+
+
 def make_parser(prog="isovar isoforms"):
     parser = HelpArgumentParser(prog=prog, description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
@@ -33,8 +64,9 @@ def make_parser(prog="isovar isoforms"):
     add_gtf_arg(reconstruct, required=True, help="Local, versioned transcript/CDS annotation")
     reconstruct.add_argument("--annotation-version", required=True,
                              help="Release of the --gtf annotation, e.g. 115 for Ensembl or 47 for GENCODE")
-    reconstruct.add_argument("--annotation-name", default="GENCODE",
-                             help="Source of the --gtf annotation, e.g. Ensembl (default: %(default)s)")
+    reconstruct.add_argument("--annotation-name", default=None,
+                             help="Source of the --gtf annotation, e.g. Ensembl or GENCODE "
+                                  "(inferred from GTF header when omitted)")
     reconstruct.add_argument("--assembly", default="GRCh38",
                              help="Assembly of the reads, FASTA and GTF (default: %(default)s)")
     reconstruct.add_argument("--alignment-reference", choices=[GDC_REFERENCE, "custom"], default=GDC_REFERENCE,
@@ -52,6 +84,11 @@ def make_parser(prog="isovar isoforms"):
                                   "(default: %(default)s)")
     reconstruct.add_argument("--min-overlap", type=int, default=30,
                              help="Minimum exact overlap for assembling reads (default: %(default)s)")
+    reconstruct.add_argument("--min-protein-length", type=int, default=8,
+                             help="Minimum amino-acid length written to proteins.fa (default: %(default)s)")
+    reconstruct.add_argument("--min-protein-fragments", type=int, default=1,
+                             help="Minimum supporting fragments required for proteins.fa entries "
+                                  "(default: %(default)s)")
     add_scratch_dir_arg(reconstruct, help="Existing directory for temporary disk indexes")
     quantify = actions.add_parser("quantify", help="Run installed Salmon against the complete competing transcriptome")
     add_input_arg(quantify, required=True, help="Reconstruction isoforms.json")
@@ -88,11 +125,17 @@ def run(args=None, prog=None):
         # Created only after reconstruction succeeds, so a failed run can simply be repeated.
         if output.exists() and not options.force:
             raise ValueError("Output directory already exists: %s" % output)
+        if options.min_protein_length < 1:
+            raise ValueError("--min-protein-length must be a positive integer")
+        if options.min_protein_fragments < 1:
+            raise ValueError("--min-protein-fragments must be a positive integer")
+        annotation_name = options.annotation_name or _infer_annotation_name(options.gtf)
         with rna_path_context(options, reference_name=options.assembly) as (bam, collector, library):
+            _warn_sample_id_mismatch(bam, options.sample_id)
             prepared = prepare_antigen_reference(
                 bam, genes=options.gene, gene_set=options.gene_set,
                 genome_fasta=options.genome_fasta, gtf=options.gtf,
-                annotation_version=options.annotation_version, annotation_name=options.annotation_name,
+                annotation_version=options.annotation_version, annotation_name=annotation_name,
                 assembly=options.assembly, alignment_reference=options.alignment_reference,
                 reference_cache=options.reference_cache)
             result = reconstruct_antigen_isoforms(
@@ -105,7 +148,25 @@ def run(args=None, prog=None):
             result["target_selection"] = prepared.target_selection
         output.mkdir(parents=True, exist_ok=options.force)
         publish_json(output / "isoforms.json", result)
-        write_isoform_fastas(result, output / "transcripts.fa", output / "proteins.fa")
-        logger.info("Wrote isoforms.json, transcripts.fa and proteins.fa to %s", output)
+        write_isoform_fastas(
+            result,
+            output / "transcripts.fa",
+            output / "proteins.fa",
+            min_protein_length=options.min_protein_length,
+            min_supporting_fragments=options.min_protein_fragments,
+        )
+        observed = sum(row.get("sequence_status") != "not_observed" for row in result["isoforms"])
+        logger.info(
+            "Wrote isoforms.json, transcripts.fa and proteins.fa to %s "
+            "(%d/%d observed isoforms, %d target fragments)",
+            output,
+            observed,
+            len(result["isoforms"]),
+            result["support"]["target_fragments"],
+        )
+        if result["discovery"]["truncated"]:
+            logger.warning(
+                "Isoform discovery was truncated; increase --max-discovery-reads or --max-paths"
+            )
     except (OSError, ValueError, KeyError, TypeError, ParsingError) as error:
         input_error(parser, error)

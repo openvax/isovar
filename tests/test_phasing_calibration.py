@@ -209,6 +209,12 @@ def test_cli_calibrates_from_truth_labeled_bams(tmp_path):
     manifest["targets"][0]["controls"][0]["bam"] = target_bam
     with pytest.raises(ValueError, match="independent"):
         _calibrate(manifest)
+    copied_target = tmp_path / "copied_target.bam"
+    copied_target.write_bytes((tmp_path / "target.bam").read_bytes())
+    (tmp_path / "copied_target.bam.bai").write_bytes((tmp_path / "target.bam.bai").read_bytes())
+    manifest["targets"][0]["controls"][0]["bam"] = str(copied_target)
+    with pytest.raises(ValueError, match="independent.*identical file content"):
+        _calibrate(manifest)
     manifest["targets"][0]["controls"][0]["bam"] = ref_bam
     manifest["targets"][0]["read_groups"] = {"other": metadata}
     with pytest.raises(ValueError, match="read groups differ"):

@@ -113,7 +113,7 @@ def viral_coding_predictions(sequence_id, sequence, positions, models):
                                                       row["orientation"], row["amino_acids"]))
 
 
-def write_viral_proteins(result, path):
+def write_viral_proteins(result, path, *, min_amino_acids=8):
     """Export complete and partial predicted coding products with explicit status.
 
     Parameters
@@ -121,14 +121,31 @@ def write_viral_proteins(result, path):
     result : dict
         Result from ``reconstruct_viral_sequences``.
     path : str or pathlib.Path
-        Output protein FASTA, empty when no coding products are available.
+        Output protein FASTA, empty when no coding products meet ``min_amino_acids``.
+    min_amino_acids : int, optional
+        Minimum amino-acid length to write to FASTA (default 8). Shorter coding
+        fragments remain in ``result["sequences"][...]["coding"]``.
     """
+    if type(min_amino_acids) is not int or min_amino_acids < 1:
+        raise ValueError("min_amino_acids must be a positive integer")
     with Path(path).open("w") as handle:
         for sequence in result["sequences"]:
+            supporting = sequence.get("supporting_fragments", 0)
             for coding in sequence["coding"]:
-                if not coding["amino_acids"]:
+                amino_acids = coding["amino_acids"]
+                if len(amino_acids) < min_amino_acids:
                     continue
                 sources = ",".join(sorted({r["protein_id"] for r in coding["reference_orfs"]}))
-                handle.write(">%s sequence_id=%s status=%s orientation=%s reference_ORF_anchors=%s\n%s\n" % (
-                    coding["id"], sequence["id"], coding["status"], coding["orientation"], sources,
-                    coding["amino_acids"]))
+                handle.write(
+                    ">%s sequence_id=%s status=%s orientation=%s length=%d supporting_fragments=%d reference_ORF_anchors=%s\n%s\n"
+                    % (
+                        coding["id"],
+                        sequence["id"],
+                        coding["status"],
+                        coding["orientation"],
+                        len(amino_acids),
+                        supporting,
+                        sources,
+                        amino_acids,
+                    )
+                )
