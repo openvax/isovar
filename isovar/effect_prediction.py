@@ -100,7 +100,8 @@ def predicted_effects_for_variant(
         transcript_id_whitelist=None,
         only_coding_transcripts=False,
         only_coding_effects=False,
-        require_mutant_protein_sequence=False):
+        require_mutant_protein_sequence=False,
+        germline=None):
     """
     For a given variant, return its set of predicted effects. Optionally
     filter to transcripts where this variant results in a non-synonymous
@@ -125,9 +126,17 @@ def predicted_effects_for_variant(
         Drop effects without any known candidate protein sequence. Retained
         sets can still contain unresolved alternatives.
 
+    germline : varcode.GermlineContext or None
+        Optional patient germline context passed through to
+        ``variant.effects(..., germline=germline)`` so predicted outcomes
+        include cis/trans germline hypotheses.
+
     Returns a varcode.EffectCollection object
     """
-    effects = variant.effects(raise_on_error=False)
+    effect_kwargs = {"raise_on_error": False}
+    if germline is not None:
+        effect_kwargs["germline"] = germline
+    effects = variant.effects(**effect_kwargs)
     n_total_effects = len(effects)
     logger.debug("Predicted total %d effects for variant %s", n_total_effects, variant)
 
@@ -187,23 +196,27 @@ def predicted_effects_for_variant(
     return effects
 
 
-def top_varcode_effect(variant, transcript_id_whitelist=None):
+def top_varcode_effect(variant, transcript_id_whitelist=None, germline=None):
     """
     Find the best predicted effect for the given variant. If we have a
     transcript whitelist (based on filtering bulk expression) then use
-    it to eliminate some of the effect predictions.
+    it to eliminate some of the effect predictions. When ``germline``
+    (a ``varcode.GermlineContext``) is supplied, predicted outcomes include
+    cis/trans patient germline hypotheses.
     Returns subclass of varcode.MutationEffect
     """
     effects = predicted_effects_for_variant(
         variant,
-        transcript_id_whitelist=transcript_id_whitelist)
+        transcript_id_whitelist=transcript_id_whitelist,
+        germline=germline)
     if len(effects) == 0 and transcript_id_whitelist is not None:
         # if everything got filtered due to the transcript whitelist,
         # we still need to return some kind of "top" effect so look
         # at those which got filtered out by expression
         effects = predicted_effects_for_variant(
             variant,
-            transcript_id_whitelist=None)
+            transcript_id_whitelist=None,
+            germline=germline)
     if len(effects) == 0:
         raise ValueError(
             "Could not determine top effect prediction for %s" % variant)

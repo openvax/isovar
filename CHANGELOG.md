@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.101.0
+
+Fixes #758. Relates to #759.
+
+- Forward `GermlineContext` to `predicted_effects_for_variant` and
+  `top_varcode_effect` (via a new optional `germline=None` parameter), and pass
+  `GermlineContext.from_variants(germline_variants)` inside `run_isovar` when
+  matched germline variants are supplied so cis-germline outcomes are included
+  in `predicted_effect` and matched by
+  `protein_sequence_matches_predicted_mutation_effect` (#758).
+- Add regression tests covering COLO829 `PRC1` cis-germline matching (#758) and
+  cis-phased multi-nucleotide codon translation and patient-baseline reversion
+  across COLO829 `PTBP3`, COLO829 `KATNA1`, and HCC1395 `FKTN` (#759).
+
 ## 1.100.1
 
 - Expand regression coverage and documentation for
