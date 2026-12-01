@@ -86,3 +86,150 @@ def test_cram_denominator_uses_eligible_templates(tmp_path):
     pysam.index(str(path))
     counts = scan(path, "tumor")
     assert (counts.reads, counts.fragments) == (2, 1)
+
+
+def test_top_level_export():
+    import isovar
+
+    assert isovar.VariantLibraryCounts is VariantLibraryCounts
+
+
+def test_partitioned_spill_matches_in_memory_and_cleans_scratch(tmp_path):
+    def r(name, flag=0, **kwargs):
+        return record(name, "1", 100, "10M", "A" * 10, flag, **kwargs)
+
+    reads = []
+    for i in range(40):
+        reads.append(r(f"frag{i}", 65, group="a" if i % 2 == 0 else "b"))
+        if i % 3 != 0:
+            reads.append(r(f"frag{i}", 129, group="a" if i % 2 == 0 else "b"))
+        if i % 5 == 0:
+            reads.append(r(f"frag{i}", 65 | 2048, group="a" if i % 2 == 0 else "b"))
+    path = write_bam(tmp_path / "many.bam", reads)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    collector = ReadCollector()
+    with pysam.AlignmentFile(path) as bam:
+        in_mem = VariantLibraryCounts.from_alignment(bam, collector, "tumor")
+    with pysam.AlignmentFile(path) as bam:
+        spilled = VariantLibraryCounts.from_alignment(
+            bam, collector, "tumor", scratch_dir=scratch, in_memory_limit=3
+        )
+    assert spilled == in_mem
+    assert list(scratch.iterdir()) == []
+
+
+def test_unindexed_bam_supported_by_from_alignment(tmp_path):
+    path = tmp_path / "unindexed.bam"
+    with pysam.AlignmentFile(path, "wb", header=HEADER) as writer:
+        writer.write(record("pair", "1", 100, "10M", "A" * 10, 65))
+        writer.write(record("pair", "1", 100, "10M", "A" * 10, 129))
+        writer.write(record("unmapped", "1", 100, "10M", "A" * 10, 4))
+    counts = scan(path, "tumor")
+    assert (counts.reads, counts.fragments) == (2, 1)
+
+
+def test_strict_rg_and_sample_id_validation(tmp_path):
+    # Partially labelled @RG SM is rejected.
+    header = HEADER.to_dict()
+    header["RG"] = [dict(ID="a", SM="tumor"), dict(ID="b")]
+    path = write_bam(tmp_path / "partial_sm.bam", [], header=header)
+    with pytest.raises(ValueError, match="missing SM"):
+        scan(path, "tumor")
+
+    # Multiple distinct @RG LB libraries under the same sample are rejected.
+    header = HEADER.to_dict()
+    header["RG"] = [dict(ID="a", SM="tumor", LB="lib1"), dict(ID="b", SM="tumor", LB="lib2")]
+    path = write_bam(tmp_path / "multi_lb.bam", [], header=header)
+    with pytest.raises(ValueError, match="multiple LB"):
+        scan(path, "tumor")
+
+    # Multiple lanes sharing the same SM and LB are accepted.
+    header = HEADER.to_dict()
+    header["RG"] = [dict(ID="lane1", SM="tumor", LB="lib1"), dict(ID="lane2", SM="tumor", LB="lib1")]
+    path = write_bam(tmp_path / "multi_lane.bam", [], header=header)
+    assert scan(path, "tumor").reads == 0
+
+    # Leading/trailing whitespace in sample_id is rejected.
+    for bad in ("", "  ", " tumor", "tumor "):
+        with pytest.raises(ValueError, match="sample ID"):
+            scan(path, bad)
+
+    # Nonexistent scratch_dir fails fast even on an empty BAM.
+    with pysam.AlignmentFile(path) as bam:
+        with pytest.raises(ValueError, match="scratch_dir"):
+            VariantLibraryCounts.from_alignment(
+                bam, ReadCollector(), "tumor", scratch_dir=tmp_path / "missing"
+            )
+
+
+def test_instance_and_subclass_eligibility_overrides_rejected(tmp_path):
+    path = write_bam(tmp_path / "one.bam", [record("r1", "1", 100, "10M", "A" * 10, 0)])
+
+    class CustomCollector(ReadCollector):
+        def alignment_filter_reason(self, read):
+            return super().alignment_filter_reason(read)
+
+    instance_override = ReadCollector()
+    instance_override.alignment_filter_reason = lambda read: None
+
+    for collector in (
+        ReadCollector(read_filter=lambda read: True),
+        CustomCollector(),
+        instance_override,
+    ):
+        with pysam.AlignmentFile(path) as bam:
+            with pytest.raises(ValueError, match="reproducible built-in"):
+                VariantLibraryCounts.from_alignment(bam, collector, "tumor")
+
+
+def test_rna_library_cache_reuse_matches_direct_scan(tmp_path):
+    from isovar.cli.validation import CommandInputError
+    from isovar.rna_library import prepare_rna_library
+
+    bam_path = data_path("data/b16.f10/b16.combined.sorted.bam")
+    vcf_path = data_path("data/b16.f10/b16.vcf")
+    sample = "Tumor_B16_F10_0810_127A"
+    cache_dir = tmp_path / "libcache"
+    collector = ReadCollector()
+
+    prepared = prepare_rna_library(bam_path, cache_dir, read_collector=collector)
+    with pysam.AlignmentFile(bam_path) as bam:
+        direct = VariantLibraryCounts.from_alignment(bam, collector, sample)
+    from_prepared = VariantLibraryCounts.from_rna_library(prepared, collector, sample)
+    with prepared.open() as index:
+        from_index = VariantLibraryCounts.from_rna_library(index, collector, sample)
+    assert from_prepared == from_index
+    assert (from_prepared.reads, from_prepared.fragments) == (direct.reads, direct.fragments)
+    assert from_prepared.read_groups_json == direct.read_groups_json
+    assert from_prepared.count_policy_json == direct.count_policy_json
+
+    # Mismatched eligibility policy is rejected.
+    with pytest.raises(ValueError, match="eligibility differs"):
+        VariantLibraryCounts.from_rna_library(
+            prepared, ReadCollector(min_mapping_quality=20), sample
+        )
+
+    # CLI --library-cache and --scratch-dir require --library-cpm.
+    parser = make_parser()
+    base_args = ["--vcf", vcf_path, "--bam", bam_path]
+    with pytest.raises(CommandInputError, match="--library-cache"):
+        isovar_results_dataframe_from_args(
+            parser.parse_args(base_args + ["--library-cache", str(cache_dir)])
+        )
+    with pytest.raises(CommandInputError, match="--scratch-dir"):
+        isovar_results_dataframe_from_args(
+            parser.parse_args(base_args + ["--scratch-dir", str(tmp_path)])
+        )
+
+    # CLI --library-cpm with --library-cache produces identical CPM rates.
+    direct_df = isovar_results_dataframe_from_args(
+        parser.parse_args(base_args + ["--library-cpm", sample])
+    )
+    cached_df = isovar_results_dataframe_from_args(
+        parser.parse_args(base_args + ["--library-cpm", sample, "--library-cache", str(cache_dir)])
+    )
+    for col in direct_df.columns:
+        if col == "library_source":
+            continue
+        pd.testing.assert_series_equal(cached_df[col], direct_df[col])

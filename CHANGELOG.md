@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.100.0
+
+- Harden and scale single-library CPM counting (`VariantLibraryCounts`):
+  replace random-order SQLite upserts with a bounded-memory two-tier
+  hash-partitioned counter, add `--scratch-dir` and `--library-cache` reuse
+  (`VariantLibraryCounts.from_rna_library`) to `isovar run`, export
+  `VariantLibraryCounts` at top-level `isovar`, reject partially labelled
+  `@RG SM`, multi-library `@RG LB`, whitespace-padded sample IDs, and
+  instance-overridden eligibility filters, and support unindexed alignments in
+  `VariantLibraryCounts.from_alignment`.
+
 ## 1.99.0
 
 - Add optional single-library CPM columns to the ordinary variant export.

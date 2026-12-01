@@ -81,12 +81,17 @@ quality, duplicate, secondary, QC and missing-quality rules across the whole
 file. Locus-specific allele assignment still requires bases covering the site.
 
 The output retains raw counts, sample ID, alignment path, read groups and
-collection policy. The extra pass uses a temporary on-disk template table.
-Each invocation uses only its own library. Mixed sample labels are rejected.
-An empty eligible library has zero denominators and empty rate cells. Omit
-`--library-cpm` when the complete library size is unknown, including for a
-regional BAM extract. These rates measure locus support per library and do
-not estimate UMI abundance or differential expression.
+collection policy. Small libraries are counted in memory; larger libraries
+spill sequentially to hash-partitioned temporary files (use `--scratch-dir`
+to direct temporary partitions away from system `/tmp`, or pass
+`--library-cache` to reuse denominators from a prepared original-RNA index
+without rescanning the BAM). Each invocation uses only its own library.
+Mixed or partially labelled `@RG SM` sample labels and multi-library `@RG LB`
+headers are rejected. An empty eligible library has zero denominators and
+empty rate cells. Omit `--library-cpm` when the complete library size is
+unknown, including for a regional BAM extract. These rates measure locus
+support per library and do not estimate UMI abundance or differential
+expression.
 
 ### Other measures of RNA support
 
