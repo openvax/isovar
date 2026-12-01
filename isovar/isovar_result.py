@@ -27,6 +27,7 @@ from .common import safediv
 from .alignment_score import alignment_score
 from .effect_prediction import effect_outcomes, effect_protein_comparisons, has_mutant_protein_sequence
 from .read_identity import count_reads, fragment_ids
+from .variant_helpers import interbase_range_affected_by_variant_on_transcript
 
 
 def _equivalent_indel_placements(reference, mutant):
@@ -678,6 +679,52 @@ class IsovarResult:
             return 0
         return self.top_protein_sequence.num_cdna_sequences
 
+    def _haplotype_variant_aa_offsets(self, effect):
+        """Return ``(ref_aa_offset, mut_aa_offset, upstream_frame_shift)`` for ``self.variant``.
+
+        For a joint multi-variant haplotype effect (``len(effect.variants) > 1``),
+        ``effect.aa_mutation_start_offset`` marks the first mutated residue of the
+        joint span, whereas ``self.top_protein_sequence.mutation_start_idx`` is
+        anchored to ``self.variant``. Compute ``self.variant``'s own residue index
+        in both the reference and mutated transcripts so multi-codon haplotypes
+        and frameshift-rescuing pairs align accurately.
+        """
+        haplotype_variants = getattr(effect, "variants", None)
+        if not haplotype_variants or len(haplotype_variants) <= 1:
+            return None
+        transcript = getattr(effect, "transcript", None)
+        if transcript is None or not getattr(transcript, "complete", False):
+            return None
+        cds_start = getattr(transcript, "first_start_codon_spliced_offset", None)
+        if cds_start is None:
+            return None
+        try:
+            ref_cdna_start, _ = interbase_range_affected_by_variant_on_transcript(
+                self.variant, transcript)
+        except Exception:
+            return None
+        if ref_cdna_start < cds_start:
+            return None
+        upstream_delta = 0
+        for partner in haplotype_variants:
+            if partner == self.variant:
+                continue
+            try:
+                _, partner_end = interbase_range_affected_by_variant_on_transcript(
+                    partner, transcript)
+            except Exception:
+                return None
+            if partner_end <= ref_cdna_start:
+                upstream_delta += len(partner.alt) - len(partner.ref)
+        mut_cdna_start = ref_cdna_start + upstream_delta
+        if mut_cdna_start < cds_start:
+            return None
+        return (
+            (ref_cdna_start - cds_start) // 3,
+            (mut_cdna_start - cds_start) // 3,
+            upstream_delta % 3 != 0,
+        )
+
     @cached_property
     def _trimmed_predicted_protein_pairs(self):
         """Candidate-specific mutant/reference windows, retaining unknowns.
@@ -688,23 +735,36 @@ class IsovarResult:
         matches the RNA protein, preferring Varcode's on ties.
         """
         p = self.top_protein_sequence
+        haplotype_offsets = (
+            self._haplotype_variant_aa_offsets(self.predicted_effect)
+            if p is not None else None
+        )
         pairs = []
         for e, reference_sequence, mutant_sequence in effect_protein_comparisons(
                 self.predicted_effect):
             mutant = reference = None
             offset = getattr(e, "aa_mutation_start_offset", None)
-            if p is not None and offset is not None:
-                start = offset - p.mutation_start_idx
+            if p is not None and (offset is not None or haplotype_offsets is not None):
+                if haplotype_offsets is not None:
+                    ref_offset, mut_offset, shifted_frame = haplotype_offsets
+                    mut_start = mut_offset - p.mutation_start_idx
+                    ref_start = ref_offset - p.mutation_start_idx
+                else:
+                    mut_start = ref_start = offset - p.mutation_start_idx
+                    shifted_frame = False
                 n = len(p.amino_acids)
                 if mutant_sequence is not None and getattr(e, "aa_alt", None) is not None:
                     slide = _equivalent_indel_placements(reference_sequence, mutant_sequence)
-                    start = min(
-                        range(start - slide, start + slide + 1),
+                    if shifted_frame:
+                        slide = max(slide, 1)
+                    mut_start = min(
+                        range(mut_start - slide, mut_start + slide + 1),
                         key=lambda s: (_positional_mismatches(p.amino_acids, mutant_sequence, s),
-                                       abs(s - start), s))
-                    mutant = mutant_sequence[max(start, 0):start + n]
+                                       abs(s - mut_start), s))
+                    mutant = mutant_sequence[max(mut_start, 0):mut_start + n]
                 if reference_sequence is not None:
-                    reference = reference_sequence[max(start, 0):start + n]
+                    ref_anchor = ref_start if haplotype_offsets is not None else mut_start
+                    reference = reference_sequence[max(ref_anchor, 0):ref_anchor + n]
             pairs.append((mutant, reference))
         return tuple(pairs)
 
