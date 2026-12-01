@@ -13,7 +13,7 @@
 """Coding-frame reference sequence keys anchoring variant cDNA translation."""
 
 from .logging import get_logger
-from .reference_sequence_key import ReferenceSequenceKey, _make_exclusion
+from .reference_sequence_key import ReferenceSequenceKey, make_reference_context_exclusion
 from .variant_helpers import interbase_range_affected_by_variant_on_transcript
 
 logger = get_logger(__name__)
@@ -95,7 +95,7 @@ class ReferenceCodingSequenceKey(ReferenceSequenceKey):
                 "Skipping transcript %s for variant %s, must be after start codon",
                 transcript.name,
                 variant)
-            return None, _make_exclusion(
+            return None, make_reference_context_exclusion(
                 variant,
                 transcript,
                 reason="variant_before_or_in_start_codon",
@@ -114,7 +114,7 @@ class ReferenceCodingSequenceKey(ReferenceSequenceKey):
                 "Skipping transcript %s for variant %s, occurs in 3' UTR",
                 transcript,
                 variant)
-            return None, _make_exclusion(
+            return None, make_reference_context_exclusion(
                 variant,
                 transcript,
                 reason="variant_in_three_prime_utr",
@@ -188,7 +188,7 @@ class ReferenceCodingSequenceKey(ReferenceSequenceKey):
                 "Expected transcript %s for variant %s to have start codon",
                 transcript.name,
                 variant)
-            return None, _make_exclusion(
+            return None, make_reference_context_exclusion(
                 variant,
                 transcript,
                 reason="missing_start_codon",
@@ -201,7 +201,7 @@ class ReferenceCodingSequenceKey(ReferenceSequenceKey):
                 "Expected transcript %s for variant %s to have stop codon",
                 transcript.name,
                 variant)
-            return None, _make_exclusion(
+            return None, make_reference_context_exclusion(
                 variant,
                 transcript,
                 reason="missing_stop_codon",
@@ -214,7 +214,7 @@ class ReferenceCodingSequenceKey(ReferenceSequenceKey):
                 "Expected transript %s for variant %s to have protein sequence",
                 transcript.name,
                 variant)
-            return None, _make_exclusion(
+            return None, make_reference_context_exclusion(
                 variant,
                 transcript,
                 reason="missing_protein_sequence",

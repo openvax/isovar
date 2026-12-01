@@ -61,7 +61,7 @@ def _reference_name_for(variant, transcript) -> str | None:
     return getattr(genome, "reference_name", None) if genome is not None else None
 
 
-def _make_exclusion(
+def make_reference_context_exclusion(
     variant,
     transcript,
     *,
@@ -72,6 +72,7 @@ def _make_exclusion(
     observed_transcript_ref: str | None = None,
     expected_ref_on_transcript: str | None = None,
 ) -> ExcludedReferenceContext:
+    """Build a diagnostic for a variant excluded from a transcript context."""
     variant_end = getattr(variant, "end", variant.start + max(len(variant.ref) - 1, 0))
     return ExcludedReferenceContext(
         transcript_id=getattr(transcript, "id", getattr(transcript, "transcript_id", "")),
@@ -187,7 +188,7 @@ class ReferenceSequenceKey(ValueObject):
                 "Expected transcript %s (overlapping %s) to have sequence",
                 transcript.name,
                 variant)
-            return None, _make_exclusion(
+            return None, make_reference_context_exclusion(
                 variant,
                 transcript,
                 reason="missing_transcript_sequence",
@@ -206,7 +207,7 @@ class ReferenceSequenceKey(ValueObject):
                 "Skipping transcript %s for variant %s: no exonic reference bases",
                 transcript.name,
                 variant)
-            return None, _make_exclusion(
+            return None, make_reference_context_exclusion(
                 variant,
                 transcript,
                 reason="no_exonic_reference_bases",
@@ -239,7 +240,7 @@ class ReferenceSequenceKey(ValueObject):
                     % (variant, expected_ref, transcript.name, observed_ref)
                 )
             logger.warning("%s", detail)
-            return None, _make_exclusion(
+            return None, make_reference_context_exclusion(
                 variant,
                 transcript,
                 reason=reason,
@@ -257,7 +258,7 @@ class ReferenceSequenceKey(ValueObject):
                 transcript,
                 variant,
                 len(full_transcript_sequence))
-            return None, _make_exclusion(
+            return None, make_reference_context_exclusion(
                 variant,
                 transcript,
                 reason="transcript_sequence_too_short",
