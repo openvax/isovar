@@ -98,15 +98,16 @@ def _transcript_spliced_read_segments(transcript, variants, *, flank_exons=1):
     )
 
 
-def _write_synthetic_bam(path, contig, ref_start, cigar, sequence, *, num_reads=6, contig_len=250_000_000):
+def _write_synthetic_bam_reads(path, contig, read_specs, *, contig_len=250_000_000):
+    """Write ``read_specs`` = iterable of ``(name, ref_start, cigar, sequence)`` to a sorted indexed BAM."""
     header = pysam.AlignmentHeader.from_dict(
         {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": contig, "LN": contig_len}]}
     )
     unsorted = path.with_suffix(".unsorted.bam")
     with pysam.AlignmentFile(str(unsorted), "wb", header=header) as out:
-        for i in range(num_reads):
+        for name, ref_start, cigar, sequence in read_specs:
             rec = pysam.AlignedSegment(header)
-            rec.query_name = f"read_{i}"
+            rec.query_name = name
             rec.reference_id = header.get_tid(contig)
             rec.reference_start = ref_start
             rec.cigarstring = cigar
@@ -119,6 +120,11 @@ def _write_synthetic_bam(path, contig, ref_start, cigar, sequence, *, num_reads=
     pysam.index(str(path))
     unsorted.unlink()
     return path
+
+
+def _write_synthetic_bam(path, contig, ref_start, cigar, sequence, *, num_reads=6, contig_len=250_000_000):
+    specs = [(f"read_{i}", ref_start, cigar, sequence) for i in range(num_reads)]
+    return _write_synthetic_bam_reads(path, contig, specs, contig_len=contig_len)
 
 
 def test_top_varcode_effect_forwards_germline_context_prc1():
@@ -194,11 +200,17 @@ def test_run_isovar_matches_cis_germline_predicted_effect_prc1(tmp_path):
     assert without_germline.protein_sequence_matches_predicted_mutation_effect is False
     assert without_germline.num_amino_acid_mismatches_from_predicted_effect == 1
 
-    # With germline_variants, Y511C is attributed and predicted_effect includes the cis outcome.
+    # With germline_variants, Y511C is attributed, RNA read phasing collapses cis/trans
+    # ambiguity to the single proven cis outcome (#760), and trimmed sequences agree.
     assert with_germline.germline_variants_in_top_protein_sequence == {v_germ}
     assert with_germline.num_unexplained_edits_in_top_protein_sequence == 0
     assert with_germline.protein_sequence_matches_predicted_mutation_effect is True
     assert with_germline.num_amino_acid_mismatches_from_predicted_effect == 0
+    assert len(list(effect_protein_comparisons(with_germline.predicted_effect))) == 1
+    assert with_germline.trimmed_predicted_mutant_protein_sequence is not None
+    assert "IRPIFEGTVCHSPV" in with_germline.trimmed_predicted_mutant_protein_sequence
+    assert with_germline.trimmed_reference_protein_sequence is not None
+    assert "IRPIFGGTVCHSPV" in with_germline.trimmed_reference_protein_sequence
 
     # Patient background pair keeps cis-germline C511 in baseline while reverting only somatic G507E.
     payload = export_patient_background_pairs([with_germline], sample_id="COLO829", source="RNA")
@@ -231,6 +243,11 @@ def test_ptbp3_dinucleotide_mnv_translates_phased_pro_to_phe(tmp_path):
         assert "NSSTSSTANG" not in aa
         assert res.co_somatic_variants_in_top_protein_sequence == {partner}
         assert res.num_unexplained_edits_in_top_protein_sequence == 0
+        # #760: Varcode phase_resolver merges the cis MNV into p.P43F on both results.
+        assert res.predicted_effect.short_description == "p.P43F"
+        assert set(res.predicted_effect.variants) == {v_p43l, v_p43s}
+        assert res.protein_sequence_matches_predicted_mutation_effect is True
+        assert res.num_amino_acid_mismatches_from_predicted_effect == 0
 
     assert IsovarReadPhasing(results).in_cis(v_p43l, v_p43s) is True
 
@@ -266,9 +283,13 @@ def test_katna1_dinucleotide_mnv_avoids_ghost_p241s_peptide(tmp_path):
         results = run_isovar([v_p241l, v_p241s], bam, transcript_id_whitelist={tid})
     by_var = {r.variant: r for r in results}
 
-    # Even for the v_p241s record (isolated DNA prediction p.P241S), RNA assembly translates Leu (TTA).
+    # Even for the v_p241s record (isolated DNA prediction p.P241S), both RNA assembly
+    # and the phase-resolved Varcode effect (#760) report Leu (TTA = p.P241L).
     res_s = by_var[v_p241s]
-    assert res_s.predicted_effect.short_description == "p.P241S"
+    assert res_s.predicted_effect.short_description == "p.P241L"
+    assert set(res_s.predicted_effect.variants) == {v_p241l, v_p241s}
+    assert res_s.protein_sequence_matches_predicted_mutation_effect is True
+    assert res_s.num_amino_acid_mismatches_from_predicted_effect == 0
     assert "RLWKGV" in res_s.top_protein_sequence.amino_acids
     assert "RSWKGV" not in res_s.top_protein_sequence.amino_acids
     assert res_s.co_somatic_variants_in_top_protein_sequence == {v_p241l}
@@ -306,6 +327,11 @@ def test_fktn_same_codon_split_mnv_translates_phased_asp_to_lys(tmp_path):
         assert "VTVEGL" not in aa
         assert res.co_somatic_variants_in_top_protein_sequence == {partner}
         assert res.num_unexplained_edits_in_top_protein_sequence == 0
+        # #760: Varcode phase_resolver merges the same-codon split MNV into p.D225K.
+        assert res.predicted_effect.short_description == "p.D225K"
+        assert set(res.predicted_effect.variants) == {v_d225n, v_d225e}
+        assert res.protein_sequence_matches_predicted_mutation_effect is True
+        assert res.num_amino_acid_mismatches_from_predicted_effect == 0
 
     assert IsovarReadPhasing(results).in_cis(v_d225n, v_d225e) is True
 
@@ -315,3 +341,93 @@ def test_fktn_same_codon_split_mnv_translates_phased_asp_to_lys(tmp_path):
     pair, = haplotype_payload["events"][0]["pairs"]
     assert "VTVKGL" in pair["mutant"]["protein_sequence"]
     assert "VTVDGL" in pair["baseline"]["protein_sequence"]
+
+
+def test_prc1_multi_codon_cis_somatic_haplotype_aligns_both_variants(tmp_path):
+    """#760: multi-codon cis somatic pairs align cleanly for both upstream and downstream variants."""
+    v_g507e = Variant("15", 90970456, "C", "T", genome=grch38)
+    v_y511c = Variant("15", 90970444, "T", "C", genome=grch38)
+    tid = "ENST00000394249"
+    tx = grch38.transcript_by_id(tid)
+
+    contig, ref_start, cigar, seq = _transcript_spliced_read_segments(tx, [v_g507e, v_y511c], flank_exons=0)
+    bam_path = _write_synthetic_bam(tmp_path / "prc1_two_somatic.bam", contig, ref_start, cigar, seq)
+
+    with pysam.AlignmentFile(str(bam_path)) as bam:
+        results = run_isovar([v_g507e, v_y511c], bam, transcript_id_whitelist={tid})
+    by_var = {r.variant: r for r in results}
+
+    for v in (v_g507e, v_y511c):
+        res = by_var[v]
+        assert res.predicted_effect.short_description == "p.GGTVY507EGTVC"
+        assert set(res.predicted_effect.variants) == {v_g507e, v_y511c}
+        assert res.protein_sequence_matches_predicted_mutation_effect is True
+        assert res.num_amino_acid_mismatches_from_predicted_effect == 0
+
+
+def test_ptbp3_trans_snvs_stay_separate_predicted_effects(tmp_path):
+    """#760: adjacent SNVs on separate haplotypes (trans) must NOT be merged into an MNV."""
+    v_p43l = Variant("9", 112297849, "G", "A", genome=grch38)
+    v_p43s = Variant("9", 112297850, "G", "A", genome=grch38)
+    tid = "ENST00000458258"
+    tx = grch38.transcript_by_id(tid)
+
+    contig, start1, cigar1, seq1 = _transcript_spliced_read_segments(tx, [v_p43l], flank_exons=1)
+    _, start2, cigar2, seq2 = _transcript_spliced_read_segments(tx, [v_p43s], flank_exons=1)
+    read_specs = (
+        [(f"hap1_{i}", start1, cigar1, seq1) for i in range(4)]
+        + [(f"hap2_{i}", start2, cigar2, seq2) for i in range(4)]
+    )
+    bam_path = _write_synthetic_bam_reads(tmp_path / "ptbp3_trans.bam", contig, read_specs)
+
+    with pysam.AlignmentFile(str(bam_path)) as bam:
+        results = run_isovar([v_p43l, v_p43s], bam, transcript_id_whitelist={tid})
+    by_var = {r.variant: r for r in results}
+
+    assert IsovarReadPhasing(results).in_cis(v_p43l, v_p43s) is False
+    assert by_var[v_p43l].predicted_effect.short_description == "p.P43L"
+    assert by_var[v_p43s].predicted_effect.short_description == "p.P43S"
+    assert by_var[v_p43l].protein_sequence_matches_predicted_mutation_effect is True
+    assert by_var[v_p43s].protein_sequence_matches_predicted_mutation_effect is True
+
+
+def test_cis_frameshift_rescue_replaces_unphased_frameshift_effects(tmp_path):
+    """#760: a cis 1-bp deletion + 1-bp insertion restores frame and resolves to ComplexSubstitution."""
+    tid = "ENST00000394249"
+    tx = grch38.transcript_by_id(tid)
+    exon = next(e for e in tx.exons if e.start <= 90970456 <= e.end)
+
+    # Minus strand: 90970460 is upstream of 90970450 in coding order.
+    ref_del = reverse_complement_dna(tx.sequence[tx.spliced_offset(90970460)])
+    ref_ins = reverse_complement_dna(tx.sequence[tx.spliced_offset(90970450)])
+    v_del = Variant("15", 90970460, ref_del, "", genome=grch38)
+    v_ins = Variant("15", 90970450, ref_ins, ref_ins + "A", genome=grch38)
+
+    # Build forward-strand exon sequence carrying BOTH indels in cis.
+    s0 = tx.spliced_offset(exon.end)
+    s1 = tx.spliced_offset(exon.start) + 1
+    exon_ref = reverse_complement_dna(tx.sequence[s0:s1])
+    i_ins = 90970450 - exon.start
+    i_del = 90970460 - exon.start
+    mut_seq = (
+        exon_ref[:i_ins + 1]
+        + "A"
+        + exon_ref[i_ins + 1:i_del]
+        + exon_ref[i_del + 1:]
+    )
+    cigar = f"{i_ins + 1}M1I{i_del - (i_ins + 1)}M1D{len(exon_ref) - (i_del + 1)}M"
+    bam_path = _write_synthetic_bam(
+        tmp_path / "prc1_fs_rescue.bam", tx.contig, exon.start - 1, cigar, mut_seq
+    )
+
+    with pysam.AlignmentFile(str(bam_path)) as bam:
+        results = run_isovar([v_del, v_ins], bam, transcript_id_whitelist={tid})
+    by_var = {r.variant: r for r in results}
+
+    assert IsovarReadPhasing(results).in_cis(v_del, v_ins) is True
+    for v in (v_del, v_ins):
+        res = by_var[v]
+        assert res.predicted_effect.short_description == "p.FGGT506LEGS"
+        assert set(res.predicted_effect.variants) == {v_del, v_ins}
+        assert res.protein_sequence_matches_predicted_mutation_effect is True
+        assert res.num_amino_acid_mismatches_from_predicted_effect == 0

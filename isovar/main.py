@@ -30,7 +30,10 @@ from .default_parameters import (
     NUM_RNA_DECOMPRESSION_THREADS,
     PHASING_ERROR_RATE,
 )
-from .effect_prediction import top_varcode_effect
+from .effect_prediction import (
+    refine_predicted_effects_with_phasing,
+    top_varcode_effect,
+)
 from .filtering import apply_filters
 from .germline_evidence import germline_read_evidence
 from .isovar_result import IsovarResult
@@ -239,4 +242,17 @@ def run_isovar(
         phasing_error_rate=phasing_error_rate,
         max_p_value_for_phasing=max_p_value_for_phasing,
         phasing_error_rates=phasing_error_rates)
+    refined_effects = refine_predicted_effects_with_phasing(
+        results,
+        transcript_id_whitelist=transcript_id_whitelist,
+        germline=germline_context)
+    if refined_effects:
+        results = [
+            apply_filters(
+                result.clone_with_updates(predicted_effect=refined_effects[result.variant]),
+                filter_thresholds=filter_thresholds,
+                filter_flags=filter_flags)
+            if result.variant in refined_effects else result
+            for result in results
+        ]
     return results

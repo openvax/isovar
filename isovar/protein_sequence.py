@@ -287,7 +287,7 @@ class ProteinSequence(TranslationKey):
             "unexplained": set(),
         }
         for translation in self.translations:
-            for transcript in translation.reference_context.transcripts:
+            for transcript in getattr(translation.reference_context, "transcripts", ()) or ():
                 translation_edits = (
                     categorize_transcript_assembly_edits_from_translation(
                         translation,

@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.102.0
+
+Fixes #760.
+
+- Refine `IsovarResult.predicted_effect` after `annotate_phased_variants` using
+  Varcode's `MolecularPhaseResolver(IsovarReadPhasing(results))` for phased
+  co-somatic clusters and germline-phased loci (`refine_predicted_effects_with_phasing`):
+  - Cis MNVs (`PTBP3 p.P43F`, `KATNA1 p.P241L`, `FKTN p.D225K`), multi-codon cis
+    haplotypes, and frameshift-rescuing indel pairs resolve to their joint
+    haplotype effect on each constituent result.
+  - Cis/trans germline ambiguity collapses to the RNA-proven patient phase,
+    restoring unique `trimmed_predicted_mutant_protein_sequence` and
+    `trimmed_reference_protein_sequence` windows.
+  - Variants with no phasing evidence pay no extra re-annotation cost.
+- Anchor `IsovarResult._trimmed_predicted_protein_pairs` to `self.variant`'s own
+  residue coordinate inside multi-variant haplotype effects so downstream
+  constituent variants align with zero spurious mismatches.
+
 ## 1.101.0
 
 Fixes #758. Relates to #759.

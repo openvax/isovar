@@ -14,11 +14,25 @@
 
 from collections.abc import Iterator
 
-from varcode import MutationEffect, iter_candidate_effects, iter_candidate_paths
-from varcode.effects import FrameShift, Insertion, Deletion, ComplexSubstitution
+from varcode import (
+    MolecularPhaseResolver,
+    MutationEffect,
+    VariantCollection,
+    iter_candidate_effects,
+    iter_candidate_paths,
+)
+from varcode.effects import (
+    ComplexSubstitution,
+    Deletion,
+    Failure,
+    FrameShift,
+    Insertion,
+    Unresolved,
+)
 from varcode.effect_hypotheses import RealizedEffectCandidate
 
 from .logging import get_logger
+from .read_phasing import IsovarReadPhasing
 
 logger = get_logger(__name__)
 
@@ -244,3 +258,169 @@ def reference_coding_transcripts_for_variant(
         only_coding_effects=True,
         require_mutant_protein_sequence=False)
     return [effect.transcript for effect in predicted_effects]
+
+
+def _filter_effects_by_transcript_whitelist(effects, transcript_id_whitelist):
+    if transcript_id_whitelist is None:
+        return effects
+    filtered = [
+        effect
+        for effect in effects
+        if getattr(effect, "transcript", None) is not None
+        and effect.transcript.id in transcript_id_whitelist
+    ]
+    return effects.clone_with_new_elements(filtered) if filtered else effects
+
+
+def _top_phased_effect_for_variant(variant, effects, transcript_id_whitelist=None):
+    """Select the top effect for ``variant``, preferring joint cis haplotype effects.
+
+    Varcode's ``VariantCollection.effects(phase_resolver=...)`` keeps individual
+    unphased effects alongside joint haplotype effects (which carry
+    ``effect.variants`` with more than one member). On any transcript where a
+    resolved joint haplotype effect covers ``variant``, that joint effect
+    replaces ``variant``'s unphased single-variant effect before priority ranking.
+    """
+    haplotype_by_transcript = {}
+    single_effects = []
+    for effect in effects:
+        effect_variants = getattr(effect, "variants", None)
+        is_haplotype = effect_variants is not None and len(effect_variants) > 1
+        transcript = getattr(effect, "transcript", None)
+        if is_haplotype:
+            if variant in effect_variants and not isinstance(effect, (Failure, Unresolved)):
+                tid = getattr(transcript, "id", None)
+                haplotype_by_transcript.setdefault(tid, []).append(effect)
+        elif getattr(effect, "variant", None) == variant:
+            single_effects.append(effect)
+
+    selected = []
+    replaced_transcripts = set(haplotype_by_transcript)
+    for haplotype_list in haplotype_by_transcript.values():
+        selected.extend(haplotype_list)
+    for effect in single_effects:
+        tid = getattr(getattr(effect, "transcript", None), "id", None)
+        if tid not in replaced_transcripts:
+            selected.append(effect)
+    if not selected:
+        return None
+    collection = _filter_effects_by_transcript_whitelist(
+        effects.clone_with_new_elements(selected),
+        transcript_id_whitelist,
+    )
+    return collection.top_priority_effect()
+
+
+def _connected_phased_clusters(results):
+    """Partition eligible results into cis-phased somatic clusters and germline-phased singletons."""
+    eligible = {
+        r.variant: r
+        for r in results
+        if r.predicted_effect is not None
+        and getattr(r.predicted_effect, "transcript", None) is not None
+    }
+    adjacency = {variant: set() for variant in eligible}
+    for variant, result in eligible.items():
+        partners = (
+            set(getattr(result, "phased_variants_in_supporting_reads", ()))
+            | set(result.co_somatic_variants_in_top_protein_sequence)
+        )
+        for partner in partners:
+            if partner in eligible and partner != variant:
+                adjacency[variant].add(partner)
+                adjacency[partner].add(variant)
+
+    visited = set()
+    somatic_clusters = []
+    in_somatic_cluster = set()
+    for result in results:
+        variant = result.variant
+        if variant not in eligible or variant in visited or not adjacency[variant]:
+            continue
+        component = []
+        stack = [variant]
+        visited.add(variant)
+        while stack:
+            current = stack.pop()
+            component.append(current)
+            for neighbor in adjacency[current]:
+                if neighbor not in visited:
+                    visited.add(neighbor)
+                    stack.append(neighbor)
+        somatic_clusters.append(component)
+        in_somatic_cluster.update(component)
+
+    germline_singletons = [
+        result.variant
+        for result in results
+        if result.variant in eligible
+        and result.variant not in in_somatic_cluster
+        and (
+            bool(getattr(result, "germline_read_evidence", None))
+            or bool(result.germline_variants_in_top_protein_sequence)
+        )
+    ]
+    return somatic_clusters, germline_singletons
+
+
+def refine_predicted_effects_with_phasing(
+        results,
+        transcript_id_whitelist=None,
+        germline=None):
+    """Re-evaluate ``predicted_effect`` for phased somatic clusters and germline-phased loci.
+
+    Uses Varcode's ``MolecularPhaseResolver(IsovarReadPhasing(results))`` so:
+
+    * Cis co-somatic clusters (same-codon MNVs, multi-codon haplotypes, and
+      frameshift-rescuing indel pairs) receive their joint haplotype effect.
+    * Germline-phased loci resolve cis/trans ambiguity against RNA read phase.
+    * Variants with no phasing evidence are returned unchanged.
+
+    Returns
+    -------
+    dict[varcode.Variant, varcode.MutationEffect]
+        Mapping from each refined variant to its updated top predicted effect.
+    """
+    somatic_clusters, germline_singletons = _connected_phased_clusters(results)
+    if not somatic_clusters and (germline is None or not germline_singletons):
+        return {}
+
+    resolver = MolecularPhaseResolver(IsovarReadPhasing(results))
+    by_variant = {r.variant: r for r in results}
+    refined = {}
+
+    groups = list(somatic_clusters)
+    if germline is not None:
+        groups.extend([variant] for variant in germline_singletons)
+
+    for cluster in groups:
+        # Preserve input ordering within each cluster for deterministic ranking.
+        ordered = [r.variant for r in results if r.variant in set(cluster)]
+        use_filter = (
+            transcript_id_whitelist is not None
+            and any(
+                getattr(by_variant[v].predicted_effect, "transcript", None) is not None
+                and by_variant[v].predicted_effect.transcript.id in transcript_id_whitelist
+                for v in ordered
+            )
+        )
+        effect_kwargs = {
+            "raise_on_error": False,
+            "phase_resolver": resolver,
+        }
+        if germline is not None:
+            effect_kwargs["germline"] = germline
+        if use_filter:
+            effect_kwargs["transcript_filter"] = (
+                lambda t, wl=transcript_id_whitelist: t.id in wl
+            )
+        effects = VariantCollection(ordered).effects(**effect_kwargs)
+        for variant in ordered:
+            top = _top_phased_effect_for_variant(
+                variant,
+                effects,
+                transcript_id_whitelist=transcript_id_whitelist,
+            )
+            if top is not None:
+                refined[variant] = top
+    return refined
