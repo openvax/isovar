@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.100.1
+
+- Expand regression coverage and documentation for
+  `IsovarResult.predicted_mutant_protein_interval` across Varcode coding,
+  frameshift, truncation, stop-loss, start-loss, silent, intronic, `None`,
+  and germline-indel `RealizedEffectCandidate` outcomes (#81).
+
 ## 1.100.0
 
 - Harden and scale single-library CPM counting (`VariantLibraryCounts`):

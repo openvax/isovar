@@ -40,11 +40,13 @@ translation in `result.top_protein_sequence.translations` retains its cDNA
 sequence and the transcripts in its reference context.
 
 For the full DNA-predicted product, `result.predicted_mutant_protein_interval`
-requires every retained outcome to agree on the mutant sequence and interval.
-The export splits that pair into `predicted_mutant_protein_start_idx` and
-`predicted_mutant_protein_end_idx`. Both cells are empty when the product or its
-placement is unresolved. For example, a start-loss call can locate the affected
-reference start while leaving the mutant protein unknown.
+requires every retained outcome to agree on the mutant sequence and explicit
+`aa_mutation_start_offset` / `aa_mutation_end_offset` interval within that
+sequence. The export splits that pair into `predicted_mutant_protein_start_idx`
+and `predicted_mutant_protein_end_idx`. Both cells are empty when the product
+or its explicit placement is unresolved (including start-loss, silent/intronic
+calls, unphased germline-indel alternatives, or splice outcomes without explicit
+amino-acid offsets).
 
 The existing `predicted_effect_aa_mutation_start_offset` and
 `predicted_effect_aa_mutation_end_offset` describe Varcode's selected effect.
