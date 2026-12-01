@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.98.1
+
+- Expose the full mutant protein interval when the retained DNA predictions
+  agree on sequence and placement. Preserve the local RNA interval separately
+  for ambiguous splice and start-loss predictions (#81).
+
 ## 1.98.0
 
 Fixes #84.

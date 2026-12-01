@@ -365,8 +365,8 @@ class IsovarResult:
         ########################################################################
         effect = self.predicted_effect
 
-        d["predicted_effect"] = effect.short_description
-        d["predicted_effect_class"] = effect.__class__.__name__
+        d["predicted_effect"] = getattr(effect, "short_description", None)
+        d["predicted_effect_class"] = type(effect).__name__ if effect is not None else None
         d["predicted_effect_modifies_protein_sequence"] = \
             self.predicted_effect_modifies_protein_sequence
 
@@ -377,6 +377,10 @@ class IsovarResult:
                 effect,
                 field_name,
                 None)
+
+        interval = self.predicted_mutant_protein_interval
+        d["predicted_mutant_protein_start_idx"] = interval[0] if interval is not None else None
+        d["predicted_mutant_protein_end_idx"] = interval[1] if interval is not None else None
 
         ########################################################################
         # get the top protein sequence, if one exists
@@ -441,6 +445,7 @@ class IsovarResult:
             + ["predicted_effect", "predicted_effect_class",
                "predicted_effect_modifies_protein_sequence"]
             + ["predicted_effect_" + name for name in cls._PREDICTED_EFFECT_FIELDS]
+            + ["predicted_mutant_protein_start_idx", "predicted_mutant_protein_end_idx"]
             + [name for name, _ in cls._PROTEIN_SEQUENCE_FIELDS]
             + ["protein_sequence_mutation_start_idx", "protein_sequence_mutation_end_idx",
                "num_mutant_amino_acids_in_protein_sequence",
@@ -531,6 +536,26 @@ class IsovarResult:
             return self.top_protein_sequence.mutation_end_idx
         else:
             return None
+
+    @cached_property
+    def predicted_mutant_protein_interval(self) -> tuple[int, int] | None:
+        """Return the interval shared by all predicted mutant products, if known.
+
+        Coordinates are zero-based and end-exclusive in the full mutant
+        protein. Every retained outcome must supply the same sequence and
+        interval. Equal offsets at a deletion describe a known junction.
+        """
+        common = None
+        for effect, _, mutant in effect_protein_comparisons(self.predicted_effect):
+            start = getattr(effect, "aa_mutation_start_offset", None)
+            end = getattr(effect, "aa_mutation_end_offset", None)
+            if mutant is None or start is None or end is None or not 0 <= start <= end <= len(mutant):
+                return None
+            candidate = (mutant, start, end)
+            if common is not None and common != candidate:
+                return None
+            common = candidate
+        return None if common is None else common[1:]
 
     @cached_property
     def predicted_effect_modifies_protein_sequence(self):
