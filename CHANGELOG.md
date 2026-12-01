@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.99.0
+
+- Add optional single-library CPM columns to the ordinary variant export.
+  Count eligible sequenced segments and templates separately and record the
+  sample, alignment source, read groups, policy and denominators (#112).
+
 ## 1.98.1
 
 - Expose the full mutant protein interval when the retained DNA predictions
