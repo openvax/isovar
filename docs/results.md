@@ -31,6 +31,26 @@ template, so both mates of a pair count once. Fragment counts are usually the
 ones to filter on. Neither is a molecule count; see
 [collecting and counting RNA reads](read-collection.md).
 
+## Locating a mutation in a peptide
+
+Slice the RNA-derived `protein_sequence` with `protein_sequence_mutation_start_idx`
+and `protein_sequence_mutation_end_idx`. These zero-based, end-exclusive offsets
+belong to the local peptide. Equal offsets mark a deletion junction. Each
+translation in `result.top_protein_sequence.translations` retains its cDNA
+sequence and the transcripts in its reference context.
+
+For the full DNA-predicted product, `result.predicted_mutant_protein_interval`
+requires every retained outcome to agree on the mutant sequence and interval.
+The export splits that pair into `predicted_mutant_protein_start_idx` and
+`predicted_mutant_protein_end_idx`. Both cells are empty when the product or its
+placement is unresolved. For example, a start-loss call can locate the affected
+reference start while leaving the mutant protein unknown.
+
+The existing `predicted_effect_aa_mutation_start_offset` and
+`predicted_effect_aa_mutation_end_offset` describe Varcode's selected effect.
+A splice alternative can yield a different product even if those offsets are
+known. RNA-derived coordinates remain available independently.
+
 ## Support counts versus transcript abundance
 
 The ordinary variant workflow (`run_isovar` / `isovar run`) reports observed

@@ -254,3 +254,57 @@ def test_scalar_windows_require_agreement_and_keep_single_effect_behavior():
     r = result(prediction(), protein=None)
     assert r.trimmed_predicted_mutant_protein_sequence is None
     assert r.protein_sequence_matches_predicted_mutation_effect is None
+
+
+def test_ttc3_rna_interval_and_cdna_survive_unresolved_dna_splice_alternatives():
+    from isovar.allele_read import AlleleRead
+    from isovar.protein_sequence_creator import ProteinSequenceCreator
+    from isovar.reference_context_helpers import reference_contexts_for_variant
+
+    variant = Variant("21", 37140673, "G", "A", genome=87)
+    ids = {"ENST00000354749", "ENST00000355666", "ENST00000399017", "ENST00000540756"}
+    context, = reference_contexts_for_variant(variant, context_size=36)
+    assert {t.id for t in context.transcripts} == ids
+    assert all(t.complete for t in context.transcripts)
+    # Construct reads on the annotated splice path. The original BAM for #81
+    # is unavailable. Both sequences are in positive genomic orientation.
+    prefix = "ACTGTGGAATTGGAAAAGTATATTTGAAAAAAAACA"
+    suffix = "ATTTCTAGAAGCTCTCAATCACTTTGAGAAAGCAAG"
+    reads = [AlleleRead(prefix, "A", suffix, name) for name in ("r1", "r2", "r3")]
+    evidence = ReadEvidence.from_variant_and_allele_reads(variant, reads)
+    proteins = ProteinSequenceCreator().sorted_protein_sequences_for_variant(variant, evidence)
+    effect = top_varcode_effect(variant)
+    assert any(e is None or e.aa_mutation_start_offset is None for e in effect_outcomes(effect))
+    r = IsovarResult(variant, evidence, effect, proteins)
+    record = r.to_record()
+    assert record["protein_sequence"] == "CGIGKVYLKKNKFLEALNHFEKA"
+    assert (record["protein_sequence_mutation_start_idx"], record["protein_sequence_mutation_end_idx"]) == (11, 12)
+    assert set(r.top_protein_sequence.transcript_ids) == ids
+    assert r.top_protein_sequence.cdna_sequences == {prefix + "A" + suffix}
+    assert record["predicted_effect_aa_mutation_start_offset"] == effect.aa_mutation_start_offset
+    assert record["predicted_mutant_protein_start_idx"] is None
+    assert record["predicted_mutant_protein_end_idx"] is None
+
+
+def test_reference_start_loss_position_does_not_place_an_unknown_mutant_protein():
+    from varcode.effects import StartLoss
+
+    variant = Variant("21", 37140673, "G", "A", genome=87)
+    transcript = variant.genome.transcript_by_id("ENST00000354749")
+    # Construct a real start loss at the annotated initiation codon.
+    start_loss = Variant("21", min(transcript.start_codon_positions), "A", "G", genome=87)
+    effect = start_loss.effect_on_transcript(transcript)
+    assert isinstance(effect, StartLoss)
+    assert result(effect).predicted_mutant_protein_interval is None
+
+
+@pytest.mark.parametrize("interval", [(0, 1), (2, 2)])
+def test_dna_consensus_requires_both_the_product_and_the_interval(interval):
+    start, end = interval
+    first = prediction(offset=start)
+    first.aa_mutation_end_offset = end
+    second = prediction(offset=start)
+    second.aa_mutation_end_offset = end
+    assert result(Outcomes(first, second)).predicted_mutant_protein_interval == interval
+    second.mutant_protein_sequence = "MAYDEFG"
+    assert result(Outcomes(first, second)).predicted_mutant_protein_interval is None
