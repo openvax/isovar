@@ -61,7 +61,34 @@ many eligible RNA segments or templates at that locus support the allele or
 reconstructed protein sequence; they are **not** RPKM, FPKM, or TPM values and
 do not divide by library size or effective transcript length.
 
-Raw counts are intentionally preserved in all variant exports:
+### Counts per million for one library
+
+When the BAM or CRAM represents one complete library, pass its sample ID to
+`isovar run --library-cpm`. Use the same ID as the SAM read-group sample
+(`@RG SM`) when present.
+
+```sh
+isovar run --vcf somatic.vcf --bam tumor-rna.bam --library-cpm tumor --output tumor.csv
+```
+
+For each allele class and the total, the export adds separate rates.
+For example, `alt_reads_per_million` is one million times `num_alt_reads`
+divided by `library_reads`; `alt_fragments_per_million` divides the raw ALT
+template count by `library_fragments`. Two eligible overlapping mates add two
+segments and one template to the denominators. Secondary and supplementary
+placements of a segment count once. The same read collector applies mapping
+quality, duplicate, secondary, QC and missing-quality rules across the whole
+file. Locus-specific allele assignment still requires bases covering the site.
+
+The output retains raw counts, sample ID, alignment path, read groups and
+collection policy. The extra pass uses a temporary on-disk template table.
+Each invocation uses only its own library. Mixed sample labels are rejected.
+An empty eligible library has zero denominators and empty rate cells. Omit
+`--library-cpm` when the complete library size is unknown, including for a
+regional BAM extract. These rates measure locus support per library and do
+not estimate UMI abundance or differential expression.
+
+### Other measures of RNA support
 
 - For **competitive transcript abundance (TPM)** across full reconstructed and
   annotated isoforms, use the separate

@@ -120,7 +120,7 @@ def phasing_parameters_from_args(args, variants):
                 phasing_error_rates=_phasing_error_rates_from_args(args, variants))
 
 
-def run_isovar_from_parsed_args(args):
+def run_isovar_from_parsed_args(args, *, alignment_file=None, read_collector=None):
     """
     Extract parameters from parsed arguments and use them to run Isovar
     """
@@ -128,12 +128,14 @@ def run_isovar_from_parsed_args(args):
     if runner is None:
         from ..main import run_isovar as runner
 
-    read_collector = read_collector_from_args(args)
+    if read_collector is None:
+        read_collector = read_collector_from_args(args)
     protein_sequence_creator = protein_sequence_creator_from_args(args)
     filter_thresholds = filter_threshold_dict_from_args(args)
     variants = variant_collection_from_args(args)
     germline_variants = germline_variants_from_args(args, variants)
-    alignment_file = alignment_file_from_args(args)
+    if alignment_file is None:
+        alignment_file = alignment_file_from_args(args)
     return runner(
         variants=variants,
         alignment_file=alignment_file,
