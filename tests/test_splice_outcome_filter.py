@@ -308,3 +308,85 @@ def test_dna_consensus_requires_both_the_product_and_the_interval(interval):
     assert result(Outcomes(first, second)).predicted_mutant_protein_interval == interval
     second.mutant_protein_sequence = "MAYDEFG"
     assert result(Outcomes(first, second)).predicted_mutant_protein_interval is None
+
+
+def test_predicted_mutant_protein_interval_across_varcode_effect_classes():
+    from varcode.effects import (
+        ComplexSubstitution, Deletion, FrameShift, FrameShiftTruncation,
+        Insertion, PrematureStop, Silent, StartLoss, StopLoss,
+    )
+
+    variant = Variant("21", 37140673, "G", "A", genome=87)
+    transcript = variant.genome.transcript_by_id("ENST00000354749")
+    prot = transcript.protein_sequence
+    alt_aa = "A" if prot[10] != "A" else "G"
+    cases = [
+        (Substitution(variant, transcript, 10, prot[10], alt_aa), (10, 11)),
+        (ComplexSubstitution(variant, transcript, 10, prot[10:12], "GGG"), (10, 13)),
+        (Insertion(variant, transcript, 10, "GGG"), (10, 13)),
+        (Deletion(variant, transcript, 10, prot[10:12]), (10, 10)),
+        (FrameShift(variant, transcript, 10, "ABCD"), (10, 14)),
+        (FrameShiftTruncation(variant, transcript, 10, prot[10]), (10, 10)),
+        (PrematureStop(variant, transcript, 10, prot[10], ""), (10, 10)),
+        (StopLoss(variant, transcript, prot[-1], "XYZ"), (len(prot) - 1, len(prot) + 2)),
+        (StartLoss(variant, transcript), None),
+        (Silent(variant, transcript, 10, prot[10]), None),
+        (Intronic(variant, transcript, transcript.exons[0], 50), None),
+        (None, None),
+    ]
+    evidence = ReadEvidence.from_variant_and_allele_reads(variant, [])
+    for effect, expected in cases:
+        r = IsovarResult(variant, evidence, effect, [])
+        assert r.predicted_mutant_protein_interval == expected
+        record = r.to_record()
+        if expected is None:
+            assert record["predicted_mutant_protein_start_idx"] is None
+            assert record["predicted_mutant_protein_end_idx"] is None
+        else:
+            assert (
+                record["predicted_mutant_protein_start_idx"],
+                record["predicted_mutant_protein_end_idx"],
+            ) == expected
+        if effect is None:
+            assert record["predicted_effect"] is None
+            assert record["predicted_effect_class"] is None
+
+
+def test_predicted_mutant_protein_interval_for_germline_phased_and_bounds():
+    # Real upstream 3bp germline deletion shifts the patient mutant protein in cis
+    # (p.A106T vs p.A107T in trans), so an unphased call has no consensus interval.
+    transcript = Variant("7", 117531115, "G", "A", genome=87).genome.transcript_by_id(
+        "ENST00000003084"
+    )
+    exon = next(e for e in transcript.exons if e.start <= 117531050 <= e.end)
+    p_del, p_snv = exon.start + 15, exon.start + 45
+    ref3 = transcript.sequence[transcript.spliced_offset(p_del):transcript.spliced_offset(p_del) + 3]
+    ref1 = transcript.sequence[transcript.spliced_offset(p_snv)]
+    alt1 = "A" if ref1 != "A" else "C"
+    g_del = Variant("7", p_del, ref3, "", genome=87)
+    v_snv = Variant("7", p_snv, ref1, alt1, genome=87)
+    unphased = v_snv.effect_on_transcript(transcript, germline=GermlineContext.from_variants([g_del]))
+    assert result(unphased).predicted_mutant_protein_interval is None
+
+    # Concordant realized outcomes (differing patient baselines, identical mutant product
+    # and interval) report the shared interval; empty realized outcomes return None.
+    shared = prediction(offset=2)
+    shared.aa_mutation_end_offset = 3
+    shared.realized_candidates = (
+        realized(shared, "MAWDEFG", phase="cis"),
+        realized(shared, "MAYDEFG", phase="trans"),
+    )
+    assert result(shared).predicted_mutant_protein_interval == (2, 3)
+
+    empty_realized = prediction(offset=2)
+    empty_realized.aa_mutation_end_offset = 3
+    empty_realized.realized_candidates = (
+        RealizedEffectCandidate(empty_realized, (), (), None, None, 0),
+    )
+    assert result(empty_realized).predicted_mutant_protein_interval is None
+
+    # Out-of-bounds or inverted intervals are rejected as unavailable.
+    for start, end in ((-1, 1), (3, 2), (2, 99)):
+        bad = prediction(offset=start)
+        bad.aa_mutation_end_offset = end
+        assert result(bad).predicted_mutant_protein_interval is None
