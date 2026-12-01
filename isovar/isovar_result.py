@@ -26,6 +26,10 @@ from functools import cached_property
 from .common import safediv
 from .alignment_score import alignment_score
 from .effect_prediction import effect_outcomes, effect_protein_comparisons, has_mutant_protein_sequence
+from .protein_differences import (
+    format_protein_differences,
+    summarize_protein_differences,
+)
 from .read_identity import count_reads, fragment_ids
 from .variant_helpers import interbase_range_affected_by_variant_on_transcript
 
@@ -406,6 +410,16 @@ class IsovarResult:
         d["protein_sequence_contains_deletion"] = self.protein_sequence_contains_deletion
         d["protein_sequence_matches_predicted_mutation_effect"] = \
             self.protein_sequence_matches_predicted_mutation_effect
+        diff_summary = self.top_protein_differences
+        d["top_protein_difference_causes"] = (
+            ";".join(diff_summary["causes_present"]) if diff_summary is not None else None
+        )
+        d["top_protein_difference_interactions"] = (
+            ";".join(diff_summary["interactions_present"]) if diff_summary is not None else None
+        )
+        d["top_protein_differences"] = (
+            format_protein_differences(diff_summary) if diff_summary is not None else None
+        )
 
         ########################################################################
         # filters
@@ -452,7 +466,9 @@ class IsovarResult:
                "num_mutant_amino_acids_in_protein_sequence",
                "trimmed_predicted_mutant_protein_sequence", "trimmed_reference_protein_sequence",
                "protein_sequence_contains_mutation", "protein_sequence_contains_deletion",
-               "protein_sequence_matches_predicted_mutation_effect", "passes_all_filters"])
+               "protein_sequence_matches_predicted_mutation_effect",
+               "top_protein_difference_causes", "top_protein_difference_interactions",
+               "top_protein_differences", "passes_all_filters"])
         # A repeated key keeps its first position, as in to_record's dictionary.
         return list(dict.fromkeys(columns))
 
@@ -977,6 +993,50 @@ class IsovarResult:
             per_transcript.setdefault(edit.transcript_id, set()).add(
                 (edit.cdna_start, edit.cdna_end, edit.alt_bases))
         return max((len(edits) for edits in per_transcript.values()), default=0)
+
+    @cached_property
+    def top_protein_differences(self):
+        """Unified per-interval provenance of differences from reference on ``top_protein_sequence``.
+
+        Returns
+        -------
+        ProteinDifferenceSummary or None
+            ``None`` when no protein sequence was assembled.
+        """
+        protein = self.top_protein_sequence
+        if protein is None:
+            return None
+        from .protein_hypotheses import translation_edit_records_and_descriptions
+        from .protein_reference_comparison import reference_comparison
+
+        summaries = []
+        known_variants = getattr(protein, "known_variants", None)
+        for translation in getattr(protein, "translations", ()):
+            context = getattr(translation, "reference_context", None)
+            if (
+                context is None
+                or not getattr(context, "transcripts", None)
+                or not hasattr(translation, "variant_orf")
+                or not hasattr(context, "sequence_at_variant_locus")
+            ):
+                continue
+            edits, descriptions = translation_edit_records_and_descriptions(
+                translation, known_variants
+            )
+            comparison = reference_comparison(
+                translation, edits, variant_descriptions=descriptions
+            )
+            summaries.append(comparison["difference_summary"])
+        if not summaries:
+            return summarize_protein_differences([], provenance_status="partial")
+        first = summaries[0]
+        if all(other == first for other in summaries[1:]):
+            return first
+        shared = [
+            d for d in first["differences"]
+            if all(d in other["differences"] for other in summaries[1:])
+        ]
+        return summarize_protein_differences(shared, provenance_status="partial")
 
     @cached_property
     def num_mutant_amino_acids_in_protein_sequence(self):

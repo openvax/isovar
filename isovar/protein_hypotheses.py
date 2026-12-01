@@ -19,6 +19,7 @@ from . import __version__
 from .coding_interval_support import coding_interval_support
 from .genetic_code import translate_cdna
 from .json_files import json_stem, write_json
+from .protein_differences import summarize_protein_differences
 from .protein_reference_comparison import reference_comparison
 from .protein_sequence_helpers import covered_protein_groups
 from .read_identity import source_read_ids
@@ -106,6 +107,28 @@ def validate_translation_sequence(translation):
         raise ValueError("Translation cDNA, frame and amino acids disagree")
 
 
+def translation_edit_records_and_descriptions(translation, known_variants):
+    """Return observed transcript edit records and a source-event description map."""
+    focal = translation.reference_context.variant
+    rows = set()
+    descriptions = {}
+    for transcript in getattr(translation.reference_context, "transcripts", ()) or ():
+        categories = categorize_transcript_assembly_edits_from_translation(
+            translation, transcript, known_variants)
+        for category, edits in categories.items():
+            for edit in edits:
+                source = edit.source_variant
+                origin = ("unexplained" if source is None else "nominated_variant" if source == focal
+                          else "germline_variant" if category == "known_germline" else "co_somatic_variant")
+                source_id = None if source is None else variant_event_id(source)
+                if source_id is not None:
+                    descriptions[source_id] = source.short_description
+                rows.add((edit.transcript_id, edit.cdna_start, edit.cdna_end, edit.alt_bases, origin, source_id))
+    records = [dict(transcript_id=t, cdna_interval=[a, b], alt_bases=alt, origin=origin, source_event_id=source)
+               for t, a, b, alt, origin, source in sorted(rows, key=lambda row: row[:5])]
+    return records, descriptions
+
+
 def translation_edit_records(translation, known_variants):
     """Each difference from each transcript, with the supplied variant it is, if any.
 
@@ -122,20 +145,8 @@ def translation_edit_records(translation, known_variants):
         Transcript-local half-open edit intervals and source-event identities.
         Unattributed differences remain unexplained.
     """
-    focal = translation.reference_context.variant
-    rows = set()
-    for transcript in translation.reference_context.transcripts:
-        categories = categorize_transcript_assembly_edits_from_translation(
-            translation, transcript, known_variants)
-        for category, edits in categories.items():
-            for edit in edits:
-                source = edit.source_variant
-                origin = ("unexplained" if source is None else "nominated_variant" if source == focal
-                          else "germline_variant" if category == "known_germline" else "co_somatic_variant")
-                rows.add((edit.transcript_id, edit.cdna_start, edit.cdna_end, edit.alt_bases, origin,
-                          None if source is None else variant_event_id(source)))
-    return [dict(transcript_id=t, cdna_interval=[a, b], alt_bases=alt, origin=origin, source_event_id=source)
-            for t, a, b, alt, origin, source in sorted(rows, key=lambda row: row[:5])]
+    records, _ = translation_edit_records_and_descriptions(translation, known_variants)
+    return records
 
 
 def _translation(translation, event_id, evidence, known_variants, labels):
@@ -144,7 +155,7 @@ def _translation(translation, event_id, evidence, known_variants, labels):
     transcripts = sorted(context.transcripts, key=lambda t: t.id)
     offset, cdna = orf.offset_to_first_complete_codon, orf.cdna_sequence
     translated = 3 * (len(translation.amino_acids) + int(translation.ends_with_stop_codon))
-    edits = translation_edit_records(translation, known_variants)
+    edits, descriptions = translation_edit_records_and_descriptions(translation, known_variants)
     return dict(
         translation_id=content_identifier("translation", [
             event_id, cdna, offset, [t.id for t in transcripts], translation.amino_acids,
@@ -164,7 +175,7 @@ def _translation(translation, event_id, evidence, known_variants, labels):
         mismatches_before_variant=orf.num_mismatches_before_variant,
         mismatches_after_variant=orf.num_mismatches_after_variant,
         observed_edits=edits,
-        reference_comparison=reference_comparison(translation, edits),
+        reference_comparison=reference_comparison(translation, edits, variant_descriptions=descriptions),
         coding_support=coding_interval_support(
             translation.reads, cdna, orf.variant_cdna_interval_start,
             (offset, offset + translated), context.strand,
@@ -199,6 +210,17 @@ def protein_hypothesis_id(protein, event_id):
         protein.ends_with_stop_codon, protein.frameshift])
 
 
+def _consensus_difference_summary(translations):
+    summaries = [t["reference_comparison"]["difference_summary"] for t in translations]
+    if not summaries:
+        return summarize_protein_differences([], provenance_status="partial")
+    first = summaries[0]
+    if all(other == first for other in summaries[1:]):
+        return first
+    shared = [d for d in first["differences"] if all(d in other["differences"] for other in summaries[1:])]
+    return summarize_protein_differences(shared, provenance_status="partial")
+
+
 def _protein(protein, rank, event_id, evidence, labels):
     translations = sorted((_translation(t, event_id, evidence, protein.known_variants, labels)
                            for t in protein.translations),
@@ -216,6 +238,7 @@ def _protein(protein, rank, event_id, evidence, labels):
         c_terminus="stop_codon" if protein.ends_with_stop_codon else "no_stop_in_context",
         transcript_ids=list(protein.transcript_ids), transcript_names=list(protein.transcript_names),
         gene_ids=list(protein.gene_ids), gene_names=list(protein.gene_names),
+        difference_summary=_consensus_difference_summary(translations),
         rna_support=evidence.support(protein.supporting_reads, "reads_assembled_into_this_protein", labels),
         translations=translations)
 

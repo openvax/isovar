@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, TypedDict
 
 from .genetic_code import translate_cdna
+from .protein_differences import (
+    ProteinDifference,
+    ProteinDifferenceSummary,
+    protein_differences_from_translation,
+)
 from .protein_window_comparison import ProteinComparison, compare_protein_windows, reference_window_stop
 from .transcript_edit_helpers import transcript_edit_from_variant
 
@@ -38,10 +43,17 @@ class ReferenceComparison(TypedDict):
     reference_allele_length: int
     observed_allele_length: int
     amino_acid_origins: dict[str, str]
+    protein_differences: list[ProteinDifference]
+    difference_summary: ProteinDifferenceSummary
     provenance_scope: str
 
 
-def reference_comparison(translation: Translation, edits: Sequence[ObservedEdit]) -> ReferenceComparison:
+def reference_comparison(
+        translation: Translation,
+        edits: Sequence[ObservedEdit],
+        *,
+        variant_descriptions: Mapping[str, str] | None = None,
+) -> ReferenceComparison:
     """Keep the annotation comparator distinct from the same-RNA counterfactual.
 
     Edit provenance is attached only when replaying the transcript edits exactly
@@ -110,6 +122,13 @@ def reference_comparison(translation: Translation, edits: Sequence[ObservedEdit]
     by_position: dict[int, set[str]] = {}
     for i, origin in origins:
         by_position.setdefault(i, set()).add(origin)
+    diff_summary = protein_differences_from_translation(
+        translation,
+        edits,
+        reference_window=reference_amino,
+        reference_stop=reference_stop,
+        variant_descriptions=variant_descriptions,
+    )
     return dict(reference_protein_window=reference_amino,
                 reference_stop_in_context=reference_stop,
                 reference_allele_counterfactual_protein=counter_window,
@@ -123,4 +142,6 @@ def reference_comparison(translation: Translation, edits: Sequence[ObservedEdit]
                 observed_allele_length=end - begin,
                 amino_acid_origins={str(i): next(iter(values)) for i, values in by_position.items()
                                     if len(values) == 1},
+                protein_differences=diff_summary['differences'],
+                difference_summary=diff_summary,
                 provenance_scope='codons directly touched by exactly replayed transcript edits')

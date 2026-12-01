@@ -3,6 +3,7 @@
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from .protein_differences import format_protein_differences
 from .protein_window_comparison import ComparisonStatus
 
 
@@ -57,6 +58,7 @@ def protein_report_record(protein: Mapping[str, Any], call_id: str) -> dict[str,
                    for t in protein["translations"]]
     changed_counts = {row.get("changed_residue_count") for row in comparisons}
     state = protein_comparison_status(protein)
+    diff_summary = protein.get("difference_summary") or selected.get("reference_comparison", {}).get("difference_summary")
     return dict(
         call_id=call_id, rank=str(protein["isovar_rank"]), protein_sequence=protein["amino_acids"],
         mutation_start_idx=str(protein["mutation_interval"][0]),
@@ -66,6 +68,9 @@ def protein_report_record(protein: Mapping[str, Any], call_id: str) -> dict[str,
         comparison_status=state, focal_comparison_status=protein_comparison_status(protein, focal=True),
         changed_residue_count=next(iter(changed_counts))
             if len(changed_counts) == 1 and state != "unresolved" else None,
+        difference_causes=";".join(diff_summary["causes_present"]) if diff_summary else "",
+        difference_interactions=";".join(diff_summary["interactions_present"]) if diff_summary else "",
+        protein_differences=format_protein_differences(diff_summary),
         displayed_translation_id=selected["translation_id"],
         coding_interval=coverage["coding_interval"],
         window_fragments=coverage["allele_observation_span_support"]["fragments"],
