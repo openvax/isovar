@@ -16,7 +16,7 @@
 from collections import OrderedDict
 
 from pysam import AlignmentFile
-from varcode import load_vcf
+from varcode import GermlineContext, load_vcf
 
 from .default_parameters import (
     DEFAULT_FILTER_FLAGS as DEFAULT_FILTER_FLAGS,
@@ -184,6 +184,9 @@ def run_isovar(
     for variant in germline_variants:
         require_literal_variant(variant)
     known_variants = KnownVariants(somatic=variants, germline=germline_variants)
+    germline_context = (
+        GermlineContext.from_variants(germline_variants)
+        if germline_variants else None)
 
     if isinstance(alignment_file, str):
         alignment_file = AlignmentFile(
@@ -207,9 +210,12 @@ def run_isovar(
         assessment, protein_sequences = _assess_and_select(
             protein_sequence_creator, variant, read_evidence, transcript_id_whitelist)
         protein_sequences = [p.with_known_variants(known_variants) for p in protein_sequences]
-        predicted_effect = top_varcode_effect(
+        predicted_effect_kwargs = dict(
             variant=variant,
             transcript_id_whitelist=transcript_id_whitelist)
+        if germline_context is not None:
+            predicted_effect_kwargs["germline"] = germline_context
+        predicted_effect = top_varcode_effect(**predicted_effect_kwargs)
         isovar_result = IsovarResult(
             variant=variant,
             predicted_effect=predicted_effect,

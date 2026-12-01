@@ -1,0 +1,317 @@
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Regression tests for cis-germline effect matching (#758) and cis-phased MNVs (#759).
+
+Each case uses real GRCh38 coordinates uncovered in the COLO829 / HCC1395 proteome audit:
+- PRC1 (COLO829): somatic p.G507E in cis with germline p.Y511C (#758).
+- PTBP3 (COLO829): adjacent dinucleotide MNV CCT>TTT (p.P43F, not p.P43L or p.P43S) (#759).
+- KATNA1 (COLO829): adjacent dinucleotide MNV CCA>TTA (p.P241L, not ghost p.P241S) (#759).
+- FKTN (HCC1395): same-codon 2-bp-apart MNV GAT>AAA (p.D225K, not p.D225N or p.D225E) (#759).
+"""
+
+import pysam
+from varcode import GermlineContext, Variant
+
+from isovar import (
+    IsovarReadPhasing,
+    export_patient_background_pairs,
+    run_isovar,
+)
+from isovar.dna import reverse_complement_dna
+from isovar.effect_prediction import (
+    effect_protein_comparisons,
+    predicted_effects_for_variant,
+    top_varcode_effect,
+)
+from tests.genomes_for_testing import grch38
+
+
+def _transcript_spliced_read_segments(transcript, variants, *, flank_exons=1):
+    """Build (contig, ref_start_0based, cigar, genomic_query_seq) spanning the exons around ``variants``.
+
+    Applies every SNV in ``variants`` directly to the transcript's spliced cDNA so
+    plus- and minus-strand transcripts both emit exact forward-strand BAM records.
+    """
+    positions = sorted(v.start for v in variants)
+    exons = sorted(transcript.exons, key=lambda e: e.start)
+    hit_indices = [
+        i for i, exon in enumerate(exons)
+        if any(exon.start <= p <= exon.end for p in positions)
+    ]
+    lo = max(0, min(hit_indices) - flank_exons)
+    hi = min(len(exons) - 1, max(hit_indices) + flank_exons)
+    selected = exons[lo:hi + 1]
+
+    # Map transcript cDNA bases onto genomic coordinates (1-based).
+    cdna = list(transcript.sequence)
+    for variant in variants:
+        assert len(variant.ref) == 1 and len(variant.alt) == 1
+        offset = transcript.spliced_offset(variant.start)
+        expected_ref = (
+            variant.ref if transcript.strand == "+"
+            else reverse_complement_dna(variant.ref)
+        )
+        assert cdna[offset] == expected_ref, (
+            f"Reference mismatch at {variant}: expected {expected_ref}, got {cdna[offset]}"
+        )
+        cdna[offset] = (
+            variant.alt if transcript.strand == "+"
+            else reverse_complement_dna(variant.alt)
+        )
+    mutated_cdna = "".join(cdna)
+
+    cigar_parts = []
+    seq_parts = []
+    prev_end = None
+    for exon in selected:
+        if prev_end is not None:
+            intron_len = exon.start - prev_end - 1
+            if intron_len > 0:
+                cigar_parts.append(f"{intron_len}N")
+        if transcript.strand == "+":
+            s0 = transcript.spliced_offset(exon.start)
+            s1 = transcript.spliced_offset(exon.end) + 1
+            exon_genomic_seq = mutated_cdna[s0:s1]
+        else:
+            s0 = transcript.spliced_offset(exon.end)
+            s1 = transcript.spliced_offset(exon.start) + 1
+            exon_genomic_seq = reverse_complement_dna(mutated_cdna[s0:s1])
+        cigar_parts.append(f"{len(exon_genomic_seq)}M")
+        seq_parts.append(exon_genomic_seq)
+        prev_end = exon.end
+
+    return (
+        transcript.contig,
+        selected[0].start - 1,
+        "".join(cigar_parts),
+        "".join(seq_parts),
+    )
+
+
+def _write_synthetic_bam(path, contig, ref_start, cigar, sequence, *, num_reads=6, contig_len=250_000_000):
+    header = pysam.AlignmentHeader.from_dict(
+        {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": contig, "LN": contig_len}]}
+    )
+    unsorted = path.with_suffix(".unsorted.bam")
+    with pysam.AlignmentFile(str(unsorted), "wb", header=header) as out:
+        for i in range(num_reads):
+            rec = pysam.AlignedSegment(header)
+            rec.query_name = f"read_{i}"
+            rec.reference_id = header.get_tid(contig)
+            rec.reference_start = ref_start
+            rec.cigarstring = cigar
+            rec.flag = 0
+            rec.query_sequence = sequence
+            rec.query_qualities = pysam.qualitystring_to_array("I" * len(sequence))
+            rec.mapping_quality = 60
+            out.write(rec)
+    pysam.sort("-o", str(path), str(unsorted))
+    pysam.index(str(path))
+    unsorted.unlink()
+    return path
+
+
+def test_top_varcode_effect_forwards_germline_context_prc1():
+    """#758: predicted_effects_for_variant and top_varcode_effect forward GermlineContext."""
+    v_som = Variant("15", 90970456, "C", "T", genome=grch38)
+    v_germ = Variant("15", 90970444, "T", "C", genome=grch38)
+    gc = GermlineContext.from_variants([v_germ])
+    tid = "ENST00000394249"
+
+    eff_without = top_varcode_effect(v_som, transcript_id_whitelist={tid})
+    eff_with = top_varcode_effect(v_som, transcript_id_whitelist={tid}, germline=gc)
+    eff_fallback = top_varcode_effect(v_som, transcript_id_whitelist={"ENST_DOES_NOT_EXIST"}, germline=gc)
+
+    muts_without = [mut for _, _, mut in effect_protein_comparisons(eff_without) if mut]
+    muts_with = [mut for _, _, mut in effect_protein_comparisons(eff_with) if mut]
+    muts_fallback = [mut for _, _, mut in effect_protein_comparisons(eff_fallback) if mut]
+
+    assert len(muts_without) == 1
+    assert "IRPIFEGTVYHSPV" in muts_without[0]
+    assert "IRPIFEGTVCHSPV" not in muts_without[0]
+
+    assert any("IRPIFEGTVYHSPV" in m for m in muts_with)
+    assert any("IRPIFEGTVCHSPV" in m for m in muts_with)
+    assert any("IRPIFEGTVCHSPV" in m for m in muts_fallback)
+
+    # Also verify predicted_effects_for_variant accepts germline directly.
+    effects = predicted_effects_for_variant(v_som, transcript_id_whitelist={tid}, germline=gc)
+    assert len(effects) == 1
+    assert any("IRPIFEGTVCHSPV" in m for _, _, m in effect_protein_comparisons(effects[0]) if m)
+
+
+def test_predicted_effects_omits_germline_kwarg_when_none():
+    """Backward compatibility: germline=None must not pass a germline kwarg to variant.effects."""
+    seen_kwargs = []
+
+    class _StubCollection(list):
+        def clone_with_new_elements(self, elems):
+            return _StubCollection(elems)
+
+    class _StubVariant:
+        def effects(self, **kwargs):
+            seen_kwargs.append(kwargs)
+            return _StubCollection()
+
+    predicted_effects_for_variant(_StubVariant())
+    assert seen_kwargs == [{"raise_on_error": False}]
+
+
+def test_run_isovar_matches_cis_germline_predicted_effect_prc1(tmp_path):
+    """#758: run_isovar(germline_variants=...) passes GermlineContext to top_varcode_effect."""
+    v_som = Variant("15", 90970456, "C", "T", genome=grch38)
+    v_germ = Variant("15", 90970444, "T", "C", genome=grch38)
+    tid = "ENST00000394249"
+    tx = grch38.transcript_by_id(tid)
+
+    contig, ref_start, cigar, seq = _transcript_spliced_read_segments(tx, [v_som, v_germ], flank_exons=0)
+    bam_path = _write_synthetic_bam(tmp_path / "prc1.bam", contig, ref_start, cigar, seq)
+
+    with pysam.AlignmentFile(str(bam_path)) as bam:
+        without_germline, = run_isovar([v_som], bam, transcript_id_whitelist={tid})
+    with pysam.AlignmentFile(str(bam_path)) as bam:
+        with_germline, = run_isovar(
+            [v_som], bam, transcript_id_whitelist={tid}, germline_variants=[v_germ]
+        )
+
+    # Both runs assemble the true cis-phased peptide from RNA reads (G507E + Y511C).
+    assert "IRPIFEGTVCHSPV" in without_germline.top_protein_sequence.amino_acids
+    assert "IRPIFEGTVCHSPV" in with_germline.top_protein_sequence.amino_acids
+
+    # Without germline_variants, Y511C is unexplained and mismatches the reference-only prediction.
+    assert without_germline.num_unexplained_edits_in_top_protein_sequence == 1
+    assert without_germline.germline_variants_in_top_protein_sequence == set()
+    assert without_germline.protein_sequence_matches_predicted_mutation_effect is False
+    assert without_germline.num_amino_acid_mismatches_from_predicted_effect == 1
+
+    # With germline_variants, Y511C is attributed and predicted_effect includes the cis outcome.
+    assert with_germline.germline_variants_in_top_protein_sequence == {v_germ}
+    assert with_germline.num_unexplained_edits_in_top_protein_sequence == 0
+    assert with_germline.protein_sequence_matches_predicted_mutation_effect is True
+    assert with_germline.num_amino_acid_mismatches_from_predicted_effect == 0
+
+    # Patient background pair keeps cis-germline C511 in baseline while reverting only somatic G507E.
+    payload = export_patient_background_pairs([with_germline], sample_id="COLO829", source="RNA")
+    pair, = payload["events"][0]["pairs"]
+    assert pair["state"] == "paired"
+    assert "IRPIFEGTVCHSPV" in pair["mutant"]["protein_sequence"]
+    assert "IRPIFGGTVCHSPV" in pair["baseline"]["protein_sequence"]
+
+
+def test_ptbp3_dinucleotide_mnv_translates_phased_pro_to_phe(tmp_path):
+    """#759: PTBP3 cis dinucleotide MNV CCT>TTT translates Pro->Phe, not single-SNV Leu/Ser."""
+    v_p43l = Variant("9", 112297849, "G", "A", genome=grch38)  # CCT -> CTT (p.P43L)
+    v_p43s = Variant("9", 112297850, "G", "A", genome=grch38)  # CCT -> TCT (p.P43S)
+    tid = "ENST00000458258"
+    tx = grch38.transcript_by_id(tid)
+
+    contig, ref_start, cigar, seq = _transcript_spliced_read_segments(tx, [v_p43l, v_p43s], flank_exons=1)
+    bam_path = _write_synthetic_bam(tmp_path / "ptbp3.bam", contig, ref_start, cigar, seq)
+
+    with pysam.AlignmentFile(str(bam_path)) as bam:
+        results = run_isovar([v_p43l, v_p43s], bam, transcript_id_whitelist={tid})
+    by_var = {r.variant: r for r in results}
+
+    for focal, partner in [(v_p43l, v_p43s), (v_p43s, v_p43l)]:
+        res = by_var[focal]
+        aa = res.top_protein_sequence.amino_acids
+        # True phased codon is TTT (Phe), NOT CTT (Leu) or TCT (Ser).
+        assert "NSSTFSTANG" in aa
+        assert "NSSTLSTANG" not in aa
+        assert "NSSTSSTANG" not in aa
+        assert res.co_somatic_variants_in_top_protein_sequence == {partner}
+        assert res.num_unexplained_edits_in_top_protein_sequence == 0
+
+    assert IsovarReadPhasing(results).in_cis(v_p43l, v_p43s) is True
+
+    # Reverting the full somatic haplotype restores wildtype Pro (CCT); focal-only reverts one base.
+    haplotype_payload = export_patient_background_pairs(
+        [by_var[v_p43l]], sample_id="COLO829", source="RNA", baseline="supplied_somatic_haplotype"
+    )
+    haplotype_pair, = haplotype_payload["events"][0]["pairs"]
+    assert "NSSTFSTANG" in haplotype_pair["mutant"]["protein_sequence"]
+    assert "NSSTPSTANG" in haplotype_pair["baseline"]["protein_sequence"]
+    assert {e["origin"] for e in haplotype_pair["removed_edits"]} == {
+        "nominated_variant", "co_somatic_variant"
+    }
+
+    focal_payload = export_patient_background_pairs(
+        [by_var[v_p43l]], sample_id="COLO829", source="RNA", baseline="focal"
+    )
+    focal_pair, = focal_payload["events"][0]["pairs"]
+    assert "NSSTSSTANG" in focal_pair["baseline"]["protein_sequence"]
+
+
+def test_katna1_dinucleotide_mnv_avoids_ghost_p241s_peptide(tmp_path):
+    """#759: KATNA1 cis dinucleotide MNV CCA>TTA translates p.P241L, never ghost p.P241S."""
+    v_p241l = Variant("6", 149603275, "G", "A", genome=grch38)  # CCA -> CTA (p.P241L)
+    v_p241s = Variant("6", 149603276, "G", "A", genome=grch38)  # CCA -> TCA (p.P241S)
+    tid = "ENST00000367411"
+    tx = grch38.transcript_by_id(tid)
+
+    contig, ref_start, cigar, seq = _transcript_spliced_read_segments(tx, [v_p241l, v_p241s], flank_exons=1)
+    bam_path = _write_synthetic_bam(tmp_path / "katna1.bam", contig, ref_start, cigar, seq)
+
+    with pysam.AlignmentFile(str(bam_path)) as bam:
+        results = run_isovar([v_p241l, v_p241s], bam, transcript_id_whitelist={tid})
+    by_var = {r.variant: r for r in results}
+
+    # Even for the v_p241s record (isolated DNA prediction p.P241S), RNA assembly translates Leu (TTA).
+    res_s = by_var[v_p241s]
+    assert res_s.predicted_effect.short_description == "p.P241S"
+    assert "RLWKGV" in res_s.top_protein_sequence.amino_acids
+    assert "RSWKGV" not in res_s.top_protein_sequence.amino_acids
+    assert res_s.co_somatic_variants_in_top_protein_sequence == {v_p241l}
+    assert res_s.num_unexplained_edits_in_top_protein_sequence == 0
+    assert IsovarReadPhasing(results).in_cis(v_p241l, v_p241s) is True
+
+    haplotype_payload = export_patient_background_pairs(
+        [res_s], sample_id="COLO829", source="RNA", baseline="supplied_somatic_haplotype"
+    )
+    pair, = haplotype_payload["events"][0]["pairs"]
+    assert "RLWKGV" in pair["mutant"]["protein_sequence"]
+    assert "RPWKGV" in pair["baseline"]["protein_sequence"]
+
+
+def test_fktn_same_codon_split_mnv_translates_phased_asp_to_lys(tmp_path):
+    """#759: FKTN same-codon split MNV GAT>AAA translates Asp->Lys, not single-SNV Asn/Glu."""
+    v_d225n = Variant("9", 105607844, "G", "A", genome=grch38)  # GAT -> AAT (p.D225N)
+    v_d225e = Variant("9", 105607846, "T", "A", genome=grch38)  # GAT -> GAA (p.D225E)
+    tid = "ENST00000223528"
+    tx = grch38.transcript_by_id(tid)
+
+    contig, ref_start, cigar, seq = _transcript_spliced_read_segments(tx, [v_d225n, v_d225e], flank_exons=0)
+    bam_path = _write_synthetic_bam(tmp_path / "fktn.bam", contig, ref_start, cigar, seq)
+
+    with pysam.AlignmentFile(str(bam_path)) as bam:
+        results = run_isovar([v_d225n, v_d225e], bam, transcript_id_whitelist={tid})
+    by_var = {r.variant: r for r in results}
+
+    for focal, partner in [(v_d225n, v_d225e), (v_d225e, v_d225n)]:
+        res = by_var[focal]
+        aa = res.top_protein_sequence.amino_acids
+        # True phased codon is AAA (Lys), NOT AAT (Asn) or GAA (Glu).
+        assert "VTVKGL" in aa
+        assert "VTVNGL" not in aa
+        assert "VTVEGL" not in aa
+        assert res.co_somatic_variants_in_top_protein_sequence == {partner}
+        assert res.num_unexplained_edits_in_top_protein_sequence == 0
+
+    assert IsovarReadPhasing(results).in_cis(v_d225n, v_d225e) is True
+
+    haplotype_payload = export_patient_background_pairs(
+        [by_var[v_d225n]], sample_id="HCC1395", source="RNA", baseline="supplied_somatic_haplotype"
+    )
+    pair, = haplotype_payload["events"][0]["pairs"]
+    assert "VTVKGL" in pair["mutant"]["protein_sequence"]
+    assert "VTVDGL" in pair["baseline"]["protein_sequence"]
