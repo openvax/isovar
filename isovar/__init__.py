@@ -14,7 +14,7 @@
 
 from importlib import import_module
 
-__version__ = "1.102.0"
+__version__ = "1.103.0"
 
 # Lazily resolved top-level public API so importing ``isovar`` (or its CLI)
 # stays fast and avoids loading heavy runtime dependencies until needed.
@@ -39,6 +39,9 @@ _LAZY_EXPORTS = {
     "IsovarMutantTranscript": (".mutant_transcript_source", "IsovarMutantTranscript"),
     "PhaseGroup": (".phase_group", "PhaseGroup"),
     "export_protein_hypotheses": (".protein_hypotheses", "export_protein_hypotheses"),
+    "format_protein_differences": (".protein_differences", "format_protein_differences"),
+    "protein_difference_from_junction": (".protein_differences", "protein_difference_from_junction"),
+    "summarize_protein_differences": (".protein_differences", "summarize_protein_differences"),
     "read_group_metadata": (".protein_hypotheses", "read_group_metadata"),
     "write_protein_hypotheses": (".protein_hypotheses", "write_protein_hypotheses"),
     "from_protein_hypotheses": (".proteome", "from_protein_hypotheses"),

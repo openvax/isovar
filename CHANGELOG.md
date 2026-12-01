@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.103.0
+
+Fixes #763.
+
+- Add unified per-interval provenance for differences from reference in protein
+  sequences (`isovar/protein_differences.py`: `ProteinDifference`,
+  `ProteinDifferenceSummary`, `protein_differences_from_translation`,
+  `protein_difference_from_junction`, `summarize_protein_differences`, and
+  `format_protein_differences`):
+  - Classifies every altered interval by canonical cause (`somatic`,
+    `co_somatic`, `germline`, `splicing`, `structural_variant`, `unexplained`)
+    and interaction (`none`, `same_codon`, `frameshift_x_variant`,
+    `splice_x_variant`, plus window-level `cis_haplotype`).
+  - Fixes silent omission of same-codon multi-origin interactions (e.g. `PTBP3`
+    `CCT>TTT`), in-frame deletions (`alt_bases == ""`), frameshift tails,
+    frameshift-rescue blocks, and downstream variants inside shifted frames.
+- Surface `protein_differences` / `difference_summary` additively in
+  `export_protein_hypotheses` (`reference_comparison` and hypothesis records,
+  preserved into ORFdata `Proteome`), `protein_report_record()`, and flat
+  `IsovarResult.to_record()` columns (`top_protein_difference_causes`,
+  `top_protein_difference_interactions`, `top_protein_differences`).
+
 ## 1.102.0
 
 Fixes #760.
