@@ -22,6 +22,57 @@ from .reference_coding_sequence_key import ReferenceCodingSequenceKey
 from .variant_helpers import require_literal_variant
 
 
+def reference_contexts_and_exclusions_for_variant(
+        variant,
+        context_size=REFERENCE_CONTEXT_SIZE,
+        transcript_id_whitelist=None):
+    """Build ReferenceContext objects and structured per-transcript exclusions.
+
+    Parameters
+    ----------
+    variant : varcode.Variant
+        Literal somatic or germline variant.
+    context_size : int, optional
+        Maximum nucleotides to include before and after the variant locus.
+    transcript_id_whitelist : set, optional
+        If provided, restrict evaluation to transcripts with these IDs.
+
+    Returns
+    -------
+    tuple of (list[ReferenceContext], list[ExcludedReferenceContext])
+        Sorted coding reference contexts and structured diagnostics explaining
+        every overlapping coding transcript that did not yield a context (such
+        as ``spans_splice_junction``, ``reference_sequence_mismatch``, or
+        ``no_exonic_reference_bases``).
+    """
+    require_literal_variant(variant)
+    overlapping_transcripts = reference_coding_transcripts_for_variant(
+        variant=variant,
+        transcript_id_whitelist=transcript_id_whitelist)
+
+    sequence_groups = defaultdict(list)
+    exclusions = []
+
+    for transcript in overlapping_transcripts:
+        key, exclusion = ReferenceCodingSequenceKey.from_variant_and_transcript_with_reason(
+            variant=variant,
+            transcript=transcript,
+            context_size=context_size)
+        if key is not None:
+            sequence_groups[key].append(transcript)
+        elif exclusion is not None:
+            exclusions.append(exclusion)
+
+    reference_contexts = [
+        ReferenceContext.from_reference_coding_sequence_key(
+            key, variant, matching_transcripts)
+        for (key, matching_transcripts) in sequence_groups.items()
+    ]
+    reference_contexts.sort(
+        key=ReferenceContext.sort_key_decreasing_max_length_transcript_cds)
+    return reference_contexts, exclusions
+
+
 def reference_contexts_for_variant(
         variant,
         context_size=REFERENCE_CONTEXT_SIZE,
@@ -39,31 +90,10 @@ def reference_contexts_for_variant(
     Returns list of ReferenceContext objects, sorted by maximum length of
     coding sequence of any supporting transcripts.
     """
-    require_literal_variant(variant)
-    overlapping_transcripts = reference_coding_transcripts_for_variant(
+    reference_contexts, _ = reference_contexts_and_exclusions_for_variant(
         variant=variant,
+        context_size=context_size,
         transcript_id_whitelist=transcript_id_whitelist)
-
-    # dictionary mapping SequenceKeyWithReadingFrame keys to list of
-    # transcript objects
-    sequence_groups = defaultdict(list)
-
-    for transcript in overlapping_transcripts:
-        reference_coding_sequence_key = \
-            ReferenceCodingSequenceKey.from_variant_and_transcript(
-                variant=variant,
-                transcript=transcript,
-                context_size=context_size)
-        if reference_coding_sequence_key is not None:
-            sequence_groups[reference_coding_sequence_key].append(transcript)
-
-    reference_contexts = [
-        ReferenceContext.from_reference_coding_sequence_key(
-            key, variant, matching_transcripts)
-        for (key, matching_transcripts) in sequence_groups.items()
-    ]
-    reference_contexts.sort(
-        key=ReferenceContext.sort_key_decreasing_max_length_transcript_cds)
     return reference_contexts
 
 
