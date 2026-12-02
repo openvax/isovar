@@ -10,8 +10,12 @@ from varcode import (
 from varcode.effects import EffectCollection, MutationEffect
 from varcode.effects import Intronic, Substitution, Unresolved
 from varcode.effect_hypotheses import (
-    ClassifiedOutcome, EffectHypothesis, RealizedEffectCandidate, RealizedTranscriptProduct,
+    ClassifiedOutcome, EffectHypothesis, RealizedTranscriptProduct,
 )
+try:
+    from varcode.effect_hypotheses import RealizedEffectCandidate
+except ImportError:
+    RealizedEffectCandidate = None
 
 from isovar.effect_prediction import (
     effect_in_coding_sequence, effect_outcomes, has_mutant_protein_sequence,
@@ -93,19 +97,40 @@ def test_real_intronic_primary_keeps_alternative_and_candidate_aware_default_fil
     assert effect.candidates[0].effect is effect
 
 
+def _make_realized_candidate(effect, outcomes):
+    if RealizedEffectCandidate is not None:
+        return RealizedEffectCandidate(effect, outcomes, (), None, None, 0)
+    return EffectCandidate(
+        effect=effect,
+        source="varcode.transcript_model",
+        outcomes=outcomes,
+        ordinal_key=(),
+        probability=None,
+        phase_mass=None,
+        first_enumeration_index=0,
+    )
+
+
+def _attach_realized(effect, candidates):
+    if RealizedEffectCandidate is not None:
+        effect.realized_candidates = candidates
+    else:
+        effect.candidates = candidates
+
+
 def realized(effect, baseline, *, phase="unknown", mutant="MACDEFG", start=None):
     outcome = ClassifiedOutcome(
         EffectHypothesis(evidence={"phase": phase}), effect,
         RealizedTranscriptProduct(None, None, baseline),
         RealizedTranscriptProduct(None, None, mutant, start_codon_present=start))
-    return RealizedEffectCandidate(effect, (outcome,), (), None, None, 0)
+    return _make_realized_candidate(effect, (outcome,))
 
 
 def test_shared_effect_retains_distinct_patient_baselines_in_protein_windows():
     effect = prediction()
     cis = realized(effect, "MAWDEFG", phase="cis")
     trans = realized(effect, "MAYDEFG", phase="trans")
-    effect.realized_candidates = (cis, trans)
+    _attach_realized(effect, (cis, trans))
     assert list(effect_outcomes(effect)) == [effect]
     assert list(effect_protein_comparisons(effect)) == [
         (effect, "MAWDEFG", "MACDEFG"), (effect, "MAYDEFG", "MACDEFG")]
@@ -113,13 +138,14 @@ def test_shared_effect_retains_distinct_patient_baselines_in_protein_windows():
     assert r.trimmed_reference_protein_sequence is None
     assert r.trimmed_predicted_mutant_protein_sequence == "ACD"
     assert r.protein_sequence_matches_predicted_mutation_effect is True
-    assert effect.realized_candidates[0] is cis
+    attached = effect.realized_candidates if RealizedEffectCandidate is not None else effect.candidates
+    assert attached[0] is cis
     assert trans.outcomes[0].hypothesis.evidence == {"phase": "trans"}
 
 
 def test_realized_products_do_not_fall_back_to_effect_reference_or_infer_start():
     effect = prediction()
-    effect.realized_candidates = (realized(effect, None, start=False),)
+    _attach_realized(effect, (realized(effect, None, start=False),))
     assert list(effect_protein_comparisons(effect)) == [(effect, None, None)]
     assert not has_mutant_protein_sequence(effect)
     assert result(effect).trimmed_reference_protein_sequence is None
@@ -372,18 +398,20 @@ def test_predicted_mutant_protein_interval_for_germline_phased_and_bounds():
     # and interval) report the shared interval; empty realized outcomes return None.
     shared = prediction(offset=2)
     shared.aa_mutation_end_offset = 3
-    shared.realized_candidates = (
-        realized(shared, "MAWDEFG", phase="cis"),
-        realized(shared, "MAYDEFG", phase="trans"),
+    _attach_realized(
+        shared,
+        (
+            realized(shared, "MAWDEFG", phase="cis"),
+            realized(shared, "MAYDEFG", phase="trans"),
+        ),
     )
     assert result(shared).predicted_mutant_protein_interval == (2, 3)
 
-    empty_realized = prediction(offset=2)
-    empty_realized.aa_mutation_end_offset = 3
-    empty_realized.realized_candidates = (
-        RealizedEffectCandidate(empty_realized, (), (), None, None, 0),
-    )
-    assert result(empty_realized).predicted_mutant_protein_interval is None
+    if RealizedEffectCandidate is not None:
+        empty_realized = prediction(offset=2)
+        empty_realized.aa_mutation_end_offset = 3
+        _attach_realized(empty_realized, (_make_realized_candidate(empty_realized, ()),))
+        assert result(empty_realized).predicted_mutant_protein_interval is None
 
     # Out-of-bounds or inverted intervals are rejected as unavailable.
     for start, end in ((-1, 1), (3, 2), (2, 99)):

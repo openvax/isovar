@@ -29,7 +29,10 @@ from varcode.effects import (
     Insertion,
     Unresolved,
 )
-from varcode.effect_hypotheses import RealizedEffectCandidate
+try:
+    from varcode.effect_hypotheses import RealizedEffectCandidate
+except ImportError:  # varcode >= 14 unified realized outcomes onto EffectCandidate
+    RealizedEffectCandidate = None
 
 from .logging import get_logger
 from .read_phasing import IsovarReadPhasing
@@ -92,7 +95,15 @@ def effect_protein_comparisons(
     """
     for terminal, path in iter_candidate_paths(effect):
         candidate = path[-1] if path else None
-        if terminal is not None and isinstance(candidate, RealizedEffectCandidate):
+        is_realized = (
+            candidate is not None
+            and (
+                (RealizedEffectCandidate is not None and isinstance(candidate, RealizedEffectCandidate))
+                or getattr(candidate, "has_enumerated_outcomes", False)
+                or bool(getattr(candidate, "outcomes", ()))
+            )
+        )
+        if terminal is not None and is_realized:
             if not candidate.outcomes:
                 yield None, None, None
             for outcome in candidate.outcomes:
