@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.104.1
+
+Fixes #770.
+
+- Anchor RNA-to-predicted-protein alignment using the variant's genomic coding
+  codon index alongside Varcode's 3'-shifted ``aa_mutation_start_offset`` in
+  both ``IsovarResult._trimmed_predicted_protein_pairs`` and
+  ``isovar.full_protein_verification``, fixing false mismatches on homopolymer
+  frameshifts such as COLO829 ``MT-ND5 p.N30fs`` (#770).
+- Add end-to-end mitochondrial VCF (`chrM` 16,569-bp rCRS) + `chrM` BAM
+  regression tests covering COLO829 ``MT-ND5 p.N30fs`` and HCC1395
+  ``MT-ND6 p.A142V``.
+
 ## 1.104.0
 
 Fixes #762 and #759.
