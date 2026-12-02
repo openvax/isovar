@@ -25,6 +25,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
 from .effect_prediction import effect_protein_comparisons
+from .variant_helpers import interbase_range_affected_by_variant_on_transcript
 
 
 def _base_transcript_id(transcript_id: str | None) -> str | None:
@@ -125,6 +126,7 @@ def verify_full_protein_against_rna_contexts(
         contexts: Iterable[Any],
         *,
         transcript_id: str | None = None,
+        genomic_mutation_start_idx: int | None = None,
 ) -> dict[str, Any]:
     """Verify a full-length mutant protein against observed local RNA translations.
 
@@ -167,15 +169,31 @@ def verify_full_protein_against_rna_contexts(
         if not rec["amino_acids"] or not _context_matches_transcript(rec, transcript_id):
             continue
         seq = rec["amino_acids"]
-        offset = mutation_start_idx - rec["mutation_start_idx"]
-        expected_mut_end = min(mutation_end_idx, offset + len(seq))
-        mut_end_ok = (offset + rec["mutation_end_idx"]) == expected_mut_end
-        in_bounds = 0 <= offset and (offset + len(seq)) <= len(full_protein)
-        stop_ok = (
-            not rec["ends_with_stop_codon"]
-            or (offset + len(seq)) == len(full_protein)
+        candidate_offsets = [mutation_start_idx - rec["mutation_start_idx"]]
+        if (
+            genomic_mutation_start_idx is not None
+            and genomic_mutation_start_idx != mutation_start_idx
+        ):
+            genomic_off = genomic_mutation_start_idx - rec["mutation_start_idx"]
+            if genomic_off not in candidate_offsets:
+                candidate_offsets.append(genomic_off)
+
+        eval_candidates = []
+        for offset in candidate_offsets:
+            expected_mut_end = min(mutation_end_idx, offset + len(seq))
+            mut_end_ok = (offset + rec["mutation_end_idx"]) == expected_mut_end
+            in_bounds = 0 <= offset and (offset + len(seq)) <= len(full_protein)
+            stop_ok = (
+                not rec["ends_with_stop_codon"]
+                or (offset + len(seq)) == len(full_protein)
+            )
+            mismatches = _aligned_mismatches(full_protein, offset, seq)
+            ok = in_bounds and mut_end_ok and stop_ok and not mismatches
+            eval_candidates.append((not ok, len(mismatches), offset, in_bounds, mut_end_ok, stop_ok, mismatches))
+
+        _, _, offset, in_bounds, mut_end_ok, stop_ok, mismatches = min(
+            eval_candidates, key=lambda item: (item[0], item[1])
         )
-        mismatches = _aligned_mismatches(full_protein, offset, seq)
         if in_bounds and mut_end_ok and stop_ok and not mismatches:
             matched.append({
                 **rec,
@@ -392,12 +410,25 @@ def phased_full_protein_hypotheses(
             mut_start, mut_end = _mutant_interval_for_effect(
                 outcome_effect or effect, baseline_protein, mutant_protein
             )
+            genomic_mut_start = None
+            if len(somatic_vars) == 1 and transcript is not None and getattr(transcript, "complete", False):
+                cds_start = getattr(transcript, "first_start_codon_spliced_offset", None)
+                if cds_start is not None:
+                    try:
+                        ref_cdna_start, _ = interbase_range_affected_by_variant_on_transcript(
+                            somatic_vars[0], transcript
+                        )
+                    except Exception:
+                        ref_cdna_start = None
+                    if ref_cdna_start is not None and ref_cdna_start >= cds_start:
+                        genomic_mut_start = (ref_cdna_start - cds_start) // 3
             verification = verify_full_protein_against_rna_contexts(
                 mutant_protein,
                 mut_start,
                 mut_end,
                 all_contexts,
                 transcript_id=tx_id,
+                genomic_mutation_start_idx=genomic_mut_start,
             )
             status = verification["status"]
             if status == "contradicted":

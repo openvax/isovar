@@ -661,3 +661,105 @@ def test_run_isovar_survives_many_het_deep_intronic_germline_snps_prc1(tmp_path)
     assert "FEGTVCHSP" in hyps[0]["full_protein_sequence"]
     assert "IRPIFEGTVY" not in hyps[0]["full_protein_sequence"]
     assert v_germ_cis in hyps[0]["germline_variants"]
+
+
+def test_mitochondrial_colo829_mt_nd5_frameshift_and_hcc1395_mt_nd6_end_to_end(tmp_path):
+    """#770: COLO829 MT-ND5 p.N30fs (homopolymer frameshift in AAAAAAAA tract) and
+    HCC1395 MT-ND6 p.A142V loaded from rCRS chrM VCFs and chrM BAMs translate with
+    vertebrate mitochondrial genetic code (Table 2) and align with 0 mismatches.
+    """
+    from varcode import load_vcf
+    from isovar import phased_full_protein_hypotheses
+
+    # 1. COLO829 MT-ND5 p.N30fs (chrM:12417 C>CA, ENST00000361567, + strand)
+    nd5_tx = grch38.transcript_by_id("ENST00000361567")
+    nd5_exon = nd5_tx.exons[0]
+    nd5_fwd = nd5_tx.sequence
+    nd5_idx = 12417 - nd5_exon.start
+    nd5_w0 = max(0, nd5_idx - 70)
+    nd5_w1 = min(len(nd5_fwd), nd5_idx + 80)
+    nd5_seq = nd5_fwd[nd5_w0:nd5_idx + 1] + "A" + nd5_fwd[nd5_idx + 1:nd5_w1]
+    nd5_cigar = f"{(nd5_idx - nd5_w0) + 1}M1I{nd5_w1 - (nd5_idx + 1)}M"
+    nd5_bam = tmp_path / "colo829_mt_nd5.bam"
+    header = {"HD": {"VN": "1.6"}, "SQ": [{"SN": "chrM", "LN": 16569}]}
+    with pysam.AlignmentFile(str(nd5_bam), "wb", header=header) as out:
+        for i in range(6):
+            a = pysam.AlignedSegment(out.header)
+            a.query_name = f"nd5_{i}"
+            a.reference_id = 0
+            a.reference_start = (nd5_exon.start - 1) + nd5_w0
+            a.cigarstring = nd5_cigar
+            a.query_sequence = nd5_seq
+            a.query_qualities = pysam.qualitystring_to_array("I" * len(nd5_seq))
+            a.mapping_quality = 60
+            a.flag = 0
+            out.write(a)
+    pysam.index(str(nd5_bam))
+
+    nd5_vcf = tmp_path / "colo829_mt_nd5.vcf"
+    nd5_vcf.write_text(
+        "##fileformat=VCFv4.2\n"
+        "##contig=<ID=chrM,length=16569>\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        "chrM\t12417\t.\tC\tCA\t.\tPASS\t.\n"
+    )
+    nd5_variants = load_vcf(str(nd5_vcf), genome=grch38)
+    with pysam.AlignmentFile(str(nd5_bam)) as bam:
+        nd5_results = run_isovar(nd5_variants, bam)
+    nd5_res, = nd5_results
+    assert nd5_res.num_alt_reads == 6
+    assert nd5_res.predicted_effect.short_description == "p.N30fs"
+    assert nd5_res.protein_sequence_matches_predicted_mutation_effect is True
+    assert nd5_res.num_amino_acid_mismatches_from_predicted_effect == 0
+    assert "NPNKKKLMPPLCKIHCRIHLYYQSL" in nd5_res.top_protein_sequence.amino_acids
+    nd5_hyps = phased_full_protein_hypotheses(nd5_results)
+    assert len(nd5_hyps) == 1
+    assert nd5_hyps[0]["verification_status"] == "matched"
+    assert (
+        nd5_hyps[0]["full_protein_sequence"]
+        == "MTMHTTMTTLTLTSLIPPILTTLVNPNKKKLMPPLCKIHCRIHLYYQSLPHNNIHVP"
+    )
+
+    # 2. HCC1395 MT-ND6 p.A142V (chrM:14249 G>A, ENST00000361681, - strand)
+    nd6_tx = grch38.transcript_by_id("ENST00000361681")
+    nd6_exon = nd6_tx.exons[0]
+    nd6_fwd = reverse_complement_dna(nd6_tx.sequence)
+    nd6_idx = 14249 - nd6_exon.start
+    nd6_w0 = max(0, nd6_idx - 70)
+    nd6_w1 = min(len(nd6_fwd), nd6_idx + 80)
+    nd6_seq = nd6_fwd[nd6_w0:nd6_idx] + "A" + nd6_fwd[nd6_idx + 1:nd6_w1]
+    nd6_cigar = f"{len(nd6_seq)}M"
+    nd6_bam = tmp_path / "hcc1395_mt_nd6.bam"
+    with pysam.AlignmentFile(str(nd6_bam), "wb", header=header) as out:
+        for i in range(6):
+            a = pysam.AlignedSegment(out.header)
+            a.query_name = f"nd6_{i}"
+            a.reference_id = 0
+            a.reference_start = (nd6_exon.start - 1) + nd6_w0
+            a.cigarstring = nd6_cigar
+            a.query_sequence = nd6_seq
+            a.query_qualities = pysam.qualitystring_to_array("I" * len(nd6_seq))
+            a.mapping_quality = 60
+            a.flag = 0
+            out.write(a)
+    pysam.index(str(nd6_bam))
+
+    nd6_vcf = tmp_path / "hcc1395_mt_nd6.vcf"
+    nd6_vcf.write_text(
+        "##fileformat=VCFv4.2\n"
+        "##contig=<ID=chrM,length=16569>\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        "chrM\t14249\t.\tG\tA\t.\tPASS\t.\n"
+    )
+    nd6_variants = load_vcf(str(nd6_vcf), genome=grch38)
+    with pysam.AlignmentFile(str(nd6_bam)) as bam:
+        nd6_results = run_isovar(nd6_variants, bam)
+    nd6_res, = nd6_results
+    assert nd6_res.num_alt_reads == 6
+    assert nd6_res.predicted_effect.short_description == "p.A142V"
+    assert nd6_res.protein_sequence_matches_predicted_mutation_effect is True
+    assert nd6_res.num_amino_acid_mismatches_from_predicted_effect == 0
+    nd6_hyps = phased_full_protein_hypotheses(nd6_results)
+    assert len(nd6_hyps) == 1
+    assert nd6_hyps[0]["verification_status"] == "matched"
+    assert nd6_hyps[0]["full_protein_sequence"][141] == "V"

@@ -695,6 +695,29 @@ class IsovarResult:
             return 0
         return self.top_protein_sequence.num_cdna_sequences
 
+    def _genomic_variant_aa_offset(self, effect):
+        """Return ``self.variant``'s 0-based coding codon index on ``effect.transcript``.
+
+        Varcode shifts ``effect.aa_mutation_start_offset`` 3' past unchanged
+        amino acids in homopolymer frameshifts and repeat indels (e.g.
+        ``MT-ND5 p.N30fs``), whereas ``ProteinSequence.mutation_start_idx`` is
+        anchored at the left-aligned genomic cDNA edit codon.
+        """
+        transcript = getattr(effect, "transcript", None)
+        if transcript is None or not getattr(transcript, "complete", False):
+            return None
+        cds_start = getattr(transcript, "first_start_codon_spliced_offset", None)
+        if cds_start is None:
+            return None
+        try:
+            ref_cdna_start, _ = interbase_range_affected_by_variant_on_transcript(
+                self.variant, transcript)
+        except Exception:
+            return None
+        if ref_cdna_start < cds_start:
+            return None
+        return (ref_cdna_start - cds_start) // 3
+
     def _haplotype_variant_aa_offsets(self, effect):
         """Return ``(ref_aa_offset, mut_aa_offset, upstream_frame_shift)`` for ``self.variant``.
 
@@ -765,16 +788,26 @@ class IsovarResult:
                     ref_offset, mut_offset, shifted_frame = haplotype_offsets
                     mut_start = mut_offset - p.mutation_start_idx
                     ref_start = ref_offset - p.mutation_start_idx
+                    genomic_start = None
                 else:
                     mut_start = ref_start = offset - p.mutation_start_idx
                     shifted_frame = False
+                    genomic_offset = self._genomic_variant_aa_offset(e)
+                    genomic_start = (
+                        genomic_offset - p.mutation_start_idx
+                        if genomic_offset is not None and genomic_offset != offset
+                        else None
+                    )
                 n = len(p.amino_acids)
                 if mutant_sequence is not None and getattr(e, "aa_alt", None) is not None:
                     slide = _equivalent_indel_placements(reference_sequence, mutant_sequence)
                     if shifted_frame:
                         slide = max(slide, 1)
+                    candidates = list(range(mut_start - slide, mut_start + slide + 1))
+                    if genomic_start is not None and genomic_start not in candidates:
+                        candidates.append(genomic_start)
                     mut_start = min(
-                        range(mut_start - slide, mut_start + slide + 1),
+                        candidates,
                         key=lambda s: (_positional_mismatches(p.amino_acids, mutant_sequence, s),
                                        abs(s - mut_start), s))
                     mutant = mutant_sequence[max(mut_start, 0):mut_start + n]
