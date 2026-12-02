@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.104.0
+
+Fixes #762 and #759.
+
+- Stamp explicit ``evidence["protein_completeness"]`` (``"start_to_stop"``,
+  ``"partial_end"``, ``"partial_start"``, ``"partial_both"``, or ``"unknown"``)
+  in ``IsovarMutantTranscript.mutant_transcript()`` via new public helpers
+  ``isovar.translation_helpers.starts_at_annotated_start_codon`` and
+  ``translation_protein_completeness`` (#762).
+- Add ``isovar.full_protein_verification`` (exported as
+  ``verify_full_protein_against_rna_contexts`` and
+  ``phased_full_protein_hypotheses``) so full-protein MS builders deduplicate
+  cis co-somatic MNVs (``PTBP3``, ``KATNA1``, ``FKTN``), apply RNA-phased cis
+  germline edits (``PRC1``), and reject unphased full-protein candidates when a
+  longer observed RNA translation contradicts them rather than promoting via a
+  truncated short snippet (#759).
+
 ## 1.103.1
 
 Fixes #766.

@@ -124,3 +124,56 @@ def test_b16_effects_accept_composed_isovar_source(result_and_transcript):
         assert candidate.original_protein_sequence is None
         assert candidate.modifies_protein_sequence is None
         assert "rna_observation" in path[-1].evidence
+
+
+def test_isovar_mutant_transcript_stamps_protein_completeness(result_and_transcript):
+    """#762: IsovarMutantTranscript explicitly stamps evidence['protein_completeness']."""
+    from types import SimpleNamespace
+
+    from isovar.translation_helpers import translation_protein_completeness
+
+    results, result, transcript = result_and_transcript
+    source = IsovarMutantTranscript(results)
+    mt = source.mutant_transcript(result.variant, transcript)
+    assert mt is not None
+    completeness = mt.evidence["protein_completeness"]
+    assert completeness in {"start_to_stop", "partial_start", "partial_end", "partial_both"}
+    # On varcode >= 13.8 / 14.x, MutantTranscript.protein_completeness resolves from evidence.
+    if hasattr(mt, "protein_completeness"):
+        assert str(mt.protein_completeness) == completeness
+
+    # Verify all five boundary states explicitly.
+    def _mock_translation(amino_acids, *, contains_start, matched_before, full_before, offset, stop):
+        return SimpleNamespace(
+            amino_acids=amino_acids,
+            ends_with_stop_codon=stop,
+            reference_context=SimpleNamespace(
+                contains_start_codon=contains_start,
+                sequence_before_variant_locus="A" * full_before,
+                offset_to_first_complete_codon=offset,
+            ),
+            variant_orf=SimpleNamespace(
+                reference_cdna_sequence_before_variant="A" * matched_before,
+            ),
+        )
+
+    assert translation_protein_completeness(
+        _mock_translation("MAC", contains_start=True, matched_before=9, full_before=9, offset=0, stop=True)
+    ) == "start_to_stop"
+    assert translation_protein_completeness(
+        _mock_translation("MAC", contains_start=True, matched_before=9, full_before=9, offset=0, stop=False)
+    ) == "partial_end"
+    assert translation_protein_completeness(
+        _mock_translation("MAC", contains_start=False, matched_before=6, full_before=9, offset=0, stop=True)
+    ) == "partial_start"
+    assert translation_protein_completeness(
+        _mock_translation("MAC", contains_start=False, matched_before=6, full_before=9, offset=0, stop=False)
+    ) == "partial_both"
+    # Even if reference_context contains the start codon, a shorter RNA prefix that
+    # stops after the start codon is partial at the N-terminus.
+    assert translation_protein_completeness(
+        _mock_translation("MAC", contains_start=True, matched_before=3, full_before=9, offset=0, stop=False)
+    ) == "partial_both"
+    assert translation_protein_completeness(
+        _mock_translation("", contains_start=True, matched_before=9, full_before=9, offset=0, stop=False)
+    ) == "unknown"

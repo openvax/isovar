@@ -475,3 +475,131 @@ def test_run_isovar_preserves_homozygous_germline_vcf_metadata(tmp_path):
         assert res.predicted_effect.short_description == "p.G507E"
         assert res.protein_sequence_matches_predicted_mutation_effect is True
         assert res.num_amino_acid_mismatches_from_predicted_effect == 0
+
+
+def test_truncated_context_does_not_promote_unphased_prc1_full_protein():
+    """#759 bug 2: A short truncated RNA snippet ('PIFE') must NOT promote an unphased
+    PRC1 full protein (p.G507E + wildtype Y511) when a longer observed RNA translation
+    ('ANSSIRPIFEGTVCHSPVSRLPP') for the same transcript contradicts it at position 511.
+    """
+    from isovar import verify_full_protein_against_rna_contexts
+
+    tid = "ENST00000394249"
+    tx = grch38.transcript_by_id(tid)
+    wt = tx.protein_sequence
+    assert wt[506] == "G" and wt[510] == "Y"
+
+    unphased_full = wt[:506] + "E" + wt[507:]
+    phased_full = wt[:506] + "E" + wt[507:510] + "C" + wt[511:]
+
+    # Short truncated 4-aa snippet stops before germline Y511C, while longer
+    # RNA translation observes cis Y511C 4 residues downstream.
+    contexts = [
+        {
+            "protein_sequence": "PIFE",
+            "mutation_start_idx": 3,
+            "mutation_end_idx": 4,
+            "compatible_transcript_ids": tid,
+            "supporting_fragments": 2,
+            "supporting_reads": 2,
+        },
+        {
+            "protein_sequence": "ANSSIRPIFEGTVCHSPVSRLPP",
+            "mutation_start_idx": 9,
+            "mutation_end_idx": 10,
+            "compatible_transcript_ids": tid,
+            "supporting_fragments": 182,
+            "supporting_reads": 182,
+        },
+    ]
+
+    # Unphased full protein must be rejected as contradicted (not promoted via 'PIFE').
+    unphased_report = verify_full_protein_against_rna_contexts(
+        unphased_full, 506, 507, contexts, transcript_id=tid
+    )
+    assert unphased_report["status"] == "contradicted"
+    assert unphased_report["best_matching_context"] is None
+    assert len(unphased_report["matched_contexts"]) == 1
+    assert unphased_report["best_contradicting_context"]["mismatches"] == [
+        {"position0": 510, "predicted_aa": "Y", "observed_aa": "C"}
+    ]
+
+    # Cis-phased full protein (G507E + Y511C) matches BOTH contexts cleanly.
+    phased_report = verify_full_protein_against_rna_contexts(
+        phased_full, 506, 507, contexts, transcript_id=tid
+    )
+    assert phased_report["status"] == "matched"
+    assert phased_report["best_matching_context"]["amino_acids"] == "ANSSIRPIFEGTVCHSPVSRLPP"
+    assert phased_report["context_start0"] == 497
+
+
+def test_phased_full_protein_hypotheses_deduplicate_mnvs_and_phase_germline(tmp_path):
+    """#759 bug 1: phased_full_protein_hypotheses emits one phased full-length protein
+    per cis MNV (PTBP3 p.P43F, KATNA1 p.P241L, FKTN p.D225K) with zero unphased ghost
+    single-SNV proteins, and keeps only the RNA-verified cis germline protein on PRC1.
+    """
+    from isovar import phased_full_protein_hypotheses
+
+    # 1. PTBP3 cis dinucleotide MNV -> 1 deduplicated p.P43F full protein (no p.P43L / p.P43S).
+    ptbp3_tx = grch38.transcript_by_id("ENST00000374257")
+    v1 = Variant("9", 112297849, "G", "A", genome=grch38)
+    v2 = Variant("9", 112297850, "G", "A", genome=grch38)
+    contig, ref_start, cigar, seq = _transcript_spliced_read_segments(ptbp3_tx, [v1, v2], flank_exons=0)
+    ptbp3_bam = _write_synthetic_bam(tmp_path / "ptbp3_full.bam", contig, ref_start, cigar, seq)
+    with pysam.AlignmentFile(str(ptbp3_bam)) as bam:
+        ptbp3_results = run_isovar([v1, v2], bam, transcript_id_whitelist={"ENST00000374257"})
+    ptbp3_hyps = phased_full_protein_hypotheses(ptbp3_results)
+    assert len(ptbp3_hyps) == 1
+    assert ptbp3_hyps[0]["verification_status"] == "matched"
+    assert set(ptbp3_hyps[0]["somatic_variants"]) == {v1, v2}
+    assert "SSTFSTGVY" in ptbp3_hyps[0]["full_protein_sequence"]
+    assert "FTMNSSTL" not in ptbp3_hyps[0]["full_protein_sequence"]
+
+    # 2. KATNA1 cis dinucleotide MNV -> 1 deduplicated p.P241L full protein (no ghost p.P241S).
+    katna1_tx = grch38.transcript_by_id("ENST00000367411")
+    k1 = Variant("6", 149603275, "G", "A", genome=grch38)
+    k2 = Variant("6", 149603276, "G", "A", genome=grch38)
+    contig, ref_start, cigar, seq = _transcript_spliced_read_segments(katna1_tx, [k1, k2], flank_exons=0)
+    katna1_bam = _write_synthetic_bam(tmp_path / "katna1_full.bam", contig, ref_start, cigar, seq)
+    with pysam.AlignmentFile(str(katna1_bam)) as bam:
+        katna1_results = run_isovar([k1, k2], bam, transcript_id_whitelist={"ENST00000367411"})
+    katna1_hyps = phased_full_protein_hypotheses(katna1_results)
+    assert len(katna1_hyps) == 1
+    assert katna1_hyps[0]["verification_status"] == "matched"
+    assert "RLWKGVLMV" in katna1_hyps[0]["full_protein_sequence"]
+    assert "RSWKGVLMV" not in katna1_hyps[0]["full_protein_sequence"]
+
+    # 3. FKTN same-codon split MNV GAT>AAA -> 1 deduplicated p.D225K full protein (no D225N / D225E).
+    fktn_tx = grch38.transcript_by_id("ENST00000223528")
+    f1 = Variant("9", 105607844, "G", "A", genome=grch38)
+    f2 = Variant("9", 105607846, "T", "A", genome=grch38)
+    contig, ref_start, cigar, seq = _transcript_spliced_read_segments(fktn_tx, [f1, f2], flank_exons=0)
+    fktn_bam = _write_synthetic_bam(tmp_path / "fktn_full.bam", contig, ref_start, cigar, seq)
+    with pysam.AlignmentFile(str(fktn_bam)) as bam:
+        fktn_results = run_isovar([f1, f2], bam, transcript_id_whitelist={"ENST00000223528"})
+    fktn_hyps = phased_full_protein_hypotheses(fktn_results)
+    assert len(fktn_hyps) == 1
+    assert fktn_hyps[0]["verification_status"] == "matched"
+    assert set(fktn_hyps[0]["somatic_variants"]) == {f1, f2}
+    assert "VTVKGL" in fktn_hyps[0]["full_protein_sequence"]
+    assert "VTVNGL" not in fktn_hyps[0]["full_protein_sequence"]
+    assert "VTVEGL" not in fktn_hyps[0]["full_protein_sequence"]
+
+    # 4. PRC1 somatic p.G507E + cis germline p.Y511C -> rejects trans/unphased Y511 protein,
+    # emits ONLY the RNA-verified cis-phased C511 full protein.
+    prc1_tx = grch38.transcript_by_id("ENST00000394249")
+    v_som = Variant("15", 90970456, "C", "T", genome=grch38)
+    v_germ = Variant("15", 90970444, "T", "C", genome=grch38)
+    contig, ref_start, cigar, seq = _transcript_spliced_read_segments(prc1_tx, [v_som, v_germ], flank_exons=0)
+    prc1_bam = _write_synthetic_bam(tmp_path / "prc1_full.bam", contig, ref_start, cigar, seq)
+    with pysam.AlignmentFile(str(prc1_bam)) as bam:
+        prc1_results = run_isovar(
+            [v_som], bam, transcript_id_whitelist={"ENST00000394249"}, germline_variants=[v_germ]
+        )
+    prc1_hyps = phased_full_protein_hypotheses(prc1_results)
+    assert len(prc1_hyps) == 1
+    assert prc1_hyps[0]["verification_status"] == "matched"
+    assert prc1_hyps[0]["somatic_variants"] == (v_som,)
+    assert "FEGTVCHSP" in prc1_hyps[0]["full_protein_sequence"]
+    assert "IRPIFEGTVY" not in prc1_hyps[0]["full_protein_sequence"]
+    assert v_germ in prc1_hyps[0]["germline_variants"]
