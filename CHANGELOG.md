@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.105.0
+
+Fixes #768.
+
+- Accept optional ``germline_variants``, ``co_somatic_variants`` (iterables,
+  ``VariantCollection``, or VCF paths), and ``known_variants`` on
+  ``isovar.reconstruct_variant_orfs`` (#768, unblocking ``openvax/vaxrank#1012``).
+- Record JSON-serializable phasing provenance on each reconstructed ORF
+  candidate (``observed_edits``, ``phased_germline_variants``,
+  ``phased_co_somatic_variants``, ``unexplained_edit_count``) and in top-level
+  ``phasing_context``.
+- Forward cohort ``KnownVariants`` into ``reconstruct_variant_orfs`` from
+  ``isovar.cohort``.
+
 ## 1.104.1
 
 Fixes #770.

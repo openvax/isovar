@@ -236,7 +236,8 @@ def _reference_declaration(source, genome):
                 sequence_equivalence="not_established_by_assembly_name")
 
 
-def _nc_orfs(variant, evidence, catalog, index, creator, sample, source, assembly_mode="configured"):
+def _nc_orfs(variant, evidence, catalog, index, creator, sample, source, assembly_mode="configured",
+             known_variants=None):
     """Bind every overlapping catalogue model; retain failures independently."""
     if catalog is None:
         return dict(status="not_assessed", reason="No ncORF catalogue supplied")
@@ -255,7 +256,8 @@ def _nc_orfs(variant, evidence, catalog, index, creator, sample, source, assembl
             unresolved.append(dict(orf_id=record.orf_id, transcript_id=record.transcript_id,
                                    source_ids=list(record.source_ids), reason=str(error)))
     result = reconstruct_variant_orfs(variant, evidence, references, sample_id=sample, source=source,
-                                      protein_sequence_creator=creator, assembly_mode=assembly_mode) if references else None
+                                      protein_sequence_creator=creator, assembly_mode=assembly_mode,
+                                      known_variants=known_variants) if references else None
     return dict(status="assessed", overlapping_models=len(records), bound_models=len(references),
                 unresolved_models=unresolved, result=result)
 
@@ -288,7 +290,7 @@ def _evaluate(variant, nomination, bam, source, collector, creator, catalog, ind
             variant.original_start + max(1, len(variant.original_ref)) - 1) if g.name})
     annotation = variant_effect_summary(variant, effects)
     nc = _nc_orfs(variant, evidence, catalog, index, creator, source["sample_id"], source["source_id"],
-                  assembly_mode=assembly_mode)
+                  assembly_mode=assembly_mode, known_variants=known)
     nc["assembly_route"] = "direct_read_contexts_high_depth" if dense else "overlap_assembly"
     return dict(status="assessed", nomination=nomination, category=annotation["category"],
                 annotation=annotation, gene_names=gene_names,
