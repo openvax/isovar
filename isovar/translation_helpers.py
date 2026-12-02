@@ -89,3 +89,70 @@ def find_mutant_amino_acid_interval(
         n_affected_codons = (frame_of_variant_nucleotides + n_alt + 2) // 3
         variant_aa_interval_end = variant_aa_interval_start + n_affected_codons
     return variant_aa_interval_start, variant_aa_interval_end, frameshift
+
+
+def starts_at_annotated_start_codon(translation):
+    """Return whether ``translation`` begins at the transcript's annotated start codon.
+
+    Parameters
+    ----------
+    translation : Translation
+        Observed RNA translation paired with its reference reading-frame context.
+
+    Returns
+    -------
+    bool
+        ``True`` when the aligned RNA prefix reaches or precedes the annotated
+        start codon in ``translation.reference_context``.
+    """
+    context = translation.reference_context
+    orf = translation.variant_orf
+    matched_from = (
+        len(context.sequence_before_variant_locus)
+        - len(orf.reference_cdna_sequence_before_variant)
+    )
+    return bool(
+        context.contains_start_codon
+        and matched_from <= context.offset_to_first_complete_codon
+    )
+
+
+def translation_protein_completeness(translation):
+    """Classify start/stop boundary completeness of an observed RNA translation.
+
+    Returns a string matching :class:`varcode.ProteinCompleteness` values:
+    ``"start_to_stop"``, ``"partial_end"``, ``"partial_start"``,
+    ``"partial_both"``, or ``"unknown"`` when the translation is empty.
+
+    Parameters
+    ----------
+    translation : Translation
+        Observed local RNA translation.
+
+    Returns
+    -------
+    str
+        Explicit completeness label for downstream ``MutantTranscript.evidence``.
+    """
+    if not getattr(translation, "amino_acids", ""):
+        return "unknown"
+    context = getattr(translation, "reference_context", None)
+    orf = getattr(translation, "variant_orf", None)
+    if (
+        context is None
+        or orf is None
+        or not hasattr(context, "sequence_before_variant_locus")
+        or not hasattr(context, "contains_start_codon")
+        or not hasattr(context, "offset_to_first_complete_codon")
+        or not hasattr(orf, "reference_cdna_sequence_before_variant")
+    ):
+        return "unknown"
+    has_start = starts_at_annotated_start_codon(translation)
+    has_stop = bool(getattr(translation, "ends_with_stop_codon", False))
+    if has_start and has_stop:
+        return "start_to_stop"
+    if has_start:
+        return "partial_end"
+    if has_stop:
+        return "partial_start"
+    return "partial_both"

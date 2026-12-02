@@ -38,6 +38,7 @@ from .rna_evidence import (
 from .transcript_edit_helpers import (
     categorize_transcript_assembly_edits_from_translation,
 )
+from .translation_helpers import starts_at_annotated_start_codon
 
 SCHEMA = "isovar.protein_hypotheses.v2"
 
@@ -80,9 +81,7 @@ def variant_event_id(variant):
 
 def _starts_at_annotated_start_codon(translation):
     """Whether translation begins at the annotated start codon, as Isovar frames it."""
-    context, orf = translation.reference_context, translation.variant_orf
-    matched_from = len(context.sequence_before_variant_locus) - len(orf.reference_cdna_sequence_before_variant)
-    return bool(context.contains_start_codon and matched_from <= context.offset_to_first_complete_codon)
+    return starts_at_annotated_start_codon(translation)
 
 
 def validate_translation_sequence(translation):

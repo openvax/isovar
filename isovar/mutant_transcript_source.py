@@ -20,6 +20,7 @@ from .transcript_edit_helpers import (
     categorize_transcript_assembly_edits_from_translation,
     transcript_assembly_edit_sort_key,
 )
+from .translation_helpers import translation_protein_completeness
 
 
 class IsovarMutantTranscript(IsovarResultProvider):
@@ -81,6 +82,7 @@ class IsovarMutantTranscript(IsovarResultProvider):
                 translation.num_mismatches_before_variant),
             "num_cdna_mismatches_after_variant": (
                 translation.num_mismatches_after_variant),
+            "protein_completeness": translation_protein_completeness(translation),
         }
         edits = tuple(
             transcript_assembly_edit.edit

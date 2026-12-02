@@ -14,7 +14,7 @@
 
 from importlib import import_module
 
-__version__ = "1.103.1"
+__version__ = "1.104.0"
 
 # Lazily resolved top-level public API so importing ``isovar`` (or its CLI)
 # stays fast and avoids loading heavy runtime dependencies until needed.
@@ -42,6 +42,14 @@ _LAZY_EXPORTS = {
     "format_protein_differences": (".protein_differences", "format_protein_differences"),
     "protein_difference_from_junction": (".protein_differences", "protein_difference_from_junction"),
     "summarize_protein_differences": (".protein_differences", "summarize_protein_differences"),
+    "verify_full_protein_against_rna_contexts": (
+        ".full_protein_verification",
+        "verify_full_protein_against_rna_contexts",
+    ),
+    "phased_full_protein_hypotheses": (
+        ".full_protein_verification",
+        "phased_full_protein_hypotheses",
+    ),
     "read_group_metadata": (".protein_hypotheses", "read_group_metadata"),
     "write_protein_hypotheses": (".protein_hypotheses", "write_protein_hypotheses"),
     "from_protein_hypotheses": (".proteome", "from_protein_hypotheses"),
