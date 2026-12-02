@@ -14,7 +14,7 @@
 
 from importlib import import_module
 
-__version__ = "1.104.1"
+__version__ = "1.105.0"
 
 # Lazily resolved top-level public API so importing ``isovar`` (or its CLI)
 # stays fast and avoids loading heavy runtime dependencies until needed.
@@ -34,6 +34,7 @@ _LAZY_EXPORTS = {
     "prepare_sv_source_record": (".sv_source_preparation", "prepare_sv_source_record"),
     "isovar_results_to_dataframe": (".dataframe_helpers", "isovar_results_to_dataframe"),
     "IsovarResult": (".isovar_result", "IsovarResult"),
+    "KnownVariants": (".known_variants", "KnownVariants"),
     "LocusRead": (".locus_read", "LocusRead"),
     "run_isovar": (".main", "run_isovar"),
     "IsovarMutantTranscript": (".mutant_transcript_source", "IsovarMutantTranscript"),

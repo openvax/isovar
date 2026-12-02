@@ -6,19 +6,23 @@ not evidence that this sample initiates translation or produces a protein.
 """
 
 from dataclasses import asdict
+import os
 
 from orfdata import ReferenceContext as ORFReferenceContext
-from varcode import ContigResolver
+from varcode import ContigResolver, load_vcf
 
 from .dna import reverse_complement_dna
 from .contig_resolution import resolve_reference_contig, variant_reference_name, variant_source_contig
 from .coding_interval_support import AlleleReadTiling
 from .genetic_code import genetic_code_by_id, translate_cdna_with_initiator
+from .known_variants import KnownVariants
 from .protein_sequence_creator import ProteinSequenceCreator
 from .protein_window_comparison import compare_protein_windows, reference_window_stop
 from .reference_context import ReferenceContext
 from .reference_sequence_key import ReferenceSequenceKey
 from .rna_evidence import EvidenceSets, content_identifier
+from .transcript_edit_helpers import categorize_transcript_assembly_edits_from_translation
+from .translation import Translation
 from .variant_read_assessment import assemble_variant_reads
 from .translation_helpers import find_mutant_amino_acid_interval
 from .variant_helpers import (
@@ -119,7 +123,100 @@ def _tiling(sequence, strand):
     return AlleleReadTiling(sequence.reads, sequence.sequence, len(sequence.prefix), strand)
 
 
-def _candidate(sequence, tiling, context, locus, reference, model_id, rna_id, evidence, creator):
+def _serialize_variant(variant):
+    return dict(
+        reference_name=variant.reference_name,
+        contig=variant.contig,
+        start=variant.start,
+        ref=variant.ref,
+        alt=variant.alt,
+        short_description=variant.short_description,
+    )
+
+
+def _variant_sort_key(variant):
+    return (variant.contig, variant.start, variant.ref, variant.alt)
+
+
+def _coerce_variants(variants, *, genome):
+    if variants is None:
+        return (), None
+    source_label = None
+    if isinstance(variants, (str, os.PathLike)):
+        source_label = os.fspath(variants)
+        loaded = load_vcf(source_label, genome=genome)
+        items = tuple(loaded)
+    else:
+        items = tuple(variants)
+    for v in items:
+        require_literal_variant(v)
+    return items, source_label
+
+
+def _resolve_known_variants(variant, *, germline_variants, co_somatic_variants, known_variants):
+    if known_variants is not None and (germline_variants is not None or co_somatic_variants is not None):
+        raise ValueError(
+            "Pass either known_variants or germline_variants/co_somatic_variants, not both"
+        )
+    if known_variants is not None:
+        if not isinstance(known_variants, KnownVariants):
+            raise TypeError(
+                f"known_variants must be a KnownVariants instance, got {type(known_variants).__name__}"
+            )
+        if known_variants.origin(variant) == "germline":
+            raise ValueError(
+                f"Focal variant {variant.short_description} cannot be in known_variants.germline"
+            )
+        somatic = tuple(known_variants.somatic)
+        if variant not in known_variants.somatic:
+            known_variants = KnownVariants(somatic=(variant, *somatic), germline=known_variants.germline)
+        return known_variants, None
+    if germline_variants is None and co_somatic_variants is None:
+        return None, None
+    germline, germline_source = _coerce_variants(germline_variants, genome=variant.genome)
+    co_somatic, _ = _coerce_variants(co_somatic_variants, genome=variant.genome)
+    somatic = tuple(dict.fromkeys((variant, *co_somatic)))
+    return KnownVariants(somatic=somatic, germline=germline), germline_source
+
+
+def _candidate_edit_provenance(translation, transcript, known_variants):
+    focal = translation.reference_context.variant
+    categories = categorize_transcript_assembly_edits_from_translation(
+        translation, transcript, known_variants
+    )
+    edit_records = []
+    germline_by_key = {}
+    co_somatic_by_key = {}
+    unexplained_count = 0
+    for category, edits in categories.items():
+        for edit in edits:
+            source_variant = edit.source_variant
+            if source_variant is None:
+                origin = "unexplained"
+                unexplained_count += 1
+            elif source_variant == focal:
+                origin = "nominated_variant"
+            elif category == "known_germline":
+                origin = "germline_variant"
+                germline_by_key[_variant_sort_key(source_variant)] = source_variant
+            else:
+                origin = "co_somatic_variant"
+                co_somatic_by_key[_variant_sort_key(source_variant)] = source_variant
+            edit_records.append(dict(
+                transcript_id=edit.transcript_id,
+                cdna_interval=[edit.cdna_start, edit.cdna_end],
+                alt_bases=edit.alt_bases,
+                origin=origin,
+                variant=None if source_variant is None else _serialize_variant(source_variant),
+            ))
+    edit_records.sort(key=lambda r: (r["transcript_id"], r["cdna_interval"][0], r["cdna_interval"][1], r["origin"]))
+    phased_germline = [_serialize_variant(germline_by_key[k]) for k in sorted(germline_by_key)]
+    phased_co_somatic = [_serialize_variant(co_somatic_by_key[k]) for k in sorted(co_somatic_by_key)]
+    return edit_records, phased_germline, phased_co_somatic, unexplained_count
+
+
+def _candidate(sequence, tiling, context, locus, reference, model_id, rna_id, evidence, creator,
+               known_variants=None):
     framed = match_variant_sequence_to_reference_context(
         sequence, context, creator.min_transcript_prefix_length,
         creator.max_transcript_mismatches, creator.count_mismatches_after_variant)
@@ -172,6 +269,20 @@ def _candidate(sequence, tiling, context, locus, reference, model_id, rna_id, ev
     coding_end = offset + 3 * (len(protein) + int(stop))
     # Exact single-read spans and fragment tiling are separate measurements.
     support = tiling.interval_support((shift + offset, shift + coding_end), evidence.support)
+    translation = Translation(
+        amino_acids=protein,
+        contains_mutation=contains,
+        frameshift=frameshift,
+        ends_with_stop_codon=stop,
+        mutation_start_idx=mutation_start,
+        mutation_end_idx=mutation_end,
+        untrimmed_variant_sequence=sequence,
+        reference_context=context,
+        variant_orf=framed,
+    )
+    observed_edits, phased_germline, phased_co_somatic, unexplained_count = (
+        _candidate_edit_provenance(translation, reference.transcript, known_variants)
+    )
     return dict(
         candidate_id=content_identifier('orf_candidate', [model_id, rna_id, cdna, offset, table, protein]),
         model_id=model_id, rna_candidate_id=rna_id, orf_id=reference.orf_id,
@@ -193,13 +304,19 @@ def _candidate(sequence, tiling, context, locus, reference, model_id, rna_id, ev
         comparison_scope='focal allele replaced on the same observed RNA background',
         mismatches_before_variant=framed.num_mismatches_before_variant,
         mismatches_after_variant=framed.num_mismatches_after_variant,
+        observed_edits=observed_edits,
+        phased_germline_variants=phased_germline,
+        phased_co_somatic_variants=phased_co_somatic,
+        unexplained_edit_count=unexplained_count,
         rna_support=evidence.support(sequence.reads), coding_support=support,
         initiation_observed=False, translation_observed=False,
         evidence_state='reference_orf_frame_on_mutation_supporting_rna')
 
 
 def reconstruct_variant_orfs(variant, read_evidence, reference_orfs, *, sample_id, source,
-                             protein_sequence_creator=None, assembly_mode="configured"):
+                             protein_sequence_creator=None, assembly_mode="configured",
+                             germline_variants=None, co_somatic_variants=None,
+                             known_variants=None):
     """Reconstruct local RNA candidates in supplied ORFdata coding frames.
 
     Parameters
@@ -218,13 +335,24 @@ def reconstruct_variant_orfs(variant, read_evidence, reference_orfs, *, sample_i
         cap does not discard models or RNA alternatives in this assessment.
     assembly_mode : {"configured", "read_contexts"}
         Shared local assembly policy; read contexts avoid overlap extension.
+    germline_variants : varcode.VariantCollection, iterable of varcode.Variant, path-like or None
+        Optional matched normal germline variants (or VCF path) used to
+        attribute cis germline edits observed on the assembled RNA (#768).
+    co_somatic_variants : varcode.VariantCollection, iterable of varcode.Variant, path-like or None
+        Optional co-somatic variants (or VCF path) used to attribute cis
+        co-somatic edits (such as MNVs or multi-codon haplotypes) observed on
+        the same assembled RNA (#768).
+    known_variants : KnownVariants, optional
+        Pre-constructed somatic/germline background collection. Mutually
+        exclusive with ``germline_variants`` and ``co_somatic_variants``.
 
     Returns
     -------
     dict
-        JSON-ready RNA/model/protein candidates and scoped original witnesses.
-        Missing candidates and unresolved models remain explicit. Reference
-        frame assignment does not establish initiation, translation or HLA display.
+        JSON-ready RNA/model/protein candidates, phasing provenance, and scoped
+        original witnesses. Missing candidates and unresolved models remain
+        explicit. Reference frame assignment does not establish initiation,
+        translation or HLA display.
     """
     require_literal_variant(variant)
     from . import __version__
@@ -233,6 +361,12 @@ def reconstruct_variant_orfs(variant, read_evidence, reference_orfs, *, sample_i
         raise ValueError('Read evidence does not describe the supplied variant')
     if not sample_id or not source:
         raise ValueError('sample_id and source are required')
+    known, germline_source = _resolve_known_variants(
+        variant,
+        germline_variants=germline_variants,
+        co_somatic_variants=co_somatic_variants,
+        known_variants=known_variants,
+    )
     creator = protein_sequence_creator or ProteinSequenceCreator(max_protein_sequences_per_variant=0)
     references = list(reference_orfs)
     resolver = ContigResolver(tuple(dict.fromkeys(reference.contig for reference in references)) or None,
@@ -281,7 +415,8 @@ def reconstruct_variant_orfs(variant, read_evidence, reference_orfs, *, sample_i
                 if key not in tilings:
                     tilings[key] = _tiling(sequence, reference.strand)
                 candidate = _candidate(sequence, tilings[key], context, locus, reference, model_id,
-                                       sequence_ids[id(sequence)], evidence, creator)
+                                       sequence_ids[id(sequence)], evidence, creator,
+                                       known_variants=known)
                 if candidate is not None:
                     accepted.append(candidate)
         if not accepted and reason is None:
@@ -298,13 +433,32 @@ def reconstruct_variant_orfs(variant, read_evidence, reference_orfs, *, sample_i
         candidates.extend(accepted)
     candidates = list({c['candidate_id']: c for c in candidates}.values())
     candidates.sort(key=lambda c: (-c['rna_support']['fragments'], -len(c['protein_sequence']), c['candidate_id']))
+    obs_germline = {
+        (v['contig'], v['start'], v['ref'], v['alt']): v
+        for c in candidates for v in c['phased_germline_variants']
+    }
+    obs_co_somatic = {
+        (v['contig'], v['start'], v['ref'], v['alt']): v
+        for c in candidates for v in c['phased_co_somatic_variants']
+    }
+    phasing_context = dict(
+        supplied=known is not None,
+        num_germline_variants=len(known.germline) if known is not None else 0,
+        num_co_somatic_variants=(
+            sum(1 for v in known.somatic if v != variant) if known is not None else 0
+        ),
+        germline_source=germline_source,
+        observed_germline_variants=[obs_germline[k] for k in sorted(obs_germline)],
+        observed_co_somatic_variants=[obs_co_somatic[k] for k in sorted(obs_co_somatic)],
+    )
     return dict(schema=SCHEMA, producer=dict(name='isovar', version=__version__),
                 sample_id=sample_id, source=source,
                 reference_contig_resolution=asdict(resolution),
                 variant=dict(reference_name=variant.reference_name, contig=variant.contig,
                              start=variant.start, ref=variant.ref, alt=variant.alt),
                 assembly_state=assembly.state, assembly_mode=assembly.mode,
-                settings=creator.settings(), allele_support=evidence.support(reads),
+                settings=creator.settings(), phasing_context=phasing_context,
+                allele_support=evidence.support(reads),
                 protein_candidate_limit_applied=None,
                 reference_incompatible_support=evidence.support(excluded),
                 rna_candidates=rna_rows, models=models, protein_candidates=candidates,

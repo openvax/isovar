@@ -282,3 +282,111 @@ def test_coding_models_share_one_placement_of_each_rna_sequence(noncoding_rna, m
     assert len(together['protein_candidates']) == 4 * len(alone['protein_candidates'])
     supports = {json.dumps(p['coding_support'], sort_keys=True) for p in together['protein_candidates']}
     assert supports == {json.dumps(p['coding_support'], sort_keys=True) for p in alone['protein_candidates']}
+
+
+def test_reconstruct_variant_orfs_attributes_germline_and_co_somatic_phasing(noncoding_rna, tmp_path):
+    """#768: reconstruct_variant_orfs accepts germline_variants (iterable or VCF path),
+    co_somatic_variants, and known_variants, recording JSON-serializable phasing provenance.
+    """
+    from isovar import KnownVariants
+
+    genome, reference, _ = noncoding_rna
+    sequence = reference.transcript.sequence
+    strand = reference.strand
+    genomic = sequence if strand == '+' else reverse_complement_dna(sequence)
+
+    # Focal somatic at cDNA index 34 (GCC -> GTC, Ala -> Val),
+    # cis germline at cDNA index 40 (GCC -> GAC, Ala -> Asp),
+    # cis co-somatic at cDNA index 27 (GCC -> TCC, Ala -> Ser).
+    def make_variant(cdna_idx, alt_cdna):
+        g_idx = cdna_idx if strand == '+' else len(sequence) - cdna_idx - 1
+        g_alt = alt_cdna if strand == '+' else reverse_complement_dna(alt_cdna)
+        return g_idx, g_alt, Variant('1', 100 + g_idx, genomic[g_idx], g_alt, genome)
+
+    f_pos, f_alt, v_focal = make_variant(34, 'T')
+    g_pos, g_alt, v_germ = make_variant(40, 'A')
+    c_pos, c_alt, v_cosom = make_variant(27, 'T')
+
+    mut_genomic = list(genomic)
+    mut_genomic[f_pos] = f_alt
+    mut_genomic[g_pos] = g_alt
+    mut_genomic[c_pos] = c_alt
+    mut_str = ''.join(mut_genomic)
+
+    reads = [
+        AlleleRead(
+            mut_str[:f_pos], f_alt, mut_str[f_pos + 1:], name=f'frag{i}',
+            reference_blocks=[(0, len(mut_str), 99, 99 + len(mut_str))],
+        )
+        for i in range(2)
+    ]
+    evidence = ReadEvidence.from_variant_and_allele_reads(v_focal, reads)
+    creator = ProteinSequenceCreator(
+        protein_sequence_length=49,
+        protein_sequence_preference='support',
+        min_variant_sequence_coverage=1,
+        max_transcript_mismatches=4,
+    )
+
+    # 1. Without phasing context: both cis partner edits remain unexplained.
+    plain = reconstruct_variant_orfs(
+        v_focal, evidence, [reference],
+        sample_id='sample', source='RNA-library',
+        protein_sequence_creator=creator,
+    )
+    plain_cand, = plain['protein_candidates']
+    assert plain['phasing_context']['supplied'] is False
+    assert plain_cand['phased_germline_variants'] == []
+    assert plain_cand['phased_co_somatic_variants'] == []
+    assert plain_cand['unexplained_edit_count'] == 2
+
+    # 2. With germline_variants (VCF path) + co_somatic_variants (iterable):
+    # both cis edits are cleanly attributed and unexplained_edit_count drops to 0.
+    germ_vcf = tmp_path / 'germline.vcf'
+    germ_vcf.write_text(
+        '##fileformat=VCFv4.2\n'
+        '#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n'
+        f'{v_germ.contig}\t{v_germ.start}\t.\t{v_germ.ref}\t{v_germ.alt}\t.\tPASS\t.\n'
+    )
+    phased = reconstruct_variant_orfs(
+        v_focal, evidence, [reference],
+        sample_id='sample', source='RNA-library',
+        protein_sequence_creator=creator,
+        germline_variants=str(germ_vcf),
+        co_somatic_variants=[v_focal, v_cosom],
+    )
+    cand, = phased['protein_candidates']
+    assert cand['protein_sequence'] == 'MAAASAVADAA'
+    assert cand['unexplained_edit_count'] == 0
+    assert [v['short_description'] for v in cand['phased_germline_variants']] == [v_germ.short_description]
+    assert [v['short_description'] for v in cand['phased_co_somatic_variants']] == [v_cosom.short_description]
+    origins = {e['origin'] for e in cand['observed_edits']}
+    assert origins == {'nominated_variant', 'germline_variant', 'co_somatic_variant'}
+    assert phased['phasing_context']['supplied'] is True
+    assert phased['phasing_context']['num_germline_variants'] == 1
+    assert phased['phasing_context']['num_co_somatic_variants'] == 1
+    assert phased['phasing_context']['germline_source'] == str(germ_vcf)
+    assert len(phased['phasing_context']['observed_germline_variants']) == 1
+    assert len(phased['phasing_context']['observed_co_somatic_variants']) == 1
+    # Must remain strictly JSON-serializable.
+    roundtrip = json.loads(json.dumps(phased))
+    assert roundtrip['phasing_context']['observed_germline_variants'][0]['start'] == v_germ.start
+
+    # 3. Pre-built KnownVariants produces identical attribution; conflicting kwargs raise ValueError.
+    kv = KnownVariants(somatic=[v_focal, v_cosom], germline=[v_germ])
+    via_kv = reconstruct_variant_orfs(
+        v_focal, evidence, [reference],
+        sample_id='sample', source='RNA-library',
+        protein_sequence_creator=creator,
+        known_variants=kv,
+    )
+    assert via_kv['protein_candidates'][0]['observed_edits'] == cand['observed_edits']
+    assert via_kv['protein_candidates'][0]['unexplained_edit_count'] == 0
+
+    with pytest.raises(ValueError, match='not both'):
+        reconstruct_variant_orfs(
+            v_focal, evidence, [reference],
+            sample_id='sample', source='RNA-library',
+            germline_variants=[v_germ],
+            known_variants=kv,
+        )
