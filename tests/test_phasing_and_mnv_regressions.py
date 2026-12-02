@@ -431,3 +431,47 @@ def test_cis_frameshift_rescue_replaces_unphased_frameshift_effects(tmp_path):
         assert set(res.predicted_effect.variants) == {v_del, v_ins}
         assert res.protein_sequence_matches_predicted_mutation_effect is True
         assert res.num_amino_acid_mismatches_from_predicted_effect == 0
+
+
+def test_run_isovar_preserves_homozygous_germline_vcf_metadata(tmp_path):
+    """#766: run_isovar(germline_variants=vcf_or_vc) preserves GT=1/1 homozygous metadata.
+
+    With 4 homozygous (1/1) germline SNPs on PRC1 (ENST00000394249), stripping
+    VariantCollection.metadata forces 2^4 = 16 > 8 phase hypotheses and collapses
+    p.G507E into Unresolved(mechanism='hypothesis_limit'). Preserving metadata keeps
+    all 4 homozygous and yields a single resolved p.G507E outcome.
+    """
+    from varcode import load_vcf
+
+    v_som = Variant("15", 90970456, "C", "T", genome=grch38)
+    tid = "ENST00000394249"
+    tx = grch38.transcript_by_id(tid)
+    # Four distant intronic/exonic homozygous 1/1 germline SNPs on PRC1 (outside the focal read).
+    exons_sorted = sorted(tx.exons, key=lambda e: e.start)
+    hom_germline = [
+        Variant("15", (e1.end + e2.start) // 2, "A", "G", genome=grch38)
+        for e1, e2 in zip(exons_sorted[:4], exons_sorted[1:5])
+    ]
+    vcf_path = tmp_path / "homozygous_germline.vcf"
+    vcf_lines = [
+        "##fileformat=VCFv4.2",
+        '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">',
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tNORMAL",
+    ] + [
+        f"{v.contig}\t{v.start}\t.\t{v.ref}\t{v.alt}\t.\tPASS\t.\tGT\t1/1"
+        for v in hom_germline
+    ]
+    vcf_path.write_text("\n".join(vcf_lines) + "\n")
+
+    contig, ref_start, cigar, seq = _transcript_spliced_read_segments(tx, [v_som], flank_exons=0)
+    bam_path = _write_synthetic_bam(tmp_path / "prc1_hom.bam", contig, ref_start, cigar, seq)
+
+    # Both VCF path and pre-loaded VariantCollection must preserve GT=1/1 metadata.
+    for germline_arg in (str(vcf_path), load_vcf(str(vcf_path), genome=grch38)):
+        with pysam.AlignmentFile(str(bam_path)) as bam:
+            res, = run_isovar(
+                [v_som], bam, transcript_id_whitelist={tid}, germline_variants=germline_arg
+            )
+        assert res.predicted_effect.short_description == "p.G507E"
+        assert res.protein_sequence_matches_predicted_mutation_effect is True
+        assert res.num_amino_acid_mismatches_from_predicted_effect == 0

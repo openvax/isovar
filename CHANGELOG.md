@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.103.1
+
+Fixes #766.
+
+- Preserve `varcode.VariantCollection` metadata (including `GT=1/1` homozygous
+  genotypes from `--germline-vcf` or pre-loaded germline collections) when
+  constructing `GermlineContext.from_variants(...)` inside `run_isovar` (#766).
+- Support Varcode 14's unified `EffectCandidate.outcomes` alongside Varcode 13's
+  `RealizedEffectCandidate` in `isovar.effect_prediction.effect_protein_comparisons`.
+
 ## 1.103.0
 
 Fixes #763.

@@ -16,7 +16,7 @@
 from collections import OrderedDict
 
 from pysam import AlignmentFile
-from varcode import GermlineContext, load_vcf
+from varcode import GermlineContext, VariantCollection, load_vcf
 
 from .default_parameters import (
     DEFAULT_FILTER_FLAGS as DEFAULT_FILTER_FLAGS,
@@ -180,15 +180,20 @@ def run_isovar(
     for variant in variants:
         require_literal_variant(variant)
 
+    germline_collection = None
     if isinstance(germline_variants, str):
-        germline_variants = load_vcf(
+        germline_collection = load_vcf(
             germline_variants, genome=variants[0].genome if variants else None)
+        germline_variants = germline_collection
+    elif isinstance(germline_variants, VariantCollection):
+        germline_collection = germline_variants
     germline_variants = tuple(germline_variants or ())
     for variant in germline_variants:
         require_literal_variant(variant)
     known_variants = KnownVariants(somatic=variants, germline=germline_variants)
     germline_context = (
-        GermlineContext.from_variants(germline_variants)
+        GermlineContext.from_variants(
+            germline_collection if germline_collection is not None else germline_variants)
         if germline_variants else None)
 
     if isinstance(alignment_file, str):
