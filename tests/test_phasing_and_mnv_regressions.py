@@ -603,3 +603,61 @@ def test_phased_full_protein_hypotheses_deduplicate_mnvs_and_phase_germline(tmp_
     assert "FEGTVCHSP" in prc1_hyps[0]["full_protein_sequence"]
     assert "IRPIFEGTVY" not in prc1_hyps[0]["full_protein_sequence"]
     assert v_germ in prc1_hyps[0]["germline_variants"]
+
+
+def test_run_isovar_survives_many_het_deep_intronic_germline_snps_prc1(tmp_path):
+    """varcode#814 + #759: 11+ heterozygous (0/1) deep-intronic germline SNPs on PRC1
+    alongside cis exonic germline p.Y511C must NOT blow max_phase_hypotheses=8 or
+    collapse somatic p.G507E into Unresolved(mechanism='hypothesis_limit').
+    """
+    import pytest
+    import varcode
+    from isovar import phased_full_protein_hypotheses
+
+    if not hasattr(varcode, "annotate_transcript_with_context"):
+        pytest.skip("requires varcode >= 14.1.0 (openvax/varcode#814)")
+
+    tid = "ENST00000394249"
+    tx = grch38.transcript_by_id(tid)
+    v_som = Variant("15", 90970456, "C", "T", genome=grch38)
+    v_germ_cis = Variant("15", 90970444, "T", "C", genome=grch38)
+
+    exons_sorted = sorted(tx.exons, key=lambda e: e.start)
+    het_intronic = [
+        Variant("15", (e1.end + e2.start) // 2, "A", "G", genome=grch38)
+        for e1, e2 in zip(exons_sorted, exons_sorted[1:])
+        if e2.start - e1.end > 400
+    ]
+    assert len(het_intronic) >= 10
+
+    vcf_path = tmp_path / "prc1_het_germline.vcf"
+    vcf_lines = [
+        "##fileformat=VCFv4.2",
+        '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">',
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tNORMAL",
+        f"{v_germ_cis.contig}\t{v_germ_cis.start}\t.\t{v_germ_cis.ref}\t{v_germ_cis.alt}\t.\tPASS\t.\tGT\t0/1",
+    ] + [
+        f"{v.contig}\t{v.start}\t.\t{v.ref}\t{v.alt}\t.\tPASS\t.\tGT\t0/1"
+        for v in het_intronic
+    ]
+    vcf_path.write_text("\n".join(vcf_lines) + "\n")
+
+    contig, ref_start, cigar, seq = _transcript_spliced_read_segments(
+        tx, [v_som, v_germ_cis], flank_exons=0
+    )
+    bam_path = _write_synthetic_bam(tmp_path / "prc1_het_intronic.bam", contig, ref_start, cigar, seq)
+    with pysam.AlignmentFile(str(bam_path)) as bam:
+        res, = run_isovar(
+            [v_som], bam, transcript_id_whitelist={tid}, germline_variants=str(vcf_path)
+        )
+
+    assert res.predicted_effect.short_description == "p.G507E"
+    assert res.protein_sequence_matches_predicted_mutation_effect is True
+    assert res.num_amino_acid_mismatches_from_predicted_effect == 0
+
+    hyps = phased_full_protein_hypotheses([res])
+    assert len(hyps) == 1
+    assert hyps[0]["verification_status"] == "matched"
+    assert "FEGTVCHSP" in hyps[0]["full_protein_sequence"]
+    assert "IRPIFEGTVY" not in hyps[0]["full_protein_sequence"]
+    assert v_germ_cis in hyps[0]["germline_variants"]
