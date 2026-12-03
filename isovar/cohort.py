@@ -86,8 +86,9 @@ def _selected_file_keys(manifest, source_ids):
                 keys.add(profile_id)
             for name in ("variants", "germline_variants", "normal_evidence", "nc_orf_catalog", "manifest",
                          "input", "original_fixture", "locus_annotations", "genome_fasta", "targets"):
-                if task.get(name):
-                    keys.add(task[name])
+                val = task.get(name)
+                if val and not (name == "nc_orf_catalog" and val in ("bundled", "none", True)):
+                    keys.add(val)
             if family in ("small_variants", "viral", "isoforms", "variant_rna_paths"):
                 keys.add(source["bam"])
     if keys - manifest["files"].keys():
@@ -98,8 +99,10 @@ def _selected_file_keys(manifest, source_ids):
 def _small_variant_file_keys(task, source):
     """One input contract for computation, resume identity and report verification."""
     profile_id = read_end_profile_file_id(task.get('read_collection', {}).get('read_end_profile'))
-    return ([] if profile_id is None else [profile_id]) + [source["bam"], task["variants"]] + [task[key] for key in
-        ("germline_variants", "normal_evidence", "nc_orf_catalog") if task.get(key)] + task.get("reference_files", [])
+    return ([] if profile_id is None else [profile_id]) + [source["bam"], task["variants"]] + [
+        task[key] for key in ("germline_variants", "normal_evidence", "nc_orf_catalog")
+        if task.get(key) and not (key == "nc_orf_catalog" and task[key] in ("bundled", "none", True))
+    ] + task.get("reference_files", [])
 
 
 def _report_identity(task, source, manifest, family):
@@ -335,8 +338,15 @@ def run_small_variant_source(task, source, files, output, *, resume=False):
     settings = dict(task.get("protein_settings", {}))
     settings.setdefault("max_protein_sequences_per_variant", 0)
     creator = ProteinSequenceCreator(**settings)
-    catalog = orfdata.load_catalog(files[task["nc_orf_catalog"]]) if task.get("nc_orf_catalog") else None
-    index = catalog_coding_index(catalog.records) if catalog is not None else None
+    from .ncorf_catalog import resolve_nc_orf_catalog
+
+    if "nc_orf_catalog" not in task or task["nc_orf_catalog"] in ("bundled", True):
+        catalog, index = resolve_nc_orf_catalog("bundled", genome=genome)
+    elif task["nc_orf_catalog"] in (None, False, "none"):
+        catalog, index = None, None
+    else:
+        catalog = orfdata.load_catalog(files[task["nc_orf_catalog"]])
+        index = catalog_coding_index(catalog.records)
     if catalog and catalog.genome_build != genome.reference_name:
         raise ValueError("ncORF catalogue and variant reference differ")
     bam_path = files[source["bam"]]

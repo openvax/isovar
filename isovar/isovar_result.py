@@ -66,8 +66,9 @@ class IsovarResult:
     # Results pickled before 1.38.0 lack this field; they have none.
     germline_read_evidence = {}
     phasing_settings = None
-    # Older results were not assessed for unframed RNA.
+    # Older results were not assessed for unframed RNA or ncORFs.
     rna_assessment = None
+    nc_orf_result = None
 
     # Varcode effect properties exported with a "predicted_effect_" prefix.
     _PREDICTED_EFFECT_FIELDS = (
@@ -168,7 +169,8 @@ class IsovarResult:
             protein_sequence_settings=None,
             germline_read_evidence=None,
             phasing_settings=None,
-            rna_assessment=None):
+            rna_assessment=None,
+            nc_orf_result=None):
         """
         Parameters
         ----------
@@ -231,6 +233,7 @@ class IsovarResult:
             variant's alt allele, for telling cis from trans.
         """
         self.rna_assessment = rna_assessment
+        self.nc_orf_result = nc_orf_result
         self.phasing_settings = phasing_settings
         self.variant = variant
         self.read_evidence = read_evidence
@@ -282,7 +285,23 @@ class IsovarResult:
             "germline_read_evidence",
             "phasing_settings",
             "rna_assessment",
+            "nc_orf_result",
         ]
+
+    @property
+    def nc_orf_protein_candidates(self):
+        """Return amino-acid-changing ncORF protein candidates from ``nc_orf_result``."""
+        if not self.nc_orf_result:
+            return ()
+        inner = self.nc_orf_result.get("result")
+        if not inner:
+            return ()
+        return tuple(
+            cand
+            for cand in inner.get("protein_candidates", ())
+            if cand.get("focal_amino_acid_change")
+            or cand.get("annotation_comparison", {}).get("status") == "amino_acid_divergent"
+        )
 
     def __str__(self):
         field_strings = ["%s=%s" % (k, v) for (k, v) in self.to_dict().items()]

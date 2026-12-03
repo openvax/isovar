@@ -1,15 +1,16 @@
 datacache>=1.38.0,<2
 pyensembl>=2.36.0,<3
-# Require varcode>=13.0.2 (default "dna" annotator with flat EffectCandidate,
-# unified closed/open MutantTranscript junction & template metadata, and
-# preserved RNA observation/support evidence on fast-path dna effects).
-varcode>=13.0.2,<14
+# Require varcode>=14.1.0 (preserves MutantTranscript.protein_completeness,
+# deep-intronic het SNP resilience, unified closed/open MutantTranscript
+# junction & template metadata, and fast-path RNA evidence).
+varcode>=14.1.0,<15
 pandas>=3,<4
 pysam>=0.15.2
 edlib>=1.3.9.post1,<2
 
-# Shared species-scoped ORF models and reference MS observations.
-orfdata>=0.45.0,<1
+# Shared species-scoped ORF models and reference MS observations
+# (>=0.63.4 fixes ORFRecord.bind() and extra_orfs() when catalog omits assembly_accession).
+orfdata>=0.63.4,<1
 
 # Versioned human CTA nomination with policy, reference and source provenance.
 oncoref>=1.21.0,<2

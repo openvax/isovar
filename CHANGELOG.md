@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.106.0
+
+- Raise dependency bounds in ``requirements.txt`` to ``orfdata>=0.63.4,<1``
+  (picks up ``openvax/orfdata#230`` so ``ORFRecord.bind()`` and
+  ``extra_orfs()`` work natively on versioned PyEnsembl genomes) and
+  ``varcode>=14.1.0,<15`` (unblocking ``varcode 14.1.0``).
+- Enable bundled ``orfdata`` human GRCh38 ncORF/uORF screening by default
+  (with clean opt-out and automatic graceful skip on non-GRCh38 / non-human
+  genomes):
+  - Added ``isovar.ncorf_catalog`` (``resolve_nc_orf_catalog`` and
+    ``assess_variant_nc_orfs``) with process-cached coding-block indexing.
+  - Added ``nc_orf_catalog="bundled"`` to ``run_isovar(...)`` and
+    ``IsovarResult.nc_orf_result`` / ``IsovarResult.nc_orf_protein_candidates``
+    (preserving backward compatibility with ``sorted_protein_sequences``,
+    ``to_record()``, and ``vaxrank``).
+  - Defaulted ``isovar evidence-report`` (with ``--no-nc-orf-catalog`` opt-out)
+    and ``isovar.cohort.run_small_variant_source`` (with ``nc_orf_catalog=None``
+    / ``False`` opt-out) to the bundled ``orfdata`` catalog on matching GRCh38
+    genomes.
+
 ## 1.105.0
 
 Fixes #768.
