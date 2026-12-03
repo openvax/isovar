@@ -17,7 +17,12 @@ from pyensembl import EnsemblRelease
 from varcode import Variant
 from varcode.reference import infer_genome
 
-from .contig_resolution import UnresolvedContigError, require_resolved_contig
+from .contig_resolution import (
+    UnresolvedContigError,
+    canonical_reference_name,
+    require_resolved_contig,
+    resolve_declared_reference_context,
+)
 from .effect_prediction import variant_effect_summary
 from .evidence_report import (
     catalog_coding_index,
@@ -225,16 +230,23 @@ def _normal_background(task, source, files, nominations, variants, genome):
     return updated, [_literal(row, genome) for row in normal["background_variants"]], scope
 
 
+def _source_reference_name(source):
+    """Return a source's explicitly declared assembly/reference context, if any."""
+    provenance = source.get("provenance") if isinstance(source.get("provenance"), dict) else {}
+    return resolve_declared_reference_context(source.get("reference_name"), provenance.get("assembly"))
+
+
 def _reference_declaration(source, genome):
     """Check an explicit assembly declaration; contig spelling is not evidence."""
-    declared = source.get("reference_name") or source.get("provenance", {}).get("assembly")
+    declared = _source_reference_name(source)
     if not declared:
         return dict(status="not_independently_declared", annotation_reference=genome.reference_name)
     declared_genome, _ = infer_genome(declared)
     if declared_genome.reference_name != genome.reference_name:
         raise ValueError(f"RNA reference {declared!r} differs from annotation {genome.reference_name}; "
                          "contig alias conversion does not perform liftover")
-    return dict(status="assembly_declaration_matches", supplied=declared,
+    supplied = source.get("reference_name") or source.get("provenance", {}).get("assembly")
+    return dict(status="assembly_declaration_matches", supplied=supplied,
                 annotation_reference=genome.reference_name,
                 sequence_equivalence="not_established_by_assembly_name")
 
@@ -453,35 +465,57 @@ def _write_companions(path, output):
                 fasta.write(">" + header + "\n" + "\n".join(sequence[i:i + 80]
                                                                for i in range(0, len(sequence), 80)) + "\n")
 
-def run_cohort(manifest_path, output_dir, *, resume=False, render_only=False, source_ids=None, render=True):
+def run_cohort(manifest_path, output_dir, *, resume=False, render_only=False, source_ids=None, render=True,
+               library_cache_dir=None):
     """Run one manifest with reusable original-library contexts and scoped receipts.
 
     Reports cover every source, so a ``source_ids`` selection is computed with
     ``render=False`` and rendered afterwards with ``render_only=True``.
+    ``library_cache_dir`` optionally persists verified original-RNA indexes for
+    reuse across compatible tasks and cohort runs without affecting scientific
+    receipts.
     """
     if source_ids and render:
         raise ValueError("Reports cover every source: compute a source selection without rendering, "
                          "then render them all together with --render-only")
     with ExitStack() as contexts:
-        cache_directory = contexts.enter_context(tempfile.TemporaryDirectory(prefix="isovar-cohort-libraries-"))
+        cache_directory = (
+            Path(library_cache_dir).expanduser().resolve()
+            if library_cache_dir is not None
+            else Path(contexts.enter_context(tempfile.TemporaryDirectory(prefix="isovar-cohort-libraries-")))
+        )
         return _run_cohort(manifest_path, output_dir, resume=resume, render_only=render_only,
                            source_ids=source_ids, render=render, contexts=contexts, cache_directory=cache_directory)
 
 
-def _source_library(source, files, collector, reference, contexts, cache_directory, libraries, *, genome_fasta=None):
-    """Share original templates across RNA task families with the same policy."""
-    from .rna_library import original_library_context
+def _source_library(source, files, collector, reference, contexts, cache_directory, libraries, *,
+                    genome_fasta=None, expected_sha256=None):
+    """Share verified original-template indexes across compatible RNA task families."""
+    from .rna_library import eligibility_policy, original_library_context, prepare_rna_library
 
-    key = source["source_id"], reference, canonical_json(collector.collection_parameters())
+    reference = canonical_reference_name(reference)
+    eligibility = canonical_json(eligibility_policy(collector, None))
+    key = (source["source_id"], reference, eligibility, collector.match_mitochondrion_by_length)
     if key not in libraries:
-        directory = contexts.enter_context(tempfile.TemporaryDirectory(dir=cache_directory, prefix='source-'))
-        bam = contexts.enter_context(pysam.AlignmentFile(files[source['bam']], reference_filename=genome_fasta))
-        libraries[key] = contexts.enter_context(original_library_context(
-            bam, collector, directory, library_index=None, reference_name=reference, read_filter_identity=None))
+        bam_path = Path(files[source["bam"]])
+        with pysam.AlignmentFile(bam_path, reference_filename=genome_fasta) as probe:
+            is_bam = probe.is_bam
+        if is_bam:
+            prepared = prepare_rna_library(
+                bam_path, cache_directory, read_collector=collector, reference_name=reference)
+            if expected_sha256 is not None and prepared.identity["source_sha256"] != expected_sha256:
+                raise ValueError("Original RNA changed after manifest verification: " + source["source_id"])
+            libraries[key] = contexts.enter_context(
+                prepared.open(mitochondrion_by_length=collector.match_mitochondrion_by_length))
+        else:
+            directory = contexts.enter_context(tempfile.TemporaryDirectory(prefix="isovar-cohort-nonbam-"))
+            bam = contexts.enter_context(pysam.AlignmentFile(bam_path, reference_filename=genome_fasta))
+            libraries[key] = contexts.enter_context(original_library_context(
+                bam, collector, directory, library_index=None, reference_name=reference, read_filter_identity=None))
     return libraries[key]
 
 
-def _variant_path_task(task, source, files, contexts, cache_directory, libraries):
+def _variant_path_task(task, source, files, contexts, cache_directory, libraries, *, expected_sha256=None):
     """Use the CLI input contract and one prepared library per source/policy."""
     from .contig_resolution import variant_reference_name
     from .variant_rna_paths import (
@@ -494,13 +528,15 @@ def _variant_path_task(task, source, files, contexts, cache_directory, libraries
     if supplied["sample_id"] != input_sample_id(source):
         raise ValueError("Literal RNA input and cohort source refer to different samples")
     collector = variant_path_read_collector(task.get("read_collection", {}), files=files)
-    reference = variant_reference_name(supplied["variant"])
-    library = _source_library(source, files, collector, reference, contexts, cache_directory, libraries)
+    reference = resolve_declared_reference_context(
+        _source_reference_name(source), variant_reference_name(supplied["variant"]))
+    library = _source_library(source, files, collector, reference, contexts, cache_directory, libraries,
+                              expected_sha256=expected_sha256)
     return reconstruct_variant_rna_paths(library.reader, **supplied, source=source["source_id"],
         read_collector=collector, library_index=library, **task.get("parameters", {}))
 
 
-def _antigen_path_task(family, task, source, files, contexts, cache_directory, libraries):
+def _antigen_path_task(family, task, source, files, contexts, cache_directory, libraries, *, expected_sha256=None):
     """Pass the recorded policy to both antigen families using shared acquisition."""
     from .antigen_isoforms import reconstruct_antigen_isoforms
     from .antigen_reference import GDC_REFERENCE, IsoformTarget
@@ -517,8 +553,17 @@ def _antigen_path_task(family, task, source, files, contexts, cache_directory, l
         raise ValueError('Use read_collection for cohort policy, not parameters: ' + ', '.join(sorted(reserved)))
     prepared = None
     reference_options = None
+    source_reference = _source_reference_name(source)
     if family == 'viral':
-        reference = 'GRCh38' if parameters.get('reference_profile', GDC_REFERENCE) == GDC_REFERENCE else None
+        profile = parameters.get('reference_profile', GDC_REFERENCE)
+        task_reference = (
+            resolve_declared_reference_context(parameters.get('reference_name'), 'GRCh38')
+            if profile == GDC_REFERENCE
+            else canonical_reference_name(parameters.get('reference_name'))
+        )
+        reference = resolve_declared_reference_context(source_reference, task_reference)
+        if reference is not None and profile is None:
+            parameters['reference_name'] = reference
         arguments = dict(genome_fasta=files[task['genome_fasta']])
         reconstruct = reconstruct_viral_sequences
     elif 'targets' in task:
@@ -528,20 +573,20 @@ def _antigen_path_task(family, task, source, files, contexts, cache_directory, l
                    for row in read_json(files[task['targets']])]
         if not targets:
             raise ValueError('Provide at least one IsoformTarget')
-        reference = targets[0].reference.reference_name
+        reference = resolve_declared_reference_context(source_reference, targets[0].reference.reference_name)
         arguments = dict(targets=targets, reference_identity=task['reference_identity'])
         reconstruct = reconstruct_antigen_isoforms
     else:
         reference_options = dict(task['reference'])
         for key in ('genome_fasta', 'gtf'):
             reference_options[key] = files[reference_options[key]]
-        reference = reference_options.get('assembly', 'GRCh38')
+        reference = resolve_declared_reference_context(source_reference, reference_options.get('assembly', 'GRCh38'))
         arguments = {}
         reconstruct = reconstruct_antigen_isoforms
     genome_fasta = (reference_options['genome_fasta'] if reference_options is not None
                     else arguments.get('genome_fasta'))
     library = _source_library(source, files, collector, reference, contexts, cache_directory, libraries,
-                              genome_fasta=genome_fasta)
+                              genome_fasta=genome_fasta, expected_sha256=expected_sha256)
     if reference_options is not None:
         prepared = prepare_antigen_reference(
             library.reader, genes=task.get('genes'), gene_set=task.get('gene_set'), **reference_options)
@@ -580,6 +625,7 @@ def _run_cohort(manifest_path, output_dir, *, resume, render_only, source_ids, r
         if source["sample_id"] not in sample_ids:
             raise ValueError("Source refers to an undeclared sample: " + key)
         input_sample_id(source)
+        _source_reference_name(source)
     for sample in manifest["samples"]:
         for source_id in sample.get("source_ids", []):
             if source_id not in sources or sources[source_id]["sample_id"] != sample["sample_id"]:
@@ -653,7 +699,8 @@ def _run_cohort(manifest_path, output_dir, *, resume, render_only, source_ids, r
             if not render_only and receipt is None:
                 identity = dict(expected, software=reconstruction_identity())
                 if family == "sv_audits":
-                    run_sv_rna_audit(files[task["manifest"]], directory, resume=resume)
+                    run_sv_rna_audit(files[task["manifest"]], directory, resume=resume,
+                                     library_cache_dir=cache_directory)
                 elif family == "fusions":
                     from .fusion import fusion_from_dict, reconstruct_fusion
 
@@ -663,7 +710,9 @@ def _run_cohort(manifest_path, output_dir, *, resume, render_only, source_ids, r
                     result = reconstruct_fusion(fusion, references, reads, **task.get("parameters", {}))
                     write_json(target, result, canonical=True)
                 elif family == "variant_rna_paths":
-                    result = _variant_path_task(task, source, files, contexts, cache_directory, libraries)
+                    result = _variant_path_task(
+                        task, source, files, contexts, cache_directory, libraries,
+                        expected_sha256=manifest["files"][source["bam"]]["sha256"])
                     write_json(target, result, canonical=True)
                 elif family == "prior_assessments":
                     write_json(target, read_json(files[task["input"]]), canonical=True)
@@ -672,7 +721,9 @@ def _run_cohort(manifest_path, output_dir, *, resume, render_only, source_ids, r
                     from .viral_coding import write_viral_proteins
                     from .viral_sequences import write_viral_fasta
 
-                    result = _antigen_path_task(family, task, source, files, contexts, cache_directory, libraries)
+                    result = _antigen_path_task(
+                        family, task, source, files, contexts, cache_directory, libraries,
+                        expected_sha256=manifest["files"][source["bam"]]["sha256"])
                     write_json(target, result, canonical=True)
                     if family == 'viral':
                         write_viral_fasta(result, directory / 'sequences.fasta')
