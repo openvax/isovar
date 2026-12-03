@@ -1,0 +1,105 @@
+"""Tests for default bundled ORFdata ncORF/uORF screening across run_isovar, cohort, and evidence-report."""
+
+import gzip
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+from pyensembl import EnsemblRelease
+from varcode import Variant
+
+from isovar import resolve_nc_orf_catalog, run_isovar
+from isovar.cli.isovar_evidence_report import parser as evidence_report_parser
+from isovar.cohort import run_small_variant_source
+from isovar.sv_rna_audit import write_json
+
+from .testing_helpers import data_path
+
+
+def test_resolve_nc_orf_catalog_auto_matches_grch38_and_skips_other_builds():
+    grch38 = EnsemblRelease(87)
+    cat, idx = resolve_nc_orf_catalog("bundled", genome=grch38)
+    assert cat is not None and idx is not None
+    assert cat.genome_build == "GRCh38"
+    assert len(cat.records) > 0
+
+    # Non-GRCh38 or non-human genomes gracefully skip bundled human GRCh38 catalog
+    grch37 = SimpleNamespace(reference_name="GRCh37", species="homo_sapiens")
+    assert resolve_nc_orf_catalog("bundled", genome=grch37) == (None, None)
+
+    mouse = SimpleNamespace(reference_name="GRCm39", species="mus_musculus")
+    assert resolve_nc_orf_catalog("bundled", genome=mouse) == (None, None)
+
+    # Explicit opt-out values
+    for opt_out in (None, False, "none"):
+        assert resolve_nc_orf_catalog(opt_out, genome=grch38) == (None, None)
+
+
+def test_run_isovar_screens_bundled_orfdata_ncorfs_by_default():
+    """COLO829 DYNLL2 dORF (chr17:58089866 G>A) is reconstructed automatically by run_isovar."""
+    genome = EnsemblRelease(87)
+    variant = Variant("17", 58089866, "G", "A", genome=genome)
+    bam = data_path("data/colo829_whole_run/SRR8615617.all_sites.grch38.bam")
+
+    results = run_isovar([variant], bam)
+    assert len(results) == 1
+    res = results[0]
+    assert res.nc_orf_result is not None
+    assert res.nc_orf_result["status"] == "assessed"
+    assert res.nc_orf_result["overlapping_models"] >= 1
+    cands = res.nc_orf_protein_candidates
+    assert len(cands) >= 1
+    assert any("PSLEALRCVCLWCV" in c["protein_sequence"] for c in cands)
+    assert any(c["orf_id"] == "c17norep133" for c in cands)
+
+    # Explicit opt-out skips ncORF assessment
+    disabled = run_isovar([variant], bam, nc_orf_catalog=False)
+    assert disabled[0].nc_orf_result is None
+    assert disabled[0].nc_orf_protein_candidates == ()
+
+
+def test_cohort_run_small_variant_source_uses_bundled_ncorf_catalog_by_default(tmp_path):
+    bam = Path(data_path("data/colo829_whole_run/SRR8615617.all_sites.grch38.bam"))
+    calls = tmp_path / "calls.json"
+    write_json(calls, [dict(contig="17", start=58089866, ref="G", alt="A")])
+    source = dict(sample_id="COLO829", source_id="original", bam="bam")
+    files = dict(calls=calls, bam=bam)
+
+    # Default (nc_orf_catalog omitted) -> auto-assesses bundled GRCh38 ncORFs
+    out_default = tmp_path / "default_out"
+    receipt = run_small_variant_source(
+        dict(variants="calls", ensembl_release=87),
+        source,
+        files,
+        out_default,
+    )
+    with gzip.open(out_default / receipt["results"], "rt") as stream:
+        (row,) = [json.loads(line) for line in stream]
+    assert row["nc_orfs"]["status"] == "assessed"
+    assert row["nc_orfs"]["overlapping_models"] >= 1
+    assert row["nc_orfs"]["result"] is not None
+
+    # Explicit opt-out (nc_orf_catalog=None) -> not_assessed
+    out_disabled = tmp_path / "disabled_out"
+    receipt_off = run_small_variant_source(
+        dict(variants="calls", ensembl_release=87, nc_orf_catalog=None),
+        source,
+        files,
+        out_disabled,
+    )
+    with gzip.open(out_disabled / receipt_off["results"], "rt") as stream:
+        (row_off,) = [json.loads(line) for line in stream]
+    assert row_off["nc_orfs"]["status"] == "not_assessed"
+
+
+def test_evidence_report_cli_supports_no_nc_orf_catalog_flag():
+    parsed_default = evidence_report_parser.parse_args(
+        ["--vcf", "a.vcf", "--bam", "a.bam", "--sample-id", "S1", "--output", "out.pdf"]
+    )
+    assert parsed_default.nc_orf_catalog is None
+    assert parsed_default.no_nc_orf_catalog is False
+
+    parsed_off = evidence_report_parser.parse_args(
+        ["--vcf", "a.vcf", "--bam", "a.bam", "--sample-id", "S1", "--output", "out.pdf", "--no-nc-orf-catalog"]
+    )
+    assert parsed_off.no_nc_orf_catalog is True

@@ -32,7 +32,10 @@ add_hidden_alias(parser, "--evidence-json", dest="evidence_json", type=Path)
 parser.add_argument("--dna-source", help="DNA call-set identity (default: VCF path)")
 parser.add_argument("--rna-source", help="RNA read-set identity (default: BAM path)")
 parser.add_argument("--nc-orf-catalog", type=Path,
-                    help="Optional orfdata catalogue for reference coding-block candidates")
+                    help="Custom orfdata catalogue for reference coding-block candidates "
+                         "(default: bundled GRCh38 orfdata catalogue when matching genome)")
+parser.add_argument("--no-nc-orf-catalog", action="store_true",
+                    help="Disable default bundled orfdata ncORF coding-block screening")
 parser.add_argument("--self-fasta", type=Path,
                     help="Optional reference protein FASTA for exact mutant-overlapping 9-mer screen")
 
@@ -210,10 +213,13 @@ def run(args=None, *, prog=None):
         collector = read_collector_from_args(parsed)
         creator = protein_sequence_creator_from_args(parsed)
         alignment = alignment_file_from_args(parsed)
-        catalog = None
-        if parsed.nc_orf_catalog is not None:
-            import orfdata
-            catalog = orfdata.load_catalog(path=parsed.nc_orf_catalog)
+        from ..ncorf_catalog import resolve_nc_orf_catalog
+
+        catalog_spec = (
+            None if parsed.no_nc_orf_catalog
+            else (parsed.nc_orf_catalog if parsed.nc_orf_catalog is not None else "bundled")
+        )
+        catalog, _ = resolve_nc_orf_catalog(catalog_spec, genome=variants[0].genome)
         with alignment:
             calls, annotations, proteins = collect(
                 variants, alignment, collector, creator, sample_id=parsed.sample_id,

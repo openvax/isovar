@@ -14,7 +14,7 @@
 
 from importlib import import_module
 
-__version__ = "1.105.0"
+__version__ = "1.106.0"
 
 # Lazily resolved top-level public API so importing ``isovar`` (or its CLI)
 # stays fast and avoids loading heavy runtime dependencies until needed.
@@ -122,6 +122,7 @@ _LAZY_EXPORTS = {
     "UORFRecord": (".uorf_catalog", "UORFRecord"),
     "UORFPeptide": (".uorf_catalog", "UORFPeptide"),
     "load_uorf_catalog": (".uorf_catalog", "load_uorf_catalog"),
+    "resolve_nc_orf_catalog": (".ncorf_catalog", "resolve_nc_orf_catalog"),
     "InitiationContext": (".initiation_context", "InitiationContext"),
     "annotate_initiation_context": (".initiation_context", "annotate_initiation_context"),
     "IsoformTarget": (".antigen_reference", "IsoformTarget"),

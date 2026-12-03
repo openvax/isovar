@@ -39,6 +39,7 @@ from .germline_evidence import germline_read_evidence
 from .isovar_result import IsovarResult
 from .known_variants import KnownVariants
 from .logging import get_logger
+from .ncorf_catalog import assess_variant_nc_orfs, resolve_nc_orf_catalog
 from .phasing import (
     annotate_phased_variants,
     validate_locus_error_rates,
@@ -83,7 +84,8 @@ def run_isovar(
         germline_variants=None,
         phasing_error_rate=PHASING_ERROR_RATE,
         max_p_value_for_phasing=MAX_P_VALUE_FOR_PHASING,
-        phasing_error_rates=None):
+        phasing_error_rates=None,
+        nc_orf_catalog="bundled"):
     """
     This is the main entrypoint into the Isovar library, which collects
     RNA reads supporting variants and translates their coding sequence
@@ -159,6 +161,14 @@ def run_isovar(
         (`IsovarResult.germline_read_evidence`), so `IsovarReadPhasing` can
         tell whether it is in cis or trans.
 
+    nc_orf_catalog : {"bundled", True, False, None, "none"} or path-like or orfdata.ORFCatalog
+        Non-canonical ORF (uORF/dORF/intORF/lncORF) catalog used to reconstruct
+        RNA-backed mutant ncORF candidates alongside canonical CDS translation.
+        ``"bundled"`` (default) automatically uses the bundled ``orfdata`` human
+        GRCh38 catalog when the variants' genome matches GRCh38 and skips
+        non-matching builds/species without error. Pass ``None`` or ``False``
+        to disable, or a path / ``orfdata.ORFCatalog`` to use a custom catalog.
+
     Returns
     -------
     list of IsovarResult
@@ -207,6 +217,14 @@ def run_isovar(
     if protein_sequence_creator is None:
         protein_sequence_creator = ProteinSequenceCreator()
 
+    genome = variants[0].genome if variants else None
+    resolved_nc_catalog, resolved_nc_index = resolve_nc_orf_catalog(
+        nc_orf_catalog, genome=genome)
+    raw_bam_name = getattr(alignment_file, "filename", None)
+    if isinstance(raw_bam_name, bytes):
+        raw_bam_name = raw_bam_name.decode("utf-8", errors="replace")
+    rna_source_name = str(raw_bam_name) if raw_bam_name else "rna"
+
     # create generator which returns (Variant, ReadEvidence) pairs
     read_evidence_gen = \
         read_collector.read_evidence_generator(
@@ -218,6 +236,15 @@ def run_isovar(
         assessment, protein_sequences = _assess_and_select(
             protein_sequence_creator, variant, read_evidence, transcript_id_whitelist)
         protein_sequences = [p.with_known_variants(known_variants) for p in protein_sequences]
+        nc_orf_result = assess_variant_nc_orfs(
+            variant,
+            read_evidence,
+            resolved_nc_catalog,
+            resolved_nc_index,
+            protein_sequence_creator,
+            sample_id="sample",
+            source=rna_source_name,
+            known_variants=known_variants)
         predicted_effect_kwargs = dict(
             variant=variant,
             transcript_id_whitelist=transcript_id_whitelist)
@@ -230,7 +257,8 @@ def run_isovar(
             read_evidence=read_evidence,
             sorted_protein_sequences=protein_sequences,
             protein_sequence_settings=protein_sequence_creator.settings(),
-            rna_assessment=assessment)
+            rna_assessment=assessment,
+            nc_orf_result=nc_orf_result)
         isovar_result = apply_filters(
             isovar_result,
             filter_thresholds=filter_thresholds,
