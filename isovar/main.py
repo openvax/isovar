@@ -161,6 +161,14 @@ def run_isovar(
         (`IsovarResult.germline_read_evidence`), so `IsovarReadPhasing` can
         tell whether it is in cis or trans.
 
+    nc_orf_catalog : {"bundled", True, False, None, "none"} or path-like or orfdata.ORFCatalog
+        Non-canonical ORF (uORF/dORF/intORF/lncORF) catalog used to reconstruct
+        RNA-backed mutant ncORF candidates alongside canonical CDS translation.
+        ``"bundled"`` (default) automatically uses the bundled ``orfdata`` human
+        GRCh38 catalog when the variants' genome matches GRCh38 and skips
+        non-matching builds/species without error. Pass ``None`` or ``False``
+        to disable, or a path / ``orfdata.ORFCatalog`` to use a custom catalog.
+
     Returns
     -------
     list of IsovarResult

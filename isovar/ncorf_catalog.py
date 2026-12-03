@@ -110,10 +110,21 @@ def assess_variant_nc_orfs(
     """
     if catalog is None or index is None:
         return None
-    begin, end, _ = changed_reference_interval(
-        variant.original_start, variant.original_ref, variant.original_alt
+    orig_ref = getattr(variant, "original_ref", None) or ""
+    orig_alt = getattr(variant, "original_alt", None) or ""
+    if orig_ref and orig_alt and orig_ref != orig_alt:
+        begin, end, _ = changed_reference_interval(
+            variant.original_start, orig_ref, orig_alt
+        )
+        overlap_begin, overlap_end = begin - 1, end
+    else:
+        start = int(variant.start)
+        end = int(getattr(variant, "end", start))
+        overlap_begin = max(0, start - 1)
+        overlap_end = max(start, end)
+    overlapping_ids = overlapping_catalog_orfs(
+        index, variant.contig, overlap_begin, overlap_end
     )
-    overlapping_ids = overlapping_catalog_orfs(index, variant.contig, begin - 1, end)
     if not overlapping_ids:
         return None
     records = [catalog.get(key) for key in overlapping_ids]
