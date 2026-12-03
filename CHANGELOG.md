@@ -1,5 +1,30 @@
 # Changelog
 
+## 1.107.0
+
+Fixes #650.
+
+- Reuse declared library reference contexts and persistent original-RNA indexes
+  across compatible cohort and antigen task families:
+  - Added ``canonical_reference_name`` and ``resolve_declared_reference_context``
+    in ``isovar.contig_resolution`` so declared source reference contexts
+    (``source.reference_name`` / ``source.provenance.assembly``) are reconciled
+    strictly across ``isoforms``, ``viral``, and ``variant_rna_paths`` without
+    assuming ``GRCh38`` for undeclared custom viral alignments.
+  - Added optional ``reference_name`` to ``reconstruct_viral_sequences`` and
+    ``--assembly`` to ``isovar viral-rna``, enabling assembly-dependent
+    BAM/FASTA aliases (including GRCh37 accession aliases and mitochondrial
+    separation) and shared ``--library-cache`` reuse across viral and isoform
+    workflows.
+  - Routed ``isovar.cohort`` library preparation through ``prepare_rna_library``
+    with source SHA-256 verification and eligibility-based index sharing, and
+    added ``library_cache_dir`` to ``run_cohort`` (``--library-cache`` /
+    ``--library-cache-dir`` on ``isovar cohort-report``), forwarded to nested
+    ``sv_audits`` tasks.
+  - Tightened ``original_library_context`` reference-context validation so an
+    untyped (``None``) index cannot silently satisfy an assembly-specific
+    (e.g. ``GRCh37``) task.
+
 ## 1.106.0
 
 - Raise dependency bounds in ``requirements.txt`` to ``orfdata>=0.63.4,<1``

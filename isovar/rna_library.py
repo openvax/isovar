@@ -22,7 +22,7 @@ import pysam
 from varcode import ContigResolver
 
 from .file_identity import software_identity
-from .contig_resolution import alignment_contig_lengths, resolve_reference_contig
+from .contig_resolution import alignment_contig_lengths, canonical_reference_name, resolve_reference_contig
 from .file_identity import file_sha256
 from .read_collector import ReadCollector
 from .read_identity import segment_identity
@@ -51,7 +51,7 @@ def _read_at(reader: pysam.AlignmentFile, offset: int) -> pysam.AlignedSegment:
     return next(reader)
 
 
-def _eligibility_policy(collector: ReadCollector, read_filter_identity: str | None) -> dict[str, Any]:
+def eligibility_policy(collector: ReadCollector, read_filter_identity: str | None = None) -> dict[str, Any]:
     """Pin only original-record eligibility; event/path settings remain separate."""
     custom_policy = getattr(collector.alignment_filter_reason, "__func__", None) is not ReadCollector.alignment_filter_reason
     custom_filter = collector.read_filter is not None
@@ -65,6 +65,9 @@ def _eligibility_policy(collector: ReadCollector, read_filter_identity: str | No
                 use_reads_without_base_qualities=collector.use_reads_without_base_qualities,
                 custom_alignment_policy=custom_policy, custom_read_filter=custom_filter,
                 read_filter_identity=read_filter_identity)
+
+
+_eligibility_policy = eligibility_policy
 
 
 def _uses_custom_eligibility(collector: ReadCollector) -> bool:
@@ -208,9 +211,10 @@ def prepare_rna_library(source: str | Path, cache_dir: str | Path, *, read_colle
     """
     source, cache_dir = Path(source).resolve(), Path(cache_dir).resolve()
     collector = ReadCollector() if read_collector is None else read_collector
+    normalized_reference = canonical_reference_name(reference_name)
     before = _file_state(source)
-    identity = dict(schema=_SCHEMA, source_sha256=file_sha256(source), reference_name=reference_name,
-                    eligibility=_eligibility_policy(collector, read_filter_identity), software=software_identity())
+    identity = dict(schema=_SCHEMA, source_sha256=file_sha256(source), reference_name=normalized_reference,
+                    eligibility=eligibility_policy(collector, read_filter_identity), software=software_identity())
     if _file_state(source) != before:
         raise ValueError("Original RNA changed while computing its index identity")
     identifier = content_identifier("rna_library", identity)
@@ -455,7 +459,9 @@ def original_library_context(bam: pysam.AlignmentFile, collector: ReadCollector,
             raise TypeError('library_index must be an open RnaLibraryIndex context')
         if not bam.is_bam or not bam.filename or Path(fsdecode(bam.filename)).resolve() != library_index.prepared.source:
             raise ValueError('library_index must refer to the same original BAM')
-        if library_index.prepared.identity['reference_name'] not in (None, reference_name):
+        library_reference = canonical_reference_name(library_index.prepared.identity['reference_name'])
+        event_reference = canonical_reference_name(reference_name)
+        if library_reference != event_reference:
             raise ValueError('library_index reference context differs from the event')
         library_index.validate_eligibility(collector, read_filter_identity=read_filter_identity)
         yield library_index

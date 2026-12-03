@@ -27,6 +27,9 @@ def make_parser(prog="isovar viral-rna"):
     parser.add_argument("--contig", action="append", help="Optional viral contig subset; repeat to select several")
     parser.add_argument("--alignment-reference", choices=[GDC_REFERENCE, "custom"], default=GDC_REFERENCE,
                         help="Checked reference profile (default: %(default)s); custom requires --contig")
+    parser.add_argument("--assembly", default=None,
+                        help="Optional assembly context for custom combined references (e.g. GRCh38 or GRCh37) "
+                             "to enable assembly-dependent BAM/FASTA aliases and shared --library-cache reuse")
     parser.add_argument("--max-discovery-reads", type=int, default=10000,
                         help="Read segments for discovery per virus; support still scans the full input "
                              "(default: %(default)s)")
@@ -45,6 +48,7 @@ def run(args=None, prog=None):
     options = parser.parse_args(args)
     configure_cli_logging(options.log_level)
     try:
+        from ..contig_resolution import canonical_reference_name, resolve_declared_reference_context
         from ..file_identity import file_sha256 as digest
         from ..json_files import publish_json
         from ..viral_coding import write_viral_proteins
@@ -57,7 +61,11 @@ def run(args=None, prog=None):
             raise ValueError("--min-protein-length must be a positive integer")
         fasta = Path(options.genome_fasta).expanduser().resolve()
         bam_path = Path(options.bam).expanduser().resolve()
-        reference_name = "GRCh38" if options.alignment_reference == GDC_REFERENCE else None
+        reference_name = (
+            resolve_declared_reference_context(options.assembly, "GRCh38")
+            if options.alignment_reference == GDC_REFERENCE
+            else canonical_reference_name(options.assembly)
+        )
         with rna_path_context(options, reference_name=reference_name) as (bam, collector, library):
             bam_samples = {row["SM"] for row in bam.header.to_dict().get("RG", []) if row.get("SM")}
             if len(bam_samples) == 1 and options.sample_id not in bam_samples:
@@ -70,6 +78,7 @@ def run(args=None, prog=None):
                 bam, genome_fasta=fasta, sample_id=options.sample_id, source=str(bam_path),
                 contigs=options.contig,
                 reference_profile=None if options.alignment_reference == "custom" else GDC_REFERENCE,
+                reference_name=reference_name,
                 max_discovery_reads=options.max_discovery_reads, max_paths=options.max_paths,
                 min_overlap=options.min_overlap, scratch_dir=options.scratch_dir,
                 reference_cache=options.reference_cache, read_collector=collector, library_index=library)

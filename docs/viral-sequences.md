@@ -29,6 +29,12 @@ coding-reference loading resolve those names against the FASTA with Varcode's
 exact-first resolver. Unique supported aliases retain both spellings in
 `reference.alignment_contig_resolutions`; ambiguous names and mismatched lengths
 or target checksums fail. RNA placements and coding models retain BAM names.
+For a combined human/viral custom alignment, pass `--assembly` (`reference_name`
+in `reconstruct_viral_sequences`, e.g. `GRCh38` or `GRCh37`) to apply
+assembly-dependent BAM/FASTA alias rules (such as GRCh37 accession aliases and
+mitochondrial separation) and share one `--library-cache` index with compatible
+`isovar isoforms` or `isovar cohort` runs; omitting it leaves the reference
+context custom (`None`) rather than assuming `GRCh38`.
 
 The output directory contains:
 

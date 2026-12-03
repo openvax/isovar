@@ -17,6 +17,7 @@ from .antigen_reference import (
     gdc_viral_panel,
     validate_alignment_reference,
 )
+from .contig_resolution import canonical_reference_name, resolve_declared_reference_context
 from .file_identity import file_sha256 as digest
 from .read_collector import ReadCollector
 from .rna_library import RnaLibraryIndex, original_library_context
@@ -83,6 +84,7 @@ def _contig_support(contigs, candidates, support, discovery):
 def reconstruct_viral_sequences(
         bam: pysam.AlignmentFile, *, genome_fasta: str | Path, sample_id: str, source: str,
         contigs: Iterable[str] | None = None, reference_profile: str | None = GDC_REFERENCE,
+        reference_name: str | None = None,
         max_discovery_reads: int = 10000, max_paths: int = 256, min_overlap: int = 30,
         scratch_dir: str | Path | None = None, reference_cache: str | Path | None = None,
         read_collector: ReadCollector | None = None, library_index: RnaLibraryIndex | None = None,
@@ -104,6 +106,11 @@ def reconstruct_viral_sequences(
     reference_profile : str or None
         GDC_REFERENCE checks the exact combined dictionary and viral DNA MD5s.
         None selects a custom reference; missing BAM M5 remains unverified.
+    reference_name : str or None, optional
+        Explicit assembly context (for example ``GRCh38`` or ``GRCh37``) for a
+        custom combined human/viral reference. Preserves assembly-dependent
+        BAM/FASTA alias rules and allows sharing a verified ``library_index``
+        with compatible tasks; defaults to ``None`` (never assumes ``GRCh38``).
     max_discovery_reads, max_paths, min_overlap : int
         Per-contig discovery limits and minimum exact overlap. The subsequent
         support pass always considers the full declared input.
@@ -140,6 +147,11 @@ def reconstruct_viral_sequences(
     panel = gdc_viral_panel() if reference_profile == GDC_REFERENCE else None
     if reference_profile not in (None, GDC_REFERENCE):
         raise ValueError("Unknown alignment reference profile")
+    effective_reference = (
+        resolve_declared_reference_context(reference_name, "GRCh38")
+        if panel is not None
+        else canonical_reference_name(reference_name)
+    )
     if contigs is None:
         if panel is None:
             raise ValueError("Declare viral contigs explicitly for a custom reference")
@@ -166,7 +178,7 @@ def reconstruct_viral_sequences(
     fasta_path = Path(genome_fasta).expanduser().resolve()
     if not fasta_path.is_file():
         raise ValueError("A local alignment FASTA is required")
-    with Genome(reference_name="GRCh38" if panel else "custom", annotation_name="unannotated",
+    with Genome(reference_name=effective_reference or "custom", annotation_name="unannotated",
                 genome_fasta_path_or_url=str(fasta_path), cache_directory_path=reference_cache) as genome:
         identity = validate_alignment_reference(bam, genome, profile=reference_profile, contigs=contigs)
         coding_models, coding_reference = viral_coding_references(genome, contigs)
@@ -179,7 +191,7 @@ def reconstruct_viral_sequences(
         raise ValueError('merge_overlapping_fragments is not a control for original RNA paths')
     with TemporaryDirectory(dir=scratch_dir, prefix="isovar-viral-") as directory, original_library_context(
             bam, collector, directory, library_index=library_index,
-            reference_name="GRCh38" if panel else None, read_filter_identity=read_filter_identity) as groups:
+            reference_name=effective_reference, read_filter_identity=read_filter_identity) as groups:
         statistics = groups.statistics
         candidates, discovery = _discover_viruses(
             groups, regions, collector, max_discovery_reads, max_paths, min_overlap)

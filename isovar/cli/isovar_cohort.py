@@ -2,7 +2,7 @@
 
 from ..logging import configure_cli_logging
 from .help import HelpArgumentParser
-from .input_args import add_manifest_arg
+from .input_args import add_library_cache_arg, add_manifest_arg
 from .output_args import add_log_level_arg, add_output_dir_arg
 from .validation import input_error
 
@@ -26,6 +26,12 @@ def make_parser(prog="isovar cohort-report"):
                         help="Compute only this source (repeatable); needs --no-render, since reports "
                              "cover every source")
     parser.add_argument("--no-render", action="store_true", help="Compute only; render all sources together later")
+    add_library_cache_arg(
+        parser,
+        dest="library_cache_dir",
+        aliases=("--library-cache-dir",),
+        help="Retain verified original-RNA indexes for reuse across cohort runs and compatible tasks",
+    )
     add_log_level_arg(parser)
     return parser
 
@@ -40,7 +46,8 @@ def run(args=None, prog=None):
         from ..cohort import run_cohort
 
         paths = run_cohort(options.manifest, options.output_dir, resume=options.resume,
-                           render_only=options.render_only, source_ids=options.source_id, render=not options.no_render)
+                           render_only=options.render_only, source_ids=options.source_id, render=not options.no_render,
+                           library_cache_dir=options.library_cache_dir)
     except KeyError as error:
         input_error(parser, "Missing manifest entry %s" % error)
     except (OSError, ValueError) as error:

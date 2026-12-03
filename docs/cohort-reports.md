@@ -26,6 +26,7 @@ in the normal installation.
 
 ```bash
 isovar cohort --manifest cohort.json --output-dir results
+isovar cohort --manifest cohort.json --output-dir results --library-cache library-cache
 isovar cohort --manifest cohort.json --output-dir results --resume
 isovar cohort --manifest cohort.json --output-dir results --render-only
 ```
@@ -92,7 +93,9 @@ evidence.
 
 ## Antigen reconstruction policy
 
-`viral` and `isoforms` tasks use the same `read_collection` mapping as the other RNA paths, including checksum-pinned read-end profiles. Their defaults retain MAPQ-zero/secondary reads and missing qualities, while excluding duplicate-marked reads and soft clips. An explicit policy applies to both discovery and complete-input support. The runner reuses validated original-library indexes across compatible tasks; different source identities are never pooled. See [shared policy controls](antigen-isoforms.md#shared-read-policy-and-library-reuse). Isoform tasks also write `transcripts.fasta` and `proteins.fasta`, with both files pinned in their receipts.
+`viral` and `isoforms` tasks use the same `read_collection` mapping as the other RNA paths, including checksum-pinned read-end profiles. Their defaults retain MAPQ-zero/secondary reads and missing qualities, while excluding duplicate-marked reads and soft clips. An explicit policy applies to both discovery and complete-input support. The runner prepares verified original-library indexes through the shared cache API and reuses them across compatible `isoforms`, `viral`, `variant_rna_paths` and `sv_audits` tasks; different source identities, read policies or reference contexts are never pooled. Supply `--library-cache` (`library_cache_dir` in `run_cohort`) to retain those verified SQLite indexes across cohort invocations without changing scientific receipts.
+
+When a cohort source declares its alignment reference context via `source.reference_name` or `source.provenance.assembly` (for example `GRCh38` or `GRCh37` for a combined human/viral BAM), compatible CTA isoform, custom-reference viral and variant-path tasks share that declared context and build one original-library index. Conflicting task/source assemblies fail instead of silently overriding alias rules. When a source omits a reference declaration, custom viral tasks keep reference context `None` rather than assuming `GRCh38`. See [shared policy controls](antigen-isoforms.md#shared-read-policy-and-library-reuse). Isoform tasks also write `transcripts.fasta` and `proteins.fasta`, with both files pinned in their receipts.
 
 ## Minimal manifest
 

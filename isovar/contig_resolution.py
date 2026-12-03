@@ -14,6 +14,62 @@ import os
 
 from pysam import AlignmentFile
 from varcode import ContigResolution, ContigResolver, Variant, normalize_contig_name
+from varcode.reference import infer_genome
+
+
+def canonical_reference_name(reference_name: str | None) -> str | None:
+    """Normalize a known assembly name without opening annotation data.
+
+    Known genome aliases (e.g. ``hg38`` -> ``GRCh38``, ``hg19`` -> ``GRCh37``)
+    resolve to Varcode's canonical reference name. Custom or synthetic labels
+    are returned stripped unchanged. ``None`` remains ``None`` so custom
+    alignments never default to ``GRCh38``.
+    """
+    if reference_name is None:
+        return None
+    if not isinstance(reference_name, str) or not reference_name.strip():
+        raise ValueError("reference_name must be a non-empty string or None")
+    cleaned = reference_name.strip()
+    try:
+        genome, _ = infer_genome(cleaned)
+    except ValueError:
+        return cleaned
+    return genome.reference_name
+
+
+def resolve_declared_reference_context(
+    declared: str | None,
+    requested: str | None = None,
+) -> str | None:
+    """Reconcile a library's declared reference context with a task request.
+
+    Parameters
+    ----------
+    declared : str or None
+        Reference context declared for the alignment library (for example,
+        ``GRCh38`` or ``GRCh37`` for a combined human/viral BAM).
+    requested : str or None
+        Reference context required by a task, or ``None`` when a task does not
+        require a fixed assembly profile.
+
+    Returns
+    -------
+    str or None
+        Shared canonical reference context, or ``None`` when neither side
+        declares one. Conflicting non-empty declarations raise ``ValueError``.
+    """
+    left = canonical_reference_name(declared)
+    right = canonical_reference_name(requested)
+    if left is None:
+        return right
+    if right is None:
+        return left
+    if left != right:
+        raise ValueError(
+            f"Declared reference context {declared!r} differs from {requested!r}; "
+            "contig alias conversion does not perform liftover"
+        )
+    return left
 
 
 def alignment_contig_lengths(alignment_file) -> dict[str, int] | None:
