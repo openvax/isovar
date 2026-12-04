@@ -62,18 +62,25 @@ def _reference_model(transcript: Any, source_contig: str, reference_name: str,
     sequence = transcript.sequence
     if not sequence or set(sequence.upper()) - set('ACGT'):
         return None, transcript.id + ': missing_or_ambiguous_cdna'
-    fields = dict(transcript_id=transcript.id, reference_name=reference_name, annotation=annotation,
-                  contig=source_contig, strand=transcript.strand,
-                  exons=sorted((exon.start - 1, exon.end) for exon in transcript.exons), sequence=sequence.upper())
+    upper_sequence = sequence.upper()
+    exons = tuple(sorted((exon.start - 1, exon.end) for exon in transcript.exons))
     complete = (transcript.contains_start_codon and transcript.contains_stop_codon
                 and transcript.start_codon_complete and transcript.stop_codon_complete)
     if complete:
         try:
-            return FusionReference(**fields, cds_start=transcript.first_start_codon_spliced_offset,
-                                   cds_end=transcript.last_stop_codon_spliced_offset + 1), None
+            return FusionReference(
+                transcript_id=transcript.id, reference_name=reference_name, annotation=annotation,
+                contig=source_contig, strand=transcript.strand, exons=exons, sequence=upper_sequence,
+                cds_start=transcript.first_start_codon_spliced_offset,
+                cds_end=transcript.last_stop_codon_spliced_offset + 1), None
         except ValueError as error:
-            return FusionReference(**fields), transcript.id + ': CDS validation: ' + str(error)
-    return FusionReference(**fields), None
+            return FusionReference(
+                transcript_id=transcript.id, reference_name=reference_name, annotation=annotation,
+                contig=source_contig, strand=transcript.strand, exons=exons, sequence=upper_sequence,
+            ), transcript.id + ': CDS validation: ' + str(error)
+    return FusionReference(
+        transcript_id=transcript.id, reference_name=reference_name, annotation=annotation,
+        contig=source_contig, strand=transcript.strand, exons=exons, sequence=upper_sequence), None
 
 
 def prepare_sv_source_record(record: SVSourceRecord, genome: Genome,

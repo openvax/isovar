@@ -25,7 +25,7 @@ def _validate_sample_id(sample_id) -> str:
 
 
 def _validate_read_groups(groups, sample_id: str) -> list[dict]:
-    groups = list(groups or ())
+    groups = list(groups) if groups else []
     samples = {group["SM"] for group in groups if group.get("SM")}
     if samples:
         if samples - {sample_id}:

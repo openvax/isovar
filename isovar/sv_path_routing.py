@@ -5,7 +5,7 @@ junction and alternative-placement checks still determine scientific evidence.
 """
 
 from collections import defaultdict
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Generator, Iterable, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -119,7 +119,7 @@ class PathEvidenceIndex:
 @contextmanager
 def route_path_evidence(library: RnaLibraryIndex, queries: Sequence[PathEvidenceQuery],
                          database: str | Path, *, raw_reads: Iterable[RawRead] = (),
-                         read_collector: ReadCollector | None = None) -> Iterator[PathEvidenceIndex]:
+                         read_collector: ReadCollector | None = None) -> Generator[PathEvidenceIndex, None, None]:
     """Scan original BAM/FASTQ sequences once and retain matched identities on disk.
 
     Parameters

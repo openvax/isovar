@@ -7,7 +7,7 @@ fusions, fill sequence from reference, or infer phase across unobserved gaps.
 
 from dataclasses import asdict, dataclass, field
 from hashlib import sha256
-from typing import Optional, Tuple
+from typing import Any, Optional, Tuple
 
 from .default_parameters import FUSION_PEPTIDE_LENGTHS, MIN_FUSION_FRAGMENTS
 from .genetic_code import standard_genetic_code
@@ -188,7 +188,7 @@ class FusionReference:
             raise ValueError("Transcript sequence and exon lengths disagree")
         if (self.cds_start is None) != (self.cds_end is None):
             raise ValueError("Both CDS boundaries or neither must be supplied")
-        if self.cds_start is not None:
+        if self.cds_start is not None and self.cds_end is not None:
             _integer(self.cds_start, "CDS start")
             _integer(self.cds_end, "CDS end")
             coding = self.sequence[self.cds_start:self.cds_end]
@@ -360,10 +360,11 @@ def reconstruct_fusion(fusion, references=(), reads=(), peptide_lengths=FUSION_P
                 blocks=[asdict(b) for b in fusion.blocks], junctions=[junction],
                 frame_status="not_assessed", translations=[],
                 compatible_transcripts={side: [r.transcript_id for r, _ in rows] for side, rows in matches.items()})
-    result = dict(schema="isovar.fusion_rna.v3", event_id=fusion.event_id, reference_name=fusion.reference_name,
+    reasons: list[str] = []
+    result: dict[str, Any] = dict(schema="isovar.fusion_rna.v3", event_id=fusion.event_id, reference_name=fusion.reference_name,
                   sample_id=fusion.provenance["sample_id"], provenance=fusion.provenance,
                   donor=asdict(fusion.donor), acceptor=asdict(fusion.acceptor),
-                  status="unresolved", reasons=[], paths=[path],
+                  status="unresolved", reasons=reasons, paths=[path],
                   reference_annotations=sorted({r.annotation for r in references}),
                   evidence=dict(support=_support(len(observations), len(fragments)), observations=observations),
                   parameters=dict(peptide_lengths=lengths, min_fragments=min_fragments, genetic_code=1))
@@ -373,29 +374,29 @@ def reconstruct_fusion(fusion, references=(), reads=(), peptide_lengths=FUSION_P
     if len(covered) != len(fusion.sequence):
         result.update(status="insufficient_support", reasons=["unobserved_fusion_sequence"])
         return result
-    groups = {}
+    groups: dict[tuple[Any, ...], dict[str, Any]] = {}
     for reference, offset in matches["donor"]:
         if reference.cds_start is None:
-            result["reasons"].append("donor_CDS_unavailable:" + reference.transcript_id)
+            reasons.append("donor_CDS_unavailable:" + reference.transcript_id)
             continue
         projected_start = reference.cds_start - offset
         if projected_start >= fusion.junction_start:
-            result["reasons"].append("junction_before_orf_source:" + reference.transcript_id)
+            reasons.append("junction_before_orf_source:" + reference.transcript_id)
             continue
         if offset + fusion.junction_start > reference.cds_end - 3:
-            result["reasons"].append("junction_after_donor_CDS:" + reference.transcript_id)
+            reasons.append("junction_after_donor_CDS:" + reference.transcript_id)
             continue
         start = projected_start if projected_start >= 0 else projected_start % 3
         if start >= fusion.junction_start:
-            result["reasons"].append("no_translated_donor_context:" + reference.transcript_id)
+            reasons.append("no_translated_donor_context:" + reference.transcript_id)
             continue
         if projected_start >= 0 and fusion.sequence[start:start + 3] not in standard_genetic_code.start_codons:
-            result["reasons"].append("fusion_disrupts_annotated_start:" + reference.transcript_id)
+            reasons.append("fusion_disrupts_annotated_start:" + reference.transcript_id)
             continue
         protein, stop = standard_genetic_code.translate(fusion.sequence[start:], first_codon_is_start=projected_start >= 0)
         coding_end = start + len(protein) * 3
         if coding_end <= fusion.junction_end:
-            result["reasons"].append("no_translated_acceptor_context:" + reference.transcript_id)
+            reasons.append("no_translated_acceptor_context:" + reference.transcript_id)
             continue
         key = (start, protein, stop, projected_start >= 0)
         if key not in groups:
@@ -436,9 +437,9 @@ def reconstruct_fusion(fusion, references=(), reads=(), peptide_lengths=FUSION_P
     if groups:
         # Noncoding alternatives are also real uncertainty, not permission to
         # pick the one donor model that happens to produce a peptide.
-        result["status"] = "ambiguous" if len(groups) > 1 or result["reasons"] else "translated"
+        result["status"] = "ambiguous" if len(groups) > 1 or reasons else "translated"
     elif not matches["donor"]:
-        result["reasons"].append("no_orf_source")
+        reasons.append("no_orf_source")
     path["frame_status"] = result["status"]
     return result
 

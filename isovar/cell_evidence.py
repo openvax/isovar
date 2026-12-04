@@ -127,19 +127,20 @@ class CellUmiAlleles:
         by_allele = {allele: _identities(getattr(read_evidence, allele + "_reads")) for allele in ALLELES}
         by_protein = [_identities(protein.supporting_reads) for protein in protein_sequences]
         labels = self.labels(variant, [i for identities in [*by_allele.values(), *by_protein] for i in identities])
-        result = dict(
-            policy=CellUmiEvidence.policy,
-            alleles={allele: labels.support(by_allele[allele]) for allele in ALLELES},
-            cells_with_ref_and_alt=labels.shared_cells(by_allele["ref"], by_allele["alt"]),
-            protein_hypotheses=[labels.support(identities) for identities in by_protein])
+        alleles = {allele: labels.support(by_allele[allele]) for allele in ALLELES}
+        protein_hypotheses = [labels.support(identities) for identities in by_protein]
         if base_quality_policy is not None:
             evidence = EvidenceSets(self.scope, base_quality_policy)
             for allele in ALLELES:
-                result["alleles"][allele]["base_quality"] = evidence.quality_support(
+                alleles[allele]["base_quality"] = evidence.quality_support(
                     getattr(read_evidence, allele + "_reads"), labels, store_sets=False)
-            for protein, support in zip(protein_sequences, result["protein_hypotheses"]):
+            for protein, support in zip(protein_sequences, protein_hypotheses):
                 support["base_quality"] = evidence.quality_support(protein.supporting_reads, labels, store_sets=False)
-        return result
+        return dict(
+            policy=CellUmiEvidence.policy,
+            alleles=alleles,
+            cells_with_ref_and_alt=labels.shared_cells(by_allele["ref"], by_allele["alt"]),
+            protein_hypotheses=protein_hypotheses)
 
 
 def warn_if_unlabelled(supports):

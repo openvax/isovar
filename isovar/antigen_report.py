@@ -229,17 +229,17 @@ def compose(sample_id, *, small_variants=None, sv=(), fusion=(), viral=(), isofo
         return input_sample_id(dict(sample_id=sample_id, **(
             {"input_sample_id": mapping[Path(path).resolve()]} if Path(path).resolve() in mapping else {})))
 
-    output = dict(schema="isovar.antigen_evidence_report.v1", sample_id=sample_id,
-                  categories={name: dict(status="not_assessed", records=[]) for name in CATEGORIES})
+    categories: dict[str, dict[str, object]] = {name: dict(status="not_assessed", records=[]) for name in CATEGORIES}
+    output = dict(schema="isovar.antigen_evidence_report.v1", sample_id=sample_id, categories=categories)
     if small:
         records = []
         for path in small:
             original_sample = expected(path)
             rows = load_small_variants(path, original_sample)
             records.append(dict(source_file=str(path), input_sample_id=original_sample, **small_variant_summary(rows)))
-        output["categories"]["small_variants"] = dict(status="assessed", records=records)
+        categories["small_variants"] = dict(status="assessed", records=records)
         if len(small) == 1:
-            output["categories"]["small_variants"]["source"] = str(small[0])
+            categories["small_variants"]["source"] = str(small[0])
     for category, summarizer in (("sv", sv_summary), ("fusion", fusion_summary),
                                  ("viral", viral_summary), ("isoforms", isoform_summary)):
         seen, records = set(), []
@@ -253,7 +253,7 @@ def compose(sample_id, *, small_variants=None, sv=(), fusion=(), viral=(), isofo
             seen.add(identity)
             records.append(dict(source_file=str(path), input_sample_id=original_sample, **item))
         if records:
-            output["categories"][category] = dict(status="assessed", records=records)
-    if not any(category["status"] == "assessed" for category in output["categories"].values()):
+            categories[category] = dict(status="assessed", records=records)
+    if not any(category["status"] == "assessed" for category in categories.values()):
         raise ValueError("Supply at least one Isovar evidence export")
     return output

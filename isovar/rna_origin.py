@@ -4,8 +4,9 @@ from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass
 import math
 from tempfile import TemporaryDirectory
+from typing import Any
 
-import edlib
+import edlib  # ty: ignore[import-not-found]
 
 from .default_parameters import RNA_ORIGIN_DEFAULTS
 from .dna import reverse_complement_dna
@@ -36,10 +37,10 @@ class RNAOriginPolicy:
     establish an origin. No MAPQ, allele fraction or protein score is a vote.
     """
 
-    min_base_quality: int = RNA_ORIGIN_DEFAULTS["min_base_quality"]
-    min_context_bases: int = RNA_ORIGIN_DEFAULTS["min_context_bases"]
+    min_base_quality: int = int(RNA_ORIGIN_DEFAULTS["min_base_quality"])
+    min_context_bases: int = int(RNA_ORIGIN_DEFAULTS["min_context_bases"])
     max_edit_fraction: float = RNA_ORIGIN_DEFAULTS["max_edit_fraction"]
-    min_edit_margin: int = RNA_ORIGIN_DEFAULTS["min_edit_margin"]
+    min_edit_margin: int = int(RNA_ORIGIN_DEFAULTS["min_edit_margin"])
 
     def __post_init__(self):
         for name, minimum in (("min_base_quality", 0), ("min_context_bases", 1), ("min_edit_margin", 1)):
@@ -133,7 +134,8 @@ def _distance(query, target):
 
 
 def _compare_context(observation, lo, hi, hypotheses, policy):
-    result = dict(status="unassessed", reason=None, comparisons=[])
+    comparisons: list[dict[str, Any]] = []
+    result: dict[str, Any] = dict(status="unassessed", reason=None, comparisons=comparisons)
     sequence, qualities = observation.sequence, observation.qualities
     if len(qualities) != len(sequence) or any(q is None for q in qualities):
         return dict(result, reason="missing_base_qualities")
@@ -155,11 +157,11 @@ def _compare_context(observation, lo, hi, hypotheses, policy):
                 incomplete = True
                 continue
             costs.append(_distance(left[::-1], before[::-1]) + _distance(right, after))
-        result["comparisons"].append(dict(hypothesis_id=hypothesis.identifier, origin=hypothesis.origin,
-                                          edit_distance=min(costs) if costs else None))
+        comparisons.append(dict(hypothesis_id=hypothesis.identifier, origin=hypothesis.origin,
+                                edit_distance=min(costs) if costs else None))
     if incomplete:
         return dict(result, reason="insufficient_panel_context")
-    scores = {origin: min(c["edit_distance"] for c in result["comparisons"] if c["origin"] == origin)
+    scores = {origin: min(c["edit_distance"] for c in comparisons if c["origin"] == origin)
               for origin in sorted(ORIGINS)}
     best = min(scores.values())
     margin = abs(scores["nuclear"] - scores["mitochondrial"])
@@ -169,7 +171,7 @@ def _compare_context(observation, lo, hi, hypotheses, policy):
         return dict(result, reason="poor_fit_to_panel")
     if margin < policy.min_edit_margin + unreliable:
         return dict(result, status="ambiguous", reason="origins_not_separated")
-    return dict(result, status=min(scores, key=scores.get) + "_favored", reason="context_edit_margin")
+    return dict(result, status=min(scores, key=lambda origin: scores[origin]) + "_favored", reason="context_edit_margin")
 
 
 def _combine(statuses):

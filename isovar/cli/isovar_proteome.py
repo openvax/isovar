@@ -65,6 +65,8 @@ def run(args=None, *, prog=None):
                     raise
                 raise ValueError(f'{path} repeats a sample and source already merged; give each '
                                  'input a distinct --source when it is produced') from error
+        if proteome is None:
+            raise ValueError('At least one input is required')
         proteome.save(options.output)
         if options.fasta:
             proteome.write_fasta(options.fasta)

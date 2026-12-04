@@ -88,12 +88,14 @@ def reference_comparison(
     annotation_window = reference_amino[:max(0, limit)]
     annotation_stop_in_window = reference_window_stop(reference_amino, reference_stop, limit,
                                                       translation.ends_with_stop_codon)
-    comparison_options = dict(allele_length_delta=delta, frameshift=translation.frameshift,
-                              stop=translation.ends_with_stop_codon)
-    annotation = compare_protein_windows(annotation_window, translation.amino_acids, interval,
-                                          reference_stop=annotation_stop_in_window, **comparison_options)
-    focal_comparison = compare_protein_windows(counter_window, translation.amino_acids, interval,
-                                                reference_stop=counter_stop_in_window, **comparison_options)
+    annotation = compare_protein_windows(
+        annotation_window, translation.amino_acids, interval,
+        allele_length_delta=delta, frameshift=translation.frameshift,
+        stop=translation.ends_with_stop_codon, reference_stop=annotation_stop_in_window)
+    focal_comparison = compare_protein_windows(
+        counter_window, translation.amino_acids, interval,
+        allele_length_delta=delta, frameshift=translation.frameshift,
+        stop=translation.ends_with_stop_codon, reference_stop=counter_stop_in_window)
     origins = []
     for transcript in context.transcripts if edits else ():
         focal = transcript_edit_from_variant(context.variant, transcript)

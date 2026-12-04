@@ -250,6 +250,8 @@ def reference_ninemer_matches(proteins, fasta):
     with pysam.FastxFile(str(fasta)) as records:
         for record in records:
             sequence = record.sequence
+            if sequence is None:
+                continue
             found.update(sequence[i:i + 9] for i in range(len(sequence) - 8)
                          if sequence[i:i + 9] in targets)
     return found

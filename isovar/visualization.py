@@ -74,18 +74,19 @@ def _reference_predictions(variant, whitelist, length, transcripts):
         right = min(len(sequence), left + length)
         frameshift = (len(variant.ref) - len(variant.alt)) % 3 != 0
         altered_end = right if frameshift else (start - cds + len(variant.alt) + 2) // 3
-        row["protein"] = dict(amino_acids=sequence[left:right], mutation_start=anchor - left,
-                              mutation_end=min(right, altered_end) - left,
-                              protein_start_1based=left + 1, anchor_1based=anchor + 1,
-                              frameshift=frameshift, ends_with_stop_codon=False)
-        protein = row["protein"]
-        interval = [min(max(0, p), len(protein["amino_acids"])) for p in
-                    (protein["mutation_start"], protein["mutation_end"])]
+        amino_acids = sequence[left:right]
+        mutation_start = anchor - left
+        mutation_end = min(right, altered_end) - left
+        interval = [min(max(0, p), len(amino_acids)) for p in (mutation_start, mutation_end)]
         delta = len(variant.ref) - len(variant.alt)
         reference_end = right + (delta // 3 if not frameshift else 0)
-        protein["comparison"] = compare_protein_windows(
-            transcript.protein_sequence[left:max(left, reference_end)], protein["amino_acids"], interval,
-            allele_length_delta=delta, frameshift=frameshift)
+        row["protein"] = dict(
+            amino_acids=amino_acids, mutation_start=mutation_start, mutation_end=mutation_end,
+            protein_start_1based=left + 1, anchor_1based=anchor + 1,
+            frameshift=frameshift, ends_with_stop_codon=False,
+            comparison=compare_protein_windows(
+                transcript.protein_sequence[left:max(left, reference_end)], amino_acids, interval,
+                allele_length_delta=delta, frameshift=frameshift))
     return sorted(predictions, key=lambda p: (p["transcript_id"], p["description"]))
 
 
@@ -182,7 +183,8 @@ def collect_visualization_data(
         assessment = creator.assess_variant_reads(
             variant, read_evidence.alt_reads, transcript_id_whitelist=transcript_id_whitelist)
         proteins = creator.protein_sequences_from_assessment(assessment)
-        entry = dict(assembly=assembly, settings=creator.settings(), protein=None, proteins=[],
+        entry_proteins = []
+        entry = dict(assembly=assembly, settings=creator.settings(), protein=None, proteins=entry_proteins,
                      assembly_state=assessment.assembly.state, frame_state=assessment.frame_state)
         if not proteins:
             reasons = {
@@ -223,7 +225,7 @@ def collect_visualization_data(
                     variant_start=orf.variant_cdna_interval_start,
                     variant_end=orf.variant_cdna_interval_end,
                     variant_codon_phase=(orf.variant_cdna_interval_start - orf.offset_to_first_complete_codon) % 3))
-            entry["proteins"].append(dict(
+            entry_proteins.append(dict(
                 amino_acids=protein.amino_acids,
                 mutation_start=protein.mutation_start_idx, mutation_end=protein.mutation_end_idx,
                 frameshift=protein.frameshift, ends_with_stop_codon=protein.ends_with_stop_codon,
@@ -233,7 +235,7 @@ def collect_visualization_data(
                 transcript_ids=sorted(ids), translation_count=len(protein.translations),
                 frames=frames, witness=_witness_data(witness),
                 comparison=reference_comparison(witness, [])["annotation_comparison"]))
-        entry["protein"] = next(iter(entry["proteins"]), None)
+        entry["protein"] = next(iter(entry_proteins), None)
         results.append(entry)
     predictions = (_reference_predictions(
         variant, transcript_id_whitelist, requested.protein_sequence_length or PROTEIN_SEQUENCE_LENGTH, transcripts)

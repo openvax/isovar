@@ -169,14 +169,14 @@ class AlleleRead(ValueObject):
         query_start = reference_start = previous = None
         for query_position, position in enumerate(reference_positions):
             if position is None:
-                if query_start is not None:
+                if query_start is not None and previous is not None:
                     blocks.append((
                         query_start,
                         query_position,
                         reference_start,
                         previous + 1))
                     query_start = reference_start = previous = None
-            elif query_start is None:
+            elif query_start is None or previous is None:
                 query_start = query_position
                 reference_start = previous = position
             elif position == previous + 1:
@@ -189,7 +189,7 @@ class AlleleRead(ValueObject):
                     previous + 1))
                 query_start = query_position
                 reference_start = previous = position
-        if query_start is not None:
+        if query_start is not None and previous is not None:
             blocks.append((
                 query_start,
                 len(reference_positions),

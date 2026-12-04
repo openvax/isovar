@@ -59,7 +59,8 @@ def coding_intervals(reference):
 
 def exon_catalog(references):
     """Index versioned exons and CDS intervals without assuming RNA polarity."""
-    exons = defaultdict(lambda: dict(transcripts=set(), coding_intervals=[]))
+    exons: dict[tuple[str, int, int], dict[str, Any]] = defaultdict(
+        lambda: dict(transcripts=set(), coding_intervals=[]))
     starts = []
     for reference in references:
         coding = coding_intervals(reference)

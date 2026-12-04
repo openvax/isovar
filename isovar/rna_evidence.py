@@ -15,7 +15,7 @@ says nothing about whether their reads overlap.
 
 import json
 from hashlib import sha256
-from typing import NotRequired, TypedDict
+from typing import Any, NotRequired, TypedDict
 
 from .read_identity import count_reads, fragment_ids, source_read_ids
 
@@ -81,7 +81,7 @@ def rna_support(identities, label_row=None):
     from .cell_umi import cell_umi_counts
 
     identities = {tuple(identity) for identity in identities}
-    support = dict(reads=len(identities), fragments=len({identity[:2] for identity in identities}))
+    support: dict[str, Any] = dict(reads=len(identities), fragments=len({identity[:2] for identity in identities}))
     support.update(dict.fromkeys(CELL_UMI_FIELDS) if label_row is None
                    else cell_umi_counts(label_row(identity) for identity in identities))
     return support
@@ -175,8 +175,11 @@ class EvidenceSets:
         Read identities partition into passed/failed/unassessed. Fragments,
         UMIs and cells can overlap categories, so their counts are not additive.
         """
-        partitions, legacy = self.base_quality_policy.partition(reads)
-        result = dict(policy=self.base_quality_policy.description())
+        policy = self.base_quality_policy
+        if policy is None:
+            raise ValueError("BaseQualityPolicy is required")
+        partitions, legacy = policy.partition(reads)
+        result = dict(policy=policy.description())
         for status, keys in partitions.items():
             record = rna_support(keys) if labels is None else labels.support(keys)
             if legacy[status]:
@@ -244,7 +247,7 @@ class ScopedEvidenceSets(EvidenceSets):
         Optional focal-allele quality partition; does not change raw counts.
     """
 
-    def support(self, reads, description=None, labels=None):
+    def support(self, reads, description=None, labels=None):  # ty: ignore[incompatible-method-override]
         """The RNA support record and evidence set ID of ``reads``."""
         record = super().support(reads, labels)
         return record if description is None else dict(scope=description, **record)

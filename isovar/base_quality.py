@@ -52,7 +52,7 @@ class AlleleQualityFootprint(NamedTuple):
 class BaseQualityAssessment(NamedTuple):
     """One source alignment's quality assessment for the observation's allele."""
 
-    source_alignment: tuple
+    source_alignment: tuple | None
     status: str
     reason: str
     minimum_reported_quality: object
