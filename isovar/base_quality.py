@@ -30,8 +30,8 @@ class AlleleQualityFootprint(NamedTuple):
     role: str
 
     @classmethod
-    def from_alignment(cls, source_alignment, sequence, qualities, reference_positions,
-                       canonical_interval, original_interval=None):
+    def _from_mapped_check(cls, source_alignment, sequence, qualities, is_mapped,
+                           canonical_interval, original_interval=None):
         """Capture before trimming or mate merging; intervals are half-open."""
         if canonical_interval is None:
             return None
@@ -41,12 +41,38 @@ class AlleleQualityFootprint(NamedTuple):
         if start < end:
             indices, role = tuple(range(start, end)), "allele_bases"
         else:
-            indices = tuple(i if 0 <= i < len(sequence) and reference_positions[i] is not None else None
+            indices = tuple(i if 0 <= i < len(sequence) and is_mapped(i) else None
                             for i in (start - 1, end))
             role = "flanking_anchors"
         scores = tuple(None if i is None or qualities is None else qualities[i] for i in indices)
         return cls(source_alignment, sequence[slice(*canonical_interval)], (start, end),
                    canonical_interval, indices, scores, role)
+
+    @classmethod
+    def from_alignment(cls, source_alignment, sequence, qualities, reference_positions,
+                       canonical_interval, original_interval=None):
+        """Capture before trimming or mate merging; intervals are half-open."""
+        return cls._from_mapped_check(
+            source_alignment,
+            sequence,
+            qualities,
+            lambda i: reference_positions[i] is not None,
+            canonical_interval,
+            original_interval,
+        )
+
+    @classmethod
+    def from_alignment_blocks(cls, source_alignment, sequence, qualities, reference_blocks,
+                              canonical_interval, original_interval=None):
+        """Capture directly from gapless ``(q_start, q_end, r_start, r_end)`` blocks."""
+        return cls._from_mapped_check(
+            source_alignment,
+            sequence,
+            qualities,
+            lambda i: any(q_start <= i < q_end for q_start, q_end, _, _ in reference_blocks),
+            canonical_interval,
+            original_interval,
+        )
 
 
 class BaseQualityAssessment(NamedTuple):
