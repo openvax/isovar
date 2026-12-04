@@ -251,10 +251,36 @@ class ProteinSequenceCreator:
                 pairs.append(pair)
         return pairs
 
+    def _effective_flank_length_pairs(self, variant_reads, flank_pairs):
+        """Clamp flank budgets to actual read lengths and deduplicate identical passes.
+
+        When reads are shorter than larger flank budgets, multiple context
+        lengths slice every read identically and use the same assembly overlap
+        threshold. Running assembly once per distinct effective pass produces
+        bit-for-bit identical candidates.
+        """
+        if not variant_reads or len(flank_pairs) <= 1:
+            return flank_pairs
+        max_read_before = max(len(read.prefix) for read in variant_reads)
+        max_read_after = max(len(read.suffix) for read in variant_reads)
+        effective = []
+        seen = set()
+        for max_before, max_after in flank_pairs:
+            min_overlap = (
+                min(self.min_assembly_overlap_size, max(1, (max_before + max_after) // 2))
+                if self.variant_sequence_assembly
+                else None
+            )
+            key = (min(max_before, max_read_before), min(max_after, max_read_after), min_overlap)
+            if key not in seen:
+                seen.add(key)
+                effective.append((max_before, max_after))
+        return effective
+
     def _assemble_candidates_for_flanks(self, variant_reads, flank_pairs):
         """Build pre-trim candidate VariantSequences across one or more flank pairs."""
         candidates = []
-        for max_before, max_after in flank_pairs:
+        for max_before, max_after in self._effective_flank_length_pairs(variant_reads, flank_pairs):
             initial = initial_variant_sequences_from_reads(
                 variant_reads=variant_reads,
                 max_nucleotides_before_variant=max_before,
@@ -313,7 +339,9 @@ class ProteinSequenceCreator:
                 sequences.extend(creator.reads_to_variant_sequences(variant, reads))
             return merge_identical_sequences(sequences)
         alt_seq, variant_reads = get_single_allele_from_reads(reads)
-        flank_pairs = self._flank_length_pairs(len(alt_seq))
+        flank_pairs = self._effective_flank_length_pairs(
+            variant_reads, self._flank_length_pairs(len(alt_seq))
+        )
         all_candidates = []
         per_length_batches = []
         all_nonempty_reads = {

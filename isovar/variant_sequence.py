@@ -257,6 +257,38 @@ class VariantSequence(ValueObject):
             or compatible_ids.issubset(read.compatible_transcript_ids)
             for read in reads)
 
+    def _alignments_compatible_with(self, other_sequence):
+        """Whether two VariantSequences share no conflicting segment placements."""
+        left_sa = self._source_alignments
+        right_sa = other_sequence._source_alignments
+        if not left_sa or not right_sa:
+            return True
+        if len(left_sa) < len(right_sa):
+            left_sa, right_sa = right_sa, left_sa
+        return all(left_sa.get(k, p) == p for k, p in right_sa.items())
+
+    def merge_overlap_size(self, other_sequence, min_overlap_size=1):
+        """Return exact overlap length if ``combine`` would succeed, else ``None``.
+
+        Performs the exact same compatibility and overlap checks as :meth:`combine`
+        without allocating a merged ``VariantSequence``.
+        """
+        if other_sequence.alt != self.alt:
+            return None
+        if not self.transcript_compatible_with(other_sequence):
+            return None
+        if not self._alignments_compatible_with(other_sequence):
+            return None
+        if self.contains(other_sequence):
+            return len(other_sequence) if len(other_sequence) >= min_overlap_size else None
+        if other_sequence.contains(self):
+            return len(self) if len(self) >= min_overlap_size else None
+        if self.left_overlaps(other_sequence, min_overlap_size=min_overlap_size):
+            return len(other_sequence.prefix) + len(self.alt) + len(self.suffix)
+        if other_sequence.left_overlaps(self, min_overlap_size=min_overlap_size):
+            return len(self.prefix) + len(self.alt) + len(other_sequence.suffix)
+        return None
+
     def combine(self, other_sequence, min_overlap_size=1):
         """
         If this sequence is the prefix of another sequence, combine
@@ -274,7 +306,7 @@ class VariantSequence(ValueObject):
             return None
         elif not self.transcript_compatible_with(other_sequence):
             return None
-        elif not compatible_alignments(self._source_alignments, other_sequence.reads):
+        elif not self._alignments_compatible_with(other_sequence):
             return None
         elif self.contains(other_sequence):
             if len(other_sequence) >= min_overlap_size:

@@ -128,18 +128,17 @@ def greedy_merge_helper(
     # between duplicate entries cannot change their support score.
     variant_sequences = sorted(
         merge_identical_sequences(variant_sequences), key=_candidate_sort_key)
+    # Score all valid pairwise merges without materializing VariantSequence
+    # objects for pairs that will be discarded when a better merge wins.
     candidates = []
     for i, j in _greedy_merge_candidate_pairs(
             variant_sequences,
             min_overlap_size=min_overlap_size):
-        combined = variant_sequences[i].combine(
-            variant_sequences[j], min_overlap_size=min_overlap_size)
-        if combined is not None:
-            overlap = (
-                len(variant_sequences[i])
-                + len(variant_sequences[j])
-                - len(combined))
-            candidates.append((overlap, len(observation_groups(combined.reads)), i, j, combined))
+        left = variant_sequences[i]
+        right = variant_sequences[j]
+        overlap = left.merge_overlap_size(right, min_overlap_size=min_overlap_size)
+        if overlap is not None:
+            candidates.append((overlap, len(observation_groups(left.reads | right.reads)), i, j))
 
     if not candidates:
         return list(variant_sequences), False
@@ -149,12 +148,14 @@ def greedy_merge_helper(
 
     used = set()
     merged_variant_sequences = []
-    for overlap, n_reads, i, j, combined in candidates:
+    for overlap, n_reads, i, j in candidates:
         if i in used or j in used:
             continue
         used.add(i)
         used.add(j)
-        merged_variant_sequences.append(combined)
+        merged_variant_sequences.append(
+            variant_sequences[i].combine(
+                variant_sequences[j], min_overlap_size=min_overlap_size))
 
     unmerged = [
         variant_sequences[k]
@@ -218,25 +219,81 @@ def collapse_substrings(variant_sequences):
         # return your input
         return variant_sequences
 
-    result_list = []
+    superstrings = []
+    # Mutable per-superstring read pools and alignment constraints so absorbing
+    # many contained reads constructs the updated VariantSequence once at the end.
+    accumulated_reads = []
+    accumulated_constraints = []
+    # Anchored 1-base boundary indices preserve exact superstring insertion order
+    # (strictly increasing indices) while skipping non-matching flanks in O(1).
+    by_prefix_last = defaultdict(list)
+    by_suffix_first = defaultdict(list)
+
     # Longest first, with content-based ties so an ambiguous contained read
     # is always assigned to the same parent regardless of input order.
     for short_variant_sequence in sorted(
             variant_sequences,
             key=lambda seq: (-len(seq), _candidate_sort_key(seq))):
+        if short_variant_sequence.prefix:
+            candidate_indices = by_prefix_last[short_variant_sequence.prefix[-1]]
+        elif short_variant_sequence.suffix:
+            candidate_indices = by_suffix_first[short_variant_sequence.suffix[0]]
+        else:
+            candidate_indices = range(len(superstrings))
+
+        short_sa = short_variant_sequence._source_alignments
         found_superstring = False
-        for i, long_variant_sequence in enumerate(result_list):
-            if (
-                long_variant_sequence.contains(short_variant_sequence)
-                and long_variant_sequence.can_add_reads_without_narrowing(
-                    short_variant_sequence.reads)
+        for i in candidate_indices:
+            long_variant_sequence = superstrings[i]
+            if not long_variant_sequence.contains(short_variant_sequence):
+                continue
+            constraints = accumulated_constraints[i]
+            if not all(constraints.get(k, p) == p for k, p in short_sa.items()):
+                continue
+            compatible_ids = long_variant_sequence.compatible_transcript_ids
+            if compatible_ids is None:
+                if any(
+                    getattr(r, "compatible_transcript_ids", None) is not None
+                    for r in short_variant_sequence.reads
+                ):
+                    continue
+            elif any(
+                getattr(r, "compatible_transcript_ids", None) is not None
+                and not compatible_ids.issubset(r.compatible_transcript_ids)
+                for r in short_variant_sequence.reads
             ):
-                result_list[i] = long_variant_sequence.add_reads(
-                    short_variant_sequence.reads)
-                found_superstring = True
-                break
+                continue
+            accumulated_reads[i].update(short_variant_sequence.reads)
+            constraints.update(short_sa)
+            found_superstring = True
+            break
+
         if not found_superstring:
-            result_list.append(short_variant_sequence)
+            idx = len(superstrings)
+            superstrings.append(short_variant_sequence)
+            accumulated_reads.append(set(short_variant_sequence.reads))
+            accumulated_constraints.append(dict(short_sa))
+            if short_variant_sequence.prefix:
+                by_prefix_last[short_variant_sequence.prefix[-1]].append(idx)
+            if short_variant_sequence.suffix:
+                by_suffix_first[short_variant_sequence.suffix[0]].append(idx)
+
+    result_list = []
+    for long_seq, reads, constraints in zip(
+            superstrings, accumulated_reads, accumulated_constraints):
+        if len(reads) > len(long_seq.reads):
+            result_list.append(
+                VariantSequence._from_validated(
+                    prefix=long_seq.prefix,
+                    alt=long_seq.alt,
+                    suffix=long_seq.suffix,
+                    reads=frozenset(reads),
+                    compatible_transcript_ids=long_seq.compatible_transcript_ids,
+                    source_alignments=constraints,
+                )
+            )
+        else:
+            result_list.append(long_seq)
     return result_list
 
 

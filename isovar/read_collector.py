@@ -61,6 +61,85 @@ from .contig_resolution import (
 logger = get_logger(__name__)
 
 _CompactLocusRead = CompactLocusRead
+_WINDOWED_FETCH_MAX_GAP_BP = 4096
+_WINDOWED_FETCH_MAX_SPAN_BP = 32768
+_WINDOWED_FETCH_MAX_BATCH = 64
+
+
+def _scan_cigar_for_locus(cigartuples, ref_start, base0_start_inclusive, base0_end_exclusive):
+    """Walk CIGAR once to compute skip overlap, gapless blocks, splices, and insertions.
+
+    Returns ``None`` if ``cigartuples`` overlaps an intron skip (``N``) at the
+    target interval; otherwise returns ``(blocks, splice_junctions, ins_start,
+    ins_end, query_length)``.
+    """
+    blocks = []
+    junctions = []
+    q_pos = 0
+    r_pos = ref_start
+    is_insertion_locus = base0_start_inclusive == base0_end_exclusive
+    ins_start = None
+    ins_end = None
+
+    for operation, length in cigartuples:
+        if operation in (0, 7, 8):
+            if length > 0:
+                if blocks and blocks[-1][1] == q_pos and blocks[-1][3] == r_pos:
+                    prev_qs, _, prev_rs, _ = blocks[-1]
+                    blocks[-1] = (prev_qs, q_pos + length, prev_rs, r_pos + length)
+                else:
+                    blocks.append((q_pos, q_pos + length, r_pos, r_pos + length))
+                q_pos += length
+                r_pos += length
+        elif operation == 1:
+            if is_insertion_locus and r_pos == base0_start_inclusive:
+                if ins_start is None:
+                    ins_start = q_pos
+                ins_end = q_pos + length
+            q_pos += length
+        elif operation == 2:
+            r_pos += length
+        elif operation == 3:
+            if (is_insertion_locus and r_pos <= base0_start_inclusive <= r_pos + length) or (
+                not is_insertion_locus
+                and base0_start_inclusive < r_pos + length
+                and base0_end_exclusive > r_pos
+            ):
+                return None
+            junctions.append((r_pos, r_pos + length))
+            r_pos += length
+        elif operation == 4:
+            q_pos += length
+
+    return tuple(blocks), tuple(junctions), ins_start, ins_end, q_pos
+
+
+def _query_pos_from_blocks(reference_blocks, ref_pos):
+    """Map a 0-based reference coordinate to a query index using sorted gapless blocks."""
+    for q_start, _q_end, r_start, r_end in reference_blocks:
+        if r_start <= ref_pos < r_end:
+            return q_start + (ref_pos - r_start)
+        if ref_pos < r_start:
+            return None
+    return None
+
+
+def _slice_reference_blocks(reference_blocks, retained_start, retained_end):
+    """Clip and rebase gapless ``(q_start, q_end, r_start, r_end)`` blocks to a slice."""
+    sliced = []
+    for q_start, q_end, r_start, r_end in reference_blocks:
+        overlap_start = max(q_start, retained_start)
+        overlap_end = min(q_end, retained_end)
+        if overlap_start < overlap_end:
+            delta = overlap_start - q_start
+            length = overlap_end - overlap_start
+            sliced.append((
+                overlap_start - retained_start,
+                overlap_end - retained_start,
+                r_start + delta,
+                r_start + delta + length,
+            ))
+    return tuple(sliced)
 
 
 class ReadCollector:
@@ -565,21 +644,10 @@ class ReadCollector:
 
         return read_start, read_end, None
 
-    def _apply_read_end_and_clip_trimming(
-        self,
-        pysam_aligned_segment,
-        sequence,
-        base0_reference_positions,
-        base_qualities,
-        query_interval,
-    ):
-        """Apply optional read-end barrier/trimming and soft-clip exclusion.
-
-        Returns ``(sequence, base0_reference_positions, base_qualities, retained_start, view)``
-        or ``None`` when an internal read-end barrier excludes the allele.
-        """
+    def _retained_read_bounds(self, pysam_aligned_segment, sequence_length, query_interval):
+        """Return ``(retained_start, retained_end, view)`` or ``None`` if blocked by a barrier."""
         view = None
-        retained_start, retained_end = 0, len(sequence)
+        retained_start, retained_end = 0, sequence_length
         if (self.infer_read_ends or self.read_end_profile is not None
                 or self.trim_adapters or self.trim_poly_a):
             view = self.read_sequence_view(pysam_aligned_segment)
@@ -597,14 +665,33 @@ class ReadCollector:
         if not self.use_soft_clipped_bases:
             retained_start = max(retained_start, pysam_aligned_segment.query_alignment_start)
             retained_end = min(retained_end, pysam_aligned_segment.query_alignment_end)
+        if view is not None:
+            view = view._replace(start=retained_start, end=retained_end)
+        return retained_start, retained_end, view
+
+    def _apply_read_end_and_clip_trimming(
+        self,
+        pysam_aligned_segment,
+        sequence,
+        base0_reference_positions,
+        base_qualities,
+        query_interval,
+    ):
+        """Apply optional read-end barrier/trimming and soft-clip exclusion.
+
+        Returns ``(sequence, base0_reference_positions, base_qualities, retained_start, view)``
+        or ``None`` when an internal read-end barrier excludes the allele.
+        """
+        bounds = self._retained_read_bounds(pysam_aligned_segment, len(sequence), query_interval)
+        if bounds is None:
+            return None
+        retained_start, retained_end, view = bounds
         # One slice and one coordinate shift for both policies. Allele and SA
         # intervals came from the unchanged original CIGAR/SEQ.
         if retained_start != 0 or retained_end != len(sequence):
             sequence = sequence[retained_start:retained_end]
             base0_reference_positions = base0_reference_positions[retained_start:retained_end]
             base_qualities = base_qualities[retained_start:retained_end]
-        if view is not None:
-            view = view._replace(start=retained_start, end=retained_end)
         return sequence, base0_reference_positions, base_qualities, retained_start, view
 
     def locus_read_from_pysam_aligned_segment(
@@ -730,6 +817,154 @@ class ReadCollector:
             is_secondary=bool(pysam_aligned_segment.is_secondary),
         )
 
+    def _compact_locus_read_from_pysam_aligned_segment(
+        self,
+        pysam_aligned_segment,
+        base0_start_inclusive,
+        base0_end_exclusive,
+        trimmed_base1_start=None,
+        trimmed_ref=None,
+        trimmed_alt=None,
+    ):
+        """Build a ``CompactLocusRead`` directly from CIGAR blocks without per-base lists/dicts."""
+        cigartuples = getattr(pysam_aligned_segment, "cigartuples", None)
+        ref_start = getattr(pysam_aligned_segment, "reference_start", None)
+        if not cigartuples or ref_start is None or ref_start < 0:
+            read = self.locus_read_from_pysam_aligned_segment(
+                pysam_aligned_segment,
+                base0_start_inclusive=base0_start_inclusive,
+                base0_end_exclusive=base0_end_exclusive,
+                trimmed_base1_start=trimmed_base1_start,
+                trimmed_ref=trimmed_ref,
+                trimmed_alt=trimmed_alt,
+            )
+            return None if read is None else _CompactLocusRead.from_locus_read(read)
+
+        name = pysam_aligned_segment.query_name
+        reason = self.alignment_filter_reason(pysam_aligned_segment)
+        if reason is not None:
+            logger.debug("Skipping read %r: %s", name, reason)
+            return None
+
+        reference_interval_size = base0_end_exclusive - base0_start_inclusive
+        if reference_interval_size < 0:
+            raise ValueError("Unexpected interval start after interval end")
+
+        scanned = _scan_cigar_for_locus(
+            cigartuples, ref_start, base0_start_inclusive, base0_end_exclusive
+        )
+        if scanned is None:
+            return None
+        reference_blocks, splice_junctions, ins_start, ins_end, cigar_query_len = scanned
+
+        sequence = pysam_aligned_segment.query_sequence
+        base_qualities = pysam_aligned_segment.query_qualities
+        if base_qualities is None:
+            base_qualities = [None] * len(sequence)
+
+        if cigar_query_len != len(base_qualities):
+            logger.warning(
+                "Skipping read '%s' due to mismatch in length of positions (%d) and qualities (%d)"
+                % (name, cigar_query_len, len(base_qualities))
+            )
+            return None
+
+        normalized_indel_interval = None
+        if (
+            trimmed_base1_start is not None
+            and trimmed_ref is not None
+            and trimmed_alt is not None
+        ):
+            normalized_indel_interval = self._left_aligned_indel_intervals_for_variant(
+                pysam_aligned_segment=pysam_aligned_segment,
+                trimmed_base1_start=trimmed_base1_start,
+                trimmed_ref=trimmed_ref,
+                trimmed_alt=trimmed_alt,
+            )
+
+        if normalized_indel_interval is not None:
+            read_base0_start_inclusive, read_base0_end_exclusive = normalized_indel_interval[0]
+        elif reference_interval_size == 0:
+            if ins_start is not None:
+                read_base0_start_inclusive, read_base0_end_exclusive = ins_start, ins_end
+            else:
+                before = _query_pos_from_blocks(reference_blocks, base0_start_inclusive - 1)
+                after = _query_pos_from_blocks(reference_blocks, base0_start_inclusive)
+                if before is not None and after == before + 1:
+                    read_base0_start_inclusive = read_base0_end_exclusive = after
+                else:
+                    read_base0_start_inclusive = read_base0_end_exclusive = None
+        else:
+            start_pos = _query_pos_from_blocks(reference_blocks, base0_start_inclusive)
+            if start_pos is not None:
+                read_base0_start_inclusive = start_pos
+            else:
+                prev_pos = _query_pos_from_blocks(reference_blocks, base0_start_inclusive - 1)
+                if prev_pos is None:
+                    return None
+                read_base0_start_inclusive = prev_pos + 1
+
+            end_pos = _query_pos_from_blocks(reference_blocks, base0_end_exclusive)
+            if end_pos is not None:
+                read_base0_end_exclusive = end_pos
+            else:
+                prev_end = _query_pos_from_blocks(reference_blocks, base0_end_exclusive - 1)
+                if prev_end is None:
+                    return None
+                read_base0_end_exclusive = prev_end + 1
+
+        if isinstance(sequence, bytes):
+            sequence = sequence.decode("ascii")
+
+        query_interval = (
+            None if read_base0_start_inclusive is None
+            else (read_base0_start_inclusive, read_base0_end_exclusive)
+        )
+        source_alignments = source_alignments_from_pysam(pysam_aligned_segment, name)
+        footprint = AlleleQualityFootprint.from_alignment_blocks(
+            source_alignments[0],
+            sequence,
+            base_qualities,
+            reference_blocks,
+            query_interval,
+            None if normalized_indel_interval is None else normalized_indel_interval[1],
+        )
+
+        bounds = self._retained_read_bounds(pysam_aligned_segment, len(sequence), query_interval)
+        if bounds is None:
+            return None
+        retained_start, retained_end, view = bounds
+        if retained_start != 0 or retained_end != len(sequence):
+            sequence = sequence[retained_start:retained_end]
+            reference_blocks = _slice_reference_blocks(reference_blocks, retained_start, retained_end)
+            base_qualities = base_qualities[retained_start:retained_end]
+
+        if read_base0_start_inclusive is not None:
+            read_base0_start_inclusive -= retained_start
+        if read_base0_end_exclusive is not None:
+            read_base0_end_exclusive -= retained_start
+
+        return _CompactLocusRead(
+            name=name,
+            sequence=sequence,
+            reference_blocks=reference_blocks,
+            quality_scores=base_qualities,
+            reference_base0_start_inclusive=base0_start_inclusive,
+            reference_base0_end_exclusive=base0_end_exclusive,
+            read_base0_start_inclusive=read_base0_start_inclusive,
+            read_base0_end_exclusive=read_base0_end_exclusive,
+            source_read_count=1,
+            splice_junctions=splice_junctions,
+            source_alignments=source_alignments,
+            source_alignment_paths=source_alignment_paths_from_pysam(
+                pysam_aligned_segment, source_alignments, query_interval),
+            source_read_views=() if view is None else ((source_alignments[0], view),),
+            source_allele_qualities=() if footprint is None else (footprint,),
+            is_primary=not (pysam_aligned_segment.is_secondary
+                            or pysam_aligned_segment.is_supplementary),
+            is_secondary=bool(pysam_aligned_segment.is_secondary),
+        )
+
     @staticmethod
     def _locus_read_sort_key(locus_read):
         return locus_read_sort_key(locus_read)
@@ -841,12 +1076,13 @@ class ReadCollector:
         # so the cache adds only table slots, and its size is bounded by the
         # reference span of reads at this locus.
         shared_positions = {} if not compact else None
-        use_inline_sharing = (
-            shared_positions is not None
-            and type(self).locus_read_from_pysam_aligned_segment
+        has_stock_segment_hook = (
+            type(self).locus_read_from_pysam_aligned_segment
             is ReadCollector.locus_read_from_pysam_aligned_segment
             and "locus_read_from_pysam_aligned_segment" not in self.__dict__
         )
+        use_inline_sharing = shared_positions is not None and has_stock_segment_hook
+        use_direct_compact = compact and has_stock_segment_hook
 
         # check overlap against wider overlap to make sure we don't miss
         # any reads
@@ -866,6 +1102,18 @@ class ReadCollector:
                 aligned_segment.get_overlap(base0_pos_before_start, base0_pos_after_end)
                 == 0
             ):
+                continue
+            if use_direct_compact:
+                read = self._compact_locus_read_from_pysam_aligned_segment(
+                    aligned_segment,
+                    base0_start_inclusive=base0_start_inclusive,
+                    base0_end_exclusive=base0_end_exclusive,
+                    trimmed_base1_start=trimmed_base1_start,
+                    trimmed_ref=trimmed_ref,
+                    trimmed_alt=trimmed_alt,
+                )
+                if read is not None:
+                    reads.append(read)
                 continue
             if use_inline_sharing:
                 read = self.locus_read_from_pysam_aligned_segment(
@@ -1081,12 +1329,51 @@ class ReadCollector:
         )
         return read_evidence.alt_reads
 
+    def _can_use_windowed_evidence_fetch(self):
+        return self._can_use_compact_evidence_path() and not any(
+            name in self.__dict__
+            for name in (
+                "read_evidence_for_variant",
+                "allele_reads_overlapping_variant",
+                "collect_locus_reads_with_optional_compaction",
+            )
+        )
+
+    def _collect_windowed_variant_batch(self, batch, chromosome, win_start, win_end, alignment_file):
+        """Fetch one BAM window covering ``batch`` and yield ``(variant, ReadEvidence)``."""
+        per_variant_reads = [[] for _ in batch]
+        for aligned_segment in alignment_file.fetch(chromosome, win_start, win_end):
+            seg_start = getattr(aligned_segment, "reference_start", None)
+            seg_end = getattr(aligned_segment, "reference_end", None)
+            for idx, (_variant, v_before, v_after, args) in enumerate(batch):
+                if seg_start is not None and seg_end is not None and (
+                    seg_start >= v_after or seg_end <= v_before
+                ):
+                    continue
+                if aligned_segment.get_overlap(v_before, v_after) == 0:
+                    continue
+                read = self._compact_locus_read_from_pysam_aligned_segment(
+                    aligned_segment, **args
+                )
+                if read is not None:
+                    per_variant_reads[idx].append(read)
+
+        for (variant, _v_before, _v_after, _args), reads in zip(batch, per_variant_reads):
+            if self.merge_overlapping_fragments:
+                reads = self._merge_overlapping_locus_reads(reads)
+            allele_reads = allele_reads_from_locus_reads(reads)
+            yield variant, ReadEvidence.from_variant_and_allele_reads(variant, allele_reads)
+
     def read_evidence_generator(
             self, variants: Iterable[Variant], alignment_file: AlignmentFile) -> Iterator[tuple[Variant, ReadEvidence]]:
         """
         Consumes a generator of varcode.Variant objects, collects read evidence
         for each variant from the alignment_file, and generates a sequence
         of (Variant, ReadEvidence) pairs.
+
+        Consecutive same-contig variants within a few kilobases share one BAM
+        fetch window on the default compact path, preserving exact input order
+        and per-variant error semantics.
 
         Parameters
         ----------
@@ -1098,8 +1385,70 @@ class ReadCollector:
 
         Generates sequence of (varcode.Variant, ReadEvidence) pairs
         """
+        if not self._can_use_windowed_evidence_fetch():
+            for variant in variants:
+                yield variant, self.read_evidence_for_variant(
+                    variant=variant, alignment_file=alignment_file
+                )
+            return
+
+        def _flush(batch, chrom, win_start, win_end):
+            if len(batch) == 1:
+                variant = batch[0][0]
+                yield variant, self.read_evidence_for_variant(
+                    variant=variant, alignment_file=alignment_file
+                )
+            else:
+                yield from self._collect_windowed_variant_batch(
+                    batch, chrom, win_start, win_end, alignment_file
+                )
+
+        batch = []
+        batch_chrom = None
+        win_start = 0
+        win_end = 0
+
         for variant in variants:
-            read_evidence = self.read_evidence_for_variant(
-                variant=variant, alignment_file=alignment_file
+            try:
+                require_literal_variant(variant)
+                resolution = self.resolve_variant_contig(variant, alignment_file)
+                chrom = require_resolved_contig(resolution, alignment_file)
+                locus = LiteralVariantLocus.from_variant(variant)
+                args = locus.collection_arguments()
+            except Exception:
+                # Flush any prior valid batch before letting this variant's error propagate.
+                if batch:
+                    yield from _flush(batch, batch_chrom, win_start, win_end)
+                    batch = []
+                raise
+
+            v_before = max(0, args["base0_start_inclusive"] - 1)
+            v_after = args["base0_end_exclusive"] + 1
+            entry = (variant, v_before, v_after, args)
+
+            if not batch:
+                batch = [entry]
+                batch_chrom = chrom
+                win_start, win_end = v_before, v_after
+                continue
+
+            new_start = min(win_start, v_before)
+            new_end = max(win_end, v_after)
+            can_extend = (
+                chrom == batch_chrom
+                and len(batch) < _WINDOWED_FETCH_MAX_BATCH
+                and v_before <= win_end + _WINDOWED_FETCH_MAX_GAP_BP
+                and v_after >= win_start - _WINDOWED_FETCH_MAX_GAP_BP
+                and (new_end - new_start) <= _WINDOWED_FETCH_MAX_SPAN_BP
             )
-            yield variant, read_evidence
+            if can_extend:
+                batch.append(entry)
+                win_start, win_end = new_start, new_end
+            else:
+                yield from _flush(batch, batch_chrom, win_start, win_end)
+                batch = [entry]
+                batch_chrom = chrom
+                win_start, win_end = v_before, v_after
+
+        if batch:
+            yield from _flush(batch, batch_chrom, win_start, win_end)
