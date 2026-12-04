@@ -6,6 +6,7 @@ unsequenced bases or supplies a reading frame.
 """
 
 from collections import defaultdict
+from collections.abc import Iterator
 from dataclasses import dataclass
 
 
@@ -126,7 +127,8 @@ def overlap_chain_search(matches, start, end, min_overlap=30, max_reads=5, max_s
                         yield match
 
     # Lazy depth-first frames avoid materializing every branch at each level.
-    stack, seen = [(start, (), frozenset(), None)], set()
+    stack: list[tuple[int, tuple, frozenset, Iterator | None]] = [(start, (), frozenset(), None)]
+    seen = set()
     while stack:
         reach, chain, used, pending = stack[-1]
         if pending is None:

@@ -1,6 +1,7 @@
 """Observed splice linkage for intronic ATGs; no motif-based initiation calls."""
 
 from copy import deepcopy
+from typing import Any
 
 from .default_parameters import (
     SV_INCLUSION_MAPQ_255_IS_UNIQUE,
@@ -168,7 +169,7 @@ def annotate_orf_inclusion(annotation, sequence, positions, end, references, obs
         if reference is None or assessment["region"] != "intronic":
             continue
         runs, edges = _edges(positions, reference)
-        evidence = dict(policy="isovar.orf_inclusion.v1", status="unresolved", mechanisms=[],
+        evidence: dict[str, Any] = dict(policy="isovar.orf_inclusion.v1", status="unresolved", mechanisms=[],
                         graph=dict(reference_exons=[list(e) for e in reference.exons],
                                    observed_runs=runs, observed_edges=edges),
                         thresholds=dict(min_splice_anchor_bases=min_splice_anchor_bases,

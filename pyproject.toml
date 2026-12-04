@@ -44,6 +44,13 @@ plot = []
 report = []
 test = ["pypdf>=5,<7", "osteosarc>=0.15.5,<0.16"]  # PDF text inspection and Sid test reads in tests.
 
+[dependency-groups]
+lint = [
+    "ruff>=0.15",
+    "ty>=1.1,<2",
+    "pandas-stubs>=3,<4",
+]
+
 [project.scripts]
 isovar = "isovar.cli.commands:run"
 
@@ -57,3 +64,13 @@ ignore = ["E501", "E731"]
 [tool.ruff.lint.per-file-ignores]
 "__init__.py" = ["F401"]
 "test*/*" = ["F401"]
+
+[tool.ty.environment]
+python-version = "3.11"
+
+[tool.ty.src]
+include = ["isovar"]
+
+[tool.ty.rules]
+unused-ignore-comment = "error"
+unused-type-ignore-comment = "error"

@@ -1,6 +1,7 @@
 """Overlay shared reference ORF evidence on reconstructed SV RNA candidates."""
 
 from copy import deepcopy
+from typing import Any
 
 from varcode.effect_hypotheses import RealizedTranscriptProduct
 from varcode.orf import annotate_orf_product
@@ -69,6 +70,7 @@ def annotate_sv_orf_evidence(result, transcripts, *, catalog=None, reference_con
                                       rna_polarity="unresolved",
                                       initiation_observed=candidate["initiation_observed"],
                                       translation_observed=candidate["translation_observed"]))
+                    annotation: dict[str, Any]
                     try:
                         annotation = annotate_orf_product(
                             record.bind(transcript, context=reference_context), product)

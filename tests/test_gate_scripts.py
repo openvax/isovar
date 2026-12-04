@@ -38,7 +38,7 @@ exit 0
 def _path_traps(tmp_path):
     trap_dir = tmp_path / "path-traps"
     trap_dir.mkdir()
-    for command_name in ("python", "python3", "pytest", "ruff"):
+    for command_name in ("python", "python3", "pytest", "ruff", "ty"):
         command_path = trap_dir / command_name
         command_path.write_text("""#!/bin/sh
 printf '%s\\n' "$0 $*" >> "$PATH_TRAP_LOG"
@@ -88,16 +88,23 @@ def _run_gate(tmp_path, script_name, *args, env_updates=None):
 
 def test_lint_uses_selected_python_module_not_path_ruff(tmp_path):
     result, invocations, trap_log = _run_gate(tmp_path, "lint.sh")
+    selected_python = tmp_path / "selected python"
 
     assert result.returncode == 0, result.stderr
-    assert invocations == ["-m ruff check isovar/ tests/ release_upload.py"]
+    assert invocations == [
+        "-m ruff check isovar/ tests/ release_upload.py",
+        "-m ty check --python %s --error-on-warning" % selected_python,
+    ]
     assert not trap_log.exists()
 
 
 @pytest.mark.parametrize(
     "script_name, expected_invocations",
     [
-        ("lint.sh", ["-m ruff check isovar/ tests/ release_upload.py"]),
+        ("lint.sh", [
+            "-m ruff check isovar/ tests/ release_upload.py",
+            "-m ty check --python {python} --error-on-warning",
+        ]),
         ("test.sh", [
             "-c import xdist",
             "-m pytest -n 1 --cov=isovar/ --cov-report=term-missing tests",
@@ -130,7 +137,10 @@ def test_gate_resolves_virtualenv_python_when_python_is_unset(
         env_updates=env_updates)
 
     assert result.returncode == 0, result.stderr
-    assert invocations == expected_invocations
+    assert invocations == [
+        invocation.format(python=selected_python)
+        for invocation in expected_invocations
+    ]
     if script_name == "test.sh":
         assert "python=%s" % selected_python in result.stderr
     assert not trap_log.exists()

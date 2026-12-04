@@ -74,8 +74,9 @@ def antigen_gene_selection(*, genes: Iterable[str] | None = None,
         return dict(kind="explicit", genes=sorted(set(selected)))
     if gene_set != CTA_GENE_SET:
         raise ValueError("Unknown antigen gene set: %r" % gene_set)
-    from oncoref import cta_selection
+    from oncoref import cta_selection as _cta_selection
 
+    cta_selection: Any = _cta_selection
     coverage = cta_selection.coverage(species="human")
     if coverage["selection_status"] != "available":
         raise ValueError("OncoRef's human CTA selection is unavailable")

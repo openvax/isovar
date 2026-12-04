@@ -28,5 +28,6 @@ resolve_python() {
 
 resolve_python
 "${PYTHON}" -m ruff check isovar/ tests/ release_upload.py
+"${PYTHON}" -m ty check --python "${PYTHON}" --error-on-warning
 
-echo 'Passes ruff check'
+echo 'Passes ruff and ty checks'

@@ -11,6 +11,7 @@ from collections import Counter
 from contextlib import ExitStack, closing
 from importlib.metadata import version
 from pathlib import Path
+from typing import Any
 
 import pysam
 from pyensembl import EnsemblRelease
@@ -207,7 +208,7 @@ def _normal_background(task, source, files, nominations, variants, genome):
     index = {tuple(row["normalized_allele"]): row for row in normal["alleles"]}
     if len(index) != len(normal["alleles"]):
         raise ValueError("Duplicate normal allele assessment")
-    updated = []
+    updated: list[dict[str, Any]] = []
     for nomination, variant in zip(nominations, variants):
         key = literal_allele_key(variant.contig, variant.start, variant.ref, variant.alt, reference_name=genome.reference_name)
         evidence = index.get(key, dict(state="unavailable", source_assessments=[],
@@ -298,7 +299,7 @@ def _evaluate(variant, nomination, bam, source, collector, creator, catalog, ind
     if not (evidence.ref_reads or evidence.alt_reads or evidence.other_reads):
         start = variant.original_start - 1
         raw = bam.count(contig, start, start + max(1, len(variant.original_ref)))
-    gene_names = sorted({getattr(e, "gene_name", None) for e in effects} - {None, ""})
+    gene_names = sorted({name for e in effects if isinstance(name := getattr(e, "gene_name", None), str) and name})
     if not gene_names:
         gene_names = sorted({g.name for g in variant.genome.genes_at_locus(
             variant.contig, variant.original_start,
@@ -547,12 +548,11 @@ def _antigen_path_task(family, task, source, files, contexts, cache_directory, l
     collector = ReadCollector.for_rna_paths(task.get('read_collection'), files=files)
     if not collector.merge_overlapping_fragments:
         raise ValueError('merge_overlapping_fragments is not a control for original RNA paths')
-    parameters = dict(task.get('parameters', {}))
+    parameters: dict[str, Any] = dict(task.get('parameters', {}))
     reserved = {'read_collector', 'library_index', 'read_filter_identity'}.intersection(parameters)
     if reserved:
         raise ValueError('Use read_collection for cohort policy, not parameters: ' + ', '.join(sorted(reserved)))
     prepared = None
-    reference_options = None
     source_reference = _source_reference_name(source)
     if family == 'viral':
         profile = parameters.get('reference_profile', GDC_REFERENCE)
@@ -564,35 +564,57 @@ def _antigen_path_task(family, task, source, files, contexts, cache_directory, l
         reference = resolve_declared_reference_context(source_reference, task_reference)
         if reference is not None and profile is None:
             parameters['reference_name'] = reference
-        arguments = dict(genome_fasta=files[task['genome_fasta']])
-        reconstruct = reconstruct_viral_sequences
-    elif 'targets' in task:
+        genome_fasta = files[task['genome_fasta']]
+        library = _source_library(source, files, collector, reference, contexts, cache_directory, libraries,
+                                  genome_fasta=genome_fasta, expected_sha256=expected_sha256)
+        return reconstruct_viral_sequences(
+            library.reader,
+            genome_fasta=genome_fasta,
+            sample_id=source['sample_id'],
+            source=source['source_id'],
+            read_collector=collector,
+            library_index=library,
+            **parameters,
+        )
+    if 'targets' in task:
         if any(key in task for key in ('reference', 'genes', 'gene_set')):
             raise ValueError('Use explicit targets or reference plus genes/gene_set, not both')
-        targets = [IsoformTarget(**dict(row, reference=FusionReference(**row['reference'])))
-                   for row in read_json(files[task['targets']])]
+        targets = [
+            IsoformTarget(
+                gene_id=row['gene_id'],
+                gene_name=row['gene_name'],
+                reference=FusionReference(**row['reference']),
+                coding_status=row.get('coding_status', 'complete'),
+            )
+            for row in read_json(files[task['targets']])
+        ]
         if not targets:
             raise ValueError('Provide at least one IsoformTarget')
         reference = resolve_declared_reference_context(source_reference, targets[0].reference.reference_name)
-        arguments = dict(targets=targets, reference_identity=task['reference_identity'])
-        reconstruct = reconstruct_antigen_isoforms
+        library = _source_library(source, files, collector, reference, contexts, cache_directory, libraries,
+                                  genome_fasta=None, expected_sha256=expected_sha256)
+        reference_identity = task['reference_identity']
     else:
         reference_options = dict(task['reference'])
         for key in ('genome_fasta', 'gtf'):
             reference_options[key] = files[reference_options[key]]
         reference = resolve_declared_reference_context(source_reference, reference_options.get('assembly', 'GRCh38'))
-        arguments = {}
-        reconstruct = reconstruct_antigen_isoforms
-    genome_fasta = (reference_options['genome_fasta'] if reference_options is not None
-                    else arguments.get('genome_fasta'))
-    library = _source_library(source, files, collector, reference, contexts, cache_directory, libraries,
-                              genome_fasta=genome_fasta, expected_sha256=expected_sha256)
-    if reference_options is not None:
+        library = _source_library(source, files, collector, reference, contexts, cache_directory, libraries,
+                                  genome_fasta=reference_options['genome_fasta'], expected_sha256=expected_sha256)
         prepared = prepare_antigen_reference(
             library.reader, genes=task.get('genes'), gene_set=task.get('gene_set'), **reference_options)
-        arguments = dict(targets=prepared.targets, reference_identity=prepared.identity)
-    result = reconstruct(library.reader, sample_id=source['sample_id'], source=source['source_id'],
-                         read_collector=collector, library_index=library, **arguments, **parameters)
+        targets = prepared.targets
+        reference_identity = prepared.identity
+    result = reconstruct_antigen_isoforms(
+        library.reader,
+        targets=targets,
+        reference_identity=reference_identity,
+        sample_id=source['sample_id'],
+        source=source['source_id'],
+        read_collector=collector,
+        library_index=library,
+        **parameters,
+    )
     if prepared is not None:
         result['target_selection'] = prepared.target_selection
     return result
@@ -691,7 +713,7 @@ def _run_cohort(manifest_path, output_dir, *, resume, render_only, source_ids, r
                 target = directory / "report.json"
             expected = _report_identity(task, source, manifest, family)
             receipt_path = directory / "receipt.json"
-            receipt = None
+            receipt: dict[str, Any] | None = None
             if render_only or resume:
                 receipt = _check_additional_receipt(receipt_path, expected, directory, target, resume=resume and not render_only)
             elif target.exists() or receipt_path.exists():

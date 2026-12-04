@@ -7,6 +7,7 @@ not evidence that this sample initiates translation or produces a protein.
 
 from dataclasses import asdict
 import os
+from typing import Any
 
 from orfdata import ReferenceContext as ORFReferenceContext
 from varcode import ContigResolver, load_vcf
@@ -184,7 +185,7 @@ def _candidate_edit_provenance(translation, transcript, known_variants):
     categories = categorize_transcript_assembly_edits_from_translation(
         translation, transcript, known_variants
     )
-    edit_records = []
+    edit_records: list[dict[str, Any]] = []
     germline_by_key = {}
     co_somatic_by_key = {}
     unexplained_count = 0

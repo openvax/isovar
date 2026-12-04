@@ -466,7 +466,8 @@ def fetch_metadata(url):
     else:
         receipt = dataset.cache.fetch(url, max_bytes=256_000_000)
         path = dataset.cache.path(receipt)
-    return path, receipt.to_dict() if hasattr(receipt, "to_dict") else receipt
+    to_dict = getattr(receipt, "to_dict", None)
+    return path, to_dict() if callable(to_dict) else receipt
 
 
 def extract_regions(url, regions, assembly, output=None, *, dataset=None,

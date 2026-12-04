@@ -30,7 +30,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip "setuptools>=77"
-          python -m pip install pytest pytest-cov coveralls ruff
+          python -m pip install pytest pytest-cov coveralls ruff "ty>=1.1,<2" "pandas-stubs>=3,<4"
           pip install -r requirements.txt
           pip install '.[test]'
           python -m pip check

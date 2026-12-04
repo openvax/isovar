@@ -366,7 +366,7 @@ def _differences_for_replayed_transcript(
             hit = _tokens_for_span(r0, r1, o0, o1)
             causes, event_ids, variants = _tokens_attributes(hit)
             if not causes:
-                causes = ["unexplained"]
+                causes.append("unexplained")
             interaction: DifferenceInteraction = (
                 "same_codon" if len(hit) >= 2 else "none"
             )
@@ -403,7 +403,7 @@ def _differences_for_replayed_transcript(
 
         causes, event_ids, variants = _tokens_attributes(hit)
         if not causes:
-            causes = ["unexplained"]
+            causes.append("unexplained")
         if lo0 == lo1 and lr1 > lr0:
             kind: DifferenceKind = "deletion"
         elif lr0 == lr1 and lo1 > lo0:
@@ -467,7 +467,7 @@ def _differences_for_replayed_transcript(
                     combined = list(fs_tokens_in_tail)
                 causes, event_ids, variants = _tokens_attributes(combined)
                 if not causes:
-                    causes = ["unexplained"]
+                    causes.append("unexplained")
                 seg_interaction: DifferenceInteraction = (
                     "frameshift_x_variant"
                     if (active_fs and (non_fs_direct or len(active_fs) >= 2))
@@ -506,7 +506,7 @@ def _differences_for_replayed_transcript(
             ]
             causes, event_ids, variants = _tokens_attributes(stop_hit)
             if not causes:
-                causes = ["unexplained"]
+                causes.append("unexplained")
             inter: DifferenceInteraction = (
                 "same_codon"
                 if len([t for t in stop_hit if _token_overlaps_obs(t, tail_obs_nt, tail_obs_nt + 3)]) >= 2
@@ -547,7 +547,7 @@ def _differences_for_replayed_transcript(
             ]
             causes, event_ids, variants = _tokens_attributes(stop_hit)
             if not causes:
-                causes = ["unexplained"]
+                causes.append("unexplained")
             inter = "same_codon" if len(stop_hit) >= 2 else "none"
             differences.append(
                 dict(
@@ -569,7 +569,7 @@ def _differences_for_replayed_transcript(
             combined = list(dict.fromkeys(fs_hit + direct_hit))
             causes, event_ids, variants = _tokens_attributes(combined)
             if not causes:
-                causes = ["unexplained"]
+                causes.append("unexplained")
             inter = "frameshift_x_variant" if (fs_hit and any(not t.is_frameshift for t in direct_hit)) else "none"
             differences.append(
                 dict(

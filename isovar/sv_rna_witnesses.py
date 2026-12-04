@@ -198,13 +198,14 @@ def junction_interval_witnesses(sequence, positions, start, end, junctions, obse
                 def shared(q):
                     return positions[q] is not None and positions[q] == observation.positions[q + shift]
 
-                anchors = []
+                anchors: list[int | None] = []
                 if junction["left"] is not None:
                     anchors.append(next((q for q in range(min(left, end - 1), lo - 1, -1) if shared(q)), None))
                 if junction["right"] is not None:
                     anchors.append(next((q for q in range(max(right, start), hi) if shared(q)), None))
-                if anchors and all(q is not None for q in anchors):
-                    a, b = min(start, *anchors), max(end, *(q + 1 for q in anchors))
+                resolved_anchors = [q for q in anchors if q is not None]
+                if anchors and len(resolved_anchors) == len(anchors):
+                    a, b = min(start, *resolved_anchors), max(end, *(q + 1 for q in resolved_anchors))
                     interval = comparison, shift, a, b
                     if interval in consistent_intervals:
                         consistent = consistent_intervals[interval]

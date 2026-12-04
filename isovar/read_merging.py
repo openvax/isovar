@@ -209,10 +209,9 @@ def base_tokens_from_locus_read(locus_read):
                 next_reference_position = reference_positions[k]
                 break
 
-        if previous_reference_position is None and next_reference_position is None:
-            return None, None
-
         if previous_reference_position is None:
+            if next_reference_position is None:
+                return None, None
             anchor = 2 * next_reference_position - 1
         else:
             anchor = 2 * previous_reference_position + 1

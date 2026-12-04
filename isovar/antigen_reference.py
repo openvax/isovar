@@ -213,18 +213,32 @@ def isoform_targets_from_genome(genome, genes, *, contig_names):
                 sequence = "".join(genome.sequence(fasta_contig, a + 1, b) for a, b in exons)
                 if transcript.strand == "-":
                     sequence = reverse_complement_dna(sequence)
-                kwargs = dict(transcript_id=transcript.versioned_transcript_id, reference_name=genome.reference_name,
-                              annotation="%s:%s" % (genome.annotation_name, genome.annotation_version),
-                              contig=contig, strand=transcript.strand, exons=exons, sequence=sequence)
-                reference = FusionReference(**kwargs)
+                annotation = "%s:%s" % (genome.annotation_name, genome.annotation_version)
+                reference = FusionReference(
+                    transcript_id=transcript.versioned_transcript_id,
+                    reference_name=genome.reference_name,
+                    annotation=annotation,
+                    contig=contig,
+                    strand=transcript.strand,
+                    exons=exons,
+                    sequence=sequence,
+                )
                 status = "no_complete_annotated_CDS"
                 if resolution.normalized_name == 'MT':
                     status = "unsupported_mitochondrial_genetic_code"
                 elif transcript.start_codon_complete and transcript.stop_codon_complete:
                     try:
                         reference = FusionReference(
-                            **kwargs, cds_start=transcript.first_start_codon_spliced_offset,
-                            cds_end=transcript.last_stop_codon_spliced_offset + 1)
+                            transcript_id=transcript.versioned_transcript_id,
+                            reference_name=genome.reference_name,
+                            annotation=annotation,
+                            contig=contig,
+                            strand=transcript.strand,
+                            exons=exons,
+                            sequence=sequence,
+                            cds_start=transcript.first_start_codon_spliced_offset,
+                            cds_end=transcript.last_stop_codon_spliced_offset + 1,
+                        )
                         status = "complete"
                     except ValueError as error:
                         status = "unsupported_CDS: " + str(error)

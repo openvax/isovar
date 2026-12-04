@@ -104,6 +104,7 @@ class CellUmiEvidence:
         scope = dict(source=self.source, sample_id=self.sample_id, header_sample=sample, library=library,
                      read_group=None if scope_known else identity[0],
                      basis="sample_library" if scope_known else "read_group" if identity[0] else "input")
+        records_without_complete_label = 0
         row = dict(identity=list(identity), scope=scope, library_scope_known=scope_known,
                    status="missing_label", cell_barcode=None, umi=None, umi_tags=[],
                    xm_semantics=[], records_without_complete_label=0, label=None)
@@ -120,7 +121,7 @@ class CellUmiEvidence:
             relevant = [values[tag] for tag in ("CB", *selected) if values[tag] is not None]
             if any(not isinstance(v, str) or not v or v.isspace() for v in relevant):
                 invalid = True
-                row["records_without_complete_label"] += 1
+                records_without_complete_label += 1
                 continue
             cell = values["CB"]
             if cell is not None:
@@ -131,8 +132,9 @@ class CellUmiEvidence:
             if cell is not None and len(record_umis) == 1:
                 pairs.add((cell, next(iter(record_umis))))
             else:
-                row["records_without_complete_label"] += 1
-        row.update(umi_tags=sorted(tags), xm_semantics=sorted(xm_states),
+                records_without_complete_label += 1
+        row.update(records_without_complete_label=records_without_complete_label,
+                   umi_tags=sorted(tags), xm_semantics=sorted(xm_states),
                    cell_barcode=next(iter(cells)) if len(cells) == 1 else None,
                    umi=next(iter(umis)) if len(umis) == 1 else None)
         if identity[0] in self.ambiguous_groups:

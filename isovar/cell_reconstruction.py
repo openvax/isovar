@@ -76,20 +76,21 @@ def _partition(reads, labels, mode, cell_groups):
 
 def _cell_support(cells, key, ids_field, status_field, quality_enabled=False):
     result = {}
-    if quality_enabled:
-        result["base_quality"] = {status: {} for status in STATUSES}
+    base_quality = {status: {} for status in STATUSES} if quality_enabled else None
+    if base_quality is not None:
+        result["base_quality"] = base_quality
     for category, status in (("unique", "unique_within_catalog"), ("ambiguous", "ambiguous")):
         cell_ids = sorted(cell_id for cell_id, cell in cells.items()
                           if any(o[status_field] == status and key in o[ids_field] for o in cell["observations"]))
         result[category + "_cell_ids"] = cell_ids
         result["num_" + category + "_cells"] = len(cell_ids)
-        if quality_enabled:
+        if base_quality is not None:
             for quality_status in STATUSES:
                 qualified = [cell_id for cell_id in cell_ids if any(
                     o[status_field] == status and key in o[ids_field]
                     and o["rna_support"]["base_quality"][quality_status]["reads"] > 0
                     for o in cells[cell_id]["observations"])]
-                result["base_quality"][quality_status].update({
+                base_quality[quality_status].update({
                     category + "_cell_ids": qualified, "num_" + category + "_cells": len(qualified)})
     return result
 
@@ -161,9 +162,10 @@ def _event(result, labels, evidence, mode, cell_groups, max_edits, min_overlap, 
                        for key in sorted({h for c in candidates for h in c["hypothesis_ids"]})]
     no_result = ("no_reads" if not reads else "no_eligible_pools" if not pools
                  else "no_reconstructed_candidates" if not candidates else None)
+    ordered_cells = [cells[key] for key in sorted(cells)]
     event = dict(event_id=event_id, reconstruction_settings=creator.settings(), pools=pool_rows, candidates=candidates,
                 no_result_reason=no_result, protein_attribution=protein_support,
-                cells=[cells[key] for key in sorted(cells)],
+                cells=ordered_cells,
                 excluded_from_pool=evidence.support(excluded, "reads_without_requested_pool", labels),
                 unresolved_cell_support=evidence.support(unassigned, "reads_without_resolved_cell", labels),
                 input_support=evidence.support(reads, "all_input_observations", labels))
@@ -199,7 +201,7 @@ def _event(result, labels, evidence, mode, cell_groups, max_edits, min_overlap, 
             candidate["partial_read_support"] = rna_scores[candidate["candidate_id"]]
         for protein in protein_support:
             protein["partial_read_support"] = protein_scores[protein["hypothesis_id"]]
-        for cell in event["cells"]:
+        for cell in ordered_cells:
             cell["partial_read_support"] = summarize_fragments(
                 [f for f in scored["fragments"] if f["cell_id"] == cell["cell_id"]],
                 rna_scores, protein_scores, evidence.base_quality_policy is not None)

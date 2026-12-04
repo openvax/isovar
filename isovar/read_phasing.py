@@ -296,7 +296,11 @@ class IsovarReadPhasing(IsovarResultProvider):
                 max_p_value_for_phasing=self.max_p_value_for_phasing,
                 first_error_rates=locus_error_rates(v1, self.phasing_error_rates, self.phasing_error_rate),
                 second_error_rates=locus_error_rates(v2, self.phasing_error_rates, self.phasing_error_rate))
-        result, germline = (r1, v2) if r2 is None else (r2, v1)
+        if r1 is not None:
+            result, germline = r1, v2
+        else:
+            assert r2 is not None
+            result, germline = r2, v1
         evidence = (getattr(result, "germline_read_evidence", None) or {}).get(germline)
         call = None
         if evidence is not None:

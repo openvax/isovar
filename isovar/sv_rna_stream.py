@@ -1,6 +1,7 @@
 """Frozen candidate support with bounded transient observation geometry."""
 
 from collections import Counter, defaultdict
+from typing import Any
 
 from .rna_path_geometry import PathSpans, path_breaks
 from .sv_rna_witnesses import (
@@ -173,7 +174,8 @@ class SvSupportStream:
                 key = ('clip', 'donor' if assignment[0] == 0 else 'acceptor')
                 if key in self.queries:
                     direct[key].append((o, i, j, 'clip'))
-        by_key, affected, groups, shared_rows = {}, set(), dict(self.placement_indices), {}
+        by_key, affected, shared_rows = {}, set(), {}
+        groups: dict[Any, Any] = dict(self.placement_indices)
         for key, entries in direct.items():
             evidence = {o.key: o for o, *_ in entries}
             by_key[key] = evidence

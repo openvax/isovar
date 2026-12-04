@@ -95,10 +95,12 @@ class SVSourceRecord:
                 continue
             resolution = resolve_reference_contig(resolver, fields[key])
             if resolution.resolved_name is None:
-                raise ValueError('Unresolved annotation contig: ' + resolution.diagnostic)
+                raise ValueError('Unresolved annotation contig: ' + (resolution.diagnostic or str(fields[key])))
             fields[key] = resolution.resolved_name
-        return StructuralVariant(**dict(fields, genome=genome, normalize_contig_names=False,
-                                         convert_ucsc_contig_names=False))
+        fields['genome'] = genome
+        fields['normalize_contig_names'] = False
+        fields['convert_ucsc_contig_names'] = False
+        return StructuralVariant(**fields)
 
     def to_dict(self) -> dict[str, Any]:
         """Return a detached JSON record, including oriented source coordinates."""

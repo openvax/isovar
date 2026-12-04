@@ -194,7 +194,7 @@ def _source_assessments(source: NormalSource, variants: Sequence[Variant], backg
                         background_regions: Sequence[GenomicRegion]
                         ) -> tuple[list[NormalSourceAssessment], list[tuple[AlleleKey, dict[str, Any]]], dict[str, Any]]:
     """Open/index each selected source once; each query retains its actual scope."""
-    if not source.selected or source.reference_name is None or source.path is None:
+    if not source.selected or source.reference_name is None or source.path is None or source.index_path is None:
         raise ValueError("Source assessment requires a selected source with a declared assembly")
     if file_sha256(source.path) != source.sha256:
         raise ValueError("Normal source digest mismatch: " + source.source_id)

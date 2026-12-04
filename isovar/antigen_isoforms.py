@@ -105,7 +105,8 @@ def _discover_gene_paths(groups, targets, collector, max_discovery_reads, max_pa
 
 
 def _protein_groups(candidates, support):
-    groups = defaultdict(lambda: dict(isoform_ids=[], fully_covered_isoform_ids=[], whole_cds_segments=set()))
+    groups: dict[str, dict[str, Any]] = defaultdict(
+        lambda: dict(isoform_ids=[], fully_covered_isoform_ids=[], whole_cds_segments=set()))
     for row in candidates:
         products = {c["amino_acids"] for c in row["coding"] if c["status"] == "complete_CDS"}
         for protein in sorted(products):

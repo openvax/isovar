@@ -5,6 +5,7 @@ import csv
 from math import isfinite
 from pathlib import Path
 import subprocess
+from typing import Any
 
 import pysam
 
@@ -160,7 +161,7 @@ def add_isoform_abundances(result, quant_sf, *, provenance):
         members = [row for row in rows if gene in row["gene_ids"]]
         ids = {row["id"] for row in members}
         total = sum(estimates[cid]["TPM"] for cid in ids)
-        ranked = sorted((dict(isoform_ids=[cid for cid in group if cid in ids],
+        ranked: list[dict[str, Any]] = sorted((dict(isoform_ids=[cid for cid in group if cid in ids],
                              tpm=sum(estimates[cid]["TPM"] for cid in group if cid in ids),
                              also_compatible_with_other_genes=any(cid not in ids for cid in group))
                          for group in groups if ids.intersection(group)), key=lambda g: (-g["tpm"], g["isoform_ids"]))
@@ -177,7 +178,7 @@ def add_isoform_abundances(result, quant_sf, *, provenance):
         searches = [row for row in result["discovery"].get("genes", [result["discovery"]])
                     if row.get("gene_id", gene) == gene]
         stopped = any("repeated_genomic_position" in row.get("limitations", ()) for row in searches)
-        dominant = (top["isoform_ids"][0] if supported and len(top["isoform_ids"]) == 1
+        dominant = (top["isoform_ids"][0] if top is not None and supported and len(top["isoform_ids"]) == 1
                     and not top["also_compatible_with_other_genes"]
                     and all(row["gene_ids"] == [gene] for row in members if row["id"] in top["isoform_ids"])
                     and (len(ranked) == 1 or top["tpm"] > ranked[1]["tpm"])
@@ -187,8 +188,9 @@ def add_isoform_abundances(result, quant_sf, *, provenance):
                           dominance="estimated" if dominant else "unresolved" if total else "not_observed",
                           isoform_fractions={cid: estimates[cid]["TPM"] / total if total else None
                                              for cid in sorted(ids)}))
-    proteins = defaultdict(lambda: dict(isoform_ids=[], tpm=0.0, estimated_fragments=0.0,
-                                       observed_coding_tpm=0.0, uncovered_reference_coding_tpm=0.0))
+    proteins: dict[str, dict[str, Any]] = defaultdict(
+        lambda: dict(isoform_ids=[], tpm=0.0, estimated_fragments=0.0,
+                     observed_coding_tpm=0.0, uncovered_reference_coding_tpm=0.0))
     ambiguous_coding = []
     for row in rows:
         products = {c["amino_acids"] for c in row["coding"] if c["status"] == "complete_CDS"}
@@ -217,6 +219,8 @@ def _augmented_transcriptome(result, source, destination):
     found, seen = set(), set()
     with pysam.FastxFile(str(source)) as records, Path(destination).open("w") as out:
         for record in records:
+            if record.name is None or record.sequence is None:
+                raise ValueError("Malformed FASTA record in background transcriptome")
             name = record.name.split("|", 1)[0]  # GENCODE FASTA identity field.
             if name in seen or name.startswith("isovar_isoform_"):
                 raise ValueError("Duplicate or reserved transcript ID: " + name)

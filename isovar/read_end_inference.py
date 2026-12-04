@@ -112,7 +112,7 @@ class ReadSequenceView(NamedTuple):
 
 def _full_adapter_matches(pattern: str, target: str, budget: int) -> tuple[tuple[int, int, int], ...]:
     """All optimal infix boundaries, including starts tied at the same end."""
-    import edlib
+    import edlib  # ty: ignore[import-not-found]
 
     result = edlib.align(pattern, target, mode='HW', task='locations', k=budget)
     errors = result['editDistance']
@@ -197,7 +197,7 @@ def adapter_matches(sequence: str, adapter: Adapter, window: int) -> tuple[ReadE
     the full motif and available flanks; neither mode establishes technical origin
     by sequence similarity alone. All intervals index the unchanged input query.
     """
-    import edlib
+    import edlib  # ty: ignore[import-not-found]
 
     if adapter.placement == 'internal':
         return internal_adapter_matches(sequence, adapter)
@@ -430,9 +430,12 @@ def infer_read_ends(sequence: str, qualities: Sequence[int] | None = None,
     structure = (_infer_structure(sequence.upper(), profile, reverse, mate) if cache is None else
                  cache.structure(sequence.upper(), profile, reverse, mate))
     annotations, body_start, body_end = structure
-    origin_evidence = None
+    origin_evidence: GenomicQueryEvidence | None = None
     if annotations:
-        origin_evidence = genomic_evidence() if callable(genomic_evidence) else genomic_evidence
+        if isinstance(genomic_evidence, GenomicQueryEvidence):
+            origin_evidence = genomic_evidence
+        elif genomic_evidence is not None:
+            origin_evidence = genomic_evidence()
         if origin_evidence is not None:
             origin_evidence.validate_length(len(sequence))
         annotations = tuple(annotation._replace(

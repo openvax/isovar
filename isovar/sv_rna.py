@@ -435,17 +435,18 @@ def _seed_and_extend_paths(collected: _SvCollected, config: _SvConfig) -> _SeedS
             if core in seen:
                 continue
             seen.add(core)
+            fragments = len(seed["fragments"])
             row = dict(relation=seed["relation"], kinds=sorted(seed["kinds"]),
                        left=list(core_positions[0]) if core_positions[0] else None,
                        right=list(core_positions[-1]) if core_positions[-1] else None,
-                       unplaced_bases=core_sequence[1:-1], fragments=len(seed["fragments"]),
+                       unplaced_bases=core_sequence[1:-1], fragments=fragments,
                        reads=len({o.identity for o, _ in seed["observations"]}), paths=[])
             if seed["relation"] == "exon_anchored_clip_partner_unplaced":
                 row["core_sequence"] = core_sequence
             state.seed_rows.append(row)
             # Joins at or across the event may rest on one fragment; ordinary
             # splices and regional joins need support.
-            if gated and row["fragments"] < config.min_alternative_fragments:
+            if gated and fragments < config.min_alternative_fragments:
                 row["below_min_fragments"] = True
                 continue
             # Seeds come strongest first. A base variant of a seeded junction is
@@ -456,11 +457,11 @@ def _seed_and_extend_paths(collected: _SvCollected, config: _SvConfig) -> _SeedS
             variant = "adjacency" if seed["near_breakpoint"] else core_positions
             if variant in strongest:
                 best, best_positions = strongest[variant]
-                strong = supported_alternatives({("", None): best, ("", "this"): row["fragments"]}, *thresholds)
+                strong = supported_alternatives({("", None): best, ("", "this"): fragments}, *thresholds)
                 if ("", "this") not in strong and (("", None) in strong or core_positions != best_positions):
                     row["minor_variant_of_seeded_junction"] = True
                     continue
-            strongest.setdefault(variant, (row["fragments"], core_positions))
+            strongest.setdefault(variant, (fragments, core_positions))
             if any(contains_seed(path, core) for path in state.paths):
                 row["represented_by_earlier_path"] = True
                 continue

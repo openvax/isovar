@@ -7,7 +7,7 @@ Every scored fragment has a conserved unit budget across compatible hypotheses.
 from fractions import Fraction
 from numbers import Integral
 
-import edlib
+import edlib  # ty: ignore[import-not-found]
 
 from .dna import reverse_complement_dna
 from .read_identity import (

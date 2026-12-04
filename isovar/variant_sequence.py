@@ -400,8 +400,8 @@ class VariantSequence(ValueObject):
         variant_start_index, variant_end_index = self.variant_indices()
         # assuming that coverage drops off monotonically away from
         # variant nucleotides
-        first_covered_index = sufficient_coverage_indices.min()
-        last_covered_index = sufficient_coverage_indices.max()
+        first_covered_index = int(np.min(sufficient_coverage_indices))
+        last_covered_index = int(np.max(sufficient_coverage_indices))
         # adding 1 to last_covered_index since it's an inclusive index
         # whereas variant_end_index is the end of a half-open interval
         if (first_covered_index > variant_start_index or

@@ -92,8 +92,8 @@ def aligned_protein_columns(
                        protein[begin + i + (max(-delta, 0) if i >= offset else 0)]
                        for i in range(shared))
         gap = min(range(shared + 1), key=lambda offset: (mismatches(offset), -offset))
-    reference_positions = list(range(begin, reference_end))
-    observed_positions = list(range(begin, end))
+    reference_positions: list[int | None] = list(range(begin, reference_end))
+    observed_positions: list[int | None] = list(range(begin, end))
     if ref_size < observed_size:
         reference_positions[gap:gap] = [None] * (observed_size - ref_size)
     else:

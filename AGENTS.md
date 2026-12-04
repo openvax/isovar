@@ -27,14 +27,14 @@ Before telling the user a change is "complete":
 ## Scripts
 
 - `./develop.sh` — editable install (dev mode)
-- `./lint.sh` — ruff check
+- `./lint.sh` — ruff check + ty type check
 - `./test.sh` — pytest (with coverage where configured)
 - `./deploy.sh [version]` — lint → test → optional version bump → build → twine upload → tag → push
 
 ## Code Style
 
 - Python 3.11+
-- Lint: ruff (config in `pyproject.toml`)
+- Lint & type check: ruff + ty (configured in `pyproject.toml`)
 - Docstrings: numpy style
 - Documentation: follow `docs/dev/documentation-style.md` (mhctools style); run `./docs.sh` and `tests/test_docs.py` on doc changes
 - Bugfixes include a regression test where feasible

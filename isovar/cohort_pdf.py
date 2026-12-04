@@ -464,8 +464,12 @@ def _fusion_comparisons(result, supplied, depth, whole_fragments):
             parent_donor.append(donor_protein[d] if q < junction_start and 0 <= d < len(donor_protein) else ' ')
             # A split codon must compare to the first contributing acceptor
             # base, not an extrapolated upstream codon absent from this path.
-            a = (acceptor_start + max(q, junction_end) - junction_end) // 3 if acceptor is not None else -1
-            parent_acceptor.append(acceptor_protein[a] if q + 3 > junction_end and 0 <= a < len(acceptor_protein) else ' ')
+            if acceptor is not None:
+                a = (acceptor_start + max(q, junction_end) - junction_end) // 3
+                aa = acceptor_protein[a] if q + 3 > junction_end and 0 <= a < len(acceptor_protein) else ' '
+            else:
+                aa = ' '
+            parent_acceptor.append(aa)
         codons = [min(depth[q:q + 3]) for q in range(q0, translation['translation_end'], 3)]
         panels.append(dict(translation=translation, parents=(parent_donor, parent_acceptor), depth=codons,
                            junction=[junction_start - q0, junction_end - q0], whole_fragments=whole_fragments,

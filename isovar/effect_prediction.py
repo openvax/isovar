@@ -29,13 +29,12 @@ from varcode.effects import (
     Insertion,
     Unresolved,
 )
-try:
-    from varcode.effect_hypotheses import RealizedEffectCandidate
-except ImportError:  # varcode >= 14 unified realized outcomes onto EffectCandidate
-    RealizedEffectCandidate = None
+from varcode import effect_hypotheses as _effect_hypotheses
 
 from .logging import get_logger
 from .read_phasing import IsovarReadPhasing
+
+RealizedEffectCandidate = getattr(_effect_hypotheses, "RealizedEffectCandidate", None)
 
 logger = get_logger(__name__)
 
@@ -169,22 +168,22 @@ def predicted_effects_for_variant(
     effects_filtered_by_transcript = []
 
     for effect in effects:
-        has_transcript = hasattr(effect, 'transcript') and effect.transcript is not None
         transcript = getattr(effect, 'transcript', None)
         transcript_is_coding = (
-            has_transcript and
+            transcript is not None and
             transcript.is_protein_coding and
             transcript.complete)
         if only_coding_transcripts and not transcript_is_coding:
             continue
-        elif transcript_id_whitelist is not None and not has_transcript:
-            continue
-        elif transcript_id_whitelist is not None and transcript.id not in transcript_id_whitelist:
-            logger.debug(
-                "Skipping transcript %s for variant %s because it's not in whitelist",
-                transcript.name,
-                variant)
-            continue
+        if transcript_id_whitelist is not None:
+            if transcript is None:
+                continue
+            if transcript.id not in transcript_id_whitelist:
+                logger.debug(
+                    "Skipping transcript %s for variant %s because it's not in whitelist",
+                    transcript.name,
+                    variant)
+                continue
         effects_filtered_by_transcript.append(effect)
 
     effects = effects.clone_with_new_elements(effects_filtered_by_transcript)
@@ -415,17 +414,17 @@ def refine_predicted_effects_with_phasing(
                 for v in ordered
             )
         )
-        effect_kwargs = {
-            "raise_on_error": False,
-            "phase_resolver": resolver,
-        }
-        if germline is not None:
-            effect_kwargs["germline"] = germline
-        if use_filter:
-            effect_kwargs["transcript_filter"] = (
-                lambda t, wl=transcript_id_whitelist: t.id in wl
-            )
-        effects = VariantCollection(ordered).effects(**effect_kwargs)
+        transcript_filter = (
+            (lambda t, wl=transcript_id_whitelist: t.id in wl)
+            if use_filter
+            else None
+        )
+        effects = VariantCollection(ordered).effects(
+            raise_on_error=False,
+            phase_resolver=resolver,
+            germline=germline,
+            transcript_filter=transcript_filter,
+        )
         for variant in ordered:
             top = _top_phased_effect_for_variant(
                 variant,

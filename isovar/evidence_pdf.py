@@ -32,13 +32,18 @@ class EvidenceFunnel(Flowable):
         super().__init__()
         self.counts = counts
         self.width = width
-        self.stages = tuple(stages) if stages is not None else (
-            ("Small variants in DNA source", counts["total"]),
-            ("Any annotated exon involved", counts["exonic"]),
-            ("Exonic with tumor RNA ALT reads", counts["exonic_alt"]),
-            ("Exonic with local protein context", counts["exonic_product"]),
-            ("Exonic focal amino-acid change", counts["exonic_changed_product"]),
-        )
+        if stages is not None:
+            self.stages = tuple(stages)
+        elif counts is not None:
+            self.stages = (
+                ("Small variants in DNA source", counts["total"]),
+                ("Any annotated exon involved", counts["exonic"]),
+                ("Exonic with tumor RNA ALT reads", counts["exonic_alt"]),
+                ("Exonic with local protein context", counts["exonic_product"]),
+                ("Exonic focal amino-acid change", counts["exonic_changed_product"]),
+            )
+        else:
+            raise ValueError("Provide counts or stages")
         if not self.stages or any(a[1] < b[1] or b[1] < 0
                                   for a, b in zip(self.stages, self.stages[1:])):
             raise ValueError("Funnel stages must be nonnegative nested counts")

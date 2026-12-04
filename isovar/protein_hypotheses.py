@@ -279,10 +279,10 @@ def protein_hypothesis_records(proteins, event_id, evidence, labels):
 
 def _edit_attribution(proteins):
     """How many supplied variants the edits were checked against; null if none were."""
-    known = {getattr(p, "known_variants", None) for p in proteins} - {None}
-    if len(known) != 1:
+    known_values = {v for p in proteins if (v := getattr(p, "known_variants", None)) is not None}
+    if len(known_values) != 1:
         return None
-    known, = known
+    known, = known_values
     return dict(somatic_variants=len(known.somatic), germline_variants=len(known.germline))
 
 
@@ -326,6 +326,7 @@ def _event(result, evidence, cell_labels, partial_read_support=False, support_ma
     labels = None if cell_labels is None else cell_labels.labels(variant, [
         key for group in (reads.ref_reads, reads.alt_reads, reads.other_reads)
         for read in group for key in source_read_ids(read)])
+    protein_hypotheses = protein_hypothesis_records(result.sorted_protein_sequences, event_id, evidence, labels)
     row = dict(
         event_id=event_id, variant=literal_variant_record(variant),
         reference_prediction=None if effect is None else dict(
@@ -341,16 +342,17 @@ def _event(result, evidence, cell_labels, partial_read_support=False, support_ma
         protein_sequence_settings=result.protein_sequence_settings,
         rna_assessment=(None if result.rna_assessment is None else
                         result.rna_assessment.to_dict(evidence, labels)),
-        protein_hypotheses=protein_hypothesis_records(result.sorted_protein_sequences, event_id, evidence, labels))
+        protein_hypotheses=protein_hypotheses)
 
     if partial_read_support:
-        candidates, transcripts = candidate_catalog(result.sorted_protein_sequences, row["protein_hypotheses"], event_id)
-        row["partial_read_support"] = score_fragments(
+        candidates, transcripts = candidate_catalog(result.sorted_protein_sequences, protein_hypotheses, event_id)
+        scored = score_fragments(
             reads.ref_reads + reads.alt_reads + reads.other_reads, candidates, transcripts,
             reads.trimmed_ref, evidence, labels, max_edits=support_max_edits,
             min_overlap=support_min_overlap, catalog_complete=complete)
-        scores = {score["hypothesis_id"]: score for score in row["partial_read_support"]["protein_scores"]}
-        for protein in row["protein_hypotheses"]:
+        row["partial_read_support"] = scored
+        scores = {score["hypothesis_id"]: score for score in scored["protein_scores"]}
+        for protein in protein_hypotheses:
             protein["partial_read_support"] = scores[protein["hypothesis_id"]]
     return row
 

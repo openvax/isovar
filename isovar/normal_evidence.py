@@ -112,11 +112,14 @@ def assess_normal_record(record: VariantRecord, sample_id: str, target: Variant 
     if not reference:
         raise ValueError("Normal VCF record requires a nonempty REF allele")
     sample = record.samples[sample_id]
-    genotype = list(sample.get("GT") or ())
+    raw_gt = sample.get("GT")
+    genotype: list[int | None] = list(raw_gt) if raw_gt else []
     alternates = list(record.alts or ())
     filters = [str(value) for value in record.filter]
     raw_filter = sample.get("FT")
-    sample_filter = ([raw_filter] if isinstance(raw_filter, str) else list(raw_filter or ()))
+    sample_filter: list[str] = (
+        [raw_filter] if isinstance(raw_filter, str) else (list(raw_filter) if raw_filter else [])
+    )
     raw_quality = sample.get(policy.genotype_quality_field)
     quality = float(raw_quality) if isinstance(raw_quality, (int, float)) and isfinite(raw_quality) else None
     is_block = record.stop > record.start + len(reference)
@@ -137,7 +140,7 @@ def assess_normal_record(record: VariantRecord, sample_id: str, target: Variant 
         reasons.append("genotype_quality_unavailable_or_low")
     if depth is None or depth < policy.minimum_depth:
         reasons.append("minimum_depth_unavailable_or_low")
-    indexes = sorted({index for index in genotype if index is not None and 0 < index <= len(alternates)})
+    indexes: list[int] = sorted({index for index in genotype if index is not None and 0 < index <= len(alternates)})
     target_called = False
     if target is not None:
         target_start = target.original_start - 1

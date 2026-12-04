@@ -382,14 +382,18 @@ def _oriented_observations(part: _SegmentPath, identity, members, intern, cache,
     key = sha256("".join(record_ids).encode()).hexdigest()[:24]
     if split:
         key += ":%d-%d" % interval
-    common = dict(identity=identity, records=record_ids, query_interval=interval,
-                  missing_qualities=any(r.query_qualities is None for r in members),
-                  secondary=any(r.is_secondary for r in members),
-                  minimum_mapping_quality=min((q for q in mapqs if q != 255), default=None),
-                  mapping_quality_255=255 in mapqs)
+    missing_qualities = any(r.query_qualities is None for r in members)
+    secondary = any(r.is_secondary for r in members)
+    minimum_mapping_quality = min((q for q in mapqs if q != 255), default=None)
+    mapping_quality_255 = 255 in mapqs
     n = len(sequence)
-    observations.append(RnaObservation(key + "+", sequence=sequence, positions=positions,
-                                       breaks=breaks, reverse_complement=False, qualities=qualities, **common))
+    observations.append(RnaObservation(
+        key + "+", sequence=sequence, positions=positions, breaks=breaks,
+        reverse_complement=False, qualities=qualities,
+        identity=identity, records=record_ids, query_interval=interval,
+        missing_qualities=missing_qualities, secondary=secondary,
+        minimum_mapping_quality=minimum_mapping_quality,
+        mapping_quality_255=mapping_quality_255))
     mirror_key = ('mirror', id(positions), breaks)
     mirror = cache.get(mirror_key) if cache is not None else None
     if mirror is None:
@@ -406,7 +410,11 @@ def _oriented_observations(part: _SegmentPath, identity, members, intern, cache,
     observations.append(RnaObservation(
         key + "-", sequence=sequence, positions=positions, reverse_complement=True,
         qualities=qualities[::-1],
-        breaks=tuple(sorted((n - 1 - j, n - 1 - i, kind) for i, j, kind in breaks)), **common))
+        breaks=tuple(sorted((n - 1 - j, n - 1 - i, kind) for i, j, kind in breaks)),
+        identity=identity, records=record_ids, query_interval=interval,
+        missing_qualities=missing_qualities, secondary=secondary,
+        minimum_mapping_quality=minimum_mapping_quality,
+        mapping_quality_255=mapping_quality_255))
     return observations
 
 
@@ -663,25 +671,26 @@ class RnaObservationStore:
             for start, end, identity in entries:
                 blocks[identity].add((contig, start, end))
         grouped = {}
-        self.placement_groups, intervals_by_contig = [], defaultdict(list)
+        placement_groups, intervals_by_contig = [], defaultdict(list)
+        self.placement_groups = placement_groups
         for identity, intervals in blocks.items():
             key = tuple(sorted(intervals)), tuple(sorted(self.extent[identity].items()))
             if key not in grouped:
-                group_id = len(self.placement_groups)
+                group_id = len(placement_groups)
                 grouped[key] = group_id
-                self.placement_groups.append(([], self.extent[identity]))
+                placement_groups.append(([], self.extent[identity]))
                 for contig, start, end in intervals:
                     intervals_by_contig[contig].append((start, end, group_id))
-            self.placement_groups[grouped[key]][0].append(identity)
-        for members, _ in self.placement_groups:
+            placement_groups[grouped[key]][0].append(identity)
+        for members, _ in placement_groups:
             members.sort()
         self.placement_intervals = {contig: np.asarray(intervals, dtype=np.int64).T
                                     for contig, intervals in intervals_by_contig.items()}
-        self.placement_counts = np.asarray([len(members) for members, _ in self.placement_groups], dtype=np.int64)
+        self.placement_counts = np.asarray([len(members) for members, _ in placement_groups], dtype=np.int64)
         self.placement_extents = {}
-        self.placement_first_rank = np.empty(len(self.placement_groups), dtype=np.int64)
-        for rank, group in enumerate(sorted(range(len(self.placement_groups)),
-                                             key=lambda g: self.placement_groups[g][0][0])):
+        self.placement_first_rank = np.empty(len(placement_groups), dtype=np.int64)
+        for rank, group in enumerate(sorted(range(len(placement_groups)),
+                                             key=lambda g: placement_groups[g][0][0])):
             self.placement_first_rank[group] = rank
         self.bins.clear()
 
@@ -704,8 +713,10 @@ class RnaObservationStore:
     def _overlapping(self, window):
         if self.placement_groups is None:
             self._index_placement_groups()
+        placement_groups = self.placement_groups
+        assert placement_groups is not None
         runs = position_runs(window)
-        coverage = np.zeros(len(self.placement_groups), dtype=np.int64)
+        coverage = np.zeros(len(placement_groups), dtype=np.int64)
         for _, _, contig, low, high, _ in runs:
             blocks = self.placement_intervals.get(contig)
             if blocks is not None:
@@ -727,7 +738,7 @@ class RnaObservationStore:
             if contig not in self.placement_extents:
                 infinity = np.iinfo(np.int64).max
                 self.placement_extents[contig] = np.asarray(
-                    [extent.get(contig, (infinity, -infinity)) for _, extent in self.placement_groups],
+                    [extent.get(contig, (infinity, -infinity)) for _, extent in placement_groups],
                     dtype=np.int64).T
             lows, highs = self.placement_extents[contig]
             reach = highs if strand == '+' else -lows
@@ -744,11 +755,11 @@ class RnaObservationStore:
                     # minima cannot contribute to the first `remaining` IDs.
                     chosen = np.argpartition(self.placement_first_rank[tied], remaining - 1)[:remaining]
                     tied = tied[chosen]
-                candidates.extend(islice(merge(*(self.placement_groups[g][0] for g in tied)), remaining))
+                candidates.extend(islice(merge(*(placement_groups[g][0] for g in tied)), remaining))
                 if len(candidates) == self.cap:
                     break
         else:
-            candidates = [identity for g in covered for identity in self.placement_groups[g][0]]
+            candidates = [identity for g in covered for identity in placement_groups[g][0]]
         found = set()
         for identity in candidates:
             for o in self.build(identity):

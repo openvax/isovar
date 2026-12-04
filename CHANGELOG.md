@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.107.1
+
+- Add ``ty`` static type checking (``[tool.ty]`` in ``pyproject.toml``) to
+  ``./lint.sh`` and CI (``.github/workflows/tests.yml``), and resolve all type
+  diagnostics across ``isovar/`` (explicit kwargs, container/return type
+  annotations, ``None`` narrowing, and ``Generator`` annotations on
+  ``@contextmanager`` functions).
+
 ## 1.107.0
 
 Fixes #650.

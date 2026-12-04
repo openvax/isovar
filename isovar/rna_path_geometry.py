@@ -5,7 +5,7 @@ from __future__ import annotations
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from collections.abc import Hashable, Mapping
-from typing import Generic, Sequence, TypeVar
+from typing import Any, Generic, Sequence, TypeVar
 
 from .dna import reverse_complement_dna
 
@@ -65,6 +65,9 @@ class PathPositions(tuple):
     -----
     Cached runs describe geometry only and never substitute for an original read identity.
     """
+
+    hash_value: int
+    runs: Any
 
     def __new__(cls, values, runs=None):
         result = super().__new__(cls, values)

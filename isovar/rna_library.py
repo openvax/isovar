@@ -9,7 +9,7 @@ import errno
 import json
 import sqlite3
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
@@ -357,7 +357,7 @@ class RnaLibraryIndex(Mapping[Segment, list[pysam.AlignedSegment]]):
 
     @contextmanager
     def _template_selection(self, regions: Sequence[Region] | None, eligible_only: bool,
-                            fragments: Iterable[Fragment] = ()) -> Iterator[sqlite3.Connection]:
+                            fragments: Iterable[Fragment] = ()) -> Generator[sqlite3.Connection, None, None]:
         """Keep potentially large regional selections in a private temporary table."""
         with closing(_connect(self.database, readonly=True)) as db:
             if regions is None:
@@ -426,7 +426,7 @@ class RnaLibraryIndex(Mapping[Segment, list[pysam.AlignedSegment]]):
 @contextmanager
 def original_library_context(bam: pysam.AlignmentFile, collector: ReadCollector, directory: str | Path, *,
                               library_index: RnaLibraryIndex | None, reference_name: str | None,
-                              read_filter_identity: str | None) -> Iterator[RnaLibraryIndex]:
+                              read_filter_identity: str | None) -> Generator[RnaLibraryIndex, None, None]:
     """Open or validate the original-library index used by RNA path workflows.
 
     Parameters
@@ -479,7 +479,7 @@ def original_library_context(bam: pysam.AlignmentFile, collector: ReadCollector,
                 bam.reset()
             # pysam requires byte-valued format options; its current annotation
             # incorrectly declares str (the SAM/BAM conversion test covers this).
-            with pysam.AlignmentFile(source, 'wb', header=bam.header, format_options=[b'level=1']) as output:  # type: ignore[list-item]
+            with pysam.AlignmentFile(source, 'wb', header=bam.header, format_options=[b'level=1']) as output:  # ty: ignore[invalid-argument-type]
                 for read in reader.fetch(until_eof=True):
                     output.write(read)
         if read_filter_identity is None and _uses_custom_eligibility(collector):
