@@ -103,3 +103,47 @@ def test_evidence_report_cli_supports_no_nc_orf_catalog_flag():
         ["--vcf", "a.vcf", "--bam", "a.bam", "--sample-id", "S1", "--output", "out.pdf", "--no-nc-orf-catalog"]
     )
     assert parsed_off.no_nc_orf_catalog is True
+
+
+def test_bind_nc_orf_record_cross_annotation_release_same_assembly():
+    """Pinned Ensembl-107 catalog records bind on other GRCh38 Ensembl releases (#781)."""
+    from dataclasses import replace
+
+    import orfdata
+    from isovar.ncorf_catalog import bind_nc_orf_record
+
+    cat, _ = resolve_nc_orf_catalog("bundled", genome=EnsemblRelease(87))
+    rec = cat.get("c17norep133")
+    pinned_107 = orfdata.ReferenceContext(
+        taxon_id=9606,
+        species="homo_sapiens",
+        genome_build="GRCh38",
+        annotation_name="ensembl",
+        annotation_version="107",
+    )
+    rec_107 = replace(rec, reference_context=pinned_107)
+
+    # Strict bind against Ensembl 87 fails on annotation release mismatch,
+    # while bind_nc_orf_record verifies identical coding path + protein and succeeds.
+    g87 = EnsemblRelease(87)
+    tx87 = g87.transcript_by_id(rec_107.transcript_id.split(".")[0])
+    try:
+        rec_107.bind(tx87)
+        raised = False
+    except ValueError:
+        raised = True
+    assert raised is True
+
+    bound = bind_nc_orf_record(rec_107, g87)
+    assert bound.orf_id == "c17norep133"
+    assert bound.context.annotation_version == "87"
+    assert bound.protein_sequence == rec.protein_sequence
+
+    # Different assembly must still be rejected.
+    pinned_37 = replace(pinned_107, genome_build="GRCh37")
+    rec_37 = replace(rec, reference_context=pinned_37, genome_build="GRCh37")
+    try:
+        bind_nc_orf_record(rec_37, g87)
+        assert False, "Expected ValueError for cross-assembly bind"
+    except ValueError:
+        pass
