@@ -94,26 +94,19 @@ def resolve_nc_orf_catalog(nc_orf_catalog, genome=None):
 def bind_nc_orf_record(record, genome):
     """Bind an ORFdata catalog record to ``genome``'s matching transcript.
 
-    Tries strict ``record.bind(transcript)`` first. When ``genome`` is a
-    different annotation release on the same assembly (e.g. an Ensembl 107
-    catalog record evaluated against Ensembl 115), retries with
-    ``any_transcript=True`` on that same transcript — which still requires
-    identical assembly, species, taxon, contig, strand, spliced coding path,
-    and translated reference protein + stop codon.
+    Delegates to :func:`varcode.bind_orf_reference`, which allows
+    cross-annotation-release placement on the same assembly (e.g. an Ensembl
+    107 catalog record evaluated against Ensembl 115) while still requiring a
+    matching base transcript ID, identical assembly, species, taxon, strain,
+    contig, strand, spliced coding path, and translated reference protein +
+    stop codon.
     """
+    from varcode import bind_orf_reference
+
     transcript = genome.transcript_by_id(record.transcript_id.split(".")[0])
-    try:
-        return record.bind(transcript)
-    except ValueError as strict_error:
-        pinned = getattr(record, "reference_context", None)
-        msg = str(strict_error)
-        if pinned is None or (
-            "reference context mismatch" not in msg and "version mismatch" not in msg
-        ):
-            raise
-        if getattr(genome, "reference_name", None) != getattr(pinned, "genome_build", None):
-            raise
-        return record.bind(transcript, any_transcript=True)
+    return bind_orf_reference(
+        record, transcript, getattr(genome, "reference_name", None)
+    )
 
 
 def assess_variant_nc_orfs(
