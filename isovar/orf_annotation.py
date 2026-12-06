@@ -4,7 +4,7 @@ from copy import deepcopy
 from typing import Any
 
 from varcode.effect_hypotheses import RealizedTranscriptProduct
-from varcode.orf import annotate_orf_product
+from varcode.orf import annotate_orf_product, bind_orf_reference
 
 from orfdata import load_catalog
 
@@ -73,7 +73,14 @@ def annotate_sv_orf_evidence(result, transcripts, *, catalog=None, reference_con
                     annotation: dict[str, Any]
                     try:
                         annotation = annotate_orf_product(
-                            record.bind(transcript, context=reference_context), product)
+                            bind_orf_reference(
+                                record,
+                                transcript,
+                                result["reference_name"],
+                                reference_context=reference_context,
+                            ),
+                            product,
+                        )
                     except ValueError as error:
                         annotation = dict(orf_id=record.orf_id, status="unresolved", reason=str(error))
                     if (annotation.get("status") == "conditional_translation"
