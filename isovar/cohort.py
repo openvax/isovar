@@ -263,11 +263,12 @@ def _nc_orfs(variant, evidence, catalog, index, creator, sample, source, assembl
     if not evidence.alt_reads:
         return dict(status="no_alt_reads", overlapping_models=len(records), bound_models=None,
                     unresolved_models=[], result=None)
+    from .ncorf_catalog import bind_nc_orf_record
+
     references, unresolved = [], []
     for record in records:
         try:
-            transcript = variant.genome.transcript_by_id(record.transcript_id.split(".")[0])
-            references.append(record.bind(transcript))
+            references.append(bind_nc_orf_record(record, variant.genome))
         except (ValueError, KeyError) as error:
             unresolved.append(dict(orf_id=record.orf_id, transcript_id=record.transcript_id,
                                    source_ids=list(record.source_ids), reason=str(error)))
