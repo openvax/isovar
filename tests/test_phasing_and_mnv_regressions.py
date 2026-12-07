@@ -763,3 +763,62 @@ def test_mitochondrial_colo829_mt_nd5_frameshift_and_hcc1395_mt_nd6_end_to_end(t
     assert len(nd6_hyps) == 1
     assert nd6_hyps[0]["verification_status"] == "matched"
     assert nd6_hyps[0]["full_protein_sequence"][141] == "V"
+
+
+def test_top_phased_effect_fails_closed_on_unresolved_cis_haplotype():
+    """Known-cis haplotypes that are Unresolved/Failure must replace single-SNV ghosts."""
+    from varcode import EffectCollection
+    from varcode.effects import Unresolved
+    from isovar.effect_prediction import _top_phased_effect_for_variant
+
+    v1 = Variant("9", 112297849, "G", "A", genome=grch38)
+    v2 = Variant("9", 112297850, "G", "A", genome=grch38)
+    tid = "ENST00000458258"
+    tx = grch38.transcript_by_id(tid)
+    ghost1 = v1.effect_on_transcript(tx)
+    ghost2 = v2.effect_on_transcript(tx)
+    unresolved = Unresolved(v1, tx, mechanism="unsupported_haplotype", reason="test")
+    unresolved.variants = (v1, v2)
+
+    effects = EffectCollection([ghost1, ghost2, unresolved])
+    for v in (v1, v2):
+        selected = _top_phased_effect_for_variant(v, effects, transcript_id_whitelist={tid})
+        assert isinstance(selected, Unresolved)
+        assert set(selected.variants) == {v1, v2}
+
+
+def test_refine_predicted_effects_uses_effect_refine_for_germline_singleton(monkeypatch):
+    """Germline-phased singletons refine in place via effect.refine(...) rather than re-annotating."""
+    from types import SimpleNamespace
+    import isovar.effect_prediction as ep
+
+    v_som = Variant("15", 90970456, "C", "T", genome=grch38)
+    v_germ = Variant("15", 90970444, "T", "C", genome=grch38)
+    tid = "ENST00000394249"
+    gc = GermlineContext.from_variants([v_germ])
+    initial_effect = top_varcode_effect(v_som, transcript_id_whitelist={tid}, germline=gc)
+    assert len(list(effect_protein_comparisons(initial_effect))) == 2
+
+    def _forbid_vc_effects(*args, **kwargs):
+        raise AssertionError("Germline singleton should use effect.refine(), not VariantCollection.effects()")
+
+    monkeypatch.setattr(ep.VariantCollection, "effects", _forbid_vc_effects)
+
+    stub_result = SimpleNamespace(
+        variant=v_som,
+        predicted_effect=initial_effect,
+        phased_variants_in_supporting_reads=set(),
+        co_somatic_variants_in_top_protein_sequence=set(),
+        germline_read_evidence={},
+        germline_variants_in_top_protein_sequence={v_germ},
+        num_alt_fragments=6,
+    )
+    refined = ep.refine_predicted_effects_with_phasing(
+        [stub_result],
+        transcript_id_whitelist={tid},
+        germline=gc,
+    )
+    assert v_som in refined
+    comparisons = list(effect_protein_comparisons(refined[v_som]))
+    assert len(comparisons) == 1
+    assert "IRPIFEGTVCHSPV" in comparisons[0][2]

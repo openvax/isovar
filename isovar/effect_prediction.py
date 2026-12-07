@@ -24,10 +24,8 @@ from varcode import (
 from varcode.effects import (
     ComplexSubstitution,
     Deletion,
-    Failure,
     FrameShift,
     Insertion,
-    Unresolved,
 )
 from varcode import effect_hypotheses as _effect_hypotheses
 
@@ -282,36 +280,15 @@ def _filter_effects_by_transcript_whitelist(effects, transcript_id_whitelist):
     return effects.clone_with_new_elements(filtered) if filtered else effects
 
 
-def _top_phased_effect_for_variant(variant, effects, transcript_id_whitelist=None):
-    """Select the top effect for ``variant``, preferring joint cis haplotype effects.
+def _effect_covers_variant(effect, variant):
+    effect_variants = getattr(effect, "variants", None)
+    if effect_variants:
+        return variant in effect_variants
+    return getattr(effect, "variant", None) == variant
 
-    Varcode's ``VariantCollection.effects(phase_resolver=...)`` keeps individual
-    unphased effects alongside joint haplotype effects (which carry
-    ``effect.variants`` with more than one member). On any transcript where a
-    resolved joint haplotype effect covers ``variant``, that joint effect
-    replaces ``variant``'s unphased single-variant effect before priority ranking.
-    """
-    haplotype_by_transcript = {}
-    single_effects = []
-    for effect in effects:
-        effect_variants = getattr(effect, "variants", None)
-        is_haplotype = effect_variants is not None and len(effect_variants) > 1
-        transcript = getattr(effect, "transcript", None)
-        if is_haplotype:
-            if variant in effect_variants and not isinstance(effect, (Failure, Unresolved)):
-                tid = getattr(transcript, "id", None)
-                haplotype_by_transcript.setdefault(tid, []).append(effect)
-        elif getattr(effect, "variant", None) == variant:
-            single_effects.append(effect)
 
-    selected = []
-    replaced_transcripts = set(haplotype_by_transcript)
-    for haplotype_list in haplotype_by_transcript.values():
-        selected.extend(haplotype_list)
-    for effect in single_effects:
-        tid = getattr(getattr(effect, "transcript", None), "id", None)
-        if tid not in replaced_transcripts:
-            selected.append(effect)
+def _select_top_effect_for_variant(variant, effects, transcript_id_whitelist=None):
+    selected = [effect for effect in effects if _effect_covers_variant(effect, variant)]
     if not selected:
         return None
     collection = _filter_effects_by_transcript_whitelist(
@@ -319,6 +296,22 @@ def _top_phased_effect_for_variant(variant, effects, transcript_id_whitelist=Non
         transcript_id_whitelist,
     )
     return collection.top_priority_effect()
+
+
+def _top_phased_effect_for_variant(variant, effects, transcript_id_whitelist=None):
+    """Select the top effect for ``variant`` after collapsing cis haplotypes.
+
+    Delegates cis-haplotype deduplication to Varcode's
+    :meth:`EffectCollection.collapse_cis_haplotypes` (idempotent, keyed per
+    ``(transcript_id, orf_id)``, and fail-closed on ``Failure`` / ``Unresolved``
+    joint haplotypes rather than falling back to single-variant ghosts).
+    """
+    collapsed = effects.collapse_cis_haplotypes()
+    return _select_top_effect_for_variant(
+        variant,
+        collapsed,
+        transcript_id_whitelist=transcript_id_whitelist,
+    )
 
 
 def _connected_phased_clusters(results):
@@ -399,11 +392,7 @@ def refine_predicted_effects_with_phasing(
     by_variant = {r.variant: r for r in results}
     refined = {}
 
-    groups = list(somatic_clusters)
-    if germline is not None:
-        groups.extend([variant] for variant in germline_singletons)
-
-    for cluster in groups:
+    for cluster in somatic_clusters:
         # Preserve input ordering within each cluster for deterministic ranking.
         ordered = [r.variant for r in results if r.variant in set(cluster)]
         use_filter = (
@@ -424,13 +413,48 @@ def refine_predicted_effects_with_phasing(
             phase_resolver=resolver,
             germline=germline,
             transcript_filter=transcript_filter,
+            collapse_cis=True,
         )
         for variant in ordered:
-            top = _top_phased_effect_for_variant(
+            top = _select_top_effect_for_variant(
                 variant,
                 effects,
                 transcript_id_whitelist=transcript_id_whitelist,
             )
             if top is not None:
                 refined[variant] = top
+
+    if germline is not None:
+        for variant in germline_singletons:
+            predicted_effect = by_variant[variant].predicted_effect
+            if getattr(predicted_effect, "reference_transcript", None) is not None:
+                refined[variant] = predicted_effect.refine(
+                    phase_resolver=resolver,
+                    germline=germline,
+                )
+            else:
+                use_filter = (
+                    transcript_id_whitelist is not None
+                    and getattr(predicted_effect, "transcript", None) is not None
+                    and predicted_effect.transcript.id in transcript_id_whitelist
+                )
+                transcript_filter = (
+                    (lambda t, wl=transcript_id_whitelist: t.id in wl)
+                    if use_filter
+                    else None
+                )
+                effects = VariantCollection([variant]).effects(
+                    raise_on_error=False,
+                    phase_resolver=resolver,
+                    germline=germline,
+                    transcript_filter=transcript_filter,
+                    collapse_cis=True,
+                )
+                top = _select_top_effect_for_variant(
+                    variant,
+                    effects,
+                    transcript_id_whitelist=transcript_id_whitelist,
+                )
+                if top is not None:
+                    refined[variant] = top
     return refined
