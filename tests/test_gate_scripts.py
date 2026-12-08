@@ -107,7 +107,7 @@ def test_lint_uses_selected_python_module_not_path_ruff(tmp_path):
         ]),
         ("test.sh", [
             "-c import xdist",
-            "-m pytest -n 1 --cov=isovar/ --cov-report=term-missing tests",
+            "-m pytest -n 1 --max-worker-restart=0 --cov=isovar/ --cov-report=term-missing tests",
         ]),
     ],
 )
@@ -149,7 +149,7 @@ def test_gate_resolves_virtualenv_python_when_python_is_unset(
 @pytest.mark.parametrize(
     "xdist_import_status, expected_pytest_invocation",
     [
-        ("0", "-m pytest -n 1 --cov=isovar/ --cov-report=term-missing "
+        ("0", "-m pytest -n 1 --max-worker-restart=0 --cov=isovar/ --cov-report=term-missing "
               "tests selected-test"),
         ("1", "-m pytest --cov=isovar/ --cov-report=term-missing "
               "tests selected-test"),
