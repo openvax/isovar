@@ -280,19 +280,12 @@ def _filter_effects_by_transcript_whitelist(effects, transcript_id_whitelist):
     return effects.clone_with_new_elements(filtered) if filtered else effects
 
 
-def _effect_covers_variant(effect, variant):
-    effect_variants = getattr(effect, "variants", None)
-    if effect_variants:
-        return variant in effect_variants
-    return getattr(effect, "variant", None) == variant
-
-
 def _select_top_effect_for_variant(variant, effects, transcript_id_whitelist=None):
-    selected = [effect for effect in effects if _effect_covers_variant(effect, variant)]
+    selected = effects.effects_for_variant(variant)
     if not selected:
         return None
     collection = _filter_effects_by_transcript_whitelist(
-        effects.clone_with_new_elements(selected),
+        selected,
         transcript_id_whitelist,
     )
     return collection.top_priority_effect()
