@@ -133,6 +133,18 @@ class DataFrameBuilder:
         for column_name in self.extra_column_fns:
             columns_list.append((column_name, []))
 
+        seen_columns = set()
+        duplicate_columns = []
+        for column_name, _ in columns_list:
+            if column_name in seen_columns and column_name not in duplicate_columns:
+                duplicate_columns.append(column_name)
+            seen_columns.add(column_name)
+        if duplicate_columns:
+            raise ValueError(
+                "Duplicate output column name(s) in DataFrameBuilder: %s"
+                % (duplicate_columns,)
+            )
+
         self.columns_dict = OrderedDict(columns_list)
 
     def add(self, variant, element):
@@ -145,16 +157,19 @@ class DataFrameBuilder:
 
         element : must have type self.element_class
         """
+        pending = []
         if self.variant_columns:
             assert isinstance(variant, Variant), \
                 "Expected %s : %s to be a Variant" % (
                     variant,
                     type(variant))
-            self.columns_dict["variant"].append(variant.short_description)
-            self.columns_dict["chr"].append(variant.original_contig)
-            self.columns_dict["pos"].append(variant.original_start)
-            self.columns_dict["ref"].append(variant.original_ref)
-            self.columns_dict["alt"].append(variant.original_alt)
+            pending.extend([
+                ("variant", variant.short_description),
+                ("chr", variant.original_contig),
+                ("pos", variant.original_start),
+                ("ref", variant.original_ref),
+                ("alt", variant.original_alt),
+            ])
         else:
             assert variant is None
 
@@ -179,12 +194,14 @@ class DataFrameBuilder:
                         name,
                         type(value)))
 
-            if name in self.rename_dict:
-                name = self.rename_dict[name]
-            self.columns_dict[name].append(value)
+            col_name = self.rename_dict.get(name, name)
+            pending.append((col_name, value))
 
         for column_name, fn in self.extra_column_fns.items():
-            self.columns_dict[column_name].append(fn(variant, element))
+            pending.append((column_name, fn(variant, element)))
+
+        for col_name, value in pending:
+            self.columns_dict[col_name].append(value)
 
     def add_many(self, variant, elements):
         for element in elements:
