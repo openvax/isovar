@@ -11,6 +11,7 @@
 # limitations under the License.
 
 from collections import namedtuple, OrderedDict
+import pytest
 from varcode import Variant
 import pandas as pd
 
@@ -103,3 +104,62 @@ def test_dataframe_rename_and_converters_and_exclude():
         ("C", [int(test_obj.c)]),
     ]))
     check_same_dataframes(df, expected)
+
+
+def test_dataframe_builder_rejected_row_does_not_corrupt_columns():
+    """Regression test for #789: a failed add() must leave prior valid rows exportable."""
+    Row = namedtuple("Row", "name count")
+    b = DataFrameBuilder(Row, variant_columns=False)
+    b.add(None, Row("a", 1))
+    with pytest.raises(ValueError, match="converter"):
+        b.add(None, Row("b", {}))
+    b.add(None, Row("c", 3))
+    df = b.to_dataframe()
+    assert df["name"].tolist() == ["a", "c"]
+    assert df["count"].tolist() == [1, 3]
+
+
+def test_dataframe_builder_rejected_extra_column_fn_or_bad_element_is_atomic():
+    """Regression test for #789: failure in extra_column_fns or element check rolls back."""
+    Row = namedtuple("Row", "name count")
+
+    def boom(variant, element):
+        if element.count < 0:
+            raise RuntimeError("negative count")
+        return element.count * 2
+
+    b = DataFrameBuilder(Row, variant_columns=True, extra_column_fns={"doubled": boom})
+    b.add(test_variant, Row("a", 1))
+    with pytest.raises(RuntimeError, match="negative count"):
+        b.add(test_variant, Row("b", -1))
+    with pytest.raises(AssertionError):
+        b.add(test_variant, ("wrong", "type"))
+    b.add(test_variant, Row("c", 3))
+    df = b.to_dataframe()
+    assert df["name"].tolist() == ["a", "c"]
+    assert df["doubled"].tolist() == [2, 6]
+    assert len(df["variant"]) == 2
+
+
+def test_dataframe_builder_rejects_colliding_output_column_names():
+    """Regression test for #790: colliding output column names raise ValueError at construction."""
+    Row = namedtuple("Row", "a b")
+
+    # Two fields renamed to the same output column
+    with pytest.raises(ValueError, match="Duplicate output column"):
+        DataFrameBuilder(Row, variant_columns=False, rename_dict={"a": "value", "b": "value"})
+
+    # Field renamed to collide with another unrenamed field
+    with pytest.raises(ValueError, match="Duplicate output column"):
+        DataFrameBuilder(Row, variant_columns=False, rename_dict={"a": "b"})
+
+    # Field colliding with variant columns
+    VarRow = namedtuple("VarRow", "chr val")
+    with pytest.raises(ValueError, match="Duplicate output column"):
+        DataFrameBuilder(VarRow, variant_columns=True)
+
+    # extra_column_fns colliding with field or variant column
+    with pytest.raises(ValueError, match="Duplicate output column"):
+        DataFrameBuilder(Row, variant_columns=False, extra_column_fns={"a": lambda v, e: 0})
+    with pytest.raises(ValueError, match="Duplicate output column"):
+        DataFrameBuilder(Row, variant_columns=True, extra_column_fns={"alt": lambda v, e: "A"})
