@@ -786,6 +786,13 @@ def test_top_phased_effect_fails_closed_on_unresolved_cis_haplotype():
         assert isinstance(selected, Unresolved)
         assert set(selected.variants) == {v1, v2}
 
+    # Distinct equivalent Variant instance (including untrimmed allele form) for
+    # the non-first cis member resolves via Varcode 14.5.0's effects_for_variant().
+    v2_copy = Variant("9", 112297850, "GA", "AA", genome=grch38)
+    selected_copy = _top_phased_effect_for_variant(v2_copy, effects, transcript_id_whitelist={tid})
+    assert isinstance(selected_copy, Unresolved)
+    assert set(selected_copy.variants) == {v1, v2}
+
 
 def test_refine_predicted_effects_uses_effect_refine_for_germline_singleton(monkeypatch):
     """Germline-phased singletons refine in place via effect.refine(...) rather than re-annotating."""
