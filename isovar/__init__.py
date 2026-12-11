@@ -14,7 +14,7 @@
 
 from importlib import import_module
 
-__version__ = "1.107.11"
+__version__ = "1.108.0"
 
 # Lazily resolved top-level public API so importing ``isovar`` (or its CLI)
 # stays fast and avoids loading heavy runtime dependencies until needed.
@@ -115,6 +115,10 @@ _LAZY_EXPORTS = {
     "hypotheses_from_varcode": (".sv_rna_reconciliation", "hypotheses_from_varcode"),
     "reconcile_sv_rna_hypotheses": (".sv_rna_reconciliation", "reconcile_sv_rna_hypotheses"),
     "run_sv_rna_audit": (".sv_rna_audit", "run_sv_rna_audit"),
+    "SVTranslation": (".sv_integration", "SVTranslation"),
+    "load_sv_source_records": (".sv_integration", "load_sv_source_records"),
+    "run_sv_variants": (".sv_integration", "run_sv_variants"),
+    "sv_protein_sequences_generator": (".sv_integration", "sv_protein_sequences_generator"),
     "annotate_orf_inclusion": (".orf_inclusion", "annotate_orf_inclusion"),
     "annotate_orf_start": (".orf_start", "annotate_orf_start"),
     "summarize_orf_start_evidence": (".orf_start", "summarize_orf_start_evidence"),

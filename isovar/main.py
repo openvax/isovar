@@ -85,7 +85,11 @@ def run_isovar(
         phasing_error_rate=PHASING_ERROR_RATE,
         max_p_value_for_phasing=MAX_P_VALUE_FOR_PHASING,
         phasing_error_rates=None,
-        nc_orf_catalog="bundled"):
+        nc_orf_catalog="bundled",
+        sv_variants=None,
+        sv_source_profile="standard",
+        sv_genome=None,
+        sv_options=None):
     """
     This is the main entrypoint into the Isovar library, which collects
     RNA reads supporting variants and translates their coding sequence
@@ -169,11 +173,32 @@ def run_isovar(
         non-matching builds/species without error. Pass ``None`` or ``False``
         to disable, or a path / ``orfdata.ORFCatalog`` to use a custom catalog.
 
+    sv_variants : str, Path, SVSourceRecord, StructuralVariant, iterable, or None
+        Optional structural-variant nominations (e.g. a Manta/Delly SV VCF path,
+        ``SVSourceRecord``s, or ``varcode.StructuralVariant``s) to reconstruct
+        from the same ``alignment_file`` via ``reconstruct_sv_rna`` and append
+        as unified ``IsovarResult`` objects.
+
+    sv_source_profile : str
+        Source profile passed to :func:`isovar.read_sv_source` when loading an
+        SV VCF path (default ``"standard"``).
+
+    sv_genome : pyensembl.Genome, str, or None
+        Explicit genome/reference assembly for ``sv_variants`` when ``variants``
+        is empty or does not supply a genome.
+
+    sv_options : dict or None
+        Optional keyword overrides forwarded to
+        :func:`isovar.sv_integration.reconstruct_sv_protein_sequences`
+        (e.g. ``max_records``, ``max_queries``, ``max_paths``,
+        ``include_exploratory_orfs``, ``exon_anchored_clips``).
+
     Returns
     -------
     list of IsovarResult
-        One per variant, in input order. `sorted_protein_sequences` is
-        empty if no sequences could be determined.
+        One per small variant followed by one per resolved structural variant,
+        in input order. `sorted_protein_sequences` is empty if no sequences
+        could be determined.
     """
     validate_phasing_rates(phasing_error_rate, max_p_value_for_phasing)
     phasing_error_rates = validate_locus_error_rates(phasing_error_rates)
@@ -183,7 +208,9 @@ def run_isovar(
     if filter_flags is None:
         filter_flags = list(DEFAULT_FILTER_FLAGS)
 
-    if isinstance(variants, str):
+    if variants is None:
+        variants = ()
+    elif isinstance(variants, str):
         variants = load_vcf(variants)
 
     variants = tuple(variants)
@@ -288,4 +315,22 @@ def run_isovar(
             if result.variant in refined_effects else result
             for result in results
         ]
+    if sv_variants is not None:
+        from .sv_integration import run_sv_variants
+
+        sv_results = run_sv_variants(
+            sv_variants,
+            alignment_file,
+            genome=sv_genome if sv_genome is not None else genome,
+            sv_source_profile=sv_source_profile,
+            transcript_id_whitelist=transcript_id_whitelist,
+            read_collector=read_collector,
+            protein_sequence_creator=protein_sequence_creator,
+            filter_thresholds=filter_thresholds,
+            filter_flags=filter_flags,
+            sample_id="sample",
+            source=rna_source_name,
+            sv_options=sv_options,
+        )
+        results.extend(sv_results)
     return results

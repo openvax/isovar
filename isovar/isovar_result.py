@@ -66,9 +66,10 @@ class IsovarResult:
     # Results pickled before 1.38.0 lack this field; they have none.
     germline_read_evidence = {}
     phasing_settings = None
-    # Older results were not assessed for unframed RNA or ncORFs.
+    # Older results were not assessed for unframed RNA, ncORFs, or SVs.
     rna_assessment = None
     nc_orf_result = None
+    sv_rna_result = None
 
     # Varcode effect properties exported with a "predicted_effect_" prefix.
     _PREDICTED_EFFECT_FIELDS = (
@@ -170,7 +171,8 @@ class IsovarResult:
             germline_read_evidence=None,
             phasing_settings=None,
             rna_assessment=None,
-            nc_orf_result=None):
+            nc_orf_result=None,
+            sv_rna_result=None):
         """
         Parameters
         ----------
@@ -234,6 +236,7 @@ class IsovarResult:
         """
         self.rna_assessment = rna_assessment
         self.nc_orf_result = nc_orf_result
+        self.sv_rna_result = sv_rna_result
         self.phasing_settings = phasing_settings
         self.variant = variant
         self.read_evidence = read_evidence
@@ -286,6 +289,7 @@ class IsovarResult:
             "phasing_settings",
             "rna_assessment",
             "nc_orf_result",
+            "sv_rna_result",
         ]
 
     @property
