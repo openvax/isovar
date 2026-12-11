@@ -50,12 +50,27 @@ open_fraction = _bounded(float, lambda value: 0 < value < 1, "strictly between 0
 dpi = _bounded(int, lambda value: value >= 72, "a resolution of at least 72 dpi")
 
 
+def _has_small_variant_inputs(args):
+    if args is None:
+        return True
+    return any(
+        getattr(args, name, None)
+        for name in ("vcf", "maf", "variant", "json_variants")
+    )
+
+
 def variant_collection_from_args(args):
     """Load the requested small variants, reporting input problems as CommandInputError.
 
     Structural-variant records (symbolic or breakend ALTs) are skipped with a
-    warning: they need ``isovar sv-source`` and ``isovar sv-audit``.
+    warning: they need ``--sv-vcf`` or ``isovar sv-source`` / ``isovar sv-audit``.
+    When ``--sv-vcf`` is supplied without small-variant inputs, an empty
+    ``VariantCollection`` is returned.
     """
+    if getattr(args, "sv_vcf", None) and not _has_small_variant_inputs(args):
+        from varcode import VariantCollection
+
+        return VariantCollection([])
     loader = _varcode_variant_collection_from_args
     if loader is None:
         from varcode.cli import variant_collection_from_args as loader
@@ -91,6 +106,22 @@ def germline_variants_from_args(args, variants):
         return load_vcf(path, genome=genome)
     except (OSError, ValueError) as error:
         raise CommandInputError("Cannot load --germline-vcf %s: %s" % (path, error)) from error
+
+
+def sv_genome_from_args(args, variants):
+    """Resolve genome/reference for --sv-vcf from loaded small variants or --genome."""
+    if len(variants):
+        return next(iter(variants)).genome
+    genome_arg = getattr(args, "genome", None)
+    if not genome_arg:
+        return None
+    from varcode.reference import infer_genome
+
+    try:
+        resolved, _ = infer_genome(genome_arg)
+        return resolved
+    except (OSError, ValueError) as error:
+        raise CommandInputError("Cannot resolve --genome %s for --sv-vcf: %s" % (genome_arg, error)) from error
 
 
 def check_output_path(path, *, allow_stdout=False):

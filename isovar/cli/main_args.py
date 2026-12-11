@@ -21,6 +21,7 @@ from .filter_args import add_filter_args, filter_threshold_dict_from_args
 from .protein_sequence_args import (
     make_protein_sequences_arg_parser,
     protein_sequence_creator_from_args,
+    sv_kwargs_from_args,
 )
 from .rna_args import alignment_file_from_args, read_collector_from_args
 from .validation import (
@@ -134,6 +135,7 @@ def run_isovar_from_parsed_args(args, *, alignment_file=None, read_collector=Non
     filter_thresholds = filter_threshold_dict_from_args(args)
     variants = variant_collection_from_args(args)
     germline_variants = germline_variants_from_args(args, variants)
+    sv_kwargs = sv_kwargs_from_args(args, variants)
     if alignment_file is None:
         alignment_file = alignment_file_from_args(args)
     return runner(
@@ -143,4 +145,5 @@ def run_isovar_from_parsed_args(args, *, alignment_file=None, read_collector=Non
         protein_sequence_creator=protein_sequence_creator,
         filter_thresholds=filter_thresholds,
         germline_variants=germline_variants,
-        **phasing_parameters_from_args(args, variants))
+        **phasing_parameters_from_args(args, variants),
+        **sv_kwargs)
