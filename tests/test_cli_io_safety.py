@@ -46,6 +46,56 @@ def test_outputs_are_files_in_existing_directories_and_distinct(tmp_path):
         check_outputs(args, str(tmp_path / "x.json"), str(tmp_path / "x.json"))
 
 
+def test_outputs_reject_symlink_and_hardlink_aliases_before_writing(tmp_path, capsys):
+    """Aliased output destinations (parent symlink, file symlink, hardlink) fail before writes (#798)."""
+    import os
+    from isovar.cli.isovar_antigen_report import run as run_antigen_report
+
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(sub, target_is_directory=True)
+    args = Namespace()
+
+    # Non-existent files aliased through a symlinked parent directory.
+    pdf = sub / "report.pdf"
+    aliased_pdf = alias / "report.pdf"
+    with pytest.raises(CommandInputError, match="must be distinct"):
+        check_outputs(args, str(pdf), str(aliased_pdf))
+
+    # Dangling file symlink pointing to another output.
+    dangling = tmp_path / "dangling.pdf"
+    dangling.symlink_to(pdf)
+    with pytest.raises(CommandInputError, match="must be distinct"):
+        check_outputs(args, str(pdf), str(dangling))
+
+    # Existing file aliased via symlinked parent, direct symlink, and hardlink.
+    pdf.write_bytes(b"%PDF-1.4")
+    hardlink = tmp_path / "hardlink.pdf"
+    os.link(pdf, hardlink)
+    for other in (aliased_pdf, dangling, hardlink):
+        with pytest.raises(CommandInputError, match="must be distinct"):
+            check_outputs(args, str(pdf), str(other))
+
+    # End-to-end antigen-report reproducer refuses before writing either PDF or JSON.
+    pdf.unlink()
+    tsv = tmp_path / "mini.tsv"
+    tsv.write_text(
+        "sample_id\tcall_id\tref\talt\texon_overlap\talt_reads\tprotein_count\torfdata_coding_block_overlap\n"
+        "S\tcall1\tA\tG\tTrue\t0\t0\tFalse\n"
+    )
+    with pytest.raises(SystemExit) as error:
+        run_antigen_report([
+            "--sample-id", "S",
+            "--small-variant-tsv", str(tsv),
+            "--output", str(pdf),
+            "--output-json", str(aliased_pdf),
+        ])
+    assert error.value.code == 2
+    assert "must be distinct" in capsys.readouterr().err
+    assert not pdf.exists()
+
+
 def test_input_errors_are_one_line_without_the_usage_block(capsys):
     parser = ArgumentParser(prog="isovar example")
     parser.add_argument("--many", help="an option whose usage would bury the message")

@@ -14,6 +14,8 @@
 """Top-level ``run_isovar`` pipeline entry point combining read collection, assembly, translation, and filtering."""
 
 from collections import OrderedDict
+from contextlib import ExitStack
+import os
 
 from pysam import AlignmentFile
 from varcode import GermlineContext, VariantCollection, load_vcf
@@ -253,114 +255,119 @@ def run_isovar(
             germline_collection if germline_collection is not None else germline_variants)
         if germline_variants else None)
 
-    if isinstance(alignment_file, str):
-        alignment_file = AlignmentFile(
-            alignment_file,
-            threads=decompression_threads)
+    with ExitStack() as stack:
+        if isinstance(alignment_file, (str, os.PathLike)):
+            alignment_file = AlignmentFile(
+                os.fspath(alignment_file),
+                threads=decompression_threads)
+            if hasattr(alignment_file, "__enter__") and hasattr(alignment_file, "__exit__"):
+                alignment_file = stack.enter_context(alignment_file)
+            elif hasattr(alignment_file, "close"):
+                stack.callback(alignment_file.close)
 
-    if read_collector is None:
-        read_collector = ReadCollector()
+        if read_collector is None:
+            read_collector = ReadCollector()
 
-    if protein_sequence_creator is None:
-        protein_sequence_creator = ProteinSequenceCreator()
+        if protein_sequence_creator is None:
+            protein_sequence_creator = ProteinSequenceCreator()
 
-    genome = variants[0].genome if variants else None
-    resolved_nc_catalog, resolved_nc_index = resolve_nc_orf_catalog(
-        nc_orf_catalog, genome=genome)
-    raw_bam_name = getattr(alignment_file, "filename", None)
-    if isinstance(raw_bam_name, bytes):
-        raw_bam_name = raw_bam_name.decode("utf-8", errors="replace")
-    rna_source_name = str(raw_bam_name) if raw_bam_name else "rna"
+        genome = variants[0].genome if variants else None
+        resolved_nc_catalog, resolved_nc_index = resolve_nc_orf_catalog(
+            nc_orf_catalog, genome=genome)
+        raw_bam_name = getattr(alignment_file, "filename", None)
+        if isinstance(raw_bam_name, bytes):
+            raw_bam_name = raw_bam_name.decode("utf-8", errors="replace")
+        rna_source_name = str(raw_bam_name) if raw_bam_name else "rna"
 
-    # create generator which returns (Variant, ReadEvidence) pairs
-    read_evidence_gen = \
-        read_collector.read_evidence_generator(
-           variants=variants,
-           alignment_file=alignment_file)
+        # create generator which returns (Variant, ReadEvidence) pairs
+        read_evidence_gen = \
+            read_collector.read_evidence_generator(
+               variants=variants,
+               alignment_file=alignment_file)
 
-    results = []
-    for variant, read_evidence in read_evidence_gen:
-        assessment, protein_sequences = _assess_and_select(
-            protein_sequence_creator, variant, read_evidence, transcript_id_whitelist)
-        protein_sequences = [p.with_known_variants(known_variants) for p in protein_sequences]
-        nc_orf_result = assess_variant_nc_orfs(
-            variant,
-            read_evidence,
-            resolved_nc_catalog,
-            resolved_nc_index,
-            protein_sequence_creator,
-            sample_id="sample",
-            source=rna_source_name,
-            known_variants=known_variants)
-        if read_evidence.alt_reads:
-            predicted_effect_kwargs = dict(
+        results = []
+        for variant, read_evidence in read_evidence_gen:
+            assessment, protein_sequences = _assess_and_select(
+                protein_sequence_creator, variant, read_evidence, transcript_id_whitelist)
+            protein_sequences = [p.with_known_variants(known_variants) for p in protein_sequences]
+            nc_orf_result = assess_variant_nc_orfs(
+                variant,
+                read_evidence,
+                resolved_nc_catalog,
+                resolved_nc_index,
+                protein_sequence_creator,
+                sample_id="sample",
+                source=rna_source_name,
+                known_variants=known_variants)
+            if read_evidence.alt_reads:
+                predicted_effect_kwargs = dict(
+                    variant=variant,
+                    transcript_id_whitelist=transcript_id_whitelist)
+                if germline_context is not None:
+                    predicted_effect_kwargs["germline"] = germline_context
+                predicted_effect = top_varcode_effect(**predicted_effect_kwargs)
+                predicted_effect_loader = None
+            else:
+                predicted_effect = None
+                predicted_effect_loader = _LazyPredictedEffect(
+                    variant=variant,
+                    transcript_id_whitelist=transcript_id_whitelist,
+                    germline=germline_context,
+                )
+            isovar_result = IsovarResult(
                 variant=variant,
-                transcript_id_whitelist=transcript_id_whitelist)
-            if germline_context is not None:
-                predicted_effect_kwargs["germline"] = germline_context
-            predicted_effect = top_varcode_effect(**predicted_effect_kwargs)
-            predicted_effect_loader = None
-        else:
-            predicted_effect = None
-            predicted_effect_loader = _LazyPredictedEffect(
-                variant=variant,
-                transcript_id_whitelist=transcript_id_whitelist,
-                germline=germline_context,
-            )
-        isovar_result = IsovarResult(
-            variant=variant,
-            predicted_effect=predicted_effect,
-            read_evidence=read_evidence,
-            sorted_protein_sequences=protein_sequences,
-            protein_sequence_settings=protein_sequence_creator.settings(),
-            rna_assessment=assessment,
-            nc_orf_result=nc_orf_result,
-            _predicted_effect_loader=predicted_effect_loader)
-        isovar_result = apply_filters(
-            isovar_result,
-            filter_thresholds=filter_thresholds,
-            filter_flags=filter_flags)
-        results.append(isovar_result)
-    if germline_variants:
-        results = [
-            result.clone_with_updates(germline_read_evidence=evidence)
-            for result, evidence in zip(results, germline_read_evidence(
-                results, germline_variants, alignment_file, read_collector))]
-    results = annotate_phased_variants(
-        results,
-        min_shared_fragments_for_phasing,
-        phasing_error_rate=phasing_error_rate,
-        max_p_value_for_phasing=max_p_value_for_phasing,
-        phasing_error_rates=phasing_error_rates)
-    refined_effects = refine_predicted_effects_with_phasing(
-        results,
-        transcript_id_whitelist=transcript_id_whitelist,
-        germline=germline_context)
-    if refined_effects:
-        results = [
-            apply_filters(
-                result.clone_with_updates(predicted_effect=refined_effects[result.variant]),
+                predicted_effect=predicted_effect,
+                read_evidence=read_evidence,
+                sorted_protein_sequences=protein_sequences,
+                protein_sequence_settings=protein_sequence_creator.settings(),
+                rna_assessment=assessment,
+                nc_orf_result=nc_orf_result,
+                _predicted_effect_loader=predicted_effect_loader)
+            isovar_result = apply_filters(
+                isovar_result,
                 filter_thresholds=filter_thresholds,
                 filter_flags=filter_flags)
-            if result.variant in refined_effects else result
-            for result in results
-        ]
-    if sv_variants is not None:
-        from .sv_integration import run_sv_variants
-
-        sv_results = run_sv_variants(
-            sv_variants,
-            alignment_file,
-            genome=sv_genome if sv_genome is not None else genome,
-            sv_source_profile=sv_source_profile,
+            results.append(isovar_result)
+        if germline_variants:
+            results = [
+                result.clone_with_updates(germline_read_evidence=evidence)
+                for result, evidence in zip(results, germline_read_evidence(
+                    results, germline_variants, alignment_file, read_collector))]
+        results = annotate_phased_variants(
+            results,
+            min_shared_fragments_for_phasing,
+            phasing_error_rate=phasing_error_rate,
+            max_p_value_for_phasing=max_p_value_for_phasing,
+            phasing_error_rates=phasing_error_rates)
+        refined_effects = refine_predicted_effects_with_phasing(
+            results,
             transcript_id_whitelist=transcript_id_whitelist,
-            read_collector=read_collector,
-            protein_sequence_creator=protein_sequence_creator,
-            filter_thresholds=filter_thresholds,
-            filter_flags=filter_flags,
-            sample_id="sample",
-            source=rna_source_name,
-            sv_options=sv_options,
-        )
-        results.extend(sv_results)
-    return results
+            germline=germline_context)
+        if refined_effects:
+            results = [
+                apply_filters(
+                    result.clone_with_updates(predicted_effect=refined_effects[result.variant]),
+                    filter_thresholds=filter_thresholds,
+                    filter_flags=filter_flags)
+                if result.variant in refined_effects else result
+                for result in results
+            ]
+        if sv_variants is not None:
+            from .sv_integration import run_sv_variants
+
+            sv_results = run_sv_variants(
+                sv_variants,
+                alignment_file,
+                genome=sv_genome if sv_genome is not None else genome,
+                sv_source_profile=sv_source_profile,
+                transcript_id_whitelist=transcript_id_whitelist,
+                read_collector=read_collector,
+                protein_sequence_creator=protein_sequence_creator,
+                filter_thresholds=filter_thresholds,
+                filter_flags=filter_flags,
+                sample_id="sample",
+                source=rna_source_name,
+                sv_options=sv_options,
+            )
+            results.extend(sv_results)
+        return results

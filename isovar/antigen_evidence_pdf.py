@@ -102,7 +102,19 @@ def write_antigen_report(path, inventory):
         for item in small["records"]:
             source(item)
             ncorf = item["ncorf_reference_candidates"]
-            ncorf_text = "not assessed" if ncorf is None else f"{ncorf:,} candidates"
+            ncorf_assessed = item.get("ncorf_assessed")
+            ncorf_unassessed = item.get("ncorf_unassessed", 0)
+            if ncorf is None:
+                ncorf_text = "not assessed"
+            elif ncorf_unassessed and ncorf_assessed is not None:
+                cand_word = "candidate" if ncorf == 1 else "candidates"
+                call_word = "call" if ncorf_assessed == 1 else "calls"
+                ncorf_text = (
+                    f"{ncorf:,} {cand_word} among {ncorf_assessed:,} assessed {call_word} "
+                    f"({ncorf_unassessed:,} unassessed)"
+                )
+            else:
+                ncorf_text = f"{ncorf:,} candidates"
             story.append(p(f"{item['input_records']:,} loaded literal alleles; {item['exon_involved']:,} exon-involved; "
                 f"{item['rna_alt_observed']:,} with RNA ALT support; {item['rna_unmeasured']:,} unmeasured. "
                 f"Reference ncORF coding-block overlap: {ncorf_text}."))

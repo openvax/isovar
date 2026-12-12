@@ -128,3 +128,86 @@ def test_run_isovar_defers_predicted_effect_for_zero_alt_read_variants(monkeypat
     assert ncorf_mod.resolve_nc_orf_catalog(
         "bundled", genome=SimpleNamespace(reference_name="GRCm39", species="mus_musculus")
     ) == (None, None)
+
+
+def test_run_isovar_closes_self_opened_alignment_file_and_keeps_caller_handle_open(monkeypatch):
+    """run_isovar closes AlignmentFiles it opens (success & error), never caller-owned handles (#800)."""
+    from pathlib import Path
+    import pytest
+    import isovar.main as main_mod
+
+    class FakeAlignmentHandle:
+        def __init__(self, path="fake.bam", threads=1):
+            self.filename = path
+            self.threads = threads
+            self.entered = False
+            self.exited = False
+            self.closed = False
+
+        def __enter__(self):
+            self.entered = True
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            self.exited = True
+            self.closed = True
+            return False
+
+        def close(self):
+            self.closed = True
+
+    class CloseOnlyHandle:
+        def __init__(self, path="fake.bam", threads=1):
+            self.filename = path
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    # 1. Path input (str and Path): opened by run_isovar -> closed on success and on exception.
+    opened = []
+
+    def fake_open(path, threads=1):
+        handle = FakeAlignmentHandle(path, threads=threads)
+        opened.append(handle)
+        return handle
+
+    monkeypatch.setattr(main_mod, "AlignmentFile", fake_open)
+    assert run_isovar([], "fake.bam", nc_orf_catalog=False) == []
+    assert len(opened) == 1 and opened[-1].entered and opened[-1].exited and opened[-1].closed
+
+    assert run_isovar([], Path("fake2.bam"), nc_orf_catalog=False) == []
+    assert len(opened) == 2 and opened[-1].entered and opened[-1].exited and opened[-1].closed
+
+    # Close-only handle (without __enter__/__exit__) is also closed.
+    close_only_opened = []
+
+    def fake_open_close_only(path, threads=1):
+        handle = CloseOnlyHandle(path, threads=threads)
+        close_only_opened.append(handle)
+        return handle
+
+    monkeypatch.setattr(main_mod, "AlignmentFile", fake_open_close_only)
+    assert run_isovar([], "fake3.bam", nc_orf_catalog=False) == []
+    assert len(close_only_opened) == 1 and close_only_opened[0].closed
+
+    # 2. Caller-owned handle: left open on success.
+    caller_handle = FakeAlignmentHandle("caller.bam")
+    assert run_isovar([], caller_handle, nc_orf_catalog=False) == []
+    assert not caller_handle.entered and not caller_handle.exited and not caller_handle.closed
+
+    # 3. Exception after opening: self-opened handle closes; caller-owned handle stays open.
+    def boom(*args, **kwargs):
+        raise RuntimeError("synthetic catalog failure")
+
+    monkeypatch.setattr(main_mod, "AlignmentFile", fake_open)
+    monkeypatch.setattr(main_mod, "resolve_nc_orf_catalog", boom)
+
+    with pytest.raises(RuntimeError, match="synthetic catalog failure"):
+        run_isovar([], "fake-err.bam")
+    assert len(opened) == 3 and opened[-1].entered and opened[-1].exited and opened[-1].closed
+
+    caller_err_handle = FakeAlignmentHandle("caller-err.bam")
+    with pytest.raises(RuntimeError, match="synthetic catalog failure"):
+        run_isovar([], caller_err_handle)
+    assert not caller_err_handle.entered and not caller_err_handle.exited and not caller_err_handle.closed
