@@ -57,57 +57,123 @@ def _candidate_sort_key(sequence):
     return _sequence_key(sequence), tuple(sorted(read_sort_key(r) for r in sequence.reads))
 
 
-def _sequence_kmers(sequence, k):
-    return {
-        sequence[i:i + k]
-        for i in range(len(sequence) - k + 1)
-    }
-
-
 def _greedy_merge_candidate_pairs(
         variant_sequences,
         min_overlap_size=MIN_VARIANT_SEQUENCE_ASSEMBLY_OVERLAP_SIZE,
         max_kmer_size=DEFAULT_ASSEMBLY_KMER_SIZE):
     """
-    Use an exact k-mer index to skip obviously impossible pairwise comparisons.
+    Use an exact anchored prefix-tail and suffix-head index to enumerate only
+    sequence pairs that satisfy prefix/suffix containment and overlap length.
 
-    Any truly mergeable pair must share at least one exact k-mer whose length
-    is no greater than the overlap threshold and no greater than the shortest
-    eligible sequence. Final merge eligibility is still decided by
-    VariantSequence.combine.
+    Any pair ``(a, b)`` that ``VariantSequence.combine`` can merge must share
+    the same ``alt`` allele, satisfy both prefix containment
+    (``longer.prefix.endswith(shorter.prefix)``) and suffix containment
+    (``longer.suffix.startswith(shorter.suffix)``), and have overlap
+    ``min(len(a.prefix), len(b.prefix)) + len(alt) + min(len(a.suffix), len(b.suffix)) >= min_overlap_size``.
+    By the pigeonhole principle, at least one flanking side of the overlap must
+    be at least ``threshold = max(0, (min_overlap_size - len(alt) + 1) // 2)``
+    bases long. Indexing prefixes of length ``>= threshold`` by observed length
+    and (when ``threshold > 0``) suffixes of length ``>= threshold`` by observed
+    length finds every valid pair exactly while avoiding the O(N^2) collision
+    blow-up of unanchored k-mers on noisy long reads.
     """
+    del max_kmer_size
     if len(variant_sequences) < 2:
         return []
 
-    eligible_lengths = [
-        len(variant_sequence)
-        for variant_sequence in variant_sequences
-        if len(variant_sequence) >= min_overlap_size
-    ]
-    if not eligible_lengths:
-        return []
-
-    k = max(1, min(max_kmer_size, min_overlap_size, min(eligible_lengths)))
-    kmer_to_indices = defaultdict(set)
-    sequence_kmers = []
-
-    for i, variant_sequence in enumerate(variant_sequences):
-        if len(variant_sequence) < min_overlap_size:
-            kmers = ()
-        else:
-            kmers = tuple(_sequence_kmers(variant_sequence.sequence, k))
-            for kmer in kmers:
-                kmer_to_indices[kmer].add(i)
-        sequence_kmers.append(kmers)
+    by_alt = defaultdict(list)
+    for i, seq in enumerate(variant_sequences):
+        if len(seq) >= min_overlap_size:
+            by_alt[seq.alt].append(i)
 
     candidate_pairs = set()
-    for i, kmers in enumerate(sequence_kmers):
-        candidate_indices = set()
-        for kmer in kmers:
-            candidate_indices.update(kmer_to_indices[kmer])
-        for j in candidate_indices:
-            if j > i:
-                candidate_pairs.add((i, j))
+    for alt, indices in by_alt.items():
+        if len(indices) < 2:
+            continue
+        alt_len = len(alt)
+        threshold = max(0, (min_overlap_size - alt_len + 1) // 2)
+
+        by_prefix_len = defaultdict(lambda: defaultdict(list))
+        for i in indices:
+            prefix = variant_sequences[i].prefix
+            lp = len(prefix)
+            if lp >= threshold:
+                by_prefix_len[lp][prefix].append(i)
+
+        if by_prefix_len:
+            prefix_lens = sorted(by_prefix_len)
+            for j in indices:
+                seq_j = variant_sequences[j]
+                pj = seq_j.prefix
+                lp_j = len(pj)
+                if lp_j < threshold:
+                    continue
+                sj = seq_j.suffix
+                ls_j = len(sj)
+                for lp in prefix_lens:
+                    if lp > lp_j:
+                        break
+                    tail = pj[lp_j - lp:] if lp else ""
+                    matches = by_prefix_len[lp].get(tail)
+                    if not matches:
+                        continue
+                    need_suffix = min_overlap_size - alt_len - lp
+                    same_len = lp == lp_j
+                    for i in matches:
+                        if i == j or (same_len and i > j):
+                            continue
+                        si = variant_sequences[i].suffix
+                        ls_i = len(si)
+                        if (ls_i if ls_i < ls_j else ls_j) < need_suffix:
+                            continue
+                        if ls_i <= ls_j:
+                            if not sj.startswith(si):
+                                continue
+                        elif not si.startswith(sj):
+                            continue
+                        candidate_pairs.add((i, j) if i < j else (j, i))
+
+        if threshold > 0:
+            by_suffix_len = defaultdict(lambda: defaultdict(list))
+            for i in indices:
+                suffix = variant_sequences[i].suffix
+                ls = len(suffix)
+                if ls >= threshold:
+                    by_suffix_len[ls][suffix].append(i)
+
+            if by_suffix_len:
+                suffix_lens = sorted(by_suffix_len)
+                for j in indices:
+                    seq_j = variant_sequences[j]
+                    sj = seq_j.suffix
+                    ls_j = len(sj)
+                    if ls_j < threshold:
+                        continue
+                    pj = seq_j.prefix
+                    lp_j = len(pj)
+                    for ls in suffix_lens:
+                        if ls > ls_j:
+                            break
+                        head = sj[:ls]
+                        matches = by_suffix_len[ls].get(head)
+                        if not matches:
+                            continue
+                        need_prefix = min_overlap_size - alt_len - ls
+                        same_len = ls == ls_j
+                        for i in matches:
+                            if i == j or (same_len and i > j):
+                                continue
+                            pi = variant_sequences[i].prefix
+                            lp_i = len(pi)
+                            if (lp_i if lp_i < lp_j else lp_j) < need_prefix:
+                                continue
+                            if lp_i <= lp_j:
+                                if not pj.endswith(pi):
+                                    continue
+                            elif not pi.endswith(pj):
+                                continue
+                            candidate_pairs.add((i, j) if i < j else (j, i))
+
     return sorted(candidate_pairs)
 
 
@@ -224,28 +290,40 @@ def collapse_substrings(variant_sequences):
     # many contained reads constructs the updated VariantSequence once at the end.
     accumulated_reads = []
     accumulated_constraints = []
-    # Anchored 1-base boundary indices preserve exact superstring insertion order
-    # (strictly increasing indices) while skipping non-matching flanks in O(1).
+    # Partition existing superstrings into strictly longer (indexed by anchored
+    # boundary k-mers in strictly increasing insertion order) vs equal length
+    # (where containment requires identical (prefix, alt, suffix)). Because we
+    # iterate in decreasing sequence length, all strictly longer superstrings
+    # precede equal-length superstrings, preserving exact insertion order while
+    # keeping equal-length noisy long-read pools O(N).
+    anchor_k = 8
     by_prefix_last = defaultdict(list)
+    by_prefix_tail = defaultdict(list)
     by_suffix_first = defaultdict(list)
+    by_suffix_head = defaultdict(list)
+    by_exact = defaultdict(list)
+    current_len = None
+    pending_for_longer_index = []
 
-    # Longest first, with content-based ties so an ambiguous contained read
-    # is always assigned to the same parent regardless of input order.
-    for short_variant_sequence in sorted(
-            variant_sequences,
-            key=lambda seq: (-len(seq), _candidate_sort_key(seq))):
-        if short_variant_sequence.prefix:
-            candidate_indices = by_prefix_last[short_variant_sequence.prefix[-1]]
-        elif short_variant_sequence.suffix:
-            candidate_indices = by_suffix_first[short_variant_sequence.suffix[0]]
-        else:
-            candidate_indices = range(len(superstrings))
+    def _flush_pending_to_longer_index():
+        for idx, seq in pending_for_longer_index:
+            prefix = seq.prefix
+            suffix = seq.suffix
+            if prefix:
+                by_prefix_last[prefix[-1]].append(idx)
+                if len(prefix) >= anchor_k:
+                    by_prefix_tail[prefix[-anchor_k:]].append(idx)
+            if suffix:
+                by_suffix_first[suffix[0]].append(idx)
+                if len(suffix) >= anchor_k:
+                    by_suffix_head[suffix[:anchor_k]].append(idx)
+        pending_for_longer_index.clear()
+        by_exact.clear()
 
-        short_sa = short_variant_sequence._source_alignments
-        found_superstring = False
+    def _try_absorb(candidate_indices, short_seq, short_sa):
         for i in candidate_indices:
             long_variant_sequence = superstrings[i]
-            if not long_variant_sequence.contains(short_variant_sequence):
+            if not long_variant_sequence.contains(short_seq):
                 continue
             constraints = accumulated_constraints[i]
             if not all(constraints.get(k, p) == p for k, p in short_sa.items()):
@@ -254,29 +332,69 @@ def collapse_substrings(variant_sequences):
             if compatible_ids is None:
                 if any(
                     getattr(r, "compatible_transcript_ids", None) is not None
-                    for r in short_variant_sequence.reads
+                    for r in short_seq.reads
                 ):
                     continue
             elif any(
                 getattr(r, "compatible_transcript_ids", None) is not None
                 and not compatible_ids.issubset(r.compatible_transcript_ids)
-                for r in short_variant_sequence.reads
+                for r in short_seq.reads
             ):
                 continue
-            accumulated_reads[i].update(short_variant_sequence.reads)
+            accumulated_reads[i].update(short_seq.reads)
             constraints.update(short_sa)
-            found_superstring = True
-            break
+            return True
+        return False
+
+    # Longest first, with content-based ties so an ambiguous contained read
+    # is always assigned to the same parent regardless of input order.
+    n_strictly_longer = 0
+    for short_variant_sequence in sorted(
+            variant_sequences,
+            key=lambda seq: (-len(seq), _candidate_sort_key(seq))):
+        seq_len = len(short_variant_sequence)
+        if current_len is not None and seq_len < current_len:
+            n_strictly_longer += len(pending_for_longer_index)
+            _flush_pending_to_longer_index()
+        current_len = seq_len
+
+        short_sa = short_variant_sequence._source_alignments
+        found_superstring = False
+        if n_strictly_longer > 0:
+            prefix = short_variant_sequence.prefix
+            suffix = short_variant_sequence.suffix
+            if len(prefix) >= anchor_k:
+                longer_candidates = by_prefix_tail.get(prefix[-anchor_k:], ())
+            elif prefix:
+                longer_candidates = by_prefix_last.get(prefix[-1], ())
+            elif len(suffix) >= anchor_k:
+                longer_candidates = by_suffix_head.get(suffix[:anchor_k], ())
+            elif suffix:
+                longer_candidates = by_suffix_first.get(suffix[0], ())
+            else:
+                longer_candidates = range(n_strictly_longer)
+            if longer_candidates:
+                found_superstring = _try_absorb(
+                    longer_candidates, short_variant_sequence, short_sa)
+
+        exact_key = (
+            short_variant_sequence.prefix,
+            short_variant_sequence.alt,
+            short_variant_sequence.suffix,
+        )
+        if not found_superstring:
+            equal_candidates = by_exact.get(exact_key)
+            if equal_candidates:
+                found_superstring = _try_absorb(
+                    equal_candidates, short_variant_sequence, short_sa)
 
         if not found_superstring:
             idx = len(superstrings)
             superstrings.append(short_variant_sequence)
             accumulated_reads.append(set(short_variant_sequence.reads))
             accumulated_constraints.append(dict(short_sa))
-            if short_variant_sequence.prefix:
-                by_prefix_last[short_variant_sequence.prefix[-1]].append(idx)
-            if short_variant_sequence.suffix:
-                by_suffix_first[short_variant_sequence.suffix[0]].append(idx)
+            by_exact[exact_key].append(idx)
+            pending_for_longer_index.append((idx, short_variant_sequence))
 
     result_list = []
     for long_seq, reads, constraints in zip(

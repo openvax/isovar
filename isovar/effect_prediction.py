@@ -309,19 +309,41 @@ def _top_phased_effect_for_variant(variant, effects, transcript_id_whitelist=Non
 
 def _connected_phased_clusters(results):
     """Partition eligible results into cis-phased somatic clusters and germline-phased singletons."""
+    # Identify variants with any somatic/germline phasing evidence BEFORE reading
+    # ``predicted_effect`` so deferred zero-alt-read results are never materialized.
+    candidate_variants = set()
+    somatic_partners_by_variant = {}
+    germline_flagged = set()
+    for r in results:
+        partners = (
+            set(getattr(r, "phased_variants_in_supporting_reads", ()))
+            | set(r.co_somatic_variants_in_top_protein_sequence)
+        )
+        partners.discard(r.variant)
+        if partners:
+            somatic_partners_by_variant[r.variant] = partners
+            candidate_variants.add(r.variant)
+            candidate_variants.update(partners)
+        if (
+            bool(getattr(r, "germline_read_evidence", None))
+            or bool(r.germline_variants_in_top_protein_sequence)
+        ):
+            germline_flagged.add(r.variant)
+            candidate_variants.add(r.variant)
+
+    if not candidate_variants:
+        return [], []
+
     eligible = {
         r.variant: r
         for r in results
-        if r.predicted_effect is not None
+        if r.variant in candidate_variants
+        and r.predicted_effect is not None
         and getattr(r.predicted_effect, "transcript", None) is not None
     }
     adjacency = {variant: set() for variant in eligible}
-    for variant, result in eligible.items():
-        partners = (
-            set(getattr(result, "phased_variants_in_supporting_reads", ()))
-            | set(result.co_somatic_variants_in_top_protein_sequence)
-        )
-        for partner in partners:
+    for variant in eligible:
+        for partner in somatic_partners_by_variant.get(variant, ()):
             if partner in eligible and partner != variant:
                 adjacency[variant].add(partner)
                 adjacency[partner].add(variant)
@@ -351,10 +373,7 @@ def _connected_phased_clusters(results):
         for result in results
         if result.variant in eligible
         and result.variant not in in_somatic_cluster
-        and (
-            bool(getattr(result, "germline_read_evidence", None))
-            or bool(result.germline_variants_in_top_protein_sequence)
-        )
+        and result.variant in germline_flagged
     ]
     return somatic_clusters, germline_singletons
 

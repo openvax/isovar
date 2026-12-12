@@ -794,3 +794,108 @@ def test_assembly_circuit_breaker_not_triggered_under_threshold():
     assert len(result_with_breaker) == len(result_without_breaker)
     for r1, r2 in zip(result_with_breaker, result_without_breaker):
         assert r1.sequence == r2.sequence
+
+
+def test_greedy_merge_candidate_pairs_exact_match_across_alt_and_overlap_sizes():
+    """Anchored prefix/suffix candidate indexing matches naive all-pairs exactly (#792)."""
+    from isovar.assembly import _greedy_merge_candidate_pairs
+
+    rng = random.Random(792)
+    for _ in range(40):
+        n = rng.randint(2, 30)
+        min_ov = rng.choice([1, 2, 5, 10, 20, 30])
+        alt = rng.choice(["", "A", "CC", "GATTACA"])
+        base_p = "".join(rng.choice("ACGT") for _ in range(24))
+        base_s = "".join(rng.choice("ACGT") for _ in range(24))
+        pool = []
+        for k in range(n):
+            p = base_p[rng.randint(0, len(base_p)):]
+            s = base_s[:rng.randint(0, len(base_s))]
+            if rng.random() < 0.3 and p:
+                idx = rng.randrange(len(p))
+                p = p[:idx] + "N" + p[idx + 1:]
+            if rng.random() < 0.3 and s:
+                idx = rng.randrange(len(s))
+                s = s[:idx] + "N" + s[idx + 1:]
+            pool.append(VariantSequence(p, alt, s, {f"r{k}"}))
+        # Also test empty-prefix and empty-suffix edge cases.
+        pool.append(VariantSequence("", alt, base_s[:10], {"empty_p"}))
+        pool.append(VariantSequence(base_p[-10:], alt, "", {"empty_s"}))
+        fast_pairs = set(_greedy_merge_candidate_pairs(pool, min_overlap_size=min_ov))
+        exact_pairs = {
+            (i, j)
+            for i in range(len(pool))
+            for j in range(i + 1, len(pool))
+            if pool[i].merge_overlap_size(pool[j], min_overlap_size=min_ov) is not None
+        }
+        assert fast_pairs == exact_pairs
+
+
+def test_noisy_long_read_assembly_avoids_quadratic_pairwise_work(monkeypatch):
+    """Equal-length noisy long reads (ONT/PacBio) trigger zero quadratic comparisons (#792)."""
+    rng = random.Random(792)
+    bases = "ACGT"
+    true_prefix = "".join(rng.choice(bases) for _ in range(74))
+    true_suffix = "".join(rng.choice(bases) for _ in range(74))
+
+    def mutate(seq, rate=0.08):
+        out = list(seq)
+        for idx in range(len(out)):
+            if rng.random() < rate:
+                out[idx] = rng.choice([b for b in bases if b != out[idx]])
+        return "".join(out)
+
+    seqs = [
+        VariantSequence(mutate(true_prefix), "C", mutate(true_suffix), {f"ont_{i}"})
+        for i in range(250)
+    ]
+    counts = dict(contains=0, merge_overlap_size=0)
+    orig_contains = VariantSequence.contains
+    orig_merge_overlap = VariantSequence.merge_overlap_size
+
+    def counting_contains(self, other):
+        counts["contains"] += 1
+        return orig_contains(self, other)
+
+    def counting_merge_overlap(self, other, min_overlap_size=1):
+        counts["merge_overlap_size"] += 1
+        return orig_merge_overlap(self, other, min_overlap_size=min_overlap_size)
+
+    monkeypatch.setattr(VariantSequence, "contains", counting_contains)
+    monkeypatch.setattr(VariantSequence, "merge_overlap_size", counting_merge_overlap)
+
+    assembled = iterative_overlap_assembly(
+        seqs,
+        min_overlap_size=30,
+        max_assembly_sequences=None,
+        preserve_candidate_sequences=True,
+    )
+    assert len(assembled) == len(seqs)
+    assert counts["contains"] == 0, counts
+    assert counts["merge_overlap_size"] == 0, counts
+
+
+def test_collapse_substrings_handles_mixed_and_equal_lengths_deterministically():
+    """Mixed-length and equal-length containment preserves exact insertion-order tie breaking."""
+    segment = ("lib", "seg", 0)
+    r_a1 = AlleleRead("GGGGAAAA", "C", "TTTTCCCC", "a1", source_alignments=[(segment, (0, 10, "17M", False))])
+    r_a2 = AlleleRead("GGGGAAAA", "C", "TTTTCCCC", "a2", source_alignments=[(segment, (0, 20, "17M", False))])
+    r_short = AlleleRead("AAAA", "C", "TTTT", "short")
+    r_long_t1 = AlleleRead("TGGGGAAAA", "C", "TTTTCCCCG", "t1", compatible_transcript_ids={"T1"})
+    r_sub_t1 = AlleleRead("GGGGAAAA", "C", "TTTTCCCC", "sub_t1", compatible_transcript_ids={"T1"})
+    candidates = [
+        VariantSequence(r.prefix, r.allele, r.suffix, [r])
+        for r in (r_a1, r_a2, r_short, r_long_t1, r_sub_t1)
+    ]
+    expected = None
+    for ordered in permutations(candidates):
+        res = collapse_substrings(ordered)
+        obs = [(s.prefix, s.alt, s.suffix, s.compatible_transcript_ids, s.read_names) for s in res]
+        if expected is None:
+            expected = obs
+        assert obs == expected
+    # r_long_t1 absorbs compatible sub_t1, short, and first placement a1; conflicting a2 stays separate.
+    by_reads = [s[4] for s in expected]
+    assert {"t1", "sub_t1", "short", "a1"} in by_reads
+    assert {"a2"} in by_reads
+    assert len(expected) == 2
