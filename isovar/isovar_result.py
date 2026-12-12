@@ -172,7 +172,8 @@ class IsovarResult:
             phasing_settings=None,
             rna_assessment=None,
             nc_orf_result=None,
-            sv_rna_result=None):
+            sv_rna_result=None,
+            _predicted_effect_loader=None):
         """
         Parameters
         ----------
@@ -240,7 +241,8 @@ class IsovarResult:
         self.phasing_settings = phasing_settings
         self.variant = variant
         self.read_evidence = read_evidence
-        self.predicted_effect = predicted_effect
+        self._predicted_effect = predicted_effect
+        self._predicted_effect_loader = _predicted_effect_loader
 
         if sorted_protein_sequences is None:
             sorted_protein_sequences = []
@@ -249,6 +251,8 @@ class IsovarResult:
 
         if filter_values is None:
             self.filter_values = OrderedDict()
+        elif hasattr(filter_values, "_rebind"):
+            self.filter_values = filter_values._rebind(self)
         else:
             self.filter_values = filter_values
 
@@ -268,6 +272,29 @@ class IsovarResult:
         self.phase_group_from_protein_sequence = phase_group_from_protein_sequence
         self.protein_sequence_settings = protein_sequence_settings
         self.germline_read_evidence = {} if germline_read_evidence is None else germline_read_evidence
+
+    @property
+    def _has_deferred_predicted_effect(self):
+        return getattr(self, "_predicted_effect_loader", None) is not None
+
+    @property
+    def predicted_effect(self):
+        """Top predicted impact on protein sequence from DNA (resolved lazily if deferred)."""
+        loader = getattr(self, "_predicted_effect_loader", None)
+        if loader is not None:
+            effect = loader()
+            self._predicted_effect = effect
+            self._predicted_effect_loader = None
+            return effect
+        if "_predicted_effect" in self.__dict__:
+            return self.__dict__["_predicted_effect"]
+        return self.__dict__.get("predicted_effect")
+
+    @predicted_effect.setter
+    def predicted_effect(self, value):
+        self._predicted_effect = value
+        self._predicted_effect_loader = None
+        self.__dict__.pop("predicted_effect", None)
 
     @property
     def fields(self):
@@ -347,9 +374,13 @@ class IsovarResult:
 
         Returns IsovarResult
         """
-        for (k, v) in self.to_dict().items():
-            if k not in kwargs:
-                kwargs[k] = v
+        for field_name in self.fields:
+            if field_name not in kwargs:
+                if field_name == "predicted_effect" and self._has_deferred_predicted_effect:
+                    kwargs["predicted_effect"] = None
+                    kwargs["_predicted_effect_loader"] = self._predicted_effect_loader
+                else:
+                    kwargs[field_name] = getattr(self, field_name)
         return IsovarResult(**kwargs)
 
     def clone(self):
@@ -503,8 +534,10 @@ class IsovarResult:
         """
         if len(self.filter_values) == 0:
             return True
-        else:
-            return all(list(self.filter_values.values()))
+        all_pass = getattr(self.filter_values, "all_pass", None)
+        if all_pass is not None:
+            return all_pass()
+        return all(list(self.filter_values.values()))
 
     @cached_property
     def top_gene_name(self):

@@ -52,6 +52,26 @@ from .variant_helpers import require_literal_variant
 logger = get_logger(__name__)
 
 
+class _LazyPredictedEffect:
+    """Picklable on-demand loader for ``top_varcode_effect`` on zero-alt variants."""
+
+    __slots__ = ("variant", "transcript_id_whitelist", "germline")
+
+    def __init__(self, variant, transcript_id_whitelist=None, germline=None):
+        self.variant = variant
+        self.transcript_id_whitelist = transcript_id_whitelist
+        self.germline = germline
+
+    def __call__(self):
+        kwargs = dict(
+            variant=self.variant,
+            transcript_id_whitelist=self.transcript_id_whitelist,
+        )
+        if self.germline is not None:
+            kwargs["germline"] = self.germline
+        return top_varcode_effect(**kwargs)
+
+
 def _assess_and_select(creator, variant, read_evidence, transcript_id_whitelist):
     """Keep legacy injected list-only creators authoritative about their output.
 
@@ -272,12 +292,21 @@ def run_isovar(
             sample_id="sample",
             source=rna_source_name,
             known_variants=known_variants)
-        predicted_effect_kwargs = dict(
-            variant=variant,
-            transcript_id_whitelist=transcript_id_whitelist)
-        if germline_context is not None:
-            predicted_effect_kwargs["germline"] = germline_context
-        predicted_effect = top_varcode_effect(**predicted_effect_kwargs)
+        if read_evidence.alt_reads:
+            predicted_effect_kwargs = dict(
+                variant=variant,
+                transcript_id_whitelist=transcript_id_whitelist)
+            if germline_context is not None:
+                predicted_effect_kwargs["germline"] = germline_context
+            predicted_effect = top_varcode_effect(**predicted_effect_kwargs)
+            predicted_effect_loader = None
+        else:
+            predicted_effect = None
+            predicted_effect_loader = _LazyPredictedEffect(
+                variant=variant,
+                transcript_id_whitelist=transcript_id_whitelist,
+                germline=germline_context,
+            )
         isovar_result = IsovarResult(
             variant=variant,
             predicted_effect=predicted_effect,
@@ -285,7 +314,8 @@ def run_isovar(
             sorted_protein_sequences=protein_sequences,
             protein_sequence_settings=protein_sequence_creator.settings(),
             rna_assessment=assessment,
-            nc_orf_result=nc_orf_result)
+            nc_orf_result=nc_orf_result,
+            _predicted_effect_loader=predicted_effect_loader)
         isovar_result = apply_filters(
             isovar_result,
             filter_thresholds=filter_thresholds,

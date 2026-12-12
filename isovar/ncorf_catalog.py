@@ -73,6 +73,16 @@ def resolve_nc_orf_catalog(nc_orf_catalog, genome=None):
     if nc_orf_catalog in (None, False, "none"):
         return None, None
     if nc_orf_catalog in ("bundled", True):
+        if genome is not None:
+            ref_name = getattr(genome, "reference_name", None)
+            if ref_name != "GRCh38":
+                return None, None
+            species = getattr(genome, "species", None)
+            if species is not None:
+                species_name = getattr(species, "latin_name", None) or str(species)
+                normalized = species_name.strip().lower().replace(" ", "_")
+                if normalized not in ("human", "homo_sapiens"):
+                    return None, None
         catalog, index = _bundled_catalog_and_index()
         if genome is not None and not _genome_matches_catalog(genome, catalog):
             return None, None
