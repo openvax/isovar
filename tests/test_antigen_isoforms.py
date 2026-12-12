@@ -370,7 +370,7 @@ def test_aliases_reach_transcript_sequence_extraction_and_cli(tmp_path, bam_name
 def test_gdc_factory_remains_a_normal_pyensembl_transcript_provider(tmp_path):
     fasta, gtf, _ = reference_fixture(tmp_path)
     cdna = tmp_path / "transcripts.fa"
-    cdna.write_text("".join(">%s|GENCODE\n%s\n" % (t.reference.transcript_id, t.reference.sequence)
+    cdna.write_text("".join(">%s\n%s\n" % (t.reference.transcript_id, t.reference.sequence)
                              for t in target_models()[0]))
     with gdc_genome(genome_fasta=fasta, gtf=gtf, annotation_version="test", transcript_fasta=cdna,
                     cache_directory=tmp_path / "cache") as genome:

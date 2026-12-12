@@ -139,6 +139,14 @@ def _named_files(value):
     return [str(v) for v in values if isinstance(v, (str, os.PathLike)) and os.path.isfile(v)]
 
 
+def _output_identity(path):
+    """Canonical destination identity catching symlinks, aliased parents, and hardlinks."""
+    if os.path.exists(path):
+        st = os.stat(path)
+        return ("inode", st.st_dev, st.st_ino)
+    return ("path", os.path.normcase(os.path.realpath(os.path.abspath(path))))
+
+
 def check_outputs(args, *outputs, directories=(), allow_stdout=False):
     """Check output paths before any work, so a run never fails or clobbers at the end.
 
@@ -160,9 +168,10 @@ def check_outputs(args, *outputs, directories=(), allow_stdout=False):
         if os.path.exists(path) and not os.path.isdir(path):
             raise CommandInputError("Output directory is an existing file: %s" % path)
     disk_files = [path for path in files if not (allow_stdout and path == "-")]
-    absolute = [os.path.abspath(path) for path in disk_files + folders]
-    if len(set(absolute)) != len(absolute):
-        raise CommandInputError("Outputs must be distinct files: %s" % ", ".join(disk_files + folders))
+    all_outputs = disk_files + folders
+    identities = [_output_identity(path) for path in all_outputs]
+    if len(set(identities)) != len(identities):
+        raise CommandInputError("Outputs must be distinct files: %s" % ", ".join(all_outputs))
     inputs = [path for name, value in sorted(vars(args).items()) if name not in names
               for path in _named_files(value)]
     for output in disk_files:

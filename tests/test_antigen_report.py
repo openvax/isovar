@@ -137,6 +137,57 @@ def test_missing_categories_and_wrong_sample_or_schema_are_explicit(tmp_path):
     assert "Reference ncORF coding-block overlap: not assessed" in content
 
 
+def test_partial_ncorf_assessment_retains_known_overlaps_and_denominator(tmp_path):
+    """A single unmeasured call must not erase confirmed ncORF overlaps (#799)."""
+    from isovar.antigen_report import small_variant_summary
+
+    mixed_rows = [
+        dict(ref="A", alt="G", exon_overlap="True", alt_reads="1",
+             protein_count="0", orfdata_coding_block_overlap="True"),
+        dict(ref="C", alt="T", exon_overlap="", alt_reads="",
+             protein_count="", orfdata_coding_block_overlap=""),
+    ]
+    summary = small_variant_summary(mixed_rows)
+    assert summary["ncorf_reference_candidates"] == 1
+    assert summary["ncorf_assessed"] == 1
+    assert summary["ncorf_unassessed"] == 1
+
+    # Wholly unassessed retains None.
+    unassessed = small_variant_summary([mixed_rows[1], dict(mixed_rows[1])])
+    assert unassessed["ncorf_reference_candidates"] is None
+    assert unassessed["ncorf_assessed"] == 0
+    assert unassessed["ncorf_unassessed"] == 2
+
+    # Partial assessment renders both known overlaps and assessed/unassessed counts in PDF.
+    tsv = tmp_path / "mixed.tsv"
+    fields = [
+        "sample_id", "call_id", "ref", "alt", "exon_overlap",
+        "alt_reads", "protein_count", "orfdata_coding_block_overlap",
+    ]
+    with tsv.open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields, delimiter="\t")
+        writer.writeheader()
+        for idx, row in enumerate(mixed_rows, 1):
+            writer.writerow(dict(sample_id="S", call_id=f"call{idx}", **row))
+    inventory = compose("S", small_variants=tsv)
+    rec = inventory["categories"]["small_variants"]["records"][0]
+    assert rec["ncorf_reference_candidates"] == 1
+    assert rec["ncorf_assessed"] == 1
+    assert rec["ncorf_unassessed"] == 1
+
+    pytest.importorskip("reportlab")
+    pypdf = pytest.importorskip("pypdf")
+    from isovar.antigen_evidence_pdf import write_antigen_report
+
+    out_pdf = tmp_path / "partial-ncorf.pdf"
+    write_antigen_report(out_pdf, inventory)
+    content = " ".join(" ".join(page.extract_text() for page in pypdf.PdfReader(out_pdf).pages).split())
+    assert (
+        "Reference ncORF coding-block overlap: 1 candidate among 1 assessed call (1 unassessed)."
+        in content
+    )
+
+
 def test_sv_translation_must_cross_supported_event_junction():
     from isovar.antigen_report import sv_summary
 
