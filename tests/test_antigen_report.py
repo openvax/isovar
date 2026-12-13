@@ -339,3 +339,44 @@ def test_native_isoform_and_viral_exports_keep_original_support_units(tmp_path):
     write_antigen_report(output, inventory)
     content = ' '.join(page.extract_text() for page in PdfReader(output).pages)
     assert 'HPV16' in content and 'CTA' in content and 'Whole complete CDS 1' in content
+
+
+def test_load_small_variants_rejects_duplicate_headers_and_row_width_mismatches(tmp_path):
+    """Duplicate TSV headers and malformed row widths must fail before field mapping (#802)."""
+    from isovar.antigen_report import load_small_variants
+
+    dup_sample = tmp_path / "dup_sample.tsv"
+    dup_sample.write_text(
+        "sample_id\tcall_id\tref\talt\texon_overlap\talt_reads\tprotein_count\t"
+        "orfdata_coding_block_overlap\tsample_id\n"
+        "S1\tcall1\tA\tC\tTrue\t2\t0\tFalse\tS2\n"
+    )
+    with pytest.raises(ValueError, match="duplicate header"):
+        load_small_variants(dup_sample, "S2")
+
+    dup_other = tmp_path / "dup_other.tsv"
+    dup_other.write_text(
+        "sample_id\tcall_id\tref\talt\texon_overlap\talt_reads\tprotein_count\t"
+        "orfdata_coding_block_overlap\talt_reads\n"
+        "S1\tcall1\tA\tC\tTrue\t2\t0\tFalse\t99\n"
+    )
+    with pytest.raises(ValueError, match="duplicate header"):
+        load_small_variants(dup_other, "S1")
+
+    extra_col = tmp_path / "extra_col.tsv"
+    extra_col.write_text(
+        "sample_id\tcall_id\tref\talt\texon_overlap\talt_reads\tprotein_count\t"
+        "orfdata_coding_block_overlap\n"
+        "S1\tcall1\tA\tC\tTrue\t2\t0\tFalse\tEXTRA\n"
+    )
+    with pytest.raises(ValueError, match="column"):
+        load_small_variants(extra_col, "S1")
+
+    short_row = tmp_path / "short_row.tsv"
+    short_row.write_text(
+        "sample_id\tcall_id\tref\talt\texon_overlap\talt_reads\tprotein_count\t"
+        "orfdata_coding_block_overlap\n"
+        "S1\tcall1\tA\tC\tTrue\t2\t0\n"
+    )
+    with pytest.raises(ValueError, match="column"):
+        load_small_variants(short_row, "S1")

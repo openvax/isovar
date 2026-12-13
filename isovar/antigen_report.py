@@ -35,14 +35,35 @@ def load_json(path, schema, sample_id):
 
 def load_small_variants(path, sample_id):
     """Read the per-call TSV from `isovar evidence-report`."""
+    needed = {"sample_id", "call_id", "ref", "alt", "exon_overlap",
+              "alt_reads", "protein_count", "orfdata_coding_block_overlap"}
     with Path(path).open(newline="") as handle:
-        reader = csv.DictReader(handle, delimiter="\t")
-        needed = {"sample_id", "call_id", "ref", "alt", "exon_overlap",
-                  "alt_reads", "protein_count", "orfdata_coding_block_overlap"}
+        reader = csv.reader(handle, delimiter="\t")
         try:
-            if not needed.issubset(reader.fieldnames or ()):
+            header = next(reader, None)
+            if not header:
                 raise ValueError(f"{path}: not an Isovar evidence-report per-call TSV")
-            rows = list(reader)
+            seen = set()
+            duplicates = []
+            for name in header:
+                if name in seen and name not in duplicates:
+                    duplicates.append(name)
+                seen.add(name)
+            if duplicates:
+                joined = ", ".join(repr(name) for name in duplicates)
+                raise ValueError(
+                    f"{path}: duplicate header column(s) {joined} in Isovar evidence-report per-call TSV"
+                )
+            if not needed.issubset(seen):
+                raise ValueError(f"{path}: not an Isovar evidence-report per-call TSV")
+            expected_width = len(header)
+            rows = []
+            for line_number, values in enumerate(reader, start=2):
+                if len(values) != expected_width:
+                    raise ValueError(
+                        f"{path}: row {line_number} has {len(values)} column(s), expected {expected_width}"
+                    )
+                rows.append(dict(zip(header, values)))
         except csv.Error as error:
             raise ValueError(f"{path}: not an Isovar evidence-report per-call TSV ({error})") from None
     if any(row["sample_id"] != sample_id for row in rows):
