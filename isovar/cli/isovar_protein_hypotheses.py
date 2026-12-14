@@ -87,9 +87,20 @@ def run(args=None, *, prog=None):
         results = run_isovar_from_parsed_args(args)
         collector = read_collector_from_args(args)
         with alignment_file_from_args(args) as alignment_file:
+            from ..sample_manifest import PooledAlignmentFiles
+
+            if isinstance(alignment_file, PooledAlignmentFiles):
+                alignment_header = {
+                    lib_id: af.header.to_dict() for lib_id, af in alignment_file.libraries
+                }
+                default_source = alignment_file.filename
+            else:
+                alignment_header = alignment_file.header.to_dict()
+                default_source = args.bam if isinstance(args.bam, str) else ",".join(args.bam)
+            source_label = args.source or default_source
             export = export_protein_hypotheses(
-                results, sample_id=args.sample_id, source=args.source or args.bam,
-                alignment_header=alignment_file.header.to_dict(),
+                results, sample_id=args.sample_id, source=source_label,
+                alignment_header=alignment_header,
                 cell_umi_alignment_file=alignment_file if args.cell_umi_labels else None,
                 read_collector=collector, base_quality_policy=quality_policy,
                 partial_read_support=args.partial_read_support, support_max_edits=max_edits,
@@ -97,7 +108,7 @@ def run(args=None, *, prog=None):
                 include_reference_completion=args.include_reference_completion)
             if args.cell_reconstruction:
                 export["cell_reconstruction"] = reconstruct_cell_groups(
-                    results, alignment_file, sample_id=args.sample_id, source=args.source or args.bam,
+                    results, alignment_file, sample_id=args.sample_id, source=source_label,
                     mode=args.cell_reconstruction, cell_groups=groups,
                     max_edits=max_edits, min_overlap=min_overlap,
                     read_collector=collector, base_quality_policy=quality_policy,

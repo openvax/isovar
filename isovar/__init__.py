@@ -14,7 +14,7 @@
 
 from importlib import import_module
 
-__version__ = "1.112.0"
+__version__ = "1.113.0"
 
 # Lazily resolved top-level public API so importing ``isovar`` (or its CLI)
 # stays fast and avoids loading heavy runtime dependencies until needed.
@@ -24,6 +24,7 @@ _LAZY_EXPORTS = {
     "BaseQualityPolicy": (".base_quality", "BaseQualityPolicy"),
     "AlleleQualityFootprint": (".base_quality", "AlleleQualityFootprint"),
     "cell_umi_allele_evidence": (".cell_evidence", "cell_umi_allele_evidence"),
+    "cell_umi_allele_evidence_for_samples": (".cell_evidence", "cell_umi_allele_evidence_for_samples"),
     "UnresolvedContigError": (".contig_resolution", "UnresolvedContigError"),
     "CallerCoordinateClaim": (".sv_sources", "CallerCoordinateClaim"),
     "SVSourceRecord": (".sv_sources", "SVSourceRecord"),
@@ -66,6 +67,8 @@ _LAZY_EXPORTS = {
     "from_rna_result": (".rna_proteome", "from_rna_result"),
     "export_patient_background_pairs": (".patient_background", "export_patient_background_pairs"),
     "reconstruct_cell_groups": (".cell_reconstruction", "reconstruct_cell_groups"),
+    "reconstruct_cell_groups_for_samples": (".cell_reconstruction", "reconstruct_cell_groups_for_samples"),
+    "reconstruct_cell_groups_from_sample_results": (".cell_reconstruction", "reconstruct_cell_groups_from_sample_results"),
     "ProteinSequence": (".protein_sequence", "ProteinSequence"),
     "ProteinSequenceCreator": (".protein_sequence_creator", "ProteinSequenceCreator"),
     "ReadCollector": (".read_collector", "ReadCollector"),

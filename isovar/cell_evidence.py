@@ -10,12 +10,16 @@ docs/cell-umi-evidence.md). Sample-level reconstruction is unchanged: this only
 counts labels on reads Isovar already used.
 """
 
-from .cell_umi import CellUmiEvidence
+from collections import OrderedDict
+
+from .cell_umi import CellUmiEvidence, _identity_sort_key
 from .contig_resolution import require_resolved_contig, variant_reference_name, variant_source_contig
+from .default_parameters import NUM_RNA_DECOMPRESSION_THREADS
 from .logging import get_logger
 from .read_collector import ReadCollector
 from .read_identity import segment_identity, source_read_ids
 from .rna_evidence import EvidenceSets
+from .sample_manifest import PooledAlignmentFiles, SampleManifest
 from .variant_helpers import base0_interval_for_variant
 
 logger = get_logger(__name__)
@@ -42,16 +46,18 @@ class _Tags:
 
 
 def _identities(reads):
-    return sorted({key for read in reads for key in source_read_ids(read)})
+    return sorted({key for read in reads for key in source_read_ids(read)}, key=_identity_sort_key)
 
 
 class CellUmiAlleles:
     """
-    Resolve cell/UMI labels for reads at variant loci in one alignment file.
+    Resolve cell/UMI labels for reads at variant loci in one alignment input
+    (a single ``pysam.AlignmentFile`` or a `PooledAlignmentFiles` group of
+    explicitly pooled technical libraries for one biological sample).
 
     Parameters
     ----------
-    alignment_file : pysam.AlignmentFile
+    alignment_file : pysam.AlignmentFile or PooledAlignmentFiles
     sample_id, source : str
         The explicit evidence scope; labels never merge across it.
     read_collector : ReadCollector, optional
@@ -62,7 +68,16 @@ class CellUmiAlleles:
 
     def __init__(self, alignment_file, *, sample_id, source, read_collector=None):
         self.alignment_file = alignment_file
-        self.header = alignment_file.header.to_dict()
+        if isinstance(alignment_file, PooledAlignmentFiles):
+            self._pooled_libraries = alignment_file.libraries
+            self.headers_by_library = {
+                lib_id: af.header.to_dict() for lib_id, af in alignment_file.libraries
+            }
+            self.header = {}
+        else:
+            self._pooled_libraries = None
+            self.headers_by_library = None
+            self.header = alignment_file.header.to_dict()
         self.scope = [sample_id, source]
         self.read_collector = read_collector or ReadCollector()
 
@@ -86,21 +101,33 @@ class CellUmiAlleles:
         """
         identities = {tuple(identity) for identity in identities}
         templates = {identity[:2] for identity in identities}
-        resolution = self.read_collector.resolve_contig(
-            self.alignment_file, contig, reference_name=reference_name)
-        chromosome = require_resolved_contig(resolution, self.alignment_file)
         groups = {}
-        # The window ReadCollector fetches, so reads ending at an insertion are included.
-        for record in self.alignment_file.fetch(chromosome, max(0, start - 1), end + 1):
-            identity = segment_identity(record)
-            if identity[:2] in templates and self.read_collector.alignment_filter_reason(record) is None:
-                groups.setdefault(identity, []).append(_Tags(record))
+        if self._pooled_libraries is not None:
+            for lib_id, af in self._pooled_libraries:
+                resolution = self.read_collector.resolve_contig(
+                    af, contig, reference_name=reference_name)
+                chromosome = require_resolved_contig(resolution, af)
+                for record in af.fetch(chromosome, max(0, start - 1), end + 1):
+                    identity = segment_identity(record, library_id=lib_id)
+                    if identity[:2] in templates and self.read_collector.alignment_filter_reason(record) is None:
+                        groups.setdefault(identity, []).append(_Tags(record))
+        else:
+            resolution = self.read_collector.resolve_contig(
+                self.alignment_file, contig, reference_name=reference_name)
+            chromosome = require_resolved_contig(resolution, self.alignment_file)
+            # The window ReadCollector fetches, so reads ending at an insertion are included.
+            for record in self.alignment_file.fetch(chromosome, max(0, start - 1), end + 1):
+                identity = segment_identity(record)
+                if identity[:2] in templates and self.read_collector.alignment_filter_reason(record) is None:
+                    groups.setdefault(identity, []).append(_Tags(record))
         missing = len(identities - groups.keys())
         if missing:
             logger.warning(
                 "%d read(s) at %s:%d-%d had no eligible record for cell/UMI labels; pass the ReadCollector "
                 "the reads were collected with", missing, contig, start + 1, end)
-        return CellUmiEvidence(groups, self.header, *self.scope)
+        return CellUmiEvidence(
+            groups, self.header, *self.scope, headers_by_library=self.headers_by_library
+        )
 
     def evidence(self, variant, read_evidence, protein_sequences=(), base_quality_policy=None):
         """
@@ -161,7 +188,7 @@ def cell_umi_allele_evidence(isovar_results, alignment_file, *, sample_id, sourc
     Parameters
     ----------
     isovar_results : iterable of IsovarResult
-    alignment_file : pysam.AlignmentFile
+    alignment_file : pysam.AlignmentFile or PooledAlignmentFiles
         The alignments the results were collected from.
     sample_id, source : str
         Evidence scope, as in `export_protein_hypotheses`.
@@ -177,3 +204,72 @@ def cell_umi_allele_evidence(isovar_results, alignment_file, *, sample_id, sourc
     evidence = [labels.evidence(r.variant, r.read_evidence, r.sorted_protein_sequences) for r in isovar_results]
     warn_if_unlabelled(support for e in evidence for support in e["alleles"].values())
     return evidence
+
+
+def cell_umi_allele_evidence_for_samples(
+    results_by_sample,
+    manifest,
+    *,
+    read_collector=None,
+    base_quality_policy=None,
+    decompression_threads=NUM_RNA_DECOMPRESSION_THREADS,
+):
+    """
+    Resolve cell/UMI allele evidence independently for each sample in a manifest.
+
+    Biological samples and timepoints remain strictly separate: each sample's
+    evidence is resolved within its own ``sample_id`` and source namespace,
+    and explicitly pooled technical libraries inside a sample retain distinct
+    ``input_library`` scopes so matching barcode strings never merge across
+    libraries or samples.
+
+    Parameters
+    ----------
+    results_by_sample : mapping of str to iterable of IsovarResult
+        Output of `run_isovar_samples` (keyed by ``sample_id``).
+    manifest : SampleManifest or sequence of SampleGroup
+        Declared biological samples and their libraries.
+    read_collector : ReadCollector, optional
+        Collector used to build ``results_by_sample``.
+    base_quality_policy : BaseQualityPolicy, optional
+        Optional focal-allele quality assessment policy.
+    decompression_threads : int, optional
+        Threads per opened BAM/CRAM handle.
+
+    Returns
+    -------
+    OrderedDict of str to list of dict
+        Ordered mapping from ``sample_id`` to per-variant `CellUmiAlleles.evidence`.
+    """
+    sample_manifest = manifest if isinstance(manifest, SampleManifest) else SampleManifest(manifest)
+    output = OrderedDict()
+    for group in sample_manifest.samples:
+        if group.sample_id not in results_by_sample:
+            raise KeyError(
+                f"Sample {group.sample_id!r} in manifest is missing from results_by_sample"
+            )
+        sample_results = list(results_by_sample[group.sample_id])
+        source_label = (
+            f"pooled:{group.sample_id}[{','.join(group.library_ids)}]"
+            if group.is_pooled
+            else group.library_ids[0]
+        )
+        with group.open_alignments(decompression_threads=decompression_threads) as alignment_file:
+            labels = CellUmiAlleles(
+                alignment_file,
+                sample_id=group.sample_id,
+                source=source_label,
+                read_collector=read_collector,
+            )
+            evidence = [
+                labels.evidence(
+                    r.variant,
+                    r.read_evidence,
+                    r.sorted_protein_sequences,
+                    base_quality_policy=base_quality_policy,
+                )
+                for r in sample_results
+            ]
+            warn_if_unlabelled(support for e in evidence for support in e["alleles"].values())
+            output[group.sample_id] = evidence
+    return output

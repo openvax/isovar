@@ -383,8 +383,31 @@ def _read_groups(results, alignment_header):
         evidence = result.read_evidence
         for read in list(evidence.ref_reads) + list(evidence.alt_reads) + list(evidence.other_reads):
             groups.update(key[0] for key in source_read_ids(read))
-    metadata = {} if alignment_header is None else read_group_metadata(alignment_header)
-    return {group: metadata.get(group) for group in sorted(groups)}
+    if alignment_header is None:
+        return {
+            (f"{g[0]}:{g[1]}" if isinstance(g, tuple) else g): None
+            for g in sorted(groups, key=lambda g: (isinstance(g, tuple), g))
+        }
+    if isinstance(alignment_header, dict) and alignment_header and all(
+        isinstance(v, dict) and "RG" in v or hasattr(v, "to_dict")
+        for v in alignment_header.values()
+    ) and "RG" not in alignment_header and "HD" not in alignment_header and "SQ" not in alignment_header:
+        by_lib = {lib_id: read_group_metadata(hdr) for lib_id, hdr in alignment_header.items()}
+        output = {}
+        for group in sorted(groups, key=lambda g: (isinstance(g, tuple), g)):
+            if isinstance(group, tuple) and len(group) == 2:
+                lib_id, rg = group
+                output[f"{lib_id}:{rg}"] = by_lib.get(lib_id, {}).get(rg)
+            else:
+                output[group] = None
+        return output
+    metadata = read_group_metadata(alignment_header)
+    return {
+        (f"{g[0]}:{g[1]}" if isinstance(g, tuple) else g): (
+            metadata.get(g[1]) if isinstance(g, tuple) and len(g) == 2 else metadata.get(g)
+        )
+        for g in sorted(groups, key=lambda g: (isinstance(g, tuple), g))
+    }
 
 
 def analysis_provenance(results, read_collector=None, filter_thresholds=None):
