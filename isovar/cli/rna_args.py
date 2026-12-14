@@ -228,8 +228,12 @@ def add_rna_args(parser, *, include_fragment_merging=True):
         "--read-end-profile", type=read_end_profile_argument, default=READ_END_PROFILE,
         help="JSON adapter/kit profile, optionally keyed by read_groups; also enables end annotation.")
     rna_group.add_argument(
+        "--infer-adapter-profile", action="store_true", default=False,
+        help="Opt-in bounded adapter-profile inference from sampled reads when --read-end-profile "
+             "is not supplied (validates on held-out reads; never auto-trims novel unvalidated motifs).")
+    rna_group.add_argument(
         "--trim-adapters", action="store_true", default=TRIM_ADAPTERS,
-        help="Trim eligible terminal adapters and withhold spanning inference across configured internal motifs (requires --read-end-profile; raw BAM unchanged).")
+        help="Trim eligible terminal adapters and withhold spanning inference across configured internal motifs (requires --read-end-profile or --infer-adapter-profile; raw BAM unchanged).")
     rna_group.add_argument(
         "--trim-poly-a", action="store_true", default=TRIM_POLY_A,
         help="Trim candidate poly-A/T tails from terminal soft clips; enables inference, preserves aligned bases.")
@@ -347,13 +351,26 @@ def read_collector_from_args(args):
 def _read_collector_from_args(args):
     from ..read_collector import ReadCollector
 
+    read_end_profile = getattr(args, "read_end_profile", READ_END_PROFILE)
+    infer_profile = bool(getattr(args, "infer_adapter_profile", False))
+    if infer_profile:
+        if read_end_profile is not None:
+            raise ValueError("Cannot combine --infer-adapter-profile with explicit --read-end-profile")
+        bam_path = getattr(args, "bam", None)
+        if not bam_path:
+            raise ValueError("--infer-adapter-profile requires a --bam input")
+        from ..adapter_profile_inference import infer_adapter_profiles_from_alignment
+
+        report = infer_adapter_profiles_from_alignment(bam_path)
+        read_end_profile = report.read_end_profile
+
     return ReadCollector(
         min_mapping_quality=args.min_mapping_quality,
         use_duplicate_reads=args.use_duplicate_reads,
         use_secondary_alignments=not args.drop_secondary_alignments,
         use_soft_clipped_bases=args.use_soft_clipped_bases,
-        infer_read_ends=getattr(args, "infer_read_ends", INFER_READ_ENDS),
-        read_end_profile=getattr(args, "read_end_profile", READ_END_PROFILE),
+        infer_read_ends=getattr(args, "infer_read_ends", INFER_READ_ENDS) or infer_profile,
+        read_end_profile=read_end_profile,
         trim_adapters=getattr(args, "trim_adapters", TRIM_ADAPTERS),
         trim_poly_a=getattr(args, "trim_poly_a", TRIM_POLY_A),
         match_mitochondrion_by_length=getattr(

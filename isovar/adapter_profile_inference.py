@@ -1,0 +1,986 @@
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Opt-in, bounded adapter-profile inference from read samples (#309).
+
+Infers versioned :class:`isovar.ReadEndProfile` configurations from a bounded,
+spatially stratified sample of reads when exact adapter sequences are not
+supplied. Inference remains strictly separate from trimming:
+
+- Evaluates a versioned catalogue of documented RNA-seq adapters/primers
+  (Illumina TruSeq, Nextera, 10x/SMARTer TSO, ONT cDNA SSP/VNP, PacBio
+  Iso-Seq) per ``(read_group, mate)`` using error-tolerant full and partial
+  terminal matching.
+- Validates every candidate on a held-out split of sampled reads and enforces
+  biological-insert diversity plus alignment-origin checks so overexpressed
+  transcripts, shared transcript starts, poly-A/T tails, and genomic
+  adapter-like motifs are rejected rather than mislabelled as technical
+  adapters.
+- Reports enriched unknown terminal motifs as labelled
+  :class:`NovelMotifCandidate` entries without automatically excising them.
+- Returns explicit ``insufficient_sample``, ``no_adapter_detected``, and
+  ``ambiguous_tie`` outcomes rather than guessing a nearest kit or claiming
+  prior trimming.
+"""
+
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+import math
+import os
+from typing import Any, Literal
+
+import pysam
+
+from .default_parameters import READ_END_WINDOW
+from .dna import reverse_complement_dna
+from .read_end_profiles import (
+    UNKNOWN_PROFILE,
+    Adapter,
+    ReadEndProfile,
+    ReadLibraryProvenance,
+)
+from .read_identity import read_group as pysam_read_group, segment_identity
+
+ADAPTER_CATALOGUE_VERSION = "1.0"
+ADAPTER_INFERENCE_METHOD_VERSION = "1.0"
+
+_ILLUMINA_DOC = "Illumina Adapter Sequences Document #1000000002694"
+_TENX_DOC = "10x Genomics Chromium & Clontech SMARTer technical documentation"
+_ONT_DOC = "Oxford Nanopore Technologies Dorado cDNA primer profiles"
+_PACBIO_DOC = "PacBio Iso-Seq / Kinnex Clontech primer documentation"
+
+BUILTIN_ADAPTER_CATALOGUE: tuple[Adapter, ...] = (
+    Adapter(
+        name="illumina_truseq_r1_3p",
+        sequence="AGATCGGAAGAGCACACGTCTGAACTCCAGTCA",
+        end="right",
+        mate=1,
+        min_overlap=10,
+        max_error_rate=0.15,
+        role="adapter",
+        source=_ILLUMINA_DOC,
+    ),
+    Adapter(
+        name="illumina_truseq_r2_3p",
+        sequence="AGATCGGAAGAGCGTCGTGTAGGGAAAGAGTGT",
+        end="right",
+        mate=2,
+        min_overlap=10,
+        max_error_rate=0.15,
+        role="adapter",
+        source=_ILLUMINA_DOC,
+    ),
+    Adapter(
+        name="illumina_truseq_universal_3p",
+        sequence="AGATCGGAAGAGCACACGTCTGAACTCCAGTCA",
+        end="right",
+        mate=0,
+        min_overlap=10,
+        max_error_rate=0.15,
+        role="adapter",
+        source=_ILLUMINA_DOC,
+    ),
+    Adapter(
+        name="illumina_nextera_3p",
+        sequence="CTGTCTCTTATACACATCT",
+        end="right",
+        mate=0,
+        min_overlap=10,
+        max_error_rate=0.15,
+        role="adapter",
+        source=_ILLUMINA_DOC,
+    ),
+    Adapter(
+        name="smarter_10x_tso_5p",
+        sequence="AAGCAGTGGTATCAACGCAGAGTACATGGG",
+        end="left",
+        mate=0,
+        min_overlap=10,
+        max_error_rate=0.15,
+        role="primer",
+        source=_TENX_DOC,
+    ),
+    Adapter(
+        name="tenx_read1_5p",
+        sequence="CTACACGACGCTCTTCCGATCT",
+        end="left",
+        mate=1,
+        min_overlap=10,
+        max_error_rate=0.15,
+        role="adapter",
+        source=_TENX_DOC,
+    ),
+    Adapter(
+        name="ont_cdna_ssp_5p",
+        sequence="TTTCTGTTGGTGCTGATATTGCT",
+        end="left",
+        mate=0,
+        min_overlap=10,
+        max_error_rate=0.20,
+        role="primer",
+        source=_ONT_DOC,
+    ),
+    Adapter(
+        name="ont_cdna_vnp_3p",
+        sequence="ACTTGCCTGTCGCTCTATCTTC",
+        end="right",
+        mate=0,
+        min_overlap=10,
+        max_error_rate=0.20,
+        role="primer",
+        source=_ONT_DOC,
+    ),
+    Adapter(
+        name="pacbio_isoseq_5p",
+        sequence="AAGCAGTGGTATCAACGCAGAGTAC",
+        end="left",
+        mate=0,
+        min_overlap=10,
+        max_error_rate=0.15,
+        role="primer",
+        source=_PACBIO_DOC,
+    ),
+    Adapter(
+        name="pacbio_isoseq_3p",
+        sequence="GTACTCTGCGTTGATACCACTGCTT",
+        end="right",
+        mate=0,
+        min_overlap=10,
+        max_error_rate=0.15,
+        role="primer",
+        source=_PACBIO_DOC,
+    ),
+)
+
+InferenceStatus = Literal[
+    "supported",
+    "no_adapter_detected",
+    "insufficient_sample",
+    "ambiguous_tie",
+]
+
+
+@dataclass(frozen=True)
+class SampledRead:
+    """Minimal immutable representation of one sampled read in sequencing orientation."""
+
+    qname: str
+    sequence: str
+    read_group: str = ""
+    mate: int = 0
+    left_soft_clip: int = 0
+    right_soft_clip: int = 0
+    is_mapped: bool = False
+    locus_key: str = ""
+    has_qualities: bool = True
+
+
+@dataclass(frozen=True)
+class AdapterCandidateEvidence:
+    """Discovery and held-out validation statistics for one catalogue adapter."""
+
+    adapter: Adapter
+    orientation: Literal["+", "-"]
+    discovery_hits: int
+    discovery_total: int
+    heldout_hits: int
+    heldout_total: int
+    distinct_loci_discovery: int
+    distinct_loci_heldout: int
+    aligned_only_fraction: float
+    mean_error_rate: float
+    accepted: bool
+    rejection_reason: str | None = None
+
+    @property
+    def discovery_rate(self) -> float:
+        return self.discovery_hits / self.discovery_total if self.discovery_total else 0.0
+
+    @property
+    def heldout_rate(self) -> float:
+        return self.heldout_hits / self.heldout_total if self.heldout_total else 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.adapter.name,
+            "sequence": self.adapter.sequence,
+            "end": self.adapter.end,
+            "mate": self.adapter.mate,
+            "role": self.adapter.role,
+            "source": self.adapter.source,
+            "orientation": self.orientation,
+            "discovery_hits": self.discovery_hits,
+            "discovery_total": self.discovery_total,
+            "discovery_rate": round(self.discovery_rate, 6),
+            "heldout_hits": self.heldout_hits,
+            "heldout_total": self.heldout_total,
+            "heldout_rate": round(self.heldout_rate, 6),
+            "distinct_loci_discovery": self.distinct_loci_discovery,
+            "distinct_loci_heldout": self.distinct_loci_heldout,
+            "aligned_only_fraction": round(self.aligned_only_fraction, 6),
+            "mean_error_rate": round(self.mean_error_rate, 6),
+            "accepted": self.accepted,
+            "rejection_reason": self.rejection_reason,
+        }
+
+
+@dataclass(frozen=True)
+class NovelMotifCandidate:
+    """Enriched terminal motif absent from the catalogue (labelled only, never auto-trimmed)."""
+
+    sequence: str
+    end: Literal["left", "right"]
+    mate: int
+    discovery_hits: int
+    heldout_hits: int
+    distinct_loci: int
+    status: str = "unvalidated_novel_candidate"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "sequence": self.sequence,
+            "end": self.end,
+            "mate": self.mate,
+            "discovery_hits": self.discovery_hits,
+            "heldout_hits": self.heldout_hits,
+            "distinct_loci": self.distinct_loci,
+            "status": self.status,
+        }
+
+
+@dataclass(frozen=True)
+class ReadGroupInferenceResult:
+    """Inference outcome for one ``(read_group, mate)`` stratum."""
+
+    read_group: str
+    mate: int
+    status: InferenceStatus
+    sampled_reads: int
+    discovery_reads: int
+    heldout_reads: int
+    distinct_loci: int
+    selected_adapters: tuple[Adapter, ...]
+    candidate_evidence: tuple[AdapterCandidateEvidence, ...]
+    tied_candidates: tuple[str, ...]
+    novel_candidates: tuple[NovelMotifCandidate, ...]
+    note: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "read_group": self.read_group,
+            "mate": self.mate,
+            "status": self.status,
+            "sampled_reads": self.sampled_reads,
+            "discovery_reads": self.discovery_reads,
+            "heldout_reads": self.heldout_reads,
+            "distinct_loci": self.distinct_loci,
+            "selected_adapters": [
+                {
+                    "name": a.name,
+                    "sequence": a.sequence,
+                    "end": a.end,
+                    "mate": a.mate,
+                    "role": a.role,
+                    "source": a.source,
+                }
+                for a in self.selected_adapters
+            ],
+            "tied_candidates": list(self.tied_candidates),
+            "candidate_evidence": [c.to_dict() for c in self.candidate_evidence],
+            "novel_candidates": [n.to_dict() for n in self.novel_candidates],
+            "note": self.note,
+        }
+
+
+@dataclass(frozen=True)
+class AdapterInferenceReport:
+    """Complete bounded adapter-profile inference result and provenance."""
+
+    catalogue_version: str
+    method_version: str
+    scope: str
+    inspected_records: int
+    sampled_reads: int
+    distinct_contigs_sampled: int
+    groups: tuple[ReadGroupInferenceResult, ...]
+    profile_by_read_group: dict[str, ReadEndProfile]
+
+    @property
+    def read_end_profile(self) -> ReadEndProfile | dict[str, ReadEndProfile]:
+        """Return a ReadEndProfile (or RG mapping) ready for ``ReadCollector``."""
+        if len(self.profile_by_read_group) == 1 and "" in self.profile_by_read_group:
+            return self.profile_by_read_group[""]
+        if not self.profile_by_read_group:
+            return UNKNOWN_PROFILE
+        return dict(self.profile_by_read_group)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "catalogue_version": self.catalogue_version,
+            "method_version": self.method_version,
+            "scope": self.scope,
+            "inspected_records": self.inspected_records,
+            "sampled_reads": self.sampled_reads,
+            "distinct_contigs_sampled": self.distinct_contigs_sampled,
+            "groups": [g.to_dict() for g in self.groups],
+        }
+
+
+def _sampled_read_from_pysam(record: pysam.AlignedSegment) -> SampledRead | None:
+    if record.is_secondary or record.is_supplementary or record.is_duplicate or record.is_qcfail:
+        return None
+    seq = record.query_sequence
+    if not seq:
+        return None
+    seq = seq.upper()
+    cigartuples = record.cigartuples or ()
+    bam_left_clip = cigartuples[0][1] if cigartuples and cigartuples[0][0] == 4 else 0
+    bam_right_clip = cigartuples[-1][1] if cigartuples and cigartuples[-1][0] == 4 else 0
+    if record.is_reverse:
+        seq = reverse_complement_dna(seq)
+        left_clip, right_clip = bam_right_clip, bam_left_clip
+    else:
+        left_clip, right_clip = bam_left_clip, bam_right_clip
+
+    if record.is_paired:
+        if record.is_read1:
+            mate = 1
+        elif record.is_read2:
+            mate = 2
+        else:
+            mate = 0
+    else:
+        mate = 0
+
+    is_mapped = not record.is_unmapped and record.reference_id >= 0 and record.reference_start >= 0
+    if is_mapped:
+        # Group reads within 500 bp on the same contig as one locus for diversity checking.
+        locus_key = f"loc:{record.reference_id}:{record.reference_start // 500}"
+    else:
+        mid = len(seq) // 2
+        core = seq[max(0, mid - 10) : min(len(seq), mid + 10)]
+        locus_key = f"insert:{core}"
+
+    return SampledRead(
+        qname=record.query_name or "",
+        sequence=seq,
+        read_group=pysam_read_group(record),
+        mate=mate,
+        left_soft_clip=left_clip,
+        right_soft_clip=right_clip,
+        is_mapped=is_mapped,
+        locus_key=locus_key,
+        has_qualities=record.query_qualities is not None,
+    )
+
+
+def sample_reads_for_adapter_inference(
+    alignment_file: str | os.PathLike[str] | pysam.AlignmentFile,
+    *,
+    max_reads: int = 400,
+    max_inspected_records: int = 4000,
+    regions: Sequence[str] | None = None,
+) -> tuple[list[SampledRead], str, int, int]:
+    """Sample a bounded, spatially stratified set of reads from a BAM/CRAM.
+
+    Returns ``(sampled_reads, scope, inspected_records, distinct_contigs_sampled)``.
+    Never scans an entire alignment file.
+    """
+    if max_reads < 1 or max_inspected_records < 1:
+        raise ValueError("max_reads and max_inspected_records must be positive integers")
+
+    owns_handle = isinstance(alignment_file, (str, os.PathLike))
+    bam = pysam.AlignmentFile(os.fspath(alignment_file)) if owns_handle else alignment_file
+    try:
+        sampled: list[SampledRead] = []
+        seen_segments: set[Any] = set()
+        seen_contigs: set[int] = set()
+        inspected = 0
+
+        def _collect_from_iter(iterator, quota: int) -> None:
+            nonlocal inspected
+            taken = 0
+            for record in iterator:
+                if inspected >= max_inspected_records or len(sampled) >= max_reads or taken >= quota:
+                    break
+                inspected += 1
+                seg_id = segment_identity(record)
+                if seg_id in seen_segments:
+                    continue
+                item = _sampled_read_from_pysam(record)
+                if item is None:
+                    continue
+                seen_segments.add(seg_id)
+                if item.is_mapped and record.reference_id >= 0:
+                    seen_contigs.add(record.reference_id)
+                sampled.append(item)
+                taken += 1
+
+        has_index = False
+        try:
+            has_index = bool(bam.has_index())
+        except Exception:
+            has_index = False
+
+        if regions:
+            per_region = max(1, math.ceil(max_reads / len(regions)))
+            for region in regions:
+                if len(sampled) >= max_reads or inspected >= max_inspected_records:
+                    break
+                _collect_from_iter(bam.fetch(region=region), per_region)
+            return sampled, "regional_subset", inspected, len(seen_contigs)
+
+        if has_index:
+            mapped_contigs: list[tuple[str, int]] = []
+            try:
+                for stat in bam.get_index_statistics():
+                    if stat.mapped > 0:
+                        mapped_contigs.append((stat.contig, int(stat.mapped)))
+            except Exception:
+                mapped_contigs = []
+
+            if mapped_contigs:
+                # Sample evenly across mapped contigs (capped at 24 contigs) so
+                # coordinate-sorted BAMs don't over-sample a single locus on chr1.
+                chosen = mapped_contigs[:24]
+                per_contig = max(1, math.ceil(max_reads / len(chosen)))
+                for contig, _ in chosen:
+                    if len(sampled) >= max_reads or inspected >= max_inspected_records:
+                        break
+                    _collect_from_iter(bam.fetch(contig), per_contig)
+                # Fill any remaining quota from unmapped reads if present and needed
+                if len(sampled) < max_reads and inspected < max_inspected_records:
+                    try:
+                        _collect_from_iter(bam.fetch(until_eof=True), max_reads - len(sampled))
+                    except Exception:
+                        pass
+                scope = "genome_stratified" if len(seen_contigs) >= 2 else "regional_subset"
+                return sampled, scope, inspected, len(seen_contigs)
+
+        _collect_from_iter(bam.fetch(until_eof=True), max_reads)
+        return sampled, "unindexed_head", inspected, len(seen_contigs)
+    finally:
+        if owns_handle:
+            bam.close()
+
+
+def _match_terminal_motif(
+    sequence: str,
+    motif: str,
+    *,
+    end: Literal["left", "right"],
+    end_window: int,
+    min_overlap: int,
+    max_error_rate: float,
+) -> tuple[int, int, int, int] | None:
+    """Return ``(start, end, errors, overlap)`` in ``sequence`` coords if matched, else None."""
+    import edlib  # ty: ignore[import-not-found]
+
+    seq_len = len(sequence)
+    if seq_len < min_overlap:
+        return None
+    win_len = min(seq_len, max(end_window, len(motif) + 12))
+    if end == "left":
+        win_offset = 0
+        window = sequence[:win_len]
+    else:
+        win_offset = seq_len - win_len
+        window = sequence[win_offset:]
+
+    # 1. Full motif infix match inside the terminal window (tolerating substitutions/indels).
+    max_edits = int(math.floor(len(motif) * max_error_rate))
+    res = edlib.align(motif, window, mode="HW", task="locations", k=max_edits)
+    dist = res["editDistance"]
+    if 0 <= dist <= max_edits and res["locations"]:
+        start_w, end_w = res["locations"][0]
+        if start_w is not None and end_w is not None:
+            return win_offset + start_w, win_offset + end_w + 1, dist, len(motif)
+
+    # 2. Partial terminal overlap right at the read end (3' prefix of adapter, or 5' suffix).
+    max_partial = min(len(motif) - 1, len(window))
+    for overlap in range(max_partial, min_overlap - 1, -1):
+        budget = int(math.floor(overlap * max_error_rate))
+        if end == "right":
+            sub_motif = motif[:overlap]
+            sub_target = window[len(window) - overlap :]
+        else:
+            sub_motif = motif[len(motif) - overlap :]
+            sub_target = window[:overlap]
+        pres = edlib.align(sub_motif, sub_target, mode="NW", task="distance", k=budget)
+        pdist = pres["editDistance"]
+        if 0 <= pdist <= budget:
+            if end == "right":
+                return seq_len - overlap, seq_len, pdist, overlap
+            return 0, overlap, pdist, overlap
+    return None
+
+
+def _hit_is_aligned_only(read: SampledRead, hit_start: int, hit_end: int) -> bool:
+    """True if a hit on a mapped read lies strictly inside CIGAR-aligned bases (not soft clips)."""
+    if not read.is_mapped:
+        return False
+    aligned_start = read.left_soft_clip
+    aligned_end = len(read.sequence) - read.right_soft_clip
+    return hit_start >= aligned_start and hit_end <= aligned_end
+
+
+def _is_low_complexity_or_polya(seq: str) -> bool:
+    """Reject homopolymer poly-A/T tails and simple dinucleotide repeats as novel adapters."""
+    if not seq:
+        return True
+    counts = Counter(seq)
+    if counts.most_common(1)[0][1] / len(seq) >= 0.70:
+        return True
+    if len(seq) >= 8:
+        di = Counter(seq[i : i + 2] for i in range(0, len(seq) - 1, 2))
+        if di.most_common(1)[0][1] / max(1, len(seq) // 2) >= 0.75:
+            return True
+    return False
+
+
+def _discover_novel_terminal_motifs(
+    discovery_reads: Sequence[SampledRead],
+    heldout_reads: Sequence[SampledRead],
+    *,
+    mate: int,
+    matched_sequences: set[str],
+    min_split_hits: int,
+    min_distinct_loci: int,
+    kmer_size: int = 12,
+) -> tuple[NovelMotifCandidate, ...]:
+    """Find enriched soft-clipped terminal motifs absent from the known catalogue.
+
+    Novel motifs are returned as labelled candidates only and are never
+    automatically promoted into active trimming profiles.
+    """
+    candidates: list[NovelMotifCandidate] = []
+    for end in ("left", "right"):
+        kmer_loci: dict[str, set[str]] = defaultdict(set)
+        kmer_clips: dict[str, list[str]] = defaultdict(list)
+
+        for read in discovery_reads:
+            clip_len = read.left_soft_clip if end == "left" else read.right_soft_clip
+            if read.is_mapped:
+                if clip_len < kmer_size:
+                    continue
+                clip = read.sequence[:clip_len] if end == "left" else read.sequence[-clip_len:]
+            else:
+                if len(read.sequence) < kmer_size:
+                    continue
+                clip = read.sequence[:40] if end == "left" else read.sequence[-40:]
+            if _is_low_complexity_or_polya(clip):
+                continue
+            seen_in_read: set[str] = set()
+            for idx in range(0, len(clip) - kmer_size + 1):
+                km = clip[idx : idx + kmer_size]
+                if km in seen_in_read or "N" in km or _is_low_complexity_or_polya(km):
+                    continue
+                seen_in_read.add(km)
+                kmer_loci[km].add(read.locus_key)
+                kmer_clips[km].append(clip)
+
+        # Pick strongest diverse seed k-mer not already explained by a known catalogue adapter.
+        ranked = sorted(
+            (
+                (len(clips), len(kmer_loci[km]), km)
+                for km, clips in kmer_clips.items()
+                if len(clips) >= min_split_hits and len(kmer_loci[km]) >= min_distinct_loci
+            ),
+            reverse=True,
+        )
+        for _disc_count, _n_loci, seed in ranked[:5]:
+            if any(seed in known or known in seed for known in matched_sequences):
+                continue
+            # Build a conservative fixed-base consensus around the seed, stopping at variable barcode/UMI bases.
+            aligned_clips = kmer_clips[seed]
+            seed_offsets = [c.index(seed) for c in aligned_clips]
+            # Extend right and left while consensus base frequency >= 0.70.
+            consensus = list(seed)
+            for step in range(1, 20):
+                col = [
+                    c[off + kmer_size - 1 + step]
+                    for c, off in zip(aligned_clips, seed_offsets)
+                    if off + kmer_size - 1 + step < len(c)
+                ]
+                if len(col) < max(2, len(aligned_clips) // 2):
+                    break
+                base, cnt = Counter(col).most_common(1)[0]
+                if base not in "ACGT" or cnt / len(col) < 0.70:
+                    break
+                consensus.append(base)
+            for step in range(1, 20):
+                col = [
+                    c[off - step]
+                    for c, off in zip(aligned_clips, seed_offsets)
+                    if off - step >= 0
+                ]
+                if len(col) < max(2, len(aligned_clips) // 2):
+                    break
+                base, cnt = Counter(col).most_common(1)[0]
+                if base not in "ACGT" or cnt / len(col) < 0.70:
+                    break
+                consensus.insert(0, base)
+            motif = "".join(consensus)
+            if _is_low_complexity_or_polya(motif):
+                continue
+
+            # Validate on held-out split across diverse biological inserts.
+            held_hits = 0
+            all_loci: set[str] = set(kmer_loci[seed])
+            for read in heldout_reads:
+                clip_len = read.left_soft_clip if end == "left" else read.right_soft_clip
+                if read.is_mapped and clip_len < kmer_size:
+                    continue
+                hit = _match_terminal_motif(
+                    read.sequence,
+                    motif,
+                    end=end,
+                    end_window=READ_END_WINDOW,
+                    min_overlap=kmer_size,
+                    max_error_rate=0.15,
+                )
+                if hit is not None and not _hit_is_aligned_only(read, hit[0], hit[1]):
+                    held_hits += 1
+                    all_loci.add(read.locus_key)
+            if held_hits >= min_split_hits and len(all_loci) >= min_distinct_loci:
+                candidates.append(
+                    NovelMotifCandidate(
+                        sequence=motif,
+                        end=end,
+                        mate=mate,
+                        discovery_hits=len(aligned_clips),
+                        heldout_hits=held_hits,
+                        distinct_loci=len(all_loci),
+                    )
+                )
+                matched_sequences.add(motif)
+                break
+    return tuple(candidates)
+
+
+def infer_adapter_profiles_from_reads(
+    reads: Iterable[SampledRead],
+    *,
+    catalogue: Sequence[Adapter] = BUILTIN_ADAPTER_CATALOGUE,
+    scope: str = "read_iterable",
+    inspected_records: int | None = None,
+    distinct_contigs_sampled: int = 0,
+    end_window: int = READ_END_WINDOW,
+    min_reads_per_group: int = 20,
+    min_support_fraction: float = 0.05,
+    min_split_hits: int = 3,
+    min_distinct_loci: int = 2,
+    max_aligned_only_fraction: float = 0.80,
+    tie_tolerance: float = 0.02,
+    check_reverse_complement: bool = True,
+) -> AdapterInferenceReport:
+    """Infer bounded, held-out-validated :class:`ReadEndProfile`s from sampled reads.
+
+    Parameters
+    ----------
+    reads : iterable of SampledRead
+        Bounded sample of reads (e.g. from :func:`sample_reads_for_adapter_inference`).
+    catalogue : sequence of Adapter, optional
+        Versioned adapter/primer catalogue to test (default ``BUILTIN_ADAPTER_CATALOGUE``).
+    min_reads_per_group : int
+        Minimum sampled reads in a ``(read_group, mate)`` stratum before attempting
+        inference (default ``20``; fewer yields ``status="insufficient_sample"``).
+    min_support_fraction : float
+        Minimum held-out hit rate required to accept a catalogue adapter (default ``0.05``).
+    min_split_hits : int
+        Minimum hits required in BOTH discovery and held-out splits (default ``3``).
+    min_distinct_loci : int
+        Minimum distinct biological loci/inserts required to avoid mistaking an
+        overexpressed transcript or shared TSS for a technical adapter (default ``2``).
+    max_aligned_only_fraction : float
+        Reject a candidate if at least this fraction of its mapped-read hits fall
+        strictly inside CIGAR-aligned bases rather than soft clips (default ``0.80``).
+    tie_tolerance : float
+        Held-out rate margin within which two non-equivalent adapters on the same
+        ``(end, mate)`` are flagged as ``ambiguous_tie`` instead of guessing.
+    """
+    all_reads = list(reads)
+    grouped: dict[tuple[str, int], list[SampledRead]] = defaultdict(list)
+    for read in all_reads:
+        grouped[(read.read_group, read.mate)].append(read)
+
+    group_results: list[ReadGroupInferenceResult] = []
+    adapters_by_rg: dict[str, list[Adapter]] = defaultdict(list)
+    both_orient_by_rg: dict[str, bool] = defaultdict(bool)
+    all_rgs = sorted({rg for rg, _ in grouped} or {""})
+
+    for (rg, mate) in sorted(grouped.keys()):
+        greads = sorted(grouped[(rg, mate)], key=lambda r: (r.locus_key, r.qname))
+        total_loci = len({r.locus_key for r in greads})
+        if len(greads) < min_reads_per_group:
+            group_results.append(
+                ReadGroupInferenceResult(
+                    read_group=rg,
+                    mate=mate,
+                    status="insufficient_sample",
+                    sampled_reads=len(greads),
+                    discovery_reads=0,
+                    heldout_reads=0,
+                    distinct_loci=total_loci,
+                    selected_adapters=(),
+                    candidate_evidence=(),
+                    tied_candidates=(),
+                    novel_candidates=(),
+                    note=(
+                        f"Only {len(greads)} reads sampled (< min_reads_per_group="
+                        f"{min_reads_per_group}); no kit assigned."
+                    ),
+                )
+            )
+            continue
+
+        # Deterministic 50/50 split stratified across sorted loci.
+        discovery = greads[0::2]
+        heldout = greads[1::2]
+        evidence_rows: list[AdapterCandidateEvidence] = []
+        passing_by_end: dict[str, list[AdapterCandidateEvidence]] = defaultdict(list)
+
+        for adapter in catalogue:
+            if adapter.mate != 0 and mate != 0 and adapter.mate != mate:
+                continue
+            orientations: list[tuple[Literal["+", "-"], str]] = [("+", adapter.sequence)]
+            if check_reverse_complement:
+                rc = reverse_complement_dna(adapter.sequence)
+                if rc != adapter.sequence:
+                    orientations.append(("-", rc))
+
+            best_row: AdapterCandidateEvidence | None = None
+            for orient, motif_seq in orientations:
+                disc_hits = 0
+                disc_loci: set[str] = set()
+                held_hits = 0
+                held_loci: set[str] = set()
+                mapped_hits = 0
+                aligned_only_hits = 0
+                err_rates: list[float] = []
+
+                for split_idx, split_reads in ((0, discovery), (1, heldout)):
+                    for read in split_reads:
+                        hit = _match_terminal_motif(
+                            read.sequence,
+                            motif_seq,
+                            end=adapter.end,
+                            end_window=end_window,
+                            min_overlap=adapter.min_overlap,
+                            max_error_rate=adapter.max_error_rate,
+                        )
+                        if hit is None:
+                            continue
+                        h_start, h_end, errs, ov = hit
+                        err_rates.append(errs / max(1, ov))
+                        if read.is_mapped:
+                            mapped_hits += 1
+                            if _hit_is_aligned_only(read, h_start, h_end):
+                                aligned_only_hits += 1
+                        if split_idx == 0:
+                            disc_hits += 1
+                            disc_loci.add(read.locus_key)
+                        else:
+                            held_hits += 1
+                            held_loci.add(read.locus_key)
+
+                if disc_hits == 0 and held_hits == 0:
+                    continue
+
+                aligned_frac = aligned_only_hits / mapped_hits if mapped_hits else 0.0
+                mean_err = sum(err_rates) / len(err_rates) if err_rates else 0.0
+                held_rate = held_hits / len(heldout) if heldout else 0.0
+                disc_rate = disc_hits / len(discovery) if discovery else 0.0
+
+                rejection: str | None = None
+                if disc_hits < min_split_hits or disc_rate < min_support_fraction:
+                    rejection = "below_discovery_threshold"
+                elif held_hits < min_split_hits or held_rate < min_support_fraction:
+                    rejection = "failed_heldout_validation"
+                elif len(disc_loci | held_loci) < min_distinct_loci:
+                    rejection = "single_locus_or_overexpressed_transcript"
+                elif mapped_hits > 0 and aligned_frac >= max_aligned_only_fraction:
+                    rejection = "genomic_or_transcript_sequence"
+
+                row = AdapterCandidateEvidence(
+                    adapter=adapter,
+                    orientation=orient,
+                    discovery_hits=disc_hits,
+                    discovery_total=len(discovery),
+                    heldout_hits=held_hits,
+                    heldout_total=len(heldout),
+                    distinct_loci_discovery=len(disc_loci),
+                    distinct_loci_heldout=len(held_loci),
+                    aligned_only_fraction=aligned_frac,
+                    mean_error_rate=mean_err,
+                    accepted=(rejection is None),
+                    rejection_reason=rejection,
+                )
+                if best_row is None or (row.accepted, row.heldout_rate, -row.mean_error_rate) > (
+                    best_row.accepted,
+                    best_row.heldout_rate,
+                    -best_row.mean_error_rate,
+                ):
+                    best_row = row
+
+            if best_row is not None:
+                evidence_rows.append(best_row)
+                if best_row.accepted:
+                    passing_by_end[adapter.end].append(best_row)
+
+        selected: list[Adapter] = []
+        tied_names: list[str] = []
+        for end, passing in sorted(passing_by_end.items()):
+            # Deduplicate identical sequences (e.g., TruSeq R1 vs TruSeq Universal).
+            by_seq: dict[str, AdapterCandidateEvidence] = {}
+            for cand in passing:
+                prev = by_seq.get(cand.adapter.sequence)
+                # Prefer mate-specific adapter name over mate=0 universal when sequence is identical.
+                if prev is None or (cand.adapter.mate == mate and prev.adapter.mate != mate):
+                    by_seq[cand.adapter.sequence] = cand
+            deduped = sorted(
+                by_seq.values(),
+                key=lambda c: (c.heldout_rate, len(c.adapter.sequence), -c.mean_error_rate),
+                reverse=True,
+            )
+            top = deduped[0]
+            competitors = [
+                c
+                for c in deduped[1:]
+                if abs(top.heldout_rate - c.heldout_rate) <= tie_tolerance
+                and c.adapter.sequence not in top.adapter.sequence
+                and top.adapter.sequence not in c.adapter.sequence
+            ]
+            if competitors:
+                tied_names.extend([top.adapter.name] + [c.adapter.name for c in competitors])
+            else:
+                chosen_adapter = Adapter(
+                    name=top.adapter.name,
+                    sequence=top.adapter.sequence,
+                    end=top.adapter.end,
+                    mate=mate,
+                    min_overlap=top.adapter.min_overlap,
+                    max_error_rate=top.adapter.max_error_rate,
+                    role=top.adapter.role,
+                    source=top.adapter.source,
+                )
+                selected.append(chosen_adapter)
+                if top.orientation == "-":
+                    both_orient_by_rg[rg] = True
+
+        matched_seqs = {a.sequence for a in selected} | {
+            reverse_complement_dna(a.sequence) for a in selected
+        }
+        novel = _discover_novel_terminal_motifs(
+            discovery,
+            heldout,
+            mate=mate,
+            matched_sequences=matched_seqs,
+            min_split_hits=min_split_hits,
+            min_distinct_loci=min_distinct_loci,
+        )
+
+        if tied_names:
+            status: InferenceStatus = "ambiguous_tie"
+            note = (
+                f"Ambiguous held-out tie among {', '.join(sorted(set(tied_names)))}; "
+                "no adapter automatically selected."
+            )
+            selected = []
+        elif selected:
+            status = "supported"
+            note = "Validated on held-out read sample across diverse biological inserts."
+            adapters_by_rg[rg].extend(selected)
+        else:
+            status = "no_adapter_detected"
+            note = (
+                "No catalogue adapter passed held-out validation. Absence of detected "
+                "adapters does not establish prior trimming."
+            )
+
+        group_results.append(
+            ReadGroupInferenceResult(
+                read_group=rg,
+                mate=mate,
+                status=status,
+                sampled_reads=len(greads),
+                discovery_reads=len(discovery),
+                heldout_reads=len(heldout),
+                distinct_loci=total_loci,
+                selected_adapters=tuple(selected),
+                candidate_evidence=tuple(
+                    sorted(evidence_rows, key=lambda c: (-c.heldout_rate, c.adapter.name))
+                ),
+                tied_candidates=tuple(sorted(set(tied_names))),
+                novel_candidates=novel,
+                note=note,
+            )
+        )
+
+    profile_by_rg: dict[str, ReadEndProfile] = {}
+    for rg in all_rgs:
+        rg_adapters = tuple(adapters_by_rg.get(rg, ()))
+        if rg_adapters:
+            profile_by_rg[rg] = ReadEndProfile(
+                name=f"inferred_{rg or 'default'}",
+                version=ADAPTER_INFERENCE_METHOD_VERSION,
+                adapters=rg_adapters,
+                both_orientations=bool(both_orient_by_rg.get(rg, False)),
+                end_window=end_window,
+                provenance=ReadLibraryProvenance(
+                    sources=(
+                        f"isovar.adapter_profile_inference:{ADAPTER_INFERENCE_METHOD_VERSION}",
+                        f"catalogue:{ADAPTER_CATALOGUE_VERSION}",
+                        f"scope:{scope}",
+                    ),
+                ),
+            )
+        else:
+            profile_by_rg[rg] = UNKNOWN_PROFILE
+
+    return AdapterInferenceReport(
+        catalogue_version=ADAPTER_CATALOGUE_VERSION,
+        method_version=ADAPTER_INFERENCE_METHOD_VERSION,
+        scope=scope,
+        inspected_records=len(all_reads) if inspected_records is None else inspected_records,
+        sampled_reads=len(all_reads),
+        distinct_contigs_sampled=distinct_contigs_sampled,
+        groups=tuple(group_results),
+        profile_by_read_group=profile_by_rg,
+    )
+
+
+def infer_adapter_profiles_from_alignment(
+    alignment_file: str | os.PathLike[str] | pysam.AlignmentFile,
+    *,
+    max_reads: int = 400,
+    max_inspected_records: int = 4000,
+    regions: Sequence[str] | None = None,
+    **inference_kwargs,
+) -> AdapterInferenceReport:
+    """Sample a bounded subset of reads from ``alignment_file`` and infer adapter profiles."""
+    sampled, scope, inspected, n_contigs = sample_reads_for_adapter_inference(
+        alignment_file,
+        max_reads=max_reads,
+        max_inspected_records=max_inspected_records,
+        regions=regions,
+    )
+    return infer_adapter_profiles_from_reads(
+        sampled,
+        scope=scope,
+        inspected_records=inspected,
+        distinct_contigs_sampled=n_contigs,
+        **inference_kwargs,
+    )

@@ -53,6 +53,7 @@ nav:
       - Competing allele interpretations: allele-interpretations.md
       - Mutation-evidence figures: visualization.md
       - Adapter and poly-A trimming: read-end-inference.md
+      - Bounded adapter-profile inference: adapter-profile-inference.md
       - Base-quality evidence: base-quality.md
       - Partial-read support: partial-read-support.md
       - Cell/UMI evidence: cell-umi-evidence.md

@@ -14,7 +14,7 @@
 
 from importlib import import_module
 
-__version__ = "1.111.0"
+__version__ = "1.112.0"
 
 # Lazily resolved top-level public API so importing ``isovar`` (or its CLI)
 # stays fast and avoids loading heavy runtime dependencies until needed.
@@ -79,6 +79,16 @@ _LAZY_EXPORTS = {
     "ReadLibraryProvenance": (".read_end_profiles", "ReadLibraryProvenance"),
     "ReadProcessingStep": (".read_end_profiles", "ReadProcessingStep"),
     "read_end_profile_from_fasta": (".read_end_profiles", "read_end_profile_from_fasta"),
+    "ADAPTER_CATALOGUE_VERSION": (".adapter_profile_inference", "ADAPTER_CATALOGUE_VERSION"),
+    "BUILTIN_ADAPTER_CATALOGUE": (".adapter_profile_inference", "BUILTIN_ADAPTER_CATALOGUE"),
+    "SampledRead": (".adapter_profile_inference", "SampledRead"),
+    "AdapterCandidateEvidence": (".adapter_profile_inference", "AdapterCandidateEvidence"),
+    "NovelMotifCandidate": (".adapter_profile_inference", "NovelMotifCandidate"),
+    "ReadGroupInferenceResult": (".adapter_profile_inference", "ReadGroupInferenceResult"),
+    "AdapterInferenceReport": (".adapter_profile_inference", "AdapterInferenceReport"),
+    "sample_reads_for_adapter_inference": (".adapter_profile_inference", "sample_reads_for_adapter_inference"),
+    "infer_adapter_profiles_from_reads": (".adapter_profile_inference", "infer_adapter_profiles_from_reads"),
+    "infer_adapter_profiles_from_alignment": (".adapter_profile_inference", "infer_adapter_profiles_from_alignment"),
     "ReadEvidence": (".read_evidence", "ReadEvidence"),
     "ExcludedReferenceContext": (".reference_sequence_key", "ExcludedReferenceContext"),
     "ReferenceCompletionExclusion": (".reference_completion", "ReferenceCompletionExclusion"),
