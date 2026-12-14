@@ -29,7 +29,7 @@ def _unpack_group(group_key):
     return None, group_key
 
 
-def _identity_sort_key(identity):
+def identity_sort_key(identity):
     """Stable sort key handling both plain ``rg`` strings and ``(library_id, rg)`` tuples."""
     group_key = identity[0]
     if isinstance(group_key, tuple) and len(group_key) == 2:
@@ -266,7 +266,7 @@ class CellUmiEvidence:
 
     def evidence(self):
         """JSON-ready policy and per-read label rows for consulted reads and mates."""
-        return dict(policy=self.policy, reads=[self.cache[key] for key in sorted(self.cache, key=_identity_sort_key)])
+        return dict(policy=self.policy, reads=[self.cache[key] for key in sorted(self.cache, key=identity_sort_key)])
 
 
 # Statuses whose cell barcode cannot be trusted, even when one is present.

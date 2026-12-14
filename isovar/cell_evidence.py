@@ -12,7 +12,7 @@ counts labels on reads Isovar already used.
 
 from collections import OrderedDict
 
-from .cell_umi import CellUmiEvidence, _identity_sort_key
+from .cell_umi import CellUmiEvidence, identity_sort_key
 from .contig_resolution import require_resolved_contig, variant_reference_name, variant_source_contig
 from .default_parameters import NUM_RNA_DECOMPRESSION_THREADS
 from .logging import get_logger
@@ -46,7 +46,7 @@ class _Tags:
 
 
 def _identities(reads):
-    return sorted({key for read in reads for key in source_read_ids(read)}, key=_identity_sort_key)
+    return sorted({key for read in reads for key in source_read_ids(read)}, key=identity_sort_key)
 
 
 class CellUmiAlleles:
