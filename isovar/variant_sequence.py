@@ -132,9 +132,14 @@ class VariantSequence(ValueObject):
 
     def __getstate__(self):
         # Never pickle process-local hash values across PYTHONHASHSEED boundaries.
+        slots = (
+            slot
+            for cls in type(self).__mro__
+            for slot in getattr(cls, "__slots__", ())
+        )
         return {
             slot: getattr(self, slot)
-            for slot in self._fields
+            for slot in slots
             if slot != "_hash_cache" and hasattr(self, slot)
         }
 

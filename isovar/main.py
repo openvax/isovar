@@ -16,6 +16,7 @@
 from collections import OrderedDict
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack
+import multiprocessing
 import os
 import pickle
 
@@ -537,7 +538,10 @@ def run_isovar(
                     )
                 else:
                     ordered_pairs = []
-                    with ProcessPoolExecutor(max_workers=len(chunks)) as pool:
+                    mp_context = multiprocessing.get_context("spawn")
+                    with ProcessPoolExecutor(
+                        max_workers=len(chunks), mp_context=mp_context
+                    ) as pool:
                         for chunk_pairs in pool.map(_phase1_worker_entrypoint, payloads):
                             ordered_pairs.extend(chunk_pairs)
                     ordered_pairs.sort(key=lambda item: item[0])
