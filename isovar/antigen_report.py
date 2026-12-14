@@ -16,11 +16,12 @@ from .sv_rna_relations import ADJACENCY_JOIN_RELATIONS
 
 SCHEMAS = {
     "sv": "isovar.sv_rna_candidates.v5",
+    "sv_callsets": "isovar.sv_callset_support.v1",
     "fusion": "isovar.fusion_rna.v3",
     "viral": "isovar.viral_sequences.v1",
     "isoforms": "isovar.antigen_isoforms.v1",
 }
-CATEGORIES = ("small_variants", "sv", "fusion", "viral", "isoforms")
+CATEGORIES = ("small_variants", "sv", "sv_callsets", "fusion", "viral", "isoforms")
 
 
 def load_json(path, schema, sample_id):
@@ -231,7 +232,25 @@ def isoform_summary(result):
 
 
 
-def compose(sample_id, *, small_variants=None, sv=(), fusion=(), viral=(), isoforms=(), input_sample_ids=None):
+def sv_callset_summary(result):
+    """Summarize one complete SV call-set exon/support export without pooling call sets."""
+    summary = result["summary"]
+    return dict(
+        call_set_id=result["call_set_id"],
+        source=result.get("source") or result["call_set_id"],
+        reference_name=result.get("reference_name", ""),
+        annotation=result.get("annotation", ""),
+        total_records=summary["total_records"],
+        exon_involved_true=summary["exon_involved_true"],
+        exon_involved_false=summary["exon_involved_false"],
+        exon_involved_unknown=summary["exon_involved_unknown"],
+        by_class=summary["by_class"],
+        support_units=result.get("support_units", {}),
+        distributions=result.get("distributions", {}),
+    )
+
+
+def compose(sample_id, *, small_variants=None, sv=(), sv_callsets=(), fusion=(), viral=(), isoforms=(), input_sample_ids=None):
     """Build a source-separated inventory with explicit input-to-report mapping.
 
     input_sample_ids maps input file paths to their expected native sample IDs.
@@ -240,7 +259,14 @@ def compose(sample_id, *, small_variants=None, sv=(), fusion=(), viral=(), isofo
     small_variants accepts either one existing TSV path or an iterable of paths.
     """
     small = [] if small_variants is None else ([small_variants] if isinstance(small_variants, (str, Path)) else list(small_variants))
-    inputs = dict(small_variants=small, sv=list(sv), fusion=list(fusion), viral=list(viral), isoforms=list(isoforms))
+    inputs = dict(
+        small_variants=small,
+        sv=list(sv),
+        sv_callsets=list(sv_callsets),
+        fusion=list(fusion),
+        viral=list(viral),
+        isoforms=list(isoforms),
+    )
     paths = [Path(path).resolve() for paths in inputs.values() for path in paths]
     if len(set(paths)) != len(paths):
         raise ValueError("Duplicate input export path")
@@ -263,15 +289,20 @@ def compose(sample_id, *, small_variants=None, sv=(), fusion=(), viral=(), isofo
         categories["small_variants"] = dict(status="assessed", records=records)
         if len(small) == 1:
             categories["small_variants"]["source"] = str(small[0])
-    for category, summarizer in (("sv", sv_summary), ("fusion", fusion_summary),
-                                 ("viral", viral_summary), ("isoforms", isoform_summary)):
+    for category, summarizer in (
+        ("sv", sv_summary),
+        ("sv_callsets", sv_callset_summary),
+        ("fusion", fusion_summary),
+        ("viral", viral_summary),
+        ("isoforms", isoform_summary),
+    ):
         seen, records = set(), []
         for path in inputs[category]:
             original_sample = expected(path)
             result = load_json(path, SCHEMAS[category], original_sample)
             item = summarizer(result)
-            identity = (original_sample, item.get("event_id", ""), item.get("source", ""))
-            if category in {"sv", "fusion"} and identity in seen:
+            identity = (original_sample, item.get("event_id", item.get("call_set_id", "")), item.get("source", ""))
+            if category in {"sv", "fusion", "sv_callsets"} and identity in seen:
                 raise ValueError(f"Duplicate {category} event and source: {identity}")
             seen.add(identity)
             records.append(dict(source_file=str(path), input_sample_id=original_sample, **item))

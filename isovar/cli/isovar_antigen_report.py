@@ -26,6 +26,8 @@ parser.add_argument("--input-sample-id", nargs=2, action="append", default=[], m
                     help="Expected sample ID inside one supplied export; repeat to group sources without pooling their counts")
 parser.add_argument("--sv-result", type=Path, action="append", default=[],
                     help="Versioned isovar sv-rna JSON; repeat per nominated event")
+parser.add_argument("--sv-callset-result", type=Path, action="append", default=[],
+                    help="Versioned isovar.sv_callset_support.v1 JSON; repeat per complete SV call set")
 parser.add_argument("--fusion-result", type=Path, action="append", default=[],
                     help="Versioned isovar fusion JSON; repeat per supplied transcript")
 parser.add_argument("--viral-result", type=Path, action="append", default=[],
@@ -57,7 +59,7 @@ def run(args=None, *, prog=None):
 
         inventory = compose(
             parsed.sample_id, small_variants=parsed.small_variant_tsv,
-            sv=parsed.sv_result, fusion=parsed.fusion_result,
+            sv=parsed.sv_result, sv_callsets=parsed.sv_callset_result, fusion=parsed.fusion_result,
             viral=parsed.viral_result, isoforms=parsed.isoforms_result, input_sample_ids=mappings)
         from ..antigen_evidence_pdf import write_antigen_report
         write_antigen_report(parsed.output, inventory)

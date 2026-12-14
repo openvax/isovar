@@ -215,6 +215,36 @@ def viral_support_figures(contigs, *, width=512):
     return figures
 
 
+def sv_callset_support_figures(report, *, width=512):
+    """Class-stratified exon-involved SV support distributions, keeping units separate.
+
+    Emits paired ``all records`` (including zeros) and ``positive support only``
+    (excluding zeros) vector bar charts for each assessed support unit in a
+    ``isovar.sv_callset_support.v1`` report without equating breakpoint-screen
+    candidates to validated event-linked junction fragments.
+    """
+    from .sv_callset_support import SV_EVENT_CLASSES
+
+    figures = []
+    distributions = report.get("distributions", {})
+    call_set = report.get("call_set_id") or report.get("source") or "SV call set"
+    for key, label in (
+        ("exon_involved_breakpoint_screen", "breakpoint-screen candidates"),
+        ("exon_involved_validated_junction", "validated event-linked junctions"),
+    ):
+        dist = distributions.get(key)
+        if not dist or not dist.get("values_by_class"):
+            continue
+        unit = dist.get("unit") or label
+        title = f"{call_set} exon-involved SVs ({unit.replace('_', ' ')})"
+        figures.extend(
+            support_by_class_figures(
+                dist["values_by_class"], SV_EVENT_CLASSES, title=title, width=width
+            )
+        )
+    return figures
+
+
 def altered_aa_figures(aa_counts, *, width=512, marked=False):
     """Verified differences, or explicitly requested marked spans, in top contexts."""
     counts = Counter(aa_bin(n) for n in aa_counts)
