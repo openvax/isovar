@@ -264,6 +264,57 @@ ambiguity between synonymous nucleotide candidates can still identify one
 protein. Observation `hypothesis_ids` and `protein_status` record this decision.
 Multiple protein hypotheses for one nucleotide candidate remain unresolved.
 
+## Traceable sample-level aggregation and multi-library / multi-sample scoping
+
+Every event returned by `reconstruct_cell_groups` also carries a
+`sample_aggregation` block summarizing protein-level cell evidence without
+merging incompatible haplotypes:
+
+- Each entry in `sample_aggregation.hypotheses` records its `hypothesis_id`,
+  `amino_acids`, `mutant_amino_acids`, contributing `candidate_ids` and
+  `pool_ids`, `supporting_libraries`, deduplicated `unique_cell_ids`,
+  `ambiguous_cell_ids`, and `attributed_cell_ids` (`union(unique, ambiguous)`
+  so `total_attributed_cells` never double-counts cells carrying both unique
+  and ambiguous observations), plus `evidence_set_ids` linking back to the
+  hashed `evidence_sets`.
+- `cells_with_multiple_candidates`, `cells_with_multiple_proteins`, and
+  `cells_with_incompatible_observations` make multi-haplotype or ref-better
+  observations explicit instead of merging them into one count.
+- `sample_aggregation.no_result_reason` distinguishes `no_reads`,
+  `no_alt_reads`, `unlabeled_only`, `unmapped_cell_groups`,
+  `no_eligible_pools`, and `no_reconstructed_candidates`, so downstream
+  consumers (such as Vaxrank) can inspect why a locus produced no protein
+  sequence without inferring cell prevalence (`counts_are_not_prevalence=True`).
+
+When a biological sample pools multiple technical libraries via
+`PooledAlignmentFiles` (or a `SampleManifest`), `CellUmiAlleles` and
+`reconstruct_cell_groups` retain `input_library` inside every read's resolved
+label `scope`. Identical raw `CB` strings or `(CB, UB)` pairs in two different
+libraries therefore receive distinct scoped `cell_id` values and are never
+merged by string identity; `shared_raw_barcodes_across_libraries` audits any
+raw barcode strings observed in more than one scoped cell identity.
+
+For multi-sample or multi-timepoint cohorts declared as a `SampleManifest`, use
+`reconstruct_cell_groups_for_samples(variants, manifest, mode=...)` (or
+`reconstruct_cell_groups_from_sample_results(results_by_sample, manifest, ...)`
+and `cell_umi_allele_evidence_for_samples(...)`):
+
+```python
+from isovar import LibraryInput, SampleGroup, SampleManifest, reconstruct_cell_groups_for_samples
+
+manifest = SampleManifest([
+    SampleGroup("tumor_T1", [LibraryInput("tumor_T1", "t1_ont", "t1_ont.bam"),
+                             LibraryInput("tumor_T1", "t1_10x", "t1_10x.bam")]),
+    SampleGroup("tumor_T2", [LibraryInput("tumor_T2", "t2_10x", "t2_10x.bam")]),
+])
+report = reconstruct_cell_groups_for_samples(variants, manifest, mode="library")
+```
+
+Biological samples and timepoints remain strictly separate (`schema =
+"isovar.multi_sample_cell_reconstruction.v1"`), with per-sample reconstructions,
+a `cross_sample_summary` table, and `shared_raw_barcodes_kept_separate` auditing
+raw barcode collisions across samples or libraries.
+
 These are compatibility costs, not posterior probabilities or validated
 expression calls:
 

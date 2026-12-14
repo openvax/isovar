@@ -22,14 +22,44 @@ def _isoseq_step(program):
     return None
 
 
+def _unpack_group(group_key):
+    """Split a scoped read group ``(library_id, rg)`` or plain ``rg`` string."""
+    if isinstance(group_key, tuple) and len(group_key) == 2:
+        return group_key[0], group_key[1]
+    return None, group_key
+
+
+def identity_sort_key(identity):
+    """Stable sort key handling both plain ``rg`` strings and ``(library_id, rg)`` tuples."""
+    group_key = identity[0]
+    if isinstance(group_key, tuple) and len(group_key) == 2:
+        return (1, str(group_key[0]), str(group_key[1]), identity[1], identity[2])
+    return (0, "", str(group_key), identity[1], identity[2])
+
+
+def _header_state(header):
+    """Extract read-group and program-history tables from one SAM header dict."""
+    rg_entries = header.get("RG", []) if header else []
+    read_groups = unique_header_entries(rg_entries)
+    ambiguous_groups = {r.get("ID") for r in rg_entries} - read_groups.keys()
+    return dict(
+        read_groups=read_groups,
+        ambiguous_groups=ambiguous_groups,
+        history=ProgramHistory(header or {}),
+        program_cache={},
+        header_xm_producer=False,
+    )
+
+
 class CellUmiEvidence:
     """Resolve reported CB/UMI labels for one input's eligible alignments.
 
     Parameters
     ----------
     groups : mapping
-        ``(RG, QNAME, segment bits)`` to original records, including retained
-        alternative placements. No records or sequences are changed.
+        ``(RG, QNAME, segment bits)`` (or ``((library_id, RG), QNAME, segment bits)``
+        for explicitly pooled technical libraries) to original records, including
+        retained alternative placements. No records or sequences are changed.
     header : dict
         SAM header. Matching SM/LB identify a shared declared library across RGs.
     sample_id, source : str
@@ -37,6 +67,11 @@ class CellUmiEvidence:
     template_loader : callable, optional
         Load all eligible segment groups for an ``(RG, QNAME)`` pair lazily.
         Used by the disk-backed reconstruction spool to avoid a full key scan.
+    headers_by_library : mapping of str to dict, optional
+        Per-library SAM headers when resolving labels across explicitly pooled
+        technical libraries (`PooledAlignmentFiles`). Each ``input_library`` is
+        included in the resolved label scope so identical barcodes/UMIs in
+        different libraries never merge by string identity.
 
     Notes
     -----
@@ -48,23 +83,40 @@ class CellUmiEvidence:
 
     policy = "isovar.cell_umi_labels.v1"
 
-    def __init__(self, groups, header, sample_id, source, *, template_loader=None):
+    def __init__(self, groups, header, sample_id, source, *, template_loader=None, headers_by_library=None):
         self.groups, self.sample_id, self.source = groups, sample_id, source
-        self.read_groups = unique_header_entries(header.get("RG", []))
-        self.ambiguous_groups = {r.get("ID") for r in header.get("RG", [])} - self.read_groups.keys()
-        self.history = ProgramHistory(header)
-        self.program_cache, self.cache = {}, {}
+        default_state = _header_state(header)
+        self.read_groups = default_state["read_groups"]
+        self.ambiguous_groups = default_state["ambiguous_groups"]
+        self.history = default_state["history"]
+        self.program_cache = default_state["program_cache"]
         self.header_xm_producer = False
+        self._default_state = default_state
+        self._library_states = (
+            {lib_id: _header_state(lib_header) for lib_id, lib_header in headers_by_library.items()}
+            if headers_by_library is not None
+            else {}
+        )
+        self.cache = {}
         self.template_loader = template_loader
         self.templates = defaultdict(list)
         if template_loader is None:
             for identity in groups:
                 self.templates[identity[:2]].append(identity)
 
-    def _xm_program(self, key):
-        if key not in self.program_cache:
-            self.program_cache[key] = self._xm_state(self.history.chain(key))
-        return self.program_cache[key]
+    def _state_for(self, input_library):
+        if input_library is None:
+            return self._default_state
+        if input_library not in self._library_states:
+            self._library_states[input_library] = _header_state({})
+        return self._library_states[input_library]
+
+    def _xm_program(self, key, state=None):
+        state = self._default_state if state is None else state
+        cache = state["program_cache"]
+        if key not in cache:
+            cache[key] = self._xm_state(state["history"].chain(key))
+        return cache[key]
 
     @staticmethod
     def _xm_state(chain):
@@ -84,28 +136,46 @@ class CellUmiEvidence:
                     state = "isoseq_correction_unknown"
         return state
 
-    def _xm_producer(self, read, group):
-        program = self.history.pointer(read, group)
+    def _xm_producer(self, read, group, state=None):
+        state = self._default_state if state is None else state
+        history = state["history"]
+        program = history.pointer(read, group)
         if program is not None:
-            return self._xm_program(program) if isinstance(program, str) else None
+            return self._xm_program(program, state) if isinstance(program, str) else None
         # Without a record/RG pointer, every header lineage must agree. A
         # disconnected aligner/merged input cannot identify this tag's producer.
-        if self.header_xm_producer is False:
-            states = {self._xm_program(key) for key in self.history.leaves}
-            self.header_xm_producer = (
-                next(iter(states)) if self.history.unique and len(states) == 1
-                and self.history.leaves_cover_all() else None)
-        return self.header_xm_producer
+        if state["header_xm_producer"] is False:
+            states = {self._xm_program(key, state) for key in history.leaves}
+            state["header_xm_producer"] = (
+                next(iter(states)) if history.unique and len(states) == 1
+                and history.leaves_cover_all() else None)
+            if state is self._default_state:
+                self.header_xm_producer = state["header_xm_producer"]
+        return state["header_xm_producer"]
 
     def _metadata(self, identity, records=None):
-        group = self.read_groups.get(identity[0], {})
+        input_library, rg_name = _unpack_group(identity[0])
+        state = self._state_for(input_library)
+        read_groups = state["read_groups"]
+        ambiguous_groups = state["ambiguous_groups"]
+        group = read_groups.get(rg_name, {})
         library, sample = group.get("LB") or None, group.get("SM") or None
-        scope_known = bool(library) and identity[0] not in self.ambiguous_groups
-        scope = dict(source=self.source, sample_id=self.sample_id, header_sample=sample, library=library,
-                     read_group=None if scope_known else identity[0],
-                     basis="sample_library" if scope_known else "read_group" if identity[0] else "input")
+        scope_known = bool(library) and rg_name not in ambiguous_groups
+        if input_library is None:
+            scope = dict(source=self.source, sample_id=self.sample_id, header_sample=sample, library=library,
+                         read_group=None if scope_known else rg_name,
+                         basis="sample_library" if scope_known else "read_group" if rg_name else "input")
+        else:
+            # Explicitly retain input_library in scope so identical CB/UMI strings
+            # in distinct pooled libraries never merge by string identity.
+            scope = dict(source=self.source, sample_id=self.sample_id, input_library=input_library,
+                         header_sample=sample, library=library,
+                         read_group=None if scope_known else rg_name,
+                         basis="sample_library" if scope_known else "read_group" if rg_name else "input")
         records_without_complete_label = 0
-        row = dict(identity=list(identity), scope=scope, library_scope_known=scope_known,
+        serialized_identity = [list(identity[0]) if isinstance(identity[0], tuple) else identity[0],
+                               identity[1], identity[2]]
+        row = dict(identity=serialized_identity, scope=scope, library_scope_known=scope_known,
                    status="missing_label", cell_barcode=None, umi=None, umi_tags=[],
                    xm_semantics=[], records_without_complete_label=0, label=None)
         cells, umis, pairs, tags, xm_states = set(), set(), set(), set(), set()
@@ -114,10 +184,10 @@ class CellUmiEvidence:
             values = {tag: read.get_tag(tag) if read.has_tag(tag) else None for tag in ("CB", "UB", "XM")}
             raw_cell |= read.has_tag("CR") or read.has_tag("XC")
             raw_umi |= any(read.has_tag(tag) for tag in ("UR", "RX", "OX"))
-            state = self._xm_producer(read, group) if values["XM"] is not None else None
+            state_xm = self._xm_producer(read, group, state) if values["XM"] is not None else None
             if values["XM"] is not None:
-                xm_states.add(state or "unknown_producer")
-            selected = ["UB"] + (["XM"] if state == "isoseq_corrected" else [])
+                xm_states.add(state_xm or "unknown_producer")
+            selected = ["UB"] + (["XM"] if state_xm == "isoseq_corrected" else [])
             relevant = [values[tag] for tag in ("CB", *selected) if values[tag] is not None]
             if any(not isinstance(v, str) or not v or v.isspace() for v in relevant):
                 invalid = True
@@ -137,7 +207,7 @@ class CellUmiEvidence:
                    umi_tags=sorted(tags), xm_semantics=sorted(xm_states),
                    cell_barcode=next(iter(cells)) if len(cells) == 1 else None,
                    umi=next(iter(umis)) if len(umis) == 1 else None)
-        if identity[0] in self.ambiguous_groups:
+        if rg_name in ambiguous_groups:
             row["status"] = "ambiguous_read_group"
         elif invalid:
             row["status"] = "invalid_tags"
@@ -171,7 +241,9 @@ class CellUmiEvidence:
             for row in rows:
                 if conflict:
                     row.update(status="conflicting_template_labels", label=None)
-                self.cache[tuple(row["identity"])] = row
+                raw_id = row["identity"]
+                key = (tuple(raw_id[0]) if isinstance(raw_id[0], list) else raw_id[0], raw_id[1], raw_id[2])
+                self.cache[key] = row
         return self.cache[identity]
 
     def support(self, identities):
@@ -194,7 +266,7 @@ class CellUmiEvidence:
 
     def evidence(self):
         """JSON-ready policy and per-read label rows for consulted reads and mates."""
-        return dict(policy=self.policy, reads=[self.cache[key] for key in sorted(self.cache)])
+        return dict(policy=self.policy, reads=[self.cache[key] for key in sorted(self.cache, key=identity_sort_key)])
 
 
 # Statuses whose cell barcode cannot be trusted, even when one is present.
@@ -204,7 +276,9 @@ UNTRUSTED_CELL_STATUSES = frozenset(("conflicting_tags", "conflicting_template_l
 
 def missing_label_row(identity):
     """A read whose record was not available to resolve its label."""
-    return dict(identity=list(identity), scope=None, label=None, cell_barcode=None,
+    serialized = [list(identity[0]) if isinstance(identity[0], tuple) else identity[0],
+                  identity[1], identity[2]]
+    return dict(identity=serialized, scope=None, label=None, cell_barcode=None,
                 library_scope_known=False, status="metadata_unavailable")
 
 
