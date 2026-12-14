@@ -130,6 +130,22 @@ class VariantSequence(ValueObject):
             self._hash_cache = cached
         return cached
 
+    def __getstate__(self):
+        # Never pickle process-local hash values across PYTHONHASHSEED boundaries.
+        return {
+            slot: getattr(self, slot)
+            for slot in self._fields
+            if slot != "_hash_cache" and hasattr(self, slot)
+        }
+
+    def __setstate__(self, state):
+        if isinstance(state, tuple) and len(state) == 2 and isinstance(state[1], dict):
+            state = state[1]
+        for slot, value in state.items():
+            if slot != "_hash_cache":
+                setattr(self, slot, value)
+        self._hash_cache = None
+
     def __eq__(self, other):
         if self is other:
             return True
@@ -386,18 +402,29 @@ class VariantSequence(ValueObject):
         # getattr: sequences pickled before this slot existed lack it.
         if getattr(self, "_aligned_positions_cache", None) is None:
             placements = defaultdict(set)
-            for read in self.reads:
-                shift = len(self.prefix) - len(read.prefix)
+            seq_len = len(self)
+            prefix_len = len(self.prefix)
+            # Deduplicate identical (read prefix length, reference_blocks) before
+            # expanding per-base genomic positions; at high depth thousands of
+            # reads share the exact same exon alignment blocks (#89).
+            unique_layouts = {
+                (len(read.prefix), read.reference_blocks)
+                for read in self.reads
+            }
+            for read_prefix_len, ref_blocks in unique_layouts:
+                shift = prefix_len - read_prefix_len
                 previous_end = None
-                for q0, q1, g0, _ in read.reference_blocks:
+                for q0, q1, g0, _ in ref_blocks:
                     # Query bases between blocks are insertions, not unobserved.
                     start = q0 if previous_end is None else previous_end
-                    for query in range(max(start, -shift), min(q1, len(self) - shift)):
+                    lo = start if start > -shift else -shift
+                    hi = q1 if q1 < seq_len - shift else seq_len - shift
+                    for query in range(lo, hi):
                         placements[shift + query].add(g0 + query - q0 if query >= q0 else None)
                     previous_end = q1
             self._aligned_positions_cache = tuple(
                 tuple(sorted(placements[offset], key=lambda g: (g is None, g)))
-                if offset in placements else () for offset in range(len(self)))
+                if offset in placements else () for offset in range(seq_len))
         return self._aligned_positions_cache
 
     def min_coverage(self):

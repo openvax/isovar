@@ -243,23 +243,44 @@ def phasing_support(variant_to_reads):
     names_by_id = {}
     for variant, reads in variant_to_reads.items():
         for read in reads:
-            constraints = alignment_constraints((read,))
-            for fragment in fragment_ids((read,)):
-                observations[fragment][variant].append((constraints, read))
+            sa = getattr(read, "source_alignments", ())
+            if len(sa) == 1:
+                seg_key, placement = sa[0]
+                fragment = seg_key[:2]
+                observations[fragment][variant].append(({seg_key: placement}, read))
                 names_by_id[fragment] = getattr(read, "name", read)
+            else:
+                constraints = alignment_constraints((read,))
+                for fragment in fragment_ids((read,)):
+                    observations[fragment][variant].append((constraints, read))
+                    names_by_id[fragment] = getattr(read, "name", read)
     support = defaultdict(dict)
     for fragment, by_variant in observations.items():
+        if len(by_variant) < 2:
+            continue
         placements = defaultdict(set)
+        has_conflict = False
         for reads in by_variant.values():
             for constraints, _ in reads:
                 for segment, placement in constraints.items():
-                    placements[segment].add(placement)
-        for (variant, reads), (other, other_reads) in combinations(by_variant.items(), 2):
-            if any(compatible_phasing_alignments(constraints, read, other_read, placements)
-                   for constraints, read in reads for _, other_read in other_reads):
+                    pset = placements[segment]
+                    pset.add(placement)
+                    if len(pset) > 1:
+                        has_conflict = True
+        if not has_conflict:
+            # Every segment of this fragment has one unique placement across all
+            # observed variants, so every variant pair is jointly compatible (#89).
+            for variant, other in combinations(by_variant.keys(), 2):
                 shared = support[variant].setdefault(other, set())
                 shared.add(fragment)
                 support[other][variant] = shared
+        else:
+            for (variant, reads), (other, other_reads) in combinations(by_variant.items(), 2):
+                if any(compatible_phasing_alignments(constraints, read, other_read, placements)
+                       for constraints, read in reads for _, other_read in other_reads):
+                    shared = support[variant].setdefault(other, set())
+                    shared.add(fragment)
+                    support[other][variant] = shared
     return support, names_by_id
 
 

@@ -35,6 +35,7 @@ nav:
   - Running the pipeline:
       - Collecting and counting RNA reads: read-collection.md
       - Multiple samples and technical libraries: multi-sample-and-libraries.md
+      - Performance and parallel execution: performance.md
       - Read eligibility across platforms: read-processing-audit.md
       - Shared RNA reconstruction and support: rna-reconstruction.md
       - Common RNA feature support: rna-feature-support.md

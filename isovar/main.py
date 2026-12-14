@@ -14,8 +14,10 @@
 """Top-level ``run_isovar`` pipeline entry point combining read collection, assembly, translation, and filtering."""
 
 from collections import OrderedDict
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack
 import os
+import pickle
 
 from pysam import AlignmentFile
 from varcode import GermlineContext, VariantCollection, load_vcf
@@ -93,6 +95,185 @@ def _assess_and_select(creator, variant, read_evidence, transcript_id_whitelist)
     return assessment, creator.protein_sequences_from_assessment(assessment)
 
 
+def _partition_indexed_variants(variants, num_workers):
+    """Partition ``(index, variant)`` pairs into up to ``num_workers`` chunks.
+
+    Keeps nearby same-contig variants together so windowed BAM fetches remain
+    local while preserving original indices for exact order restoration (#89).
+    """
+    n = len(variants)
+    k = min(num_workers, n)
+    if k <= 1:
+        return [list(enumerate(variants))]
+
+    by_contig = OrderedDict()
+    for idx, variant in enumerate(variants):
+        by_contig.setdefault(getattr(variant, "contig", None), []).append((idx, variant))
+
+    contig_groups = list(by_contig.values())
+    if len(contig_groups) >= k:
+        # Longest-processing-time greedy bin packing across contigs.
+        contig_groups.sort(key=len, reverse=True)
+        buckets = [[] for _ in range(k)]
+        sizes = [0] * k
+        for group in contig_groups:
+            target = min(range(k), key=sizes.__getitem__)
+            buckets[target].extend(group)
+            sizes[target] += len(group)
+        return [b for b in buckets if b]
+
+    # Fewer contigs than workers: preserve contiguous runs within each contig.
+    ordered_pairs = [pair for group in contig_groups for pair in group]
+    chunk_size = (n + k - 1) // k
+    return [
+        ordered_pairs[start : start + chunk_size]
+        for start in range(0, n, chunk_size)
+        if ordered_pairs[start : start + chunk_size]
+    ]
+
+
+def _resolve_worker_alignment_spec(alignment_file):
+    """Return a picklable path or SampleGroup for worker processes, or None."""
+    from .sample_manifest import SampleGroup
+
+    if isinstance(alignment_file, (str, os.PathLike)):
+        return os.fspath(alignment_file)
+    if isinstance(alignment_file, SampleGroup):
+        if all(lib.path is not None for lib in alignment_file.libraries):
+            return alignment_file
+        return None
+    raw_name = getattr(alignment_file, "filename", None)
+    if isinstance(raw_name, bytes):
+        raw_name = raw_name.decode("utf-8", errors="replace")
+    if isinstance(raw_name, str) and raw_name and os.path.isfile(raw_name):
+        return raw_name
+    return None
+
+
+def _run_phase1_for_variants(
+    indexed_variants,
+    alignment_file,
+    *,
+    transcript_id_whitelist,
+    read_collector,
+    protein_sequence_creator,
+    filter_thresholds,
+    filter_flags,
+    known_variants,
+    germline_context,
+    resolved_nc_catalog,
+    resolved_nc_index,
+    resolved_sample_id,
+    resolved_library_ids,
+    rna_source_name,
+):
+    effective_sample_id = resolved_sample_id or "sample"
+    chunk_variants = [v for _, v in indexed_variants]
+    read_evidence_gen = read_collector.read_evidence_generator(
+        variants=chunk_variants,
+        alignment_file=alignment_file,
+    )
+    chunk_results = []
+    for (orig_idx, _), (variant, read_evidence) in zip(indexed_variants, read_evidence_gen):
+        assessment, protein_sequences = _assess_and_select(
+            protein_sequence_creator, variant, read_evidence, transcript_id_whitelist
+        )
+        protein_sequences = [p.with_known_variants(known_variants) for p in protein_sequences]
+        nc_orf_result = assess_variant_nc_orfs(
+            variant,
+            read_evidence,
+            resolved_nc_catalog,
+            resolved_nc_index,
+            protein_sequence_creator,
+            sample_id=effective_sample_id,
+            source=rna_source_name,
+            known_variants=known_variants,
+        )
+        if read_evidence.alt_reads:
+            predicted_effect_kwargs = dict(
+                variant=variant,
+                transcript_id_whitelist=transcript_id_whitelist,
+            )
+            if germline_context is not None:
+                predicted_effect_kwargs["germline"] = germline_context
+            predicted_effect = top_varcode_effect(**predicted_effect_kwargs)
+            predicted_effect_loader = None
+        else:
+            predicted_effect = None
+            predicted_effect_loader = _LazyPredictedEffect(
+                variant=variant,
+                transcript_id_whitelist=transcript_id_whitelist,
+                germline=germline_context,
+            )
+        isovar_result = IsovarResult(
+            variant=variant,
+            predicted_effect=predicted_effect,
+            read_evidence=read_evidence,
+            sorted_protein_sequences=protein_sequences,
+            protein_sequence_settings=protein_sequence_creator.settings(),
+            rna_assessment=assessment,
+            nc_orf_result=nc_orf_result,
+            sample_id=resolved_sample_id,
+            library_ids=resolved_library_ids,
+            _predicted_effect_loader=predicted_effect_loader,
+        )
+        isovar_result = apply_filters(
+            isovar_result,
+            filter_thresholds=filter_thresholds,
+            filter_flags=filter_flags,
+        )
+        chunk_results.append((orig_idx, isovar_result))
+    return chunk_results
+
+
+def _phase1_worker_entrypoint(payload):
+    """Top-level picklable worker for bounded parallel Phase-1 reconstruction (#89)."""
+    from .sample_manifest import SampleGroup
+
+    (
+        indexed_variants,
+        alignment_spec,
+        transcript_id_whitelist,
+        read_collector,
+        protein_sequence_creator,
+        filter_thresholds,
+        filter_flags,
+        known_variants,
+        germline_context,
+        nc_orf_catalog,
+        resolved_sample_id,
+        resolved_library_ids,
+        rna_source_name,
+    ) = payload
+
+    genome = indexed_variants[0][1].genome if indexed_variants else None
+    resolved_nc_catalog, resolved_nc_index = resolve_nc_orf_catalog(
+        nc_orf_catalog, genome=genome
+    )
+    with ExitStack() as stack:
+        if isinstance(alignment_spec, SampleGroup):
+            # Each worker uses 1 htslib decompression thread to avoid N*M oversubscription.
+            aln = stack.enter_context(alignment_spec.open_alignments(decompression_threads=1))
+        else:
+            aln = stack.enter_context(AlignmentFile(alignment_spec, threads=1))
+        return _run_phase1_for_variants(
+            indexed_variants,
+            aln,
+            transcript_id_whitelist=transcript_id_whitelist,
+            read_collector=read_collector,
+            protein_sequence_creator=protein_sequence_creator,
+            filter_thresholds=filter_thresholds,
+            filter_flags=filter_flags,
+            known_variants=known_variants,
+            germline_context=germline_context,
+            resolved_nc_catalog=resolved_nc_catalog,
+            resolved_nc_index=resolved_nc_index,
+            resolved_sample_id=resolved_sample_id,
+            resolved_library_ids=resolved_library_ids,
+            rna_source_name=rna_source_name,
+        )
+
+
 def run_isovar(
         variants,
         alignment_file,
@@ -113,7 +294,8 @@ def run_isovar(
         sv_genome=None,
         sv_options=None,
         sample_id=None,
-        library_ids=None):
+        library_ids=None,
+        num_workers=1):
     """
     This is the main entrypoint into the Isovar library, which collects
     RNA reads supporting variants and translates their coding sequence
@@ -177,8 +359,17 @@ def run_isovar(
         beyond errors. Downstream adapters inherit this value.
 
     decompression_threads : int
-        Number of threads used by htslib to decompress BAM/CRAM
-        files opened from a path.
+        Number of threads used by htslib to decompress BAM/CRAM files opened
+        from a path. Accelerates BGZF/CRAM I/O decoding only, not Python read
+        filtering, assembly, translation, or phasing.
+
+    num_workers : int
+        Number of worker processes used to parallelize independent per-variant
+        read collection, assembly, and translation (default ``1``, serial).
+        Cross-variant phasing, germline phasing, input ordering, fragment
+        identities, and competing paths are preserved identically across worker
+        counts. Workers open BAM/CRAM handles with 1 htslib decompression
+        thread each to bound total CPU usage.
 
     germline_variants : varcode.VariantCollection, iterable of varcode.Variant, str or None
         Variants from a matched normal sample, or the path of their VCF
@@ -237,6 +428,8 @@ def run_isovar(
     """
     validate_phasing_rates(phasing_error_rate, max_p_value_for_phasing)
     phasing_error_rates = validate_locus_error_rates(phasing_error_rates)
+    if isinstance(num_workers, bool) or not isinstance(num_workers, int) or num_workers < 1:
+        raise ValueError(f"num_workers must be a positive integer, got {num_workers!r}")
     if filter_thresholds is None:
         filter_thresholds = OrderedDict(DEFAULT_FILTER_THRESHOLDS)
 
@@ -267,6 +460,10 @@ def run_isovar(
         GermlineContext.from_variants(
             germline_collection if germline_collection is not None else germline_variants)
         if germline_variants else None)
+
+    worker_alignment_spec = (
+        _resolve_worker_alignment_spec(alignment_file) if num_workers > 1 else None
+    )
 
     with ExitStack() as stack:
         from .sample_manifest import PooledAlignmentFiles, SampleGroup
@@ -302,65 +499,70 @@ def run_isovar(
             protein_sequence_creator = ProteinSequenceCreator()
 
         genome = variants[0].genome if variants else None
-        resolved_nc_catalog, resolved_nc_index = resolve_nc_orf_catalog(
-            nc_orf_catalog, genome=genome)
         raw_bam_name = getattr(alignment_file, "filename", None)
         if isinstance(raw_bam_name, bytes):
             raw_bam_name = raw_bam_name.decode("utf-8", errors="replace")
         rna_source_name = str(raw_bam_name) if raw_bam_name else "rna"
         effective_sample_id = resolved_sample_id or "sample"
 
-        # create generator which returns (Variant, ReadEvidence) pairs
-        read_evidence_gen = \
-            read_collector.read_evidence_generator(
-               variants=variants,
-               alignment_file=alignment_file)
+        results = None
+        if num_workers > 1 and len(variants) > 1 and worker_alignment_spec is not None:
+            chunks = _partition_indexed_variants(variants, num_workers)
+            if len(chunks) > 1:
+                payloads = [
+                    (
+                        chunk,
+                        worker_alignment_spec,
+                        transcript_id_whitelist,
+                        read_collector,
+                        protein_sequence_creator,
+                        filter_thresholds,
+                        filter_flags,
+                        known_variants,
+                        germline_context,
+                        nc_orf_catalog,
+                        resolved_sample_id,
+                        resolved_library_ids,
+                        rna_source_name,
+                    )
+                    for chunk in chunks
+                ]
+                try:
+                    # Verify picklability upfront before spawning worker processes.
+                    pickle.dumps(payloads[0])
+                except (pickle.PicklingError, TypeError, AttributeError) as error:
+                    logger.warning(
+                        "Falling back to num_workers=1 because inputs are not picklable: %s",
+                        error,
+                    )
+                else:
+                    ordered_pairs = []
+                    with ProcessPoolExecutor(max_workers=len(chunks)) as pool:
+                        for chunk_pairs in pool.map(_phase1_worker_entrypoint, payloads):
+                            ordered_pairs.extend(chunk_pairs)
+                    ordered_pairs.sort(key=lambda item: item[0])
+                    results = [res for _, res in ordered_pairs]
 
-        results = []
-        for variant, read_evidence in read_evidence_gen:
-            assessment, protein_sequences = _assess_and_select(
-                protein_sequence_creator, variant, read_evidence, transcript_id_whitelist)
-            protein_sequences = [p.with_known_variants(known_variants) for p in protein_sequences]
-            nc_orf_result = assess_variant_nc_orfs(
-                variant,
-                read_evidence,
-                resolved_nc_catalog,
-                resolved_nc_index,
-                protein_sequence_creator,
-                sample_id=effective_sample_id,
-                source=rna_source_name,
-                known_variants=known_variants)
-            if read_evidence.alt_reads:
-                predicted_effect_kwargs = dict(
-                    variant=variant,
-                    transcript_id_whitelist=transcript_id_whitelist)
-                if germline_context is not None:
-                    predicted_effect_kwargs["germline"] = germline_context
-                predicted_effect = top_varcode_effect(**predicted_effect_kwargs)
-                predicted_effect_loader = None
-            else:
-                predicted_effect = None
-                predicted_effect_loader = _LazyPredictedEffect(
-                    variant=variant,
-                    transcript_id_whitelist=transcript_id_whitelist,
-                    germline=germline_context,
-                )
-            isovar_result = IsovarResult(
-                variant=variant,
-                predicted_effect=predicted_effect,
-                read_evidence=read_evidence,
-                sorted_protein_sequences=protein_sequences,
-                protein_sequence_settings=protein_sequence_creator.settings(),
-                rna_assessment=assessment,
-                nc_orf_result=nc_orf_result,
-                sample_id=resolved_sample_id,
-                library_ids=resolved_library_ids,
-                _predicted_effect_loader=predicted_effect_loader)
-            isovar_result = apply_filters(
-                isovar_result,
+        if results is None:
+            resolved_nc_catalog, resolved_nc_index = resolve_nc_orf_catalog(
+                nc_orf_catalog, genome=genome)
+            ordered_pairs = _run_phase1_for_variants(
+                list(enumerate(variants)),
+                alignment_file,
+                transcript_id_whitelist=transcript_id_whitelist,
+                read_collector=read_collector,
+                protein_sequence_creator=protein_sequence_creator,
                 filter_thresholds=filter_thresholds,
-                filter_flags=filter_flags)
-            results.append(isovar_result)
+                filter_flags=filter_flags,
+                known_variants=known_variants,
+                germline_context=germline_context,
+                resolved_nc_catalog=resolved_nc_catalog,
+                resolved_nc_index=resolved_nc_index,
+                resolved_sample_id=resolved_sample_id,
+                resolved_library_ids=resolved_library_ids,
+                rna_source_name=rna_source_name,
+            )
+            results = [res for _, res in ordered_pairs]
         if germline_variants:
             results = [
                 result.clone_with_updates(germline_read_evidence=evidence)

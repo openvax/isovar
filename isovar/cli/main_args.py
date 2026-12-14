@@ -28,6 +28,7 @@ from .validation import (
     CommandInputError,
     germline_variants_from_args,
     open_fraction,
+    positive_int,
     variant_collection_from_args,
 )
 
@@ -62,6 +63,15 @@ def make_isovar_arg_parser(**kwargs):
                        help="Per-locus calibration, as written by isovar calibrate-phasing: JSON rows "
                             "with contig, start, ref, alt, ref_to_alt and alt_to_ref, one per input "
                             "variant they apply to (VCF-style or normalized alleles).")
+    perf_group = parser.add_argument_group("Parallel execution")
+    perf_group.add_argument(
+        "--num-workers",
+        type=positive_int,
+        default=1,
+        help="Number of worker processes for parallel per-variant read collection, "
+             "assembly, and translation (default %(default)s, serial; preserves exact "
+             "input order and cross-variant phasing).",
+    )
     return parser
 
 
@@ -138,6 +148,8 @@ def run_isovar_from_parsed_args(args, *, alignment_file=None, read_collector=Non
     sv_kwargs = sv_kwargs_from_args(args, variants)
     if alignment_file is None:
         alignment_file = alignment_file_from_args(args)
+    num_workers = getattr(args, "num_workers", 1)
+    extra = {"num_workers": num_workers} if num_workers != 1 else {}
     return runner(
         variants=variants,
         alignment_file=alignment_file,
@@ -146,4 +158,5 @@ def run_isovar_from_parsed_args(args, *, alignment_file=None, read_collector=Non
         filter_thresholds=filter_thresholds,
         germline_variants=germline_variants,
         **phasing_parameters_from_args(args, variants),
-        **sv_kwargs)
+        **sv_kwargs,
+        **extra)
