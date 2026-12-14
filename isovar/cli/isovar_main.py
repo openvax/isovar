@@ -64,6 +64,7 @@ def isovar_results_dataframe_from_args(args):
                 filter_thresholds=filter_threshold_dict_from_args(args),
                 germline_variants=germline_variants,
                 decompression_threads=args.num_rna_decompression_threads,
+                num_workers=getattr(args, "num_workers", 1),
                 **phasing_parameters_from_args(args, variants),
                 **sv_kwargs,
             )

@@ -126,6 +126,27 @@ class AlleleRead(ValueObject):
             self._hash_cache = cached
         return cached
 
+    def __getstate__(self):
+        # Never pickle process-local hash values across PYTHONHASHSEED boundaries.
+        slots = (
+            slot
+            for cls in type(self).__mro__
+            for slot in getattr(cls, "__slots__", ())
+        )
+        return {
+            slot: getattr(self, slot)
+            for slot in slots
+            if slot != "_hash_cache" and hasattr(self, slot)
+        }
+
+    def __setstate__(self, state):
+        if isinstance(state, tuple) and len(state) == 2 and isinstance(state[1], dict):
+            state = state[1]
+        for slot, value in state.items():
+            if slot != "_hash_cache":
+                setattr(self, slot, value)
+        self._hash_cache = None
+
     def __eq__(self, other):
         if self is other:
             return True
