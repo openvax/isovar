@@ -1,0 +1,561 @@
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Regression tests for explicit multi-BAM sample & technical-library grouping (#91)."""
+
+import json
+from pathlib import Path
+
+import pandas as pd
+import pysam
+import pytest
+from pyensembl import ensembl_grch37
+from varcode import Variant
+
+import isovar
+from isovar import (
+    LibraryInput,
+    PooledAlignmentFiles,
+    ReadCollector,
+    SampleGroup,
+    SampleManifest,
+    run_isovar,
+    run_isovar_samples,
+    sample_allele_counts_to_dataframe,
+    sample_results_to_dataframe,
+    validate_compatible_references,
+)
+from isovar.cli import isovar_allele_counts, isovar_main
+from isovar.read_identity import source_library_ids
+
+
+def _write_indexed_bam(path: Path, header: dict, specs: list[dict]) -> Path:
+    unsorted = path.with_suffix(".unsorted.bam")
+    with pysam.AlignmentFile(str(unsorted), "wb", header=header) as out:
+        for spec in specs:
+            seg = pysam.AlignedSegment(out.header)
+            seg.query_name = spec["qname"]
+            seg.query_sequence = spec["seq"]
+            seg.flag = spec.get("flag", 0)
+            seg.reference_id = spec.get("reference_id", 0)
+            seg.reference_start = spec["start"]
+            seg.mapping_quality = spec.get("mapq", 60)
+            seg.cigartuples = spec.get("cigartuples", [(0, len(spec["seq"]))])
+            seg.query_qualities = pysam.qualitystring_to_array("I" * len(spec["seq"]))
+            if "next_reference_id" in spec:
+                seg.next_reference_id = spec["next_reference_id"]
+                seg.next_reference_start = spec["next_reference_start"]
+            if "rg" in spec and spec["rg"] is not None:
+                seg.set_tag("RG", spec["rg"])
+            out.write(seg)
+    pysam.sort("-o", str(path), str(unsorted))
+    pysam.index(str(path))
+    unsorted.unlink()
+    return path
+
+
+def _tp53_exon_fixture():
+    """Return a clean TP53 GRCh37 exon window and two nearby SNVs on the same exon."""
+    tx = ensembl_grch37.transcript_by_id("ENST00000269305")
+    cds_coords = list(tx.start_codon_positions) + list(tx.stop_codon_positions)
+    cds_min, cds_max = min(cds_coords), max(cds_coords)
+    # Pick an interior coding exon >120 bp so two SNVs sit comfortably on one read.
+    coding_exons = [
+        exon for exon in tx.exons
+        if exon.end - exon.start >= 120
+        and exon.start >= cds_min
+        and exon.end <= cds_max
+    ]
+    exon = coding_exons[0]
+    exon_len = exon.end - exon.start + 1
+    # Reconstruct forward-strand genomic sequence across the exon from transcript sequence.
+    # For minus-strand TP53, reverse-complement the transcript slice for this exon.
+    tx_seq = tx.sequence
+    offset = 0
+    exon_tx_seq = None
+    for ex in tx.exons:
+        ex_len = ex.end - ex.start + 1
+        if ex.id == exon.id:
+            exon_tx_seq = tx_seq[offset : offset + ex_len]
+            break
+        offset += ex_len
+    assert exon_tx_seq is not None and len(exon_tx_seq) == exon_len
+    comp = str.maketrans("ACGT", "TGCA")
+    genomic_seq = exon_tx_seq.translate(comp)[::-1] if tx.strand == "-" else exon_tx_seq
+
+    idx1 = 35
+    idx2 = 50
+    alt_map = {"A": "G", "G": "A", "C": "T", "T": "C"}
+    ref1 = genomic_seq[idx1]
+    alt1 = alt_map[ref1]
+    ref2 = genomic_seq[idx2]
+    alt2 = alt_map[ref2]
+    v1 = Variant(tx.contig, exon.start + idx1, ref1, alt1, ensembl_grch37)
+    v2 = Variant(tx.contig, exon.start + idx2, ref2, alt2, ensembl_grch37)
+    return tx, exon, genomic_seq, idx1, idx2, v1, v2
+
+
+def _mutate(seq: str, edits: dict[int, str]) -> str:
+    chars = list(seq)
+    for pos, base in edits.items():
+        chars[pos] = base
+    return "".join(chars)
+
+
+def test_separate_samples_never_pool_counts_assemblies_or_phasing(tmp_path):
+    """#91: Separate biological samples keep allele counts, assemblies, and phasing isolated."""
+    tx, exon, genomic_seq, idx1, idx2, v1, v2 = _tp53_exon_fixture()
+    header = {
+        "HD": {"VN": "1.6", "SO": "coordinate"},
+        "SQ": [{"SN": str(tx.contig), "LN": 81195210}],
+    }
+    start0 = exon.start - 1
+
+    # Sample T0 (baseline): 2 ref reads at v1, 0 alt reads at v1, 2 alt reads at v2.
+    seq_v2_only = _mutate(genomic_seq, {idx2: v2.alt})
+    bam_t0 = _write_indexed_bam(
+        tmp_path / "t0.bam",
+        header,
+        [
+            {"qname": "r1", "seq": seq_v2_only, "start": start0},
+            {"qname": "r2", "seq": seq_v2_only, "start": start0},
+        ],
+    )
+    # Sample T1 (treated): 3 alt reads carrying BOTH v1 and v2 in cis.
+    seq_both = _mutate(genomic_seq, {idx1: v1.alt, idx2: v2.alt})
+    bam_t1 = _write_indexed_bam(
+        tmp_path / "t1.bam",
+        header,
+        [
+            {"qname": "r1", "seq": seq_both, "start": start0},
+            {"qname": "r2", "seq": seq_both, "start": start0},
+            {"qname": "r3", "seq": seq_both, "start": start0},
+        ],
+    )
+
+    manifest = SampleManifest.from_separate_samples(
+        [bam_t0, bam_t1],
+        sample_ids=["T0", "T1"],
+        reference_name="GRCh37",
+    )
+    assert manifest.sample_ids == ("T0", "T1")
+    assert all(not g.is_pooled for g in manifest.samples)
+
+    by_sample = run_isovar_samples(
+        [v1, v2],
+        manifest,
+        nc_orf_catalog=False,
+        min_shared_fragments_for_phasing=2,
+    )
+    assert list(by_sample.keys()) == ["T0", "T1"]
+
+    t0_v1, t0_v2 = by_sample["T0"]
+    t1_v1, t1_v2 = by_sample["T1"]
+
+    # T0 stays completely uncontaminated by T1's alt reads or phasing!
+    assert t0_v1.sample_id == "T0"
+    assert t0_v1.num_alt_reads == 0
+    assert t0_v1.num_ref_reads == 2
+    assert t0_v1.phased_variants_in_supporting_reads == set()
+    assert t0_v2.num_alt_reads == 2
+    assert t0_v2.phased_variants_in_supporting_reads == set()
+
+    # T1 has its own alt support and cis phasing independently.
+    assert t1_v1.sample_id == "T1"
+    assert t1_v1.num_alt_reads == 3
+    assert v2 in t1_v1.phased_variants_in_supporting_reads
+    assert v1 in t1_v2.phased_variants_in_supporting_reads
+
+    # Tidy comparison DataFrame retains stable variant IDs and sample labels.
+    df = sample_results_to_dataframe(by_sample)
+    assert list(df["sample_id"]) == ["T0", "T0", "T1", "T1"]
+    assert list(df["library_ids"]) == ["T0", "T0", "T1", "T1"]
+    assert list(df["variant"]) == [
+        v1.short_description,
+        v2.short_description,
+        v1.short_description,
+        v2.short_description,
+    ]
+    assert list(df["num_alt_reads"]) == [0, 2, 3, 3]
+
+    # Single-BAM API remains completely unchanged (no sample_id column added).
+    single_results = run_isovar([v1, v2], str(bam_t1), nc_orf_catalog=False)
+    single_df = isovar.isovar_results_to_dataframe(single_results)
+    assert "sample_id" not in single_df.columns
+    assert list(single_df["num_alt_reads"]) == [3, 3]
+
+
+def test_pooled_technical_libraries_preserve_provenance_and_avoid_qname_collisions(tmp_path):
+    """#91: Pooled libraries combine counts/assemblies while scoping QNAMEs & RGs by library."""
+    tx, exon, genomic_seq, idx1, idx2, v1, v2 = _tp53_exon_fixture()
+    header = {
+        "HD": {"VN": "1.6", "SO": "coordinate"},
+        "SQ": [{"SN": str(tx.contig), "LN": 81195210}],
+        "RG": [{"ID": "RG1", "SM": "P1"}],
+    }
+    start0 = exon.start - 1
+
+    # Library A has read "shared_qname" (R1, RG1) supporting ONLY v1 (ref at v2).
+    # Library B ALSO has read "shared_qname" (R2, RG1) supporting ONLY v2 (ref at v1).
+    # Plus both libraries carry a distinct alt read at v1 to test pooled support.
+    seq_v1_only = _mutate(genomic_seq, {idx1: v1.alt})
+    seq_v2_only = _mutate(genomic_seq, {idx2: v2.alt})
+    seq_both = _mutate(genomic_seq, {idx1: v1.alt, idx2: v2.alt})
+
+    bam_a = _write_indexed_bam(
+        tmp_path / "libA.bam",
+        header,
+        [
+            {"qname": "shared_qname", "seq": seq_v1_only, "start": start0, "flag": 0x41, "rg": "RG1"},
+            {"qname": "libA_cis_1", "seq": seq_both, "start": start0, "rg": "RG1"},
+            {"qname": "dup_name", "seq": seq_v1_only, "start": start0, "rg": None},
+        ],
+    )
+    bam_b = _write_indexed_bam(
+        tmp_path / "libB.bam",
+        header,
+        [
+            # Same QNAME + same RG1 + complementary mate flag (0x81) as libA's 0x41!
+            # Must NEVER merge with libA's read and must NEVER falsely phase v1+v2!
+            {"qname": "shared_qname", "seq": seq_v2_only, "start": start0, "flag": 0x81, "rg": "RG1"},
+            {"qname": "libB_cis_1", "seq": seq_both, "start": start0, "rg": "RG1"},
+            {"qname": "dup_name", "seq": seq_v1_only, "start": start0, "rg": None},
+        ],
+    )
+
+    manifest = SampleManifest.from_pooled_libraries(
+        "patient_1",
+        [bam_a, bam_b],
+        library_ids=["libA", "libB"],
+        reference_name="GRCh37",
+    )
+    assert manifest.samples[0].is_pooled is True
+
+    by_sample = run_isovar_samples(
+        [v1, v2],
+        manifest,
+        nc_orf_catalog=False,
+        min_shared_fragments_for_phasing=2,
+    )
+    res_v1, res_v2 = by_sample["patient_1"]
+
+    assert res_v1.sample_id == "patient_1"
+    assert res_v1.library_ids == ("libA", "libB")
+
+    # v1 alt reads: libA(shared_qname, libA_cis_1, dup_name) + libB(libB_cis_1, dup_name) = 5 distinct reads/fragments!
+    # Crucially, "dup_name" in libA and "dup_name" in libB are NOT collapsed!
+    assert res_v1.num_alt_reads == 5
+    assert res_v1.num_alt_fragments == 5
+    # v1 ref reads: libB(shared_qname) = 1.
+    assert res_v1.num_ref_reads == 1
+    assert res_v1.num_ref_fragments == 1
+
+    # v2 alt reads: libA(libA_cis_1) + libB(shared_qname, libB_cis_1) = 3 distinct reads/fragments!
+    assert res_v2.num_alt_reads == 3
+    assert res_v2.num_alt_fragments == 3
+
+    # Verify library provenance is preserved on collected reads.
+    assert source_library_ids(res_v1.read_evidence.alt_reads) == ("libA", "libB")
+    # Confirm "shared_qname" in libA and libB were NOT merged into one mate pair.
+    shared_v1_reads = [r for r in res_v1.read_evidence.alt_reads if r.name == "shared_qname"]
+    assert len(shared_v1_reads) == 1
+    assert shared_v1_reads[0].source_read_count == 1
+    assert shared_v1_reads[0].source_alignments[0][0][0] == ("libA", "RG1")
+
+    # Phasing check: libA_cis_1 + libB_cis_1 share v1 & v2 (2 real cis fragments),
+    # while "shared_qname" (v1 in libA, v2 in libB) is NOT counted as a shared fragment!
+    assert v2 in res_v1.phased_variants_in_supporting_reads
+    # With threshold=3, only 2 genuine cis fragments exist -> must NOT phase!
+    strict = run_isovar_samples(
+        [v1, v2],
+        manifest,
+        nc_orf_catalog=False,
+        min_shared_fragments_for_phasing=3,
+    )
+    assert strict["patient_1"][0].phased_variants_in_supporting_reads == set()
+
+
+def test_pooled_germline_evidence_handles_different_contig_orders(tmp_path):
+    """#91: Pooled germline phasing works across libraries with different contig header orders."""
+    tx, exon, genomic_seq, idx1, idx2, v_somatic, v_germline = _tp53_exon_fixture()
+    start0 = exon.start - 1
+    seq_cis = _mutate(genomic_seq, {idx1: v_somatic.alt, idx2: v_germline.alt})
+
+    # Lib A puts contig 17 at reference_id=0; Lib B puts contig 17 at reference_id=1.
+    header_a = {
+        "HD": {"VN": "1.6", "SO": "coordinate"},
+        "SQ": [
+            {"SN": str(tx.contig), "LN": 81195210},
+            {"SN": "1", "LN": 249250621},
+        ],
+    }
+    header_b = {
+        "HD": {"VN": "1.6", "SO": "coordinate"},
+        "SQ": [
+            {"SN": "1", "LN": 249250621},
+            {"SN": str(tx.contig), "LN": 81195210},
+        ],
+    }
+    bam_a = _write_indexed_bam(
+        tmp_path / "germ_a.bam",
+        header_a,
+        [{"qname": "q1", "seq": seq_cis, "start": start0, "reference_id": 0}],
+    )
+    bam_b = _write_indexed_bam(
+        tmp_path / "germ_b.bam",
+        header_b,
+        [{"qname": "q1", "seq": seq_cis, "start": start0, "reference_id": 1}],
+    )
+
+    group = SampleGroup(
+        sample_id="P_germ",
+        libraries=(
+            LibraryInput(sample_id="P_germ", library_id="libA", path=bam_a),
+            LibraryInput(sample_id="P_germ", library_id="libB", path=bam_b),
+        ),
+    )
+    results = run_isovar(
+        [v_somatic],
+        group,
+        germline_variants=[v_germline],
+        nc_orf_catalog=False,
+    )
+    assert len(results) == 1
+    germline_ev = results[0].germline_read_evidence
+    assert v_germline in germline_ev
+    assert len(germline_ev[v_germline].alt_reads) == 2
+    assert source_library_ids(germline_ev[v_germline].alt_reads) == ("libA", "libB")
+
+
+def test_reference_compatibility_validation_rejects_mismatches_and_accepts_chr_aliases(tmp_path):
+    """#91: Pooling validates declared references and BAM contig lengths."""
+    bam_grch37 = _write_indexed_bam(
+        tmp_path / "g37.bam",
+        {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "1", "LN": 249250621}]},
+        [],
+    )
+    bam_grch37_chr = _write_indexed_bam(
+        tmp_path / "g37_chr.bam",
+        {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": 249250621}]},
+        [],
+    )
+    bam_grch38 = _write_indexed_bam(
+        tmp_path / "g38.bam",
+        {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": 248956422}]},
+        [],
+    )
+    bam_disjoint = _write_indexed_bam(
+        tmp_path / "mouse.bam",
+        {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chrUn_custom", "LN": 10000}]},
+        [],
+    )
+
+    # Matching lengths with 1 vs chr1 alias -> allowed!
+    with pysam.AlignmentFile(str(bam_grch37)) as a, pysam.AlignmentFile(str(bam_grch37_chr)) as b:
+        pooled = PooledAlignmentFiles("S1", [("a", a), ("b", b)])
+        assert pooled.library_ids == ("a", "b")
+
+    # GRCh37 vs GRCh38 contig length mismatch -> rejected!
+    with pysam.AlignmentFile(str(bam_grch37)) as a, pysam.AlignmentFile(str(bam_grch38)) as b:
+        with pytest.raises(ValueError, match="incompatible lengths"):
+            PooledAlignmentFiles("S1", [("g37", a), ("g38", b)])
+
+    # Disjoint headers -> rejected!
+    with pysam.AlignmentFile(str(bam_grch37)) as a, pysam.AlignmentFile(str(bam_disjoint)) as b:
+        with pytest.raises(ValueError, match="no compatible contigs"):
+            validate_compatible_references([("human", a), ("other", b)])
+
+    # Conflicting declared reference names -> rejected even before opening BAMs!
+    with pytest.raises(ValueError, match="incompatible references"):
+        SampleGroup(
+            sample_id="S1",
+            libraries=(
+                LibraryInput("S1", "lib1", path=bam_grch37, reference_name="GRCh37"),
+                LibraryInput("S1", "lib2", path=bam_grch37_chr, reference_name="GRCh38"),
+            ),
+        )
+
+    # Duplicate path pooled twice in one sample -> rejected!
+    with pytest.raises(ValueError, match="Duplicate alignment path"):
+        SampleGroup(
+            sample_id="S1",
+            libraries=(
+                LibraryInput("S1", "lib1", path=bam_grch37),
+                LibraryInput("S1", "lib2", path=bam_grch37),
+            ),
+        )
+
+
+def test_sample_manifest_loaders_tsv_csv_json_and_validation(tmp_path):
+    """#91: SampleManifest loads TSV, CSV, and JSON manifests with relative paths and strict validation."""
+    sub = tmp_path / "bams"
+    sub.mkdir()
+    b1 = sub / "a.bam"
+    b2 = sub / "b.bam"
+    b3 = sub / "c.bam"
+    for p in (b1, b2, b3):
+        p.write_bytes(b"")
+
+    # TSV with mixed separate sample (S1) and pooled technical libraries (S2)
+    tsv = tmp_path / "manifest.tsv"
+    tsv.write_text(
+        "sample_id\tlibrary_id\tbam\treference\n"
+        "S1\ts1_lib\tbams/a.bam\tGRCh38\n"
+        "S2\ts2_l1\tbams/b.bam\tGRCh38\n"
+        "S2\ts2_l2\tbams/c.bam\tGRCh38\n",
+        encoding="utf-8",
+    )
+    m_tsv = SampleManifest.load(tsv)
+    assert m_tsv.sample_ids == ("S1", "S2")
+    assert m_tsv.samples[0].is_pooled is False
+    assert m_tsv.samples[1].is_pooled is True
+    assert m_tsv.samples[1].library_ids == ("s2_l1", "s2_l2")
+    assert m_tsv.samples[0].libraries[0].path == b1.resolve()
+
+    # Nested JSON manifest
+    js = tmp_path / "manifest.json"
+    js.write_text(
+        json.dumps(
+            {
+                "samples": [
+                    {
+                        "sample_id": "S1",
+                        "reference": "GRCh38",
+                        "libraries": [{"library_id": "l1", "path": "bams/a.bam"}],
+                    },
+                    {
+                        "sample_id": "S2",
+                        "reference": "GRCh38",
+                        "libraries": [
+                            {"library_id": "l1", "path": "bams/b.bam"},
+                            {"library_id": "l2", "path": "bams/c.bam"},
+                        ],
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    m_json = SampleManifest.load(js)
+    assert m_json.sample_ids == ("S1", "S2")
+    assert m_json.samples[1].library_ids == ("l1", "l2")
+
+    # Duplicate CSV headers fail loudly
+    dup_csv = tmp_path / "dup.csv"
+    dup_csv.write_text("sample_id,sample_id,bam\nS1,S1,bams/a.bam\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="duplicate headers"):
+        SampleManifest.load(dup_csv)
+
+
+def test_cli_multi_bam_and_manifest_modes_and_guardrails(tmp_path, capsys):
+    """#91: CLI requires explicit grouping for multiple --bam inputs and supports manifests."""
+    tx, exon, genomic_seq, idx1, _idx2, v1, _v2 = _tp53_exon_fixture()
+    header = {
+        "HD": {"VN": "1.6", "SO": "coordinate"},
+        "SQ": [{"SN": str(tx.contig), "LN": 81195210}],
+    }
+    start0 = exon.start - 1
+    seq_alt = _mutate(genomic_seq, {idx1: v1.alt})
+
+    bam_a = _write_indexed_bam(
+        tmp_path / "sample_a.bam",
+        header,
+        [{"qname": "same_q", "seq": seq_alt, "start": start0}],
+    )
+    bam_b = _write_indexed_bam(
+        tmp_path / "sample_b.bam",
+        header,
+        [
+            {"qname": "same_q", "seq": seq_alt, "start": start0},
+            {"qname": "extra_q", "seq": genomic_seq, "start": start0},
+        ],
+    )
+    vcf = tmp_path / "v1.vcf"
+    vcf.write_text(
+        "##fileformat=VCFv4.2\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        f"{v1.contig}\t{v1.start}\t.\t{v1.ref}\t{v1.alt}\t.\tPASS\t.\n",
+        encoding="utf-8",
+    )
+
+    # 1. Multiple --bam WITHOUT grouping flag -> fails loudly (never pools silently)!
+    with pytest.raises(SystemExit) as exc:
+        isovar_main.run([
+            "--vcf", str(vcf),
+            "--genome", "GRCh37",
+            "--bam", str(bam_a),
+            "--bam", str(bam_b),
+            "--output", str(tmp_path / "fail.csv"),
+        ])
+    assert exc.value.code != 0
+    assert "explicit grouping policy" in capsys.readouterr().err
+
+    # 2. --rna-multiple-samples keeps biological samples separate
+    out_sep = tmp_path / "separate.csv"
+    isovar_main.run([
+        "--vcf", str(vcf),
+        "--genome", "GRCh37",
+        "--bam", str(bam_a),
+        "--bam", str(bam_b),
+        "--rna-multiple-samples",
+        "--output", str(out_sep),
+    ])
+    df_sep = pd.read_csv(out_sep)
+    assert list(df_sep["sample_id"]) == ["sample_a", "sample_b"]
+    assert list(df_sep["num_alt_reads"]) == [1, 1]
+    assert list(df_sep["num_ref_reads"]) == [0, 1]
+
+    # 3. --rna-combine-alignment-files pools technical libraries without QNAME collapse
+    out_pool = tmp_path / "pooled.csv"
+    isovar_main.run([
+        "--vcf", str(vcf),
+        "--genome", "GRCh37",
+        "--bam", str(bam_a),
+        "--bam", str(bam_b),
+        "--rna-combine-alignment-files",
+        "--pooled-sample-id", "patient_x",
+        "--output", str(out_pool),
+    ])
+    df_pool = pd.read_csv(out_pool)
+    assert list(df_pool["sample_id"]) == ["patient_x"]
+    assert list(df_pool["library_ids"]) == ["sample_a;sample_b"]
+    assert list(df_pool["num_alt_reads"]) == [2]
+    assert list(df_pool["num_alt_fragments"]) == [2]
+    assert list(df_pool["num_ref_reads"]) == [1]
+
+    # 4. --sample-manifest works on both isovar run and isovar allele-counts
+    manifest_tsv = tmp_path / "cohort.tsv"
+    manifest_tsv.write_text(
+        "sample_id\tlibrary_id\tbam\n"
+        f"S_A\tlibA\t{bam_a.name}\n"
+        f"S_B\tlibB\t{bam_b.name}\n",
+        encoding="utf-8",
+    )
+    out_counts = tmp_path / "counts.csv"
+    isovar_allele_counts.run([
+        "--vcf", str(vcf),
+        "--genome", "GRCh37",
+        "--sample-manifest", str(manifest_tsv),
+        "--output", str(out_counts),
+    ])
+    df_counts = pd.read_csv(out_counts)
+    assert list(df_counts["sample_id"]) == ["S_A", "S_B"]
+    assert list(df_counts["library_ids"]) == ["libA", "libB"]
+    assert list(df_counts["num_alt_reads"]) == [1, 1]
+    assert list(df_counts["num_ref_reads"]) == [0, 1]
+
+    # Direct Python helper sample_allele_counts_to_dataframe matches
+    direct_counts = sample_allele_counts_to_dataframe(
+        [v1], SampleManifest.load(manifest_tsv), read_collector=ReadCollector()
+    )
+    assert list(direct_counts["sample_id"]) == ["S_A", "S_B"]
+    assert list(direct_counts["num_alt_reads"]) == [1, 1]

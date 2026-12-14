@@ -14,7 +14,7 @@
 
 from importlib import import_module
 
-__version__ = "1.108.3"
+__version__ = "1.109.0"
 
 # Lazily resolved top-level public API so importing ``isovar`` (or its CLI)
 # stays fast and avoids loading heavy runtime dependencies until needed.
@@ -37,6 +37,14 @@ _LAZY_EXPORTS = {
     "KnownVariants": (".known_variants", "KnownVariants"),
     "LocusRead": (".locus_read", "LocusRead"),
     "run_isovar": (".main", "run_isovar"),
+    "LibraryInput": (".sample_manifest", "LibraryInput"),
+    "SampleGroup": (".sample_manifest", "SampleGroup"),
+    "SampleManifest": (".sample_manifest", "SampleManifest"),
+    "PooledAlignmentFiles": (".sample_manifest", "PooledAlignmentFiles"),
+    "validate_compatible_references": (".sample_manifest", "validate_compatible_references"),
+    "run_isovar_samples": (".sample_manifest", "run_isovar_samples"),
+    "sample_results_to_dataframe": (".sample_manifest", "sample_results_to_dataframe"),
+    "sample_allele_counts_to_dataframe": (".sample_manifest", "sample_allele_counts_to_dataframe"),
     "IsovarMutantTranscript": (".mutant_transcript_source", "IsovarMutantTranscript"),
     "PhaseGroup": (".phase_group", "PhaseGroup"),
     "export_protein_hypotheses": (".protein_hypotheses", "export_protein_hypotheses"),

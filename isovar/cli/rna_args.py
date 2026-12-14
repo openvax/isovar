@@ -14,7 +14,7 @@
 Common command-line arguments for all Isovar commands which use RNA
 """
 
-from argparse import ArgumentTypeError
+from argparse import Action, ArgumentTypeError
 from contextlib import ExitStack, contextmanager
 
 from ..default_parameters import (
@@ -46,6 +46,123 @@ def read_end_profile_argument(filename):
         return read_end_profiles_from_json(filename)
     except (OSError, ValueError, TypeError, AttributeError) as error:
         raise ArgumentTypeError(str(error)) from error
+
+
+class _CollectBamAction(Action):
+    """Record every ``--bam`` occurrence in ``args.bams`` while keeping ``args.bam`` as a str."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        bams = list(getattr(namespace, "bams", None) or [])
+        bams.append(values)
+        setattr(namespace, "bams", bams)
+        if getattr(namespace, self.dest, None) is None:
+            setattr(namespace, self.dest, values)
+
+
+def enable_multi_bam_args(parser):
+    """Allow repeatable ``--bam`` and ``--sample-manifest`` on a parser with ``add_rna_args``.
+
+    Keeps single ``--bam`` invocations 100% compatible (``args.bam`` remains a
+    ``str``) while requiring an explicit grouping policy whenever more than one
+    alignment file is supplied.
+    """
+    for action in parser._actions:
+        if "--bam" in action.option_strings:
+            action.required = False
+            action.default = None
+            action.__class__ = _CollectBamAction
+            break
+    parser.set_defaults(bams=[])
+
+    group = parser.add_argument_group("Multiple BAM/CRAM inputs")
+    group.add_argument(
+        "--sample-manifest",
+        metavar="FILE",
+        default=None,
+        help="JSON, TSV, or CSV manifest declaring sample_id, library_id, path/bam, "
+             "and optional reference. Separate samples are never pooled; libraries "
+             "sharing a sample_id are pooled as technical libraries.",
+    )
+    group.add_argument(
+        "--rna-multiple-samples",
+        action="store_true",
+        default=False,
+        help="Treat repeated --bam inputs as separate biological samples or timepoints "
+             "(never pooled).",
+    )
+    group.add_argument(
+        "--rna-combine-alignment-files",
+        action="store_true",
+        default=False,
+        help="Pool repeated --bam inputs as technical libraries belonging to one sample "
+             "(validates reference compatibility and scopes read/fragment provenance).",
+    )
+    group.add_argument(
+        "--pooled-sample-id",
+        metavar="SAMPLE_ID",
+        default=None,
+        help="Sample identifier when using --rna-combine-alignment-files (default: 'sample').",
+    )
+    return group
+
+
+def sample_manifest_from_args(args):
+    """Build a :class:`SampleManifest` when multi-BAM or manifest options are used.
+
+    Returns ``None`` for an ordinary single ``--bam`` invocation without
+    manifest or multi-input flags so single-file callers keep identical output.
+    """
+    from ..sample_manifest import SampleManifest
+
+    manifest_path = getattr(args, "sample_manifest", None)
+    bams = list(getattr(args, "bams", None) or [])
+    if not bams and getattr(args, "bam", None):
+        bams = [args.bam]
+    multiple_samples = bool(getattr(args, "rna_multiple_samples", False))
+    combine_files = bool(getattr(args, "rna_combine_alignment_files", False))
+    pooled_sample_id = getattr(args, "pooled_sample_id", None)
+
+    if multiple_samples and combine_files:
+        raise CommandInputError(
+            "Cannot combine --rna-multiple-samples and --rna-combine-alignment-files"
+        )
+    if pooled_sample_id is not None and not combine_files:
+        raise CommandInputError(
+            "--pooled-sample-id requires --rna-combine-alignment-files"
+        )
+    if manifest_path is not None:
+        if bams:
+            raise CommandInputError("Provide either --bam or --sample-manifest, not both")
+        if multiple_samples or combine_files:
+            raise CommandInputError(
+                "--sample-manifest already declares sample/library grouping; "
+                "do not combine with --rna-multiple-samples or --rna-combine-alignment-files"
+            )
+        try:
+            return SampleManifest.load(manifest_path)
+        except (OSError, ValueError, TypeError) as error:
+            raise CommandInputError(f"Invalid --sample-manifest {manifest_path}: {error}") from error
+
+    if not bams:
+        raise CommandInputError("Provide --bam or --sample-manifest")
+
+    if len(bams) == 1 and not multiple_samples and not combine_files:
+        return None
+
+    if len(bams) > 1 and not multiple_samples and not combine_files:
+        raise CommandInputError(
+            "Multiple --bam files require an explicit grouping policy: pass "
+            "--rna-multiple-samples (separate biological samples, never pooled), "
+            "--rna-combine-alignment-files (technical libraries from one sample), "
+            "or --sample-manifest."
+        )
+
+    try:
+        if multiple_samples:
+            return SampleManifest.from_separate_samples(bams)
+        return SampleManifest.from_pooled_libraries(pooled_sample_id or "sample", bams)
+    except (OSError, ValueError, TypeError) as error:
+        raise CommandInputError(str(error)) from error
 
 
 def add_rna_args(parser, *, include_fragment_merging=True):

@@ -703,6 +703,7 @@ class ReadCollector:
         trimmed_ref=None,
         trimmed_alt=None,
         shared_positions=None,
+        library_id=None,
     ):
         """
         Create LocusRead from pysam.AlignedSegment object and the start/end indices
@@ -782,7 +783,9 @@ class ReadCollector:
 
         query_interval = (None if read_base0_start_inclusive is None else
                           (read_base0_start_inclusive, read_base0_end_exclusive))
-        source_alignments = source_alignments_from_pysam(pysam_aligned_segment, name)
+        source_alignments = source_alignments_from_pysam(
+            pysam_aligned_segment, name, library_id=library_id
+        )
         footprint = AlleleQualityFootprint.from_alignment(
             source_alignments[0], sequence, base_qualities, base0_reference_positions, query_interval,
             None if normalized_indel_interval is None else normalized_indel_interval[1])
@@ -825,6 +828,7 @@ class ReadCollector:
         trimmed_base1_start=None,
         trimmed_ref=None,
         trimmed_alt=None,
+        library_id=None,
     ):
         """Build a ``CompactLocusRead`` directly from CIGAR blocks without per-base lists/dicts."""
         cigartuples = getattr(pysam_aligned_segment, "cigartuples", None)
@@ -837,6 +841,7 @@ class ReadCollector:
                 trimmed_base1_start=trimmed_base1_start,
                 trimmed_ref=trimmed_ref,
                 trimmed_alt=trimmed_alt,
+                library_id=library_id,
             )
             return None if read is None else _CompactLocusRead.from_locus_read(read)
 
@@ -920,7 +925,9 @@ class ReadCollector:
             None if read_base0_start_inclusive is None
             else (read_base0_start_inclusive, read_base0_end_exclusive)
         )
-        source_alignments = source_alignments_from_pysam(pysam_aligned_segment, name)
+        source_alignments = source_alignments_from_pysam(
+            pysam_aligned_segment, name, library_id=library_id
+        )
         footprint = AlleleQualityFootprint.from_alignment_blocks(
             source_alignments[0],
             sequence,
@@ -1007,6 +1014,7 @@ class ReadCollector:
         trimmed_base1_start=None,
         trimmed_ref=None,
         trimmed_alt=None,
+        library_id=None,
     ):
         """Return ``LocusRead`` objects overlapping a locus.
 
@@ -1022,6 +1030,7 @@ class ReadCollector:
             trimmed_ref=trimmed_ref,
             trimmed_alt=trimmed_alt,
             compact=False,
+            library_id=library_id,
         )
 
     def collect_locus_reads_with_optional_compaction(
@@ -1034,6 +1043,7 @@ class ReadCollector:
         trimmed_ref=None,
         trimmed_alt=None,
         compact=False,
+        library_id=None,
     ):
         """
         Collect public LocusReads or compact internal equivalents.
@@ -1111,6 +1121,7 @@ class ReadCollector:
                     trimmed_base1_start=trimmed_base1_start,
                     trimmed_ref=trimmed_ref,
                     trimmed_alt=trimmed_alt,
+                    library_id=library_id,
                 )
                 if read is not None:
                     reads.append(read)
@@ -1124,8 +1135,10 @@ class ReadCollector:
                     trimmed_ref=trimmed_ref,
                     trimmed_alt=trimmed_alt,
                     shared_positions=shared_positions,
+                    library_id=library_id,
                 )
             else:
+                extra_kwargs = {"library_id": library_id} if library_id is not None else {}
                 read = self.locus_read_from_pysam_aligned_segment(
                     aligned_segment,
                     base0_start_inclusive=base0_start_inclusive,
@@ -1133,6 +1146,7 @@ class ReadCollector:
                     trimmed_base1_start=trimmed_base1_start,
                     trimmed_ref=trimmed_ref,
                     trimmed_alt=trimmed_alt,
+                    **extra_kwargs,
                 )
             if read is not None:
                 if compact:
@@ -1209,7 +1223,7 @@ class ReadCollector:
         )
 
     def _locus_reads_overlapping_variant(
-            self, alignment_file, variant, chromosome=None, compact=False):
+            self, alignment_file, variant, chromosome=None, compact=False, library_id=None):
         """
         Find reads in the given SAM/BAM file which overlap the given variant and
         return them as a list of LocusRead objects.
@@ -1235,6 +1249,8 @@ class ReadCollector:
 
         locus = LiteralVariantLocus.from_variant(variant)
         kwargs = dict(alignment_file=alignment_file, chromosome=chromosome, **locus.collection_arguments())
+        if library_id is not None:
+            kwargs["library_id"] = library_id
         if compact:
             return self.collect_locus_reads_with_optional_compaction(compact=True, **kwargs)
         return self.get_locus_reads(**kwargs)
@@ -1255,44 +1271,71 @@ class ReadCollector:
             )
         )
 
-    def allele_reads_overlapping_variant(self, variant, alignment_file):
+    def allele_reads_overlapping_variant(self, variant, alignment_file, *, library_id=None):
         """
-        Find reads in the given SAM/BAM file which overlap the given variant and
-        return them as a list of AlleleRead objects.
+        Find reads in the given SAM/BAM file (or PooledAlignmentFiles) which
+        overlap the given variant and return them as a list of AlleleRead objects.
 
         Parameters
         ----------
         variant : varcode.Variant
 
-        alignment_file : pysam.AlignmentFile
+        alignment_file : pysam.AlignmentFile or PooledAlignmentFiles
             Aligned RNA reads
+
+        library_id : str or None
+            Optional technical-library provenance label scoped onto segment IDs.
 
         Returns sequence of AlleleRead objects.
         """
+        from .sample_manifest import PooledAlignmentFiles
+
+        if isinstance(alignment_file, PooledAlignmentFiles):
+            pooled_reads = []
+            for lib_id, lib_bam in alignment_file.libraries:
+                pooled_reads.extend(
+                    self.allele_reads_overlapping_variant(
+                        variant=variant,
+                        alignment_file=lib_bam,
+                        library_id=lib_id,
+                    )
+                )
+            return pooled_reads
+
         if self._can_use_compact_evidence_path():
             locus_reads = self._locus_reads_overlapping_variant(
                 alignment_file=alignment_file,
                 variant=variant,
                 compact=True,
+                library_id=library_id,
             )
-        else:
+        elif library_id is None:
             locus_reads = self.locus_reads_overlapping_variant(
                 alignment_file=alignment_file,
                 variant=variant,
             )
+        else:
+            locus_reads = self._locus_reads_overlapping_variant(
+                alignment_file=alignment_file,
+                variant=variant,
+                compact=False,
+                library_id=library_id,
+            )
         return allele_reads_from_locus_reads(locus_reads)
 
-    def read_evidence_for_variant(self, variant: Variant, alignment_file: AlignmentFile) -> ReadEvidence:
+    def read_evidence_for_variant(
+        self, variant: Variant, alignment_file: AlignmentFile, *, library_id: str | None = None
+    ) -> ReadEvidence:
         """
-        Find reads in the given SAM/BAM file which overlap the given variant and
-        return them as a ReadEvidence object, which splits the reads into
-        ref/alt/other groups.
+        Find reads in the given SAM/BAM file (or PooledAlignmentFiles) which
+        overlap the given variant and return them as a ReadEvidence object,
+        which splits the reads into ref/alt/other groups.
 
         Parameters
         ----------
         variant : varcode.Variant
 
-        alignment_file : pysam.AlignmentFile
+        alignment_file : pysam.AlignmentFile or PooledAlignmentFiles
             Aligned RNA reads
 
         Returns
@@ -1307,7 +1350,7 @@ class ReadCollector:
             header. This is unmeasured RNA support, not an empty ReadEvidence.
         """
         allele_reads = self.allele_reads_overlapping_variant(
-            variant=variant, alignment_file=alignment_file
+            variant=variant, alignment_file=alignment_file, library_id=library_id
         )
         return ReadEvidence.from_variant_and_allele_reads(variant, allele_reads)
 
@@ -1339,7 +1382,9 @@ class ReadCollector:
             )
         )
 
-    def _collect_windowed_variant_batch(self, batch, chromosome, win_start, win_end, alignment_file):
+    def _collect_windowed_variant_batch(
+        self, batch, chromosome, win_start, win_end, alignment_file, *, library_id=None
+    ):
         """Fetch one BAM window covering ``batch`` and yield ``(variant, ReadEvidence)``."""
         per_variant_reads = [[] for _ in batch]
         for aligned_segment in alignment_file.fetch(chromosome, win_start, win_end):
@@ -1353,7 +1398,7 @@ class ReadCollector:
                 if aligned_segment.get_overlap(v_before, v_after) == 0:
                     continue
                 read = self._compact_locus_read_from_pysam_aligned_segment(
-                    aligned_segment, **args
+                    aligned_segment, library_id=library_id, **args
                 )
                 if read is not None:
                     per_variant_reads[idx].append(read)
@@ -1365,11 +1410,16 @@ class ReadCollector:
             yield variant, ReadEvidence.from_variant_and_allele_reads(variant, allele_reads)
 
     def read_evidence_generator(
-            self, variants: Iterable[Variant], alignment_file: AlignmentFile) -> Iterator[tuple[Variant, ReadEvidence]]:
+            self,
+            variants: Iterable[Variant],
+            alignment_file: AlignmentFile,
+            *,
+            library_id: str | None = None,
+    ) -> Iterator[tuple[Variant, ReadEvidence]]:
         """
         Consumes a generator of varcode.Variant objects, collects read evidence
-        for each variant from the alignment_file, and generates a sequence
-        of (Variant, ReadEvidence) pairs.
+        for each variant from the alignment_file (or PooledAlignmentFiles), and
+        generates a sequence of (Variant, ReadEvidence) pairs.
 
         Consecutive same-contig variants within a few kilobases share one BAM
         fetch window on the default compact path, preserving exact input order
@@ -1380,15 +1430,42 @@ class ReadCollector:
         variants : varcode.VariantCollection
             Variants which will be the keys of the result
 
-        alignment_file : pysam.AlignmentFile
+        alignment_file : pysam.AlignmentFile or PooledAlignmentFiles
             Aligned RNA reads
+
+        library_id : str or None
+            Optional technical-library provenance label scoped onto segment IDs.
 
         Generates sequence of (varcode.Variant, ReadEvidence) pairs
         """
+        from .sample_manifest import PooledAlignmentFiles
+
+        if isinstance(alignment_file, PooledAlignmentFiles):
+            variants_tuple = tuple(variants)
+            per_library_streams = [
+                self.read_evidence_generator(
+                    variants=variants_tuple,
+                    alignment_file=lib_bam,
+                    library_id=lib_id,
+                )
+                for lib_id, lib_bam in alignment_file.libraries
+            ]
+            for entries in zip(*per_library_streams):
+                variant = entries[0][0]
+                combined_reads = []
+                for _, evidence in entries:
+                    combined_reads.extend(evidence.ref_reads)
+                    combined_reads.extend(evidence.alt_reads)
+                    combined_reads.extend(evidence.other_reads)
+                yield variant, ReadEvidence.from_variant_and_allele_reads(
+                    variant, combined_reads
+                )
+            return
+
         if not self._can_use_windowed_evidence_fetch():
             for variant in variants:
                 yield variant, self.read_evidence_for_variant(
-                    variant=variant, alignment_file=alignment_file
+                    variant=variant, alignment_file=alignment_file, library_id=library_id
                 )
             return
 
@@ -1396,11 +1473,11 @@ class ReadCollector:
             if len(batch) == 1:
                 variant = batch[0][0]
                 yield variant, self.read_evidence_for_variant(
-                    variant=variant, alignment_file=alignment_file
+                    variant=variant, alignment_file=alignment_file, library_id=library_id
                 )
             else:
                 yield from self._collect_windowed_variant_batch(
-                    batch, chrom, win_start, win_end, alignment_file
+                    batch, chrom, win_start, win_end, alignment_file, library_id=library_id
                 )
 
         batch = []
