@@ -420,7 +420,7 @@ def analysis_provenance(results, read_collector=None, filter_thresholds=None):
 def export_protein_hypotheses(isovar_results, *, sample_id, source, alignment_header=None,
                               cell_umi_alignment_file=None, read_collector=None, base_quality_policy=None,
                               partial_read_support=False, support_max_edits=1, support_min_overlap=10,
-                              filter_thresholds=None):
+                              filter_thresholds=None, include_reference_completion=False):
     """Export every protein hypothesis and translation, with scoped RNA evidence.
 
     Parameters
@@ -458,6 +458,10 @@ def export_protein_hypotheses(isovar_results, *, sample_id, source, alignment_he
     support_max_edits, support_min_overlap : int
         Edit tolerance and minimum compared bases for partial-read scoring.
         Defaults are 1 and 10, as in cell attribution. These are not probabilities.
+    include_reference_completion : bool
+        Attach separate ``reference_completion_hypotheses`` and
+        ``reference_completion_exclusions`` entries per event without modifying
+        RNA-derived ``protein_hypotheses`` or observed RNA support. Default False.
 
     Returns
     -------
@@ -485,12 +489,20 @@ def export_protein_hypotheses(isovar_results, *, sample_id, source, alignment_he
                                      read_collector=read_collector)
     events = [_event(result, evidence, cell_labels, partial_read_support, support_max_edits, support_min_overlap)
               for result in results]
+    if include_reference_completion:
+        from .reference_completion import reference_completion_hypotheses
+
+        for result, event in zip(results, events):
+            completion = reference_completion_hypotheses(result)
+            event["reference_completion_hypotheses"] = [h.to_dict() for h in completion.hypotheses]
+            event["reference_completion_exclusions"] = [e.to_dict() for e in completion.exclusions]
     if cell_labels is not None:
         warn_if_unlabelled(e["allele_support"][a] for e in events for a in ("ref", "alt", "other"))
     return dict(
         **({} if base_quality_policy is None else dict(base_quality_policy=base_quality_policy.description())),
         **({} if not partial_read_support else dict(partial_read_support=dict(
             max_edits=support_max_edits, min_overlap=support_min_overlap))),
+        **({} if not include_reference_completion else dict(reference_completion_included=True)),
         schema=SCHEMA, isovar_version=__version__, sample_id=sample_id, source=source,
         **analysis_provenance(results, read_collector, filter_thresholds),
         evidence_scope=scope, interval_convention="zero_based_half_open",

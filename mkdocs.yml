@@ -46,6 +46,7 @@ nav:
       - Matched-normal evidence: matched-normal-evidence.md
   - Exports and evidence:
       - Protein hypotheses and Proteome adapter: protein-hypotheses.md
+      - Reference-completion hypotheses: reference-completion.md
       - RNA Proteomes: rna-proteome.md
       - Patient-background peptide pairs: patient-background-pairs.md
       - Competing allele interpretations: allele-interpretations.md
