@@ -111,6 +111,46 @@ The [SAM specification](https://samtools.github.io/hts-specs/SAMv1.pdf),
 [PacBio BAM specification](https://github.com/PacificBiosciences/PacBioFileFormats/blob/13.0/BAM.rst#qual)
 and [Dorado Q-score documentation](https://software-docs.nanoporetech.com/dorado/latest/basecaller/qscore/)
 distinguish reported per-base qualities from alignment or aggregate read
-quality. Automatic calibration requires validated controls
-([#411](https://github.com/openvax/isovar/issues/411)); quality-weighted candidate
-likelihoods and whole-ORF confidence remain future work.
+quality.
+
+## Opt-in reconstruction filtering and before/after comparison
+
+When you explicitly want to evaluate how filtering low-quality focal-allele
+observations changes reconstructed RNA and protein sequences—without modifying
+default `run_isovar()` behavior or conflating missing QUAL or deletion anchors
+with low base quality—use the separate `QualityFilter` contract:
+
+```python
+from isovar import QualityFilter, compare_quality_filter
+
+qf = QualityFilter(
+    min_base_quality=20,
+    unknown_quality="keep",        # missing QUAL is unknown, not Q0
+    deletion_anchors="keep",       # anchor Q != deletion posterior
+    weight_mode="phred",           # 1 - 10**(-Q/10); calibrated_probability=False
+    calibration_label="Illumina_STAR_example",
+)
+comparison = compare_quality_filter(results, qf)
+```
+
+Key guarantees of `QualityFilter`:
+
+- **Assessment vs. filtering stay separate:** `BaseQualityPolicy` remains
+  strictly assessment-only (`reconstruction_filtered=False`), whereas
+  `QualityFilter` sets `reconstruction_filtered=True` and outputs complete
+  before/after protein sequences alongside untouched raw integer counts.
+- **Missing QUAL is never coerced to Q0:** under default
+  `unknown_quality="keep"`, reads without QUAL (or with BAM sentinel 255)
+  are retained and counted under `unweighted_unknown_or_anchor_reads` rather
+  than silently scored as Q0 or dropped; set `unknown_quality="drop"` to
+  exclude them explicitly.
+- **Deletion-anchor semantics are preserved:** under default
+  `deletion_anchors="keep"`, empty-allele observations (deletions or reference
+  support at insertions) are never dropped on flanking anchor Phred scores and
+  never receive a deletion posterior weight.
+- **No claim of calibrated cross-platform probability:** `weight_mode="phred"`
+  records `calibrated_probability=False` and carries explicit
+  `calibration_limits` noting that Illumina, ONT, and PacBio Q-scores are not
+  interchangeably calibrated probabilities. Automatic calibration against
+  validated controls remains tracked separately in
+  [#411](https://github.com/openvax/isovar/issues/411).

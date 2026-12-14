@@ -14,7 +14,7 @@
 
 from importlib import import_module
 
-__version__ = "1.114.0"
+__version__ = "1.115.0"
 
 # Lazily resolved top-level public API so importing ``isovar`` (or its CLI)
 # stays fast and avoids loading heavy runtime dependencies until needed.
@@ -23,6 +23,11 @@ _LAZY_EXPORTS = {
     "AlleleRead": (".allele_read", "AlleleRead"),
     "BaseQualityPolicy": (".base_quality", "BaseQualityPolicy"),
     "AlleleQualityFootprint": (".base_quality", "AlleleQualityFootprint"),
+    "QualityFilter": (".quality_filter", "QualityFilter"),
+    "QualityDecision": (".quality_filter", "QualityDecision"),
+    "FilteredEvidence": (".quality_filter", "FilteredEvidence"),
+    "filter_read_evidence": (".quality_filter", "filter_read_evidence"),
+    "compare_quality_filter": (".quality_filter", "compare_quality_filter"),
     "cell_umi_allele_evidence": (".cell_evidence", "cell_umi_allele_evidence"),
     "cell_umi_allele_evidence_for_samples": (".cell_evidence", "cell_umi_allele_evidence_for_samples"),
     "UnresolvedContigError": (".contig_resolution", "UnresolvedContigError"),
