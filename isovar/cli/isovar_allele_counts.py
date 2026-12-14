@@ -18,14 +18,21 @@ variant locus.
 from .commands import run_dataframe_command
 from .input_args import add_sample_id_arg, add_source_arg
 from .output_args import add_output_args
-from .rna_args import make_rna_reads_arg_parser, allele_counts_dataframe_from_args
-from .validation import CommandInputError
+from .rna_args import (
+    allele_counts_dataframe_from_args,
+    enable_multi_bam_args,
+    make_rna_reads_arg_parser,
+    read_collector_from_args,
+    sample_manifest_from_args,
+)
+from .validation import CommandInputError, variant_collection_from_args
 from .base_quality_args import add_base_quality_args
 
 parser = add_output_args(
     make_rna_reads_arg_parser(description=__doc__),
     filename="isovar-allele-counts.csv",
     description="Output table of read and fragment counts")
+enable_multi_bam_args(parser)
 _cells = parser.add_argument_group("Cell/UMI labels (single-cell data)")
 _cells.add_argument(
     "--cell-umi-labels", action="store_true",
@@ -42,6 +49,23 @@ def _counts(args):
         raise CommandInputError("--cell-umi-labels needs --sample-id")
     if not args.cell_umi_labels and (args.sample_id or args.source):
         raise CommandInputError("--sample-id and --source only apply with --cell-umi-labels")
+    manifest = sample_manifest_from_args(args)
+    if manifest is not None:
+        if args.cell_umi_labels:
+            raise CommandInputError(
+                "--cell-umi-labels is not yet supported with --sample-manifest or multiple --bam inputs"
+            )
+        from ..sample_manifest import sample_allele_counts_to_dataframe
+
+        try:
+            return sample_allele_counts_to_dataframe(
+                variants=variant_collection_from_args(args),
+                manifest=manifest,
+                read_collector=read_collector_from_args(args),
+                decompression_threads=args.num_rna_decompression_threads,
+            )
+        except (OSError, ValueError) as error:
+            raise CommandInputError(str(error)) from error
     return allele_counts_dataframe_from_args(args)
 
 

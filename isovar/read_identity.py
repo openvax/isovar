@@ -14,18 +14,54 @@ def read_group(read):
     return read.get_tag("RG") if read.has_tag("RG") else ""
 
 
-def source_alignments_from_pysam(read, name):
-    """The (segment ID, alignment ID) pair identifying one SAM record."""
+def scoped_read_group(read, *, library_id=None):
+    """Return read group, scoped by ``library_id`` when pooling multiple libraries."""
     group = read_group(read)
+    if library_id is None:
+        return group
+    return (library_id, group)
+
+
+def source_alignments_from_pysam(read, name, *, library_id=None):
+    """The (segment ID, alignment ID) pair identifying one SAM record.
+
+    When ``library_id`` is provided (for explicitly pooled technical libraries),
+    the read-group component is scoped as ``(library_id, read_group)`` so
+    identical QNAMEs or read-group names across files never collide.
+    """
+    group = scoped_read_group(read, library_id=library_id)
     segment = read.flag & 0xC0 if read.is_paired else 0
     return (((group, name, segment), (
         read.reference_id, read.reference_start, read.cigarstring,
         read.is_reverse)),)
 
 
-def segment_identity(read):
+def segment_identity(read, *, library_id=None):
     """(read group, QNAME, mate bits): one sequenced segment in one library."""
-    return read_group(read), read.query_name, read.flag & 0xC0 if read.is_paired else 0
+    return (
+        scoped_read_group(read, library_id=library_id),
+        read.query_name,
+        read.flag & 0xC0 if read.is_paired else 0,
+    )
+
+
+def read_fragment_key(read):
+    """Library- and read-group-scoped fragment key for mate grouping."""
+    source_alignments = getattr(read, "source_alignments", ())
+    if source_alignments:
+        return source_alignments[0][0][:2]
+    return getattr(read, "name", read)
+
+
+def source_library_ids(reads):
+    """Sorted unique library IDs present on library-scoped reads."""
+    libraries = set()
+    for read in reads:
+        for seg_key, _ in getattr(read, "source_alignments", ()):
+            group = seg_key[0]
+            if isinstance(group, tuple) and len(group) == 2:
+                libraries.add(group[0])
+    return tuple(sorted(libraries))
 
 
 def source_read_ids(read):

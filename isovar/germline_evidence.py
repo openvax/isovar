@@ -47,12 +47,19 @@ def _reference_blocks(start, cigar):
     return blocks
 
 
-def _mate_reference_blocks(result, alignment_file):
+def _source_belongs_to_library(source, library_id):
+    if library_id is None:
+        return True
+    group = source[0][0]
+    return isinstance(group, tuple) and len(group) == 2 and group[0] == library_id
+
+
+def _mate_reference_blocks(result, alignment_file, *, library_id=None):
     """Aligned blocks of primary mates of the collected somatic-alt segments."""
     sources = {
         source for read in result.read_evidence.alt_reads
         for source in getattr(read, "source_alignments", ())
-        if source[0][2] in (0x40, 0x80)
+        if source[0][2] in (0x40, 0x80) and _source_belongs_to_library(source, library_id)
     }
     if not sources:
         return
@@ -65,7 +72,7 @@ def _mate_reference_blocks(result, alignment_file):
         for read in alignment_file.fetch(
             alignment_file.references[reference_id], max(0, start - 1), max(start + 1, end))
         if not read.is_secondary and not read.is_supplementary
-        and source_alignments_from_pysam(read, read.query_name)[0] in sources
+        and source_alignments_from_pysam(read, read.query_name, library_id=library_id)[0] in sources
     ]
     seen = set()
     for read in records:
@@ -73,7 +80,7 @@ def _mate_reference_blocks(result, alignment_file):
             continue
         mate_reference = alignment_file.references[read.next_reference_id]
         mate_start = read.next_reference_start
-        segment = segment_identity(read)
+        segment = segment_identity(read, library_id=library_id)
         mate_segment = segment[:2] + (0x80 if segment[2] == 0x40 else 0x40,)
         key = (mate_segment, read.next_reference_id, mate_start)
         if key in seen:
@@ -90,7 +97,7 @@ def _mate_reference_blocks(result, alignment_file):
         for mate in alignment_file.fetch(mate_reference, mate_start, mate_start + 1):
             if (mate.reference_start == mate_start and not mate.is_secondary
                     and not mate.is_supplementary and not mate.is_unmapped
-                    and segment_identity(mate) == mate_segment):
+                    and segment_identity(mate, library_id=library_id) == mate_segment):
                 yield mate_reference, _reference_blocks(mate_start, mate.cigarstring)
 
 
@@ -171,23 +178,36 @@ def germline_read_evidence(results, germline_variants, alignment_file, read_coll
         A supplied germline contig cannot be resolved against the alignment
         header. An unavailable background must not silently become reference.
     """
+    from .sample_manifest import PooledAlignmentFiles
+
     in_run = {result.variant for result in results}
     germline_variants = [v for v in germline_variants if v not in in_run]
     if not germline_variants:
         return [{} for _ in results]
-    references = alignment_file.references
-    index = _GermlineIndex(germline_variants, alignment_file, read_collector)
+    if isinstance(alignment_file, PooledAlignmentFiles):
+        library_entries = alignment_file.libraries
+    else:
+        library_entries = ((None, alignment_file),)
+    indexed_libraries = [
+        (lib_id, lib_bam, _GermlineIndex(germline_variants, lib_bam, read_collector))
+        for lib_id, lib_bam in library_entries
+    ]
     covered_by_result = []
     for result in results:
-        blocks = defaultdict(set)
-        for read in result.read_evidence.alt_reads:
-            for _, (reference_id, start, cigar, _) in getattr(read, "source_alignments", ()):
-                blocks[references[reference_id]].update(_reference_blocks(start, cigar))
-        for reference, mate_blocks in _mate_reference_blocks(result, alignment_file):
-            blocks[reference].update(mate_blocks)
         covered = set()
-        for reference, reference_blocks in blocks.items():
-            covered |= index.covered(reference, sorted(reference_blocks))
+        for lib_id, lib_bam, index in indexed_libraries:
+            references = lib_bam.references
+            blocks = defaultdict(set)
+            for read in result.read_evidence.alt_reads:
+                for source in getattr(read, "source_alignments", ()):
+                    if not _source_belongs_to_library(source, lib_id):
+                        continue
+                    _, (reference_id, start, cigar, _) = source
+                    blocks[references[reference_id]].update(_reference_blocks(start, cigar))
+            for reference, mate_blocks in _mate_reference_blocks(result, lib_bam, library_id=lib_id):
+                blocks[reference].update(mate_blocks)
+            for reference, reference_blocks in blocks.items():
+                covered |= index.covered(reference, sorted(reference_blocks))
         covered_by_result.append(sorted(covered, key=lambda v: (v.contig, v.start, v.ref, v.alt)))
     # Collect each locus once, and release its reads after the last result that needs them.
     remaining = defaultdict(int)

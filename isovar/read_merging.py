@@ -20,7 +20,7 @@ from collections import defaultdict
 
 from .allele_read import AlleleRead
 from .locus_read import LocusRead
-from .read_identity import source_read_ids
+from .read_identity import read_fragment_key, source_read_ids
 
 
 class CompactLocusRead:
@@ -389,10 +389,10 @@ def merge_overlapping_locus_reads(
         *,
         sort_key=locus_read_sort_key,
         merge_pair=merge_locus_read_pair):
-    """Merge overlapping paired-end mates sharing a fragment name."""
+    """Merge overlapping paired-end mates sharing a scoped fragment identity."""
     grouped_reads = defaultdict(list)
     for read in reads:
-        grouped_reads[read.name].append(read)
+        grouped_reads[read_fragment_key(read)].append(read)
 
     merged_reads = []
     for grouped_read_list in grouped_reads.values():

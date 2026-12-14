@@ -1,0 +1,843 @@
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Explicit sample and technical-library grouping for multi-BAM/CRAM inputs (#91).
+
+Biological samples and timepoints remain strictly separate by default: allele
+counts, cDNA assemblies, and RNA phasing evidence are never pooled across
+distinct ``sample_id`` values. Technical libraries belonging to the same
+biological sample may be explicitly grouped under one :class:`SampleGroup`
+(or loaded from a :class:`SampleManifest`), where reference compatibility is
+validated and every alignment retains library-scoped read-group and fragment
+provenance so repeated QNAMEs across files never collide.
+"""
+
+from __future__ import annotations
+
+from collections import OrderedDict
+from collections.abc import Iterable, Mapping, Sequence
+from contextlib import ExitStack, contextmanager
+import csv
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+from pysam import AlignmentFile
+
+from .contig_resolution import canonical_reference_name
+from .default_parameters import NUM_RNA_DECOMPRESSION_THREADS
+
+
+def _clean_label(value: Any, field_name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field_name} must be a non-empty string")
+    return value.strip()
+
+
+def _normalize_reference_label(reference_name: str | None) -> str | None:
+    if reference_name is None:
+        return None
+    text = str(reference_name).strip()
+    if not text:
+        return None
+    canonical = canonical_reference_name(text)
+    return canonical if canonical is not None else text.lower()
+
+
+def _default_labels_from_inputs(inputs: Sequence[Any], prefix: str) -> list[str]:
+    """Derive deterministic, unique labels from paths or open alignment handles."""
+    raw_names: list[str] = []
+    parents: list[str] = []
+    for idx, item in enumerate(inputs, 1):
+        if isinstance(item, (str, os.PathLike)):
+            p = Path(item)
+            stem = p.name
+            for suffix in (".bam", ".cram", ".sam"):
+                if stem.lower().endswith(suffix):
+                    stem = stem[: -len(suffix)]
+                    break
+            raw_names.append(stem or f"{prefix}_{idx}")
+            parents.append(p.parent.name)
+        else:
+            fname = getattr(item, "filename", None)
+            if isinstance(fname, bytes):
+                fname = fname.decode("utf-8", errors="replace")
+            if fname:
+                p = Path(str(fname))
+                stem = p.stem or f"{prefix}_{idx}"
+                raw_names.append(stem)
+                parents.append(p.parent.name)
+            else:
+                raw_names.append(f"{prefix}_{idx}")
+                parents.append("")
+
+    if len(set(raw_names)) == len(raw_names):
+        return raw_names
+
+    qualified = [
+        f"{parent}_{name}" if parent else name
+        for parent, name in zip(parents, raw_names)
+    ]
+    if len(set(qualified)) == len(qualified):
+        return qualified
+
+    return [f"{name}_{idx}" for idx, name in enumerate(raw_names, 1)]
+
+
+def _header_contig_maps(alignment_file: Any) -> tuple[dict[str, int], dict[str, int]]:
+    """Return ``(exact_lengths, canonical_lengths)`` from a BAM/CRAM header."""
+    references = getattr(alignment_file, "references", None)
+    lengths = getattr(alignment_file, "lengths", None)
+    if references is None or lengths is None:
+        return {}, {}
+    exact: dict[str, int] = {}
+    canonical: dict[str, int] = {}
+    for name, length in zip(references, lengths):
+        cname = str(name)
+        clen = int(length)
+        exact[cname] = clen
+        lower = cname.lower()
+        if lower in ("mt", "chrm", "m"):
+            canon = "MT"
+        elif lower.startswith("chr") and len(cname) > 3:
+            canon = cname[3:]
+        else:
+            canon = cname
+        canonical.setdefault(canon, clen)
+    return exact, canonical
+
+
+def validate_compatible_references(
+    libraries: Sequence[tuple[str, Any]],
+    *,
+    declared_references: Mapping[str, str | None] | None = None,
+) -> None:
+    """Validate that pooled technical libraries share a compatible reference.
+
+    Checks both declared reference assembly labels (when supplied) and BAM/CRAM
+    header contig lengths so incompatible assemblies (for example GRCh37 vs.
+    GRCh38, or different species) cannot be silently pooled.
+
+    Parameters
+    ----------
+    libraries : sequence of (str, AlignmentFile)
+        Pairs of ``(library_id, alignment_file)`` to pool into one sample.
+    declared_references : mapping of str to str or None, optional
+        Optional declared reference/assembly name per ``library_id``.
+
+    Raises
+    ------
+    ValueError
+        If declared references conflict, shared contigs disagree in length, or
+        two non-empty headers share no compatible contigs.
+    """
+    if len(libraries) <= 1:
+        return
+
+    if declared_references:
+        normalized_declared: dict[str, str] = {}
+        raw_declared: dict[str, str] = {}
+        for lib_id, _ in libraries:
+            ref = declared_references.get(lib_id)
+            norm = _normalize_reference_label(ref)
+            if norm is not None:
+                normalized_declared[lib_id] = norm
+                raw_declared[lib_id] = str(ref).strip()
+        if len(set(normalized_declared.values())) > 1:
+            details = ", ".join(
+                f"{lib_id}={raw_declared[lib_id]!r}" for lib_id in sorted(raw_declared)
+            )
+            raise ValueError(
+                f"Cannot pool libraries with incompatible declared references: {details}"
+            )
+
+    maps = [(lib_id, *_header_contig_maps(bam)) for lib_id, bam in libraries]
+    first_id, first_exact, first_canon = maps[0]
+    for other_id, other_exact, other_canon in maps[1:]:
+        if not first_exact or not other_exact:
+            continue
+        shared_exact = sorted(set(first_exact) & set(other_exact))
+        for contig in shared_exact:
+            if first_exact[contig] != other_exact[contig]:
+                raise ValueError(
+                    f"Cannot pool libraries {first_id!r} and {other_id!r}: contig "
+                    f"{contig!r} has incompatible lengths "
+                    f"({first_exact[contig]} vs {other_exact[contig]})"
+                )
+        shared_canon = sorted(set(first_canon) & set(other_canon))
+        if not shared_exact and not shared_canon:
+            raise ValueError(
+                f"Cannot pool libraries {first_id!r} and {other_id!r}: headers share "
+                f"no compatible contigs"
+            )
+        for contig in shared_canon:
+            if first_canon[contig] != other_canon[contig]:
+                raise ValueError(
+                    f"Cannot pool libraries {first_id!r} and {other_id!r}: canonical "
+                    f"contig {contig!r} has incompatible lengths "
+                    f"({first_canon[contig]} vs {other_canon[contig]})"
+                )
+
+
+@dataclass(frozen=True)
+class LibraryInput:
+    """One BAM/CRAM alignment library belonging to a biological sample.
+
+    Parameters
+    ----------
+    sample_id : str
+        Biological sample or timepoint identifier.
+    library_id : str
+        Unique technical-library/source identifier within ``sample_id``.
+    path : str or Path or None
+        Path to an indexed BAM/CRAM file (required unless ``alignment_file`` is
+        supplied).
+    reference_name : str or None
+        Optional declared reference assembly name (e.g. ``"GRCh38"``).
+    alignment_file : pysam.AlignmentFile or None
+        Optional already-open alignment handle for programmatic callers.
+    """
+
+    sample_id: str
+    library_id: str
+    path: Path | None = None
+    reference_name: str | None = None
+    alignment_file: Any = None
+
+    def __post_init__(self):
+        object.__setattr__(self, "sample_id", _clean_label(self.sample_id, "sample_id"))
+        object.__setattr__(self, "library_id", _clean_label(self.library_id, "library_id"))
+        if self.path is not None:
+            object.__setattr__(self, "path", Path(self.path))
+        if self.reference_name is not None:
+            ref = str(self.reference_name).strip()
+            object.__setattr__(self, "reference_name", ref or None)
+        if self.path is None and self.alignment_file is None:
+            raise ValueError(
+                f"LibraryInput {self.library_id!r} requires either path or alignment_file"
+            )
+
+
+class PooledAlignmentFiles:
+    """Validated group of technical-library alignment files for one sample.
+
+    Each library keeps a distinct ``library_id`` so downstream read collection,
+    mate merging, assembly, and phasing scope segment/fragment identities by
+    ``(library_id, read_group)`` and never merge unrelated reads that happen
+    to share a QNAME across files.
+    """
+
+    def __init__(
+        self,
+        sample_id: str,
+        libraries: Sequence[tuple[str, Any]],
+        *,
+        reference_names: Mapping[str, str | None] | None = None,
+        owned_handles: Sequence[Any] = (),
+    ):
+        self.sample_id = _clean_label(sample_id, "sample_id")
+        pairs = tuple((_clean_label(lib_id, "library_id"), bam) for lib_id, bam in libraries)
+        if not pairs:
+            raise ValueError("PooledAlignmentFiles requires at least one library")
+        lib_ids = [lib_id for lib_id, _ in pairs]
+        if len(set(lib_ids)) != len(lib_ids):
+            raise ValueError(
+                f"Duplicate library_id values in pooled sample {self.sample_id!r}: {lib_ids}"
+            )
+        self.libraries = pairs
+        self.reference_names = dict(reference_names or {})
+        self._owned_handles = tuple(owned_handles)
+        validate_compatible_references(self.libraries, declared_references=self.reference_names)
+
+    @property
+    def library_ids(self) -> tuple[str, ...]:
+        """Tuple of library identifiers in declared order."""
+        return tuple(lib_id for lib_id, _ in self.libraries)
+
+    @property
+    def filename(self) -> str:
+        """Human-readable provenance string naming the sample and pooled libraries."""
+        return f"pooled:{self.sample_id}[{','.join(self.library_ids)}]"
+
+    def close(self) -> None:
+        """Close any alignment handles opened by this pooled wrapper."""
+        for handle in self._owned_handles:
+            if hasattr(handle, "close"):
+                handle.close()
+
+    def __enter__(self) -> "PooledAlignmentFiles":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+
+def _open_library_alignment(library: LibraryInput, *, decompression_threads: int) -> tuple[Any, bool]:
+    """Return ``(alignment_file, owned)`` for one :class:`LibraryInput`."""
+    if library.alignment_file is not None:
+        return library.alignment_file, False
+    assert library.path is not None
+    bam = AlignmentFile(os.fspath(library.path), threads=decompression_threads)
+    if not (bam.is_bam or bam.is_cram):
+        bam.close()
+        raise ValueError(
+            f"{library.path} is not BAM or CRAM; region queries need an indexed BAM/CRAM file"
+        )
+    if not bam.has_index():
+        bam.close()
+        raise ValueError(
+            f"{library.path} has no index; create one with 'samtools index'"
+        )
+    return bam, True
+
+
+@dataclass(frozen=True)
+class SampleGroup:
+    """One biological sample and its declared alignment library (or technical libraries).
+
+    When ``len(libraries) == 1``, the sample is backed by a single BAM/CRAM.
+    When ``len(libraries) > 1``, the libraries are explicitly nominated
+    technical libraries of the same sample and will be pooled with reference
+    compatibility validation and library-scoped read/fragment provenance.
+    """
+
+    sample_id: str
+    libraries: tuple[LibraryInput, ...]
+    reference_name: str | None = None
+
+    def __post_init__(self):
+        sid = _clean_label(self.sample_id, "sample_id")
+        object.__setattr__(self, "sample_id", sid)
+        libs = tuple(self.libraries)
+        if not libs:
+            raise ValueError(f"SampleGroup {sid!r} must contain at least one LibraryInput")
+        object.__setattr__(self, "libraries", libs)
+
+        seen_ids: set[str] = set()
+        seen_paths: set[Path] = set()
+        declared_refs: dict[str, str] = {}
+        raw_refs: dict[str, str] = {}
+        group_ref_norm = _normalize_reference_label(self.reference_name)
+        if group_ref_norm is not None:
+            declared_refs["<sample>"] = group_ref_norm
+            raw_refs["<sample>"] = str(self.reference_name).strip()
+
+        for lib in libs:
+            if lib.sample_id != sid:
+                raise ValueError(
+                    f"LibraryInput {lib.library_id!r} belongs to sample {lib.sample_id!r}, "
+                    f"expected {sid!r}"
+                )
+            if lib.library_id in seen_ids:
+                raise ValueError(
+                    f"Duplicate library_id {lib.library_id!r} in sample {sid!r}"
+                )
+            seen_ids.add(lib.library_id)
+            if lib.path is not None:
+                resolved = lib.path.resolve()
+                if resolved in seen_paths:
+                    raise ValueError(
+                        f"Duplicate alignment path {lib.path} pooled twice in sample {sid!r}"
+                    )
+                seen_paths.add(resolved)
+            norm = _normalize_reference_label(lib.reference_name)
+            if norm is not None:
+                declared_refs[lib.library_id] = norm
+                raw_refs[lib.library_id] = str(lib.reference_name).strip()
+
+        if len(set(declared_refs.values())) > 1:
+            details = ", ".join(f"{k}={raw_refs[k]!r}" for k in sorted(raw_refs))
+            raise ValueError(
+                f"Sample {sid!r} declares incompatible references across libraries: {details}"
+            )
+        if self.reference_name is None and raw_refs:
+            first_ref = next(iter(raw_refs.values()))
+            object.__setattr__(self, "reference_name", first_ref)
+
+    @property
+    def is_pooled(self) -> bool:
+        """Whether this sample pools multiple technical libraries."""
+        return len(self.libraries) > 1
+
+    @property
+    def library_ids(self) -> tuple[str, ...]:
+        """Tuple of library identifiers belonging to this sample."""
+        return tuple(lib.library_id for lib in self.libraries)
+
+    @contextmanager
+    def open_alignments(
+        self,
+        *,
+        decompression_threads: int = NUM_RNA_DECOMPRESSION_THREADS,
+        always_pool: bool = False,
+    ):
+        """Open this sample's alignment handle(s) with deterministic cleanup.
+
+        Yields a single ``pysam.AlignmentFile`` when the sample has one library
+        (and ``always_pool=False``), or a validated :class:`PooledAlignmentFiles`
+        when multiple technical libraries are pooled.
+        """
+        with ExitStack() as stack:
+            opened: list[tuple[str, Any]] = []
+            owned: list[Any] = []
+            for lib in self.libraries:
+                handle, is_owned = _open_library_alignment(
+                    lib, decompression_threads=decompression_threads
+                )
+                if is_owned:
+                    stack.callback(handle.close)
+                    owned.append(handle)
+                opened.append((lib.library_id, handle))
+            if len(opened) == 1 and not always_pool:
+                yield opened[0][1]
+            else:
+                ref_map = {
+                    lib.library_id: lib.reference_name or self.reference_name
+                    for lib in self.libraries
+                }
+                yield PooledAlignmentFiles(
+                    sample_id=self.sample_id,
+                    libraries=opened,
+                    reference_names=ref_map,
+                )
+
+
+@dataclass(frozen=True)
+class SampleManifest:
+    """Ordered collection of biological :class:`SampleGroup` definitions.
+
+    Biological samples are kept strictly separate. Technical libraries are
+    pooled only when explicitly assigned to the same ``sample_id``.
+    """
+
+    samples: tuple[SampleGroup, ...]
+
+    def __post_init__(self):
+        groups = tuple(self.samples)
+        if not groups:
+            raise ValueError("SampleManifest requires at least one SampleGroup")
+        seen_samples: set[str] = set()
+        for group in groups:
+            if group.sample_id in seen_samples:
+                raise ValueError(f"Duplicate sample_id in manifest: {group.sample_id!r}")
+            seen_samples.add(group.sample_id)
+        object.__setattr__(self, "samples", groups)
+
+    @property
+    def sample_ids(self) -> tuple[str, ...]:
+        """Ordered tuple of biological sample identifiers."""
+        return tuple(group.sample_id for group in self.samples)
+
+    @classmethod
+    def from_libraries(cls, libraries: Iterable[LibraryInput]) -> "SampleManifest":
+        """Group :class:`LibraryInput` entries by ``sample_id`` in declaration order."""
+        grouped: OrderedDict[str, list[LibraryInput]] = OrderedDict()
+        for lib in libraries:
+            if not isinstance(lib, LibraryInput):
+                raise TypeError(f"Expected LibraryInput, got {type(lib).__name__}")
+            grouped.setdefault(lib.sample_id, []).append(lib)
+        if not grouped:
+            raise ValueError("SampleManifest requires at least one LibraryInput")
+        return cls(
+            samples=tuple(
+                SampleGroup(sample_id=sid, libraries=tuple(libs))
+                for sid, libs in grouped.items()
+            )
+        )
+
+    @classmethod
+    def from_separate_samples(
+        cls,
+        inputs: Sequence[str | os.PathLike[str] | Any],
+        *,
+        sample_ids: Sequence[str] | None = None,
+        reference_name: str | None = None,
+    ) -> "SampleManifest":
+        """Build a manifest where each BAM/CRAM is a distinct biological sample.
+
+        Separate biological samples or timepoints are never pooled.
+        """
+        items = list(inputs)
+        if not items:
+            raise ValueError("from_separate_samples requires at least one alignment input")
+        if sample_ids is not None:
+            labels = [_clean_label(s, "sample_id") for s in sample_ids]
+            if len(labels) != len(items):
+                raise ValueError(
+                    f"sample_ids length ({len(labels)}) must match inputs length ({len(items)})"
+                )
+        else:
+            labels = _default_labels_from_inputs(items, "sample")
+
+        libraries: list[LibraryInput] = []
+        for sid, item in zip(labels, items):
+            if isinstance(item, (str, os.PathLike)):
+                libraries.append(
+                    LibraryInput(
+                        sample_id=sid,
+                        library_id=sid,
+                        path=Path(item),
+                        reference_name=reference_name,
+                    )
+                )
+            else:
+                libraries.append(
+                    LibraryInput(
+                        sample_id=sid,
+                        library_id=sid,
+                        alignment_file=item,
+                        reference_name=reference_name,
+                    )
+                )
+        return cls.from_libraries(libraries)
+
+    @classmethod
+    def from_pooled_libraries(
+        cls,
+        sample_id: str,
+        inputs: Sequence[str | os.PathLike[str] | Any],
+        *,
+        library_ids: Sequence[str] | None = None,
+        reference_name: str | None = None,
+    ) -> "SampleManifest":
+        """Build a single-sample manifest pooling multiple technical libraries."""
+        sid = _clean_label(sample_id, "sample_id")
+        items = list(inputs)
+        if not items:
+            raise ValueError("from_pooled_libraries requires at least one alignment input")
+        if library_ids is not None:
+            labels = [_clean_label(lib_id, "library_id") for lib_id in library_ids]
+            if len(labels) != len(items):
+                raise ValueError(
+                    f"library_ids length ({len(labels)}) must match inputs length ({len(items)})"
+                )
+        else:
+            labels = _default_labels_from_inputs(items, "library")
+
+        libraries: list[LibraryInput] = []
+        for lib_id, item in zip(labels, items):
+            if isinstance(item, (str, os.PathLike)):
+                libraries.append(
+                    LibraryInput(
+                        sample_id=sid,
+                        library_id=lib_id,
+                        path=Path(item),
+                        reference_name=reference_name,
+                    )
+                )
+            else:
+                libraries.append(
+                    LibraryInput(
+                        sample_id=sid,
+                        library_id=lib_id,
+                        alignment_file=item,
+                        reference_name=reference_name,
+                    )
+                )
+        return cls(
+            samples=(
+                SampleGroup(
+                    sample_id=sid,
+                    libraries=tuple(libraries),
+                    reference_name=reference_name,
+                ),
+            )
+        )
+
+    @classmethod
+    def load(cls, path: str | os.PathLike[str]) -> "SampleManifest":
+        """Load a sample/library manifest from a JSON, TSV, or CSV file.
+
+        Relative BAM/CRAM paths are resolved relative to the manifest's parent
+        directory.
+
+        JSON formats accepted:
+        - ``{"samples": [{"sample_id": "...", "reference": "...", "libraries": [{"library_id": "...", "path": "..."}]}]}``
+        - Flat list of library records ``[{"sample_id": "...", "library_id": "...", "path": "...", "reference": "..."}]``
+
+        TSV/CSV columns:
+        - Required: ``sample_id`` and either ``bam`` or ``path``
+        - Optional: ``library_id`` (defaults to a unique stem per sample) and
+          ``reference`` / ``reference_name``
+        """
+        manifest_path = Path(path)
+        if not manifest_path.is_file():
+            raise FileNotFoundError(f"Sample manifest not found: {manifest_path}")
+        base_dir = manifest_path.parent
+        suffix = manifest_path.suffix.lower()
+        if suffix == ".json":
+            return cls._load_json(manifest_path, base_dir)
+        return cls._load_delimited(manifest_path, base_dir)
+
+    @classmethod
+    def _resolve_manifest_path(cls, raw_path: Any, base_dir: Path, field_name: str) -> Path:
+        text = _clean_label(raw_path, field_name)
+        candidate = Path(text)
+        if not candidate.is_absolute():
+            candidate = (base_dir / candidate).resolve()
+        return candidate
+
+    @classmethod
+    def _load_json(cls, manifest_path: Path, base_dir: Path) -> "SampleManifest":
+        payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if isinstance(payload, dict):
+            if "samples" not in payload or not isinstance(payload["samples"], list):
+                raise ValueError(
+                    f"JSON sample manifest {manifest_path} must contain a 'samples' list"
+                )
+            groups: list[SampleGroup] = []
+            for entry in payload["samples"]:
+                if not isinstance(entry, dict):
+                    raise ValueError("Each sample entry in JSON manifest must be an object")
+                sid = _clean_label(entry.get("sample_id"), "sample_id")
+                sample_ref = entry.get("reference") or entry.get("reference_name")
+                raw_libs = entry.get("libraries")
+                if not isinstance(raw_libs, list) or not raw_libs:
+                    raise ValueError(f"Sample {sid!r} must declare a non-empty 'libraries' list")
+                default_ids = _default_labels_from_inputs(
+                    [lib.get("path") or lib.get("bam") or "" for lib in raw_libs], "library"
+                )
+                libs = []
+                for idx, lib in enumerate(raw_libs):
+                    if not isinstance(lib, dict):
+                        raise ValueError(f"Library entry in sample {sid!r} must be an object")
+                    raw_path = lib.get("path") if lib.get("path") is not None else lib.get("bam")
+                    resolved = cls._resolve_manifest_path(raw_path, base_dir, "path")
+                    lib_id = lib.get("library_id") or lib.get("source_id") or default_ids[idx]
+                    lib_ref = lib.get("reference") or lib.get("reference_name") or sample_ref
+                    libs.append(
+                        LibraryInput(
+                            sample_id=sid,
+                            library_id=lib_id,
+                            path=resolved,
+                            reference_name=lib_ref,
+                        )
+                    )
+                groups.append(
+                    SampleGroup(sample_id=sid, libraries=tuple(libs), reference_name=sample_ref)
+                )
+            return cls(samples=tuple(groups))
+
+        if isinstance(payload, list):
+            if not payload:
+                raise ValueError(f"JSON sample manifest {manifest_path} is empty")
+            raw_paths = [
+                row.get("path") if isinstance(row, dict) and row.get("path") is not None
+                else (row.get("bam") if isinstance(row, dict) else "")
+                for row in payload
+            ]
+            default_ids = _default_labels_from_inputs(raw_paths, "library")
+            libs = []
+            for idx, row in enumerate(payload):
+                if not isinstance(row, dict):
+                    raise ValueError("Each entry in flat JSON sample manifest must be an object")
+                sid = _clean_label(row.get("sample_id"), "sample_id")
+                raw_path = row.get("path") if row.get("path") is not None else row.get("bam")
+                resolved = cls._resolve_manifest_path(raw_path, base_dir, "path")
+                lib_id = row.get("library_id") or row.get("source_id") or default_ids[idx]
+                ref = row.get("reference") or row.get("reference_name")
+                libs.append(
+                    LibraryInput(
+                        sample_id=sid,
+                        library_id=lib_id,
+                        path=resolved,
+                        reference_name=ref,
+                    )
+                )
+            return cls.from_libraries(libs)
+
+        raise ValueError(
+            f"JSON sample manifest {manifest_path} must be an object with 'samples' or a list"
+        )
+
+    @classmethod
+    def _load_delimited(cls, manifest_path: Path, base_dir: Path) -> "SampleManifest":
+        text = manifest_path.read_text(encoding="utf-8")
+        non_empty_lines = [line for line in text.splitlines() if line.strip()]
+        if not non_empty_lines:
+            raise ValueError(f"Sample manifest {manifest_path} is empty")
+        delimiter = "\t" if "\t" in non_empty_lines[0] else ","
+        rows = list(csv.reader(non_empty_lines, delimiter=delimiter))
+        header = [col.strip() for col in rows[0]]
+        if len(set(header)) != len(header):
+            raise ValueError(f"Sample manifest {manifest_path} contains duplicate headers: {header}")
+        col_index = {name: idx for idx, name in enumerate(header)}
+        if "sample_id" not in col_index:
+            raise ValueError(f"Sample manifest {manifest_path} is missing required 'sample_id' column")
+        path_col = "path" if "path" in col_index else ("bam" if "bam" in col_index else None)
+        if path_col is None:
+            raise ValueError(
+                f"Sample manifest {manifest_path} is missing required 'path' or 'bam' column"
+            )
+        lib_col = (
+            "library_id"
+            if "library_id" in col_index
+            else ("source_id" if "source_id" in col_index else None)
+        )
+        ref_col = (
+            "reference"
+            if "reference" in col_index
+            else ("reference_name" if "reference_name" in col_index else None)
+        )
+
+        data_rows = rows[1:]
+        if not data_rows:
+            raise ValueError(f"Sample manifest {manifest_path} contains no library rows")
+        for line_num, row in enumerate(data_rows, 2):
+            if len(row) != len(header):
+                raise ValueError(
+                    f"Sample manifest {manifest_path} row {line_num} has {len(row)} columns, "
+                    f"expected {len(header)}"
+                )
+
+        default_ids = _default_labels_from_inputs(
+            [row[col_index[path_col]].strip() for row in data_rows], "library"
+        )
+        libs: list[LibraryInput] = []
+        for idx, row in enumerate(data_rows):
+            sid = _clean_label(row[col_index["sample_id"]], "sample_id")
+            resolved = cls._resolve_manifest_path(row[col_index[path_col]], base_dir, path_col)
+            raw_lib = row[col_index[lib_col]].strip() if lib_col is not None else ""
+            lib_id = raw_lib or default_ids[idx]
+            raw_ref = row[col_index[ref_col]].strip() if ref_col is not None else ""
+            libs.append(
+                LibraryInput(
+                    sample_id=sid,
+                    library_id=lib_id,
+                    path=resolved,
+                    reference_name=raw_ref or None,
+                )
+            )
+        return cls.from_libraries(libs)
+
+
+def run_isovar_samples(
+    variants,
+    manifest: SampleManifest | str | os.PathLike[str],
+    **run_isovar_kwargs,
+) -> OrderedDict[str, list]:
+    """Run :func:`isovar.run_isovar` per biological sample in ``manifest``.
+
+    Separate biological samples never pool allele counts, cDNA assemblies, or
+    phasing evidence. Technical libraries grouped under the same ``sample_id``
+    in ``manifest`` are validated for reference compatibility and pooled with
+    library-scoped read-group and fragment provenance.
+
+    Parameters
+    ----------
+    variants : varcode.VariantCollection, iterable of varcode.Variant or str
+        Somatic variants or VCF path evaluated consistently across all samples.
+    manifest : SampleManifest or path-like
+        Declared biological samples and their alignment libraries.
+    **run_isovar_kwargs
+        Additional keyword arguments forwarded to :func:`isovar.run_isovar`.
+
+    Returns
+    -------
+    OrderedDict[str, list[IsovarResult]]
+        Mapping from ``sample_id`` to that sample's list of ``IsovarResult``
+        objects in variant order.
+    """
+    from .main import run_isovar
+
+    if isinstance(manifest, (str, os.PathLike)):
+        manifest = SampleManifest.load(manifest)
+    elif not isinstance(manifest, SampleManifest):
+        raise TypeError(f"Expected SampleManifest or path, got {type(manifest).__name__}")
+
+    # Materialize iterable variants once so every sample sees the exact same variant set.
+    if variants is not None and not isinstance(variants, (str, os.PathLike, list, tuple)):
+        variants = tuple(variants)
+
+    results_by_sample: OrderedDict[str, list] = OrderedDict()
+    for group in manifest.samples:
+        results_by_sample[group.sample_id] = run_isovar(
+            variants=variants,
+            alignment_file=group,
+            **run_isovar_kwargs,
+        )
+    return results_by_sample
+
+
+def sample_results_to_dataframe(results_by_sample: Mapping[str, Sequence[Any]]) -> pd.DataFrame:
+    """Convert per-sample ``IsovarResult`` lists into one comparison DataFrame.
+
+    Prepends ``sample_id`` and ``library_ids`` columns while preserving stable
+    ``variant``, ``chr``, ``pos``, ``ref``, ``alt`` and all standard
+    :meth:`IsovarResult.to_record` columns for cross-sample treatment/timepoint
+    comparisons.
+    """
+    from .isovar_result import IsovarResult
+
+    records = []
+    for sample_id, results in results_by_sample.items():
+        for result in results:
+            rec = result.to_record()
+            lib_ids = getattr(result, "library_ids", None)
+            lib_str = ";".join(lib_ids) if lib_ids else ""
+            row = OrderedDict([
+                ("sample_id", getattr(result, "sample_id", None) or sample_id),
+                ("library_ids", lib_str),
+            ])
+            row.update(rec)
+            records.append(row)
+    columns = ["sample_id", "library_ids"] + list(IsovarResult.record_columns())
+    if not records:
+        return pd.DataFrame(columns=columns)
+    return pd.DataFrame.from_records(records, columns=columns)
+
+
+def sample_allele_counts_to_dataframe(
+    variants,
+    manifest: SampleManifest | str | os.PathLike[str],
+    *,
+    read_collector=None,
+    decompression_threads: int = NUM_RNA_DECOMPRESSION_THREADS,
+) -> pd.DataFrame:
+    """Collect allele read/fragment counts per sample in ``manifest``.
+
+    Separate biological samples remain distinct rows labelled by ``sample_id``
+    and ``library_ids``; technical libraries within the same ``sample_id`` are
+    pooled with library-scoped fragment provenance. Raw counts are preserved
+    without cross-sample normalization (see :class:`VariantLibraryCounts` for
+    explicit denominator-matched CPM).
+    """
+    from .dataframe_helpers import allele_counts_dataframe
+    from .read_collector import ReadCollector
+
+    if isinstance(manifest, (str, os.PathLike)):
+        manifest = SampleManifest.load(manifest)
+    elif not isinstance(manifest, SampleManifest):
+        raise TypeError(f"Expected SampleManifest or path, got {type(manifest).__name__}")
+
+    if read_collector is None:
+        read_collector = ReadCollector()
+    if variants is not None and not isinstance(variants, (list, tuple)):
+        variants = tuple(variants)
+
+    frames: list[pd.DataFrame] = []
+    for group in manifest.samples:
+        with group.open_alignments(decompression_threads=decompression_threads) as alignments:
+            gen = read_collector.read_evidence_generator(
+                variants=variants,
+                alignment_file=alignments,
+            )
+            df = allele_counts_dataframe(gen)
+        df.insert(0, "library_ids", ";".join(group.library_ids))
+        df.insert(0, "sample_id", group.sample_id)
+        frames.append(df)
+    if not frames:
+        return pd.DataFrame(columns=["sample_id", "library_ids"])
+    return pd.concat(frames, ignore_index=True)

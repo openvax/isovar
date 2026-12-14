@@ -70,6 +70,8 @@ class IsovarResult:
     rna_assessment = None
     nc_orf_result = None
     sv_rna_result = None
+    sample_id = None
+    library_ids = None
 
     # Varcode effect properties exported with a "predicted_effect_" prefix.
     _PREDICTED_EFFECT_FIELDS = (
@@ -173,6 +175,8 @@ class IsovarResult:
             rna_assessment=None,
             nc_orf_result=None,
             sv_rna_result=None,
+            sample_id=None,
+            library_ids=None,
             _predicted_effect_loader=None):
         """
         Parameters
@@ -238,6 +242,8 @@ class IsovarResult:
         self.rna_assessment = rna_assessment
         self.nc_orf_result = nc_orf_result
         self.sv_rna_result = sv_rna_result
+        self.sample_id = sample_id
+        self.library_ids = tuple(library_ids) if library_ids is not None else None
         self.phasing_settings = phasing_settings
         self.variant = variant
         self.read_evidence = read_evidence
@@ -317,6 +323,8 @@ class IsovarResult:
             "rna_assessment",
             "nc_orf_result",
             "sv_rna_result",
+            "sample_id",
+            "library_ids",
         ]
 
     @property

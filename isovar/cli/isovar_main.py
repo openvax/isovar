@@ -17,17 +17,60 @@ and translate mutant protein sequences, and evaluate result filters.
 
 from .commands import run_dataframe_command
 from .input_args import add_library_cache_arg, add_scratch_dir_arg
-from .main_args import run_isovar_from_parsed_args, make_isovar_arg_parser
+from .main_args import (
+    make_isovar_arg_parser,
+    phasing_parameters_from_args,
+    run_isovar_from_parsed_args,
+)
 from .output_args import add_output_args
+from .rna_args import enable_multi_bam_args, read_collector_from_args, sample_manifest_from_args
 
 
 def isovar_results_dataframe_from_args(args):
     from ..dataframe_helpers import isovar_results_to_dataframe
-    from .validation import CommandInputError
+    from ..sample_manifest import run_isovar_samples, sample_results_to_dataframe
+    from .filter_args import filter_threshold_dict_from_args
+    from .protein_sequence_args import protein_sequence_creator_from_args, sv_kwargs_from_args
+    from .validation import (
+        CommandInputError,
+        germline_variants_from_args,
+        variant_collection_from_args,
+    )
 
     library_cpm = getattr(args, "library_cpm", None)
     library_cache = getattr(args, "library_cache", None)
     scratch_dir = getattr(args, "scratch_dir", None)
+    manifest = sample_manifest_from_args(args)
+    if manifest is not None:
+        if library_cpm is not None:
+            raise CommandInputError(
+                "--library-cpm applies to a single declared --bam library; "
+                "cross-sample normalization requires explicit per-sample denominators "
+                "(see VariantLibraryCounts)."
+            )
+        if library_cache is not None:
+            raise CommandInputError("--library-cache on 'isovar run' requires --library-cpm")
+        if scratch_dir is not None:
+            raise CommandInputError("--scratch-dir on 'isovar run' requires --library-cpm")
+        variants = variant_collection_from_args(args)
+        germline_variants = germline_variants_from_args(args, variants)
+        sv_kwargs = sv_kwargs_from_args(args, variants)
+        try:
+            results_by_sample = run_isovar_samples(
+                variants=variants,
+                manifest=manifest,
+                read_collector=read_collector_from_args(args),
+                protein_sequence_creator=protein_sequence_creator_from_args(args),
+                filter_thresholds=filter_threshold_dict_from_args(args),
+                germline_variants=germline_variants,
+                decompression_threads=args.num_rna_decompression_threads,
+                **phasing_parameters_from_args(args, variants),
+                **sv_kwargs,
+            )
+        except (OSError, ValueError) as error:
+            raise CommandInputError(str(error)) from error
+        return sample_results_to_dataframe(results_by_sample)
+
     if library_cpm is None:
         if library_cache is not None:
             raise CommandInputError("--library-cache on 'isovar run' requires --library-cpm")
@@ -36,7 +79,7 @@ def isovar_results_dataframe_from_args(args):
         return isovar_results_to_dataframe(run_isovar_from_parsed_args(args))
 
     from ..variant_library_counts import VariantLibraryCounts
-    from .rna_args import alignment_file_from_args, read_collector_from_args
+    from .rna_args import alignment_file_from_args
 
     collector = read_collector_from_args(args)
     with alignment_file_from_args(args) as bam:
@@ -58,6 +101,7 @@ def isovar_results_dataframe_from_args(args):
 
 def make_parser(prog=None):
     parser = make_isovar_arg_parser(prog=prog, description=__doc__)
+    enable_multi_bam_args(parser)
     group = parser.add_argument_group("Library CPM")
     group.add_argument(
         "--library-cpm",

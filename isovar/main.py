@@ -111,7 +111,9 @@ def run_isovar(
         sv_variants=None,
         sv_source_profile="standard",
         sv_genome=None,
-        sv_options=None):
+        sv_options=None,
+        sample_id=None,
+        library_ids=None):
     """
     This is the main entrypoint into the Isovar library, which collects
     RNA reads supporting variants and translates their coding sequence
@@ -125,8 +127,9 @@ def run_isovar(
     variants : varcode.VariantCollection, iterable of varcode.Variant or str
         Somatic variants, or the path of a VCF file.
 
-    alignment_file : pysam.AlignmentFile or str
-        Aligned tumor RNA reads, or the path of a BAM/CRAM file.
+    alignment_file : pysam.AlignmentFile, SampleGroup, PooledAlignmentFiles, or str
+        Aligned tumor RNA reads, the path of a BAM/CRAM file, or an explicitly
+        grouped single-sample ``SampleGroup`` / ``PooledAlignmentFiles``.
 
     transcript_id_whitelist : set of str or None
         Which transcripts should be considered when predicting DNA-only
@@ -215,6 +218,16 @@ def run_isovar(
         (e.g. ``max_records``, ``max_queries``, ``max_paths``,
         ``include_exploratory_orfs``, ``exon_anchored_clips``).
 
+    sample_id : str or None
+        Optional biological sample label attached to each returned
+        ``IsovarResult`` (inferred automatically when ``alignment_file`` is a
+        ``SampleGroup`` or ``PooledAlignmentFiles``).
+
+    library_ids : sequence of str or None
+        Optional technical-library provenance labels attached to each returned
+        ``IsovarResult`` (inferred automatically when ``alignment_file`` is a
+        ``SampleGroup`` or ``PooledAlignmentFiles``).
+
     Returns
     -------
     list of IsovarResult
@@ -256,7 +269,24 @@ def run_isovar(
         if germline_variants else None)
 
     with ExitStack() as stack:
-        if isinstance(alignment_file, (str, os.PathLike)):
+        from .sample_manifest import PooledAlignmentFiles, SampleGroup
+
+        resolved_sample_id = sample_id
+        resolved_library_ids = tuple(library_ids) if library_ids is not None else None
+        if isinstance(alignment_file, SampleGroup):
+            if resolved_sample_id is None:
+                resolved_sample_id = alignment_file.sample_id
+            if resolved_library_ids is None:
+                resolved_library_ids = alignment_file.library_ids
+            alignment_file = stack.enter_context(
+                alignment_file.open_alignments(decompression_threads=decompression_threads)
+            )
+        elif isinstance(alignment_file, PooledAlignmentFiles):
+            if resolved_sample_id is None:
+                resolved_sample_id = alignment_file.sample_id
+            if resolved_library_ids is None:
+                resolved_library_ids = alignment_file.library_ids
+        elif isinstance(alignment_file, (str, os.PathLike)):
             alignment_file = AlignmentFile(
                 os.fspath(alignment_file),
                 threads=decompression_threads)
@@ -278,6 +308,7 @@ def run_isovar(
         if isinstance(raw_bam_name, bytes):
             raw_bam_name = raw_bam_name.decode("utf-8", errors="replace")
         rna_source_name = str(raw_bam_name) if raw_bam_name else "rna"
+        effective_sample_id = resolved_sample_id or "sample"
 
         # create generator which returns (Variant, ReadEvidence) pairs
         read_evidence_gen = \
@@ -296,7 +327,7 @@ def run_isovar(
                 resolved_nc_catalog,
                 resolved_nc_index,
                 protein_sequence_creator,
-                sample_id="sample",
+                sample_id=effective_sample_id,
                 source=rna_source_name,
                 known_variants=known_variants)
             if read_evidence.alt_reads:
@@ -322,6 +353,8 @@ def run_isovar(
                 protein_sequence_settings=protein_sequence_creator.settings(),
                 rna_assessment=assessment,
                 nc_orf_result=nc_orf_result,
+                sample_id=resolved_sample_id,
+                library_ids=resolved_library_ids,
                 _predicted_effect_loader=predicted_effect_loader)
             isovar_result = apply_filters(
                 isovar_result,
@@ -355,6 +388,12 @@ def run_isovar(
         if sv_variants is not None:
             from .sv_integration import run_sv_variants
 
+            if isinstance(alignment_file, PooledAlignmentFiles):
+                raise ValueError(
+                    "sv_variants reconstruction does not yet support pooled multi-library "
+                    "alignment inputs directly; run SV reconstruction per library or supply "
+                    "a single alignment_file."
+                )
             sv_results = run_sv_variants(
                 sv_variants,
                 alignment_file,
@@ -365,9 +404,17 @@ def run_isovar(
                 protein_sequence_creator=protein_sequence_creator,
                 filter_thresholds=filter_thresholds,
                 filter_flags=filter_flags,
-                sample_id="sample",
+                sample_id=effective_sample_id,
                 source=rna_source_name,
                 sv_options=sv_options,
             )
+            if resolved_sample_id is not None or resolved_library_ids is not None:
+                sv_results = [
+                    r.clone_with_updates(
+                        sample_id=resolved_sample_id,
+                        library_ids=resolved_library_ids,
+                    )
+                    for r in sv_results
+                ]
             results.extend(sv_results)
         return results
