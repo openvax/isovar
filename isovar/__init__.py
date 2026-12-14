@@ -14,7 +14,7 @@
 
 from importlib import import_module
 
-__version__ = "1.109.0"
+__version__ = "1.110.0"
 
 # Lazily resolved top-level public API so importing ``isovar`` (or its CLI)
 # stays fast and avoids loading heavy runtime dependencies until needed.
@@ -81,6 +81,10 @@ _LAZY_EXPORTS = {
     "read_end_profile_from_fasta": (".read_end_profiles", "read_end_profile_from_fasta"),
     "ReadEvidence": (".read_evidence", "ReadEvidence"),
     "ExcludedReferenceContext": (".reference_sequence_key", "ExcludedReferenceContext"),
+    "ReferenceCompletionExclusion": (".reference_completion", "ReferenceCompletionExclusion"),
+    "ReferenceCompletionHypothesis": (".reference_completion", "ReferenceCompletionHypothesis"),
+    "ReferenceCompletionReport": (".reference_completion", "ReferenceCompletionReport"),
+    "reference_completion_hypotheses": (".reference_completion", "reference_completion_hypotheses"),
     "reference_contexts_and_exclusions_for_variant": (".reference_context_helpers", "reference_contexts_and_exclusions_for_variant"),
     "GenomicQueryEvidence": (".read_sequence_origin", "GenomicQueryEvidence"),
     "genomic_query_evidence_from_alignment": (".read_sequence_origin", "genomic_query_evidence_from_alignment"),

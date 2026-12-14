@@ -342,6 +342,24 @@ class IsovarResult:
             or cand.get("annotation_comparison", {}).get("status") == "amino_acid_divergent"
         )
 
+    def reference_completion_hypotheses(
+        self,
+        *,
+        include_already_complete=True,
+        terminal_anchor_bases=3,
+    ):
+        """Return explicit, separate reference-completion hypotheses for this result.
+
+        Never modifies ``sorted_protein_sequences`` or observed RNA support.
+        """
+        from .reference_completion import reference_completion_hypotheses
+
+        return reference_completion_hypotheses(
+            self,
+            include_already_complete=include_already_complete,
+            terminal_anchor_bases=terminal_anchor_bases,
+        )
+
     def __str__(self):
         field_strings = ["%s=%s" % (k, v) for (k, v) in self.to_dict().items()]
         return "%s(%s)" % (

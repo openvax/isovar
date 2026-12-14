@@ -49,6 +49,9 @@ _group.add_argument(
 _group.add_argument("--cell-groups", metavar="JSON", help="Scoped cell ID to group-name mapping for group mode")
 _group.add_argument("--partial-read-support", action="store_true",
                     help="Also score partial-read support as fractional fragments across compatible hypotheses")
+_group.add_argument("--include-reference-completion", action="store_true",
+                    help="Attach separate, explicitly labelled reference-completion hypotheses alongside "
+                         "RNA-derived protein hypotheses (JSON only; observed RNA support unchanged)")
 _group.add_argument("--cell-max-edits", "--support-max-edits", type=int,
                     help="Edit tolerance for cell attribution/partial-read scoring (default: 1)")
 _group.add_argument("--cell-min-overlap", "--support-min-overlap", type=int,
@@ -90,7 +93,8 @@ def run(args=None, *, prog=None):
                 cell_umi_alignment_file=alignment_file if args.cell_umi_labels else None,
                 read_collector=collector, base_quality_policy=quality_policy,
                 partial_read_support=args.partial_read_support, support_max_edits=max_edits,
-                support_min_overlap=min_overlap, filter_thresholds=filter_threshold_dict_from_args(args))
+                support_min_overlap=min_overlap, filter_thresholds=filter_threshold_dict_from_args(args),
+                include_reference_completion=args.include_reference_completion)
             if args.cell_reconstruction:
                 export["cell_reconstruction"] = reconstruct_cell_groups(
                     results, alignment_file, sample_id=args.sample_id, source=args.source or args.bam,
