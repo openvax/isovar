@@ -8,11 +8,20 @@ from reportlab.lib.pagesizes import letter
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Table, TableStyle
 
-from .evidence_pdf import GRAY, NAVY, PALE, TEAL, read_support_figures, viral_support_figures
+from .evidence_pdf import (
+    GRAY,
+    NAVY,
+    PALE,
+    TEAL,
+    read_support_figures,
+    sv_callset_support_figures,
+    viral_support_figures,
+)
 
 LABELS = {
     "small_variants": "Literal DNA variants",
     "sv": "Nominated DNA SVs",
+    "sv_callsets": "Complete SV call sets",
     "fusion": "Supplied fusion RNAs",
     "viral": "Viral RNA panels",
     "isoforms": "Targeted antigen genes",
@@ -20,6 +29,7 @@ LABELS = {
 UNITS = {
     "small_variants": "VCF alleles",
     "sv": "DNA events",
+    "sv_callsets": "nominated SV call-set records",
     "fusion": "supplied transcripts",
     "viral": "selected contigs per export",
     "isoforms": "target genes per export",
@@ -144,6 +154,31 @@ def write_antigen_report(path, inventory):
                         f"{item['exploratory_orf_candidates']} exploratory ORF candidates. "
                         "Regional or annotated junctions remain context and do not establish support for the nominated SV."))
                 measurements(item)
+
+    if categories.get("sv_callsets", {}).get("records"):
+        story.append(p("Complete SV call sets: exon-involved RNA support", "Section"))
+        for item in categories["sv_callsets"]["records"]:
+            source(item, item["call_set_id"])
+            story.append(p(
+                f"{item['total_records']:,} nominated SV records ({item.get('reference_name') or 'unspecified ref'}): "
+                f"{item['exon_involved_true']:,} exon-involved, "
+                f"{item['exon_involved_false']:,} non-exonic, "
+                f"{item['exon_involved_unknown']:,} unknown exon involvement. "
+                "Split-alignment breakpoint-screen candidates are kept separate from validated "
+                "event-linked junction fragments."
+            ))
+            class_rows = [
+                (cls, counts["total"], counts["exon_involved_true"],
+                 counts["exon_involved_false"], counts["exon_involved_unknown"])
+                for cls, counts in item.get("by_class", {}).items()
+            ]
+            if class_rows:
+                story.append(table(
+                    ("SV class", "Total", "Exon-involved", "Non-exonic", "Unknown"),
+                    class_rows,
+                    (90, 90, 110, 110, 112),
+                ))
+            story.extend(sv_callset_support_figures(item))
 
     if categories["viral"]["records"]:
         story.append(p("Viral contigs and RNA paths", "Section"))

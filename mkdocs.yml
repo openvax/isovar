@@ -59,6 +59,7 @@ nav:
       - Cell/UMI evidence: cell-umi-evidence.md
   - Structural variants and fusions:
       - Validating SV source definitions: sv-source-validation.md
+      - Complete SV call-set exon support: sv-callset-support.md
       - Unified SV RNA audit: sv-rna-audit.md
       - Reusing original RNA libraries: rna-library-index.md
       - SV RNA reconstruction: sv-rna.md
