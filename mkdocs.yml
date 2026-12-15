@@ -60,6 +60,8 @@ nav:
   - Structural variants and fusions:
       - Validating SV source definitions: sv-source-validation.md
       - Complete SV call-set exon support: sv-callset-support.md
+      - Multi-source SV inventory reconciliation: sv-inventory.md
+      - COLO829 expanded 2026 SV audit: colo829-expanded-sv-audit-587.md
       - Unified SV RNA audit: sv-rna-audit.md
       - Reusing original RNA libraries: rna-library-index.md
       - SV RNA reconstruction: sv-rna.md

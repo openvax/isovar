@@ -167,6 +167,14 @@ def collect_path_evidence(bam: pysam.AlignmentFile, references: Sequence[FusionR
     Mate is 0, 1 or 2. Raw sequences add sequence evidence, not placements.
     The caller must not combine independently processed copies as libraries.
     """
+    if getattr(bam, "is_cram", False) and getattr(bam, "filename", None):
+        ref_path = getattr(bam, "reference_filename", None)
+        open_kwargs = {"reference_filename": ref_path} if ref_path else {}
+        with pysam.AlignmentFile(bam.filename, "rc", **open_kwargs) as fresh:
+            return evidence_from_records(
+                fresh.fetch(until_eof=True), references, raw_reads, min_exon_overlap,
+                read_collector=read_collector,
+            )
     bam.reset()
     return evidence_from_records(bam.fetch(until_eof=True), references, raw_reads, min_exon_overlap,
                                  read_collector=read_collector)
