@@ -2,10 +2,12 @@
 
 Inputs are the JSON written by `isovar protein-hypotheses`
 (isovar.protein_hypotheses.v2), `isovar sv-rna` (isovar.sv_rna_orfs.v4 or
-isovar.sv_rna_candidates.v5), `isovar fusion` (isovar.fusion_rna.v3) or the
-variant ORF export (isovar.variant_rna_orfs.v1/v2, library API only). The
---reference-context build, and the Ensembl release when the input records it,
-must match what produced the input.
+isovar.sv_rna_candidates.v5), `isovar fusion-rna` (isovar.fusion_rna.v3),
+`isovar viral-rna` (isovar.viral_sequences.v1), `isovar isoforms`
+(isovar.antigen_isoforms.v1), or the variant ORF export
+(isovar.variant_rna_orfs.v1/v2, library API only). The --reference-context
+build, and the Ensembl release when the input records it, must match what
+produced the input.
 """
 
 from pathlib import Path

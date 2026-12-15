@@ -15,10 +15,10 @@ from .default_parameters import (
     SV_MIN_ALTERNATIVE_FRAGMENTS,
     SV_MIN_LOCAL_VARIANT_FRACTION,
 )
-from .genetic_code import standard_genetic_code
 from .json_files import write_json
 from .orf_start import summarize_orf_start_evidence
 from .read_lineage import summarize_lineage_rows
+from .rna_validation import extract_coding_sequence, validate_translation
 from .rna_evidence import (
     SUPPORT_COLUMNS,
     evidence_set,
@@ -240,13 +240,12 @@ def export_sv_rna_orfs(result):
     groups, pool = {}, WitnessPool()
     for path in result["paths"]:
         for candidate in path["exploratory_orfs"]["candidates"]:
-            start, end = candidate["query_interval"]
-            dna = path["sequence"][start:end]
             aa, stop = candidate["amino_acids"], candidate["ends_with_stop_codon"]
-            if (not 0 <= start < end <= len(path["sequence"]) or not dna.startswith("ATG")
-                    or len(dna) != 3 * (len(aa) + int(stop))
-                    or standard_genetic_code.translate(dna, first_codon_is_start=True) != (aa, stop)):
-                raise ValueError("ORF sequence, interval and translation disagree")
+            try:
+                dna = extract_coding_sequence(path["sequence"], candidate["query_interval"])
+                validate_translation(dna, aa, stop, start=True, require_atg=True)
+            except ValueError as error:
+                raise ValueError("ORF sequence, interval and translation disagree") from error
             key = _identifier("sv_orf", [result["event_id"], result["reference_name"], dna, aa, stop])
             if key not in groups:
                 groups[key] = dict(candidate_id=key, nucleotide_sequence=dna, amino_acids=aa,

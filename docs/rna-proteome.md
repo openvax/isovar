@@ -13,6 +13,8 @@ of protein expression.
 | `isovar.sv_rna_candidates.v5` | Annotated-frame translations, all retained paths and the shared exploratory ORF mapping |
 | `isovar.fusion_rna.v3` | Every supplied-path translation, including partial/ambiguous models |
 | `isovar.variant_rna_orfs.v2` (also reads v1) | Every retained model/RNA/protein candidate, including ncORFs; v2 records the effective genetic code |
+| `isovar.viral_sequences.v1` | Every viral RNA sequence and reference-anchored viral coding prediction with explicit host-taxon association |
+| `isovar.antigen_isoforms.v1` | Every full and partial targeted antigen isoform sequence and its coding predictions |
 
 The v5 SV route preserves annotated-frame proteins and paths without an ORF in
 addition to the compact exploratory export. Its source record links to the
@@ -43,10 +45,7 @@ rna.write_fasta("sample.proteins.fasta")
 # augmented = reference_proteome.merge(rna)
 ```
 
-For native ordinary small-variant `IsovarResult` objects, the existing
-`to_proteome(results, sample_id=..., source=..., reference=...)` API remains
-available. Neither route downloads annotation or requires the original BAM
-when converting saved results.
+For native ordinary small-variant `IsovarResult` objects, `to_proteome(results, sample_id=..., source=..., reference=...)` remains available, and `to_proteome` also accepts any recorded Isovar RNA JSON result (or a sequence of results across modalities) directly via `from_rna_result`. Neither route downloads annotation or requires the original BAM when converting saved results.
 
 The equivalent CLI accepts JSON or gzipped JSON. Save `reference.to_dict()` to
 `reference.json`, or provide the corresponding ReferenceContext JSON fields:
