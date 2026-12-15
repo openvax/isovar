@@ -58,3 +58,42 @@ antigen-isoform reconstructors and merges their normalized outputs into one
 - **Explicit unresolved outcomes**: Variants, ORF models, SVs, fusions, viral
   contigs, or isoforms with zero candidates or search limitations are preserved
   in `candidate_set.unresolved` and `candidate_set.limitations`.
+
+## Canonical Exchange Format (`isovar.rna_candidates.v1`)
+
+`isovar.rna_candidates.v1` is the single canonical serialized format replacing
+per-family `.v1`–`.v5` JSON dispatch tables in downstream packages:
+
+```python
+from isovar import export_rna_candidates, load_rna_candidates, write_rna_candidates
+
+# Write lossless JSON or JSON.gz plus a flat companion TSV across all families
+paths = write_rna_candidates(result, "sample.rna_candidates.json.gz")
+
+# Reload with full translation, interval, and evidence-set validation
+restored = load_rna_candidates(paths["json"])
+```
+
+From the command line:
+
+```sh
+isovar rna-candidates --input variants.json --input isoforms.json \
+  --output sample.rna_candidates.json.gz --output-fasta sample.candidates.fasta
+```
+
+### SV Consolidation & Legacy Schema Retirement
+
+- **Single SV representation**: `isovar.rna_candidates.v1` merges both
+  annotated-frame SV translations (`origin.sv_mode == "annotated_frame"`) and
+  exploratory ATG ORFs (`origin.sv_mode == "exploratory_orf"`) into one
+  canonical candidate list, retiring the redundant `sv_rna_candidates.v5` vs
+  `sv_rna_orfs.v4` split for downstream consumers.
+- **Legacy schema registry (`isovar.LEGACY_SCHEMA_REGISTRY`)**:
+  - `isovar.protein_hypotheses.v1` — retired.
+  - `isovar.variant_rna_orfs.v1` — deprecated (emits `DeprecationWarning`;
+    scheduled for removal in `2.0.0`).
+  - Per-family schemas (`protein_hypotheses.v2`, `variant_rna_orfs.v2`,
+    `sv_rna_candidates.v5`, `sv_rna_orfs.v4`, `fusion_rna.v3`,
+    `viral_sequences.v1`, `antigen_isoforms.v1`) — deprecated for cross-package
+    exchange; scheduled for removal from compatibility shims in `2.0.0` once
+    Topiary and Vaxrank migrate exclusively to `isovar.rna_candidates.v1`.

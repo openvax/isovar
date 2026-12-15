@@ -24,13 +24,17 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 from copy import deepcopy
+import csv
 from dataclasses import dataclass, field
 from hashlib import sha256
+from pathlib import Path
 from typing import Any
 
 from .dna import reverse_complement_dna
 from .genetic_code import standard_genetic_code
 from .isovar_result import IsovarResult
+from .json_files import json_stem, read_json, write_json
+from .legacy_schemas import CANONICAL_RNA_SCHEMA, warn_if_historical_schema
 from .protein_hypotheses import export_protein_hypotheses
 from .rna_evidence import evidence_set, rna_support
 from .rna_validation import (
@@ -47,7 +51,7 @@ from .rna_validation import (
 from .sv_rna_orf_export import export_sv_rna_orfs
 from .variant_rna_orfs import variant_orf_translation_table
 
-SCHEMA = "isovar.rna_candidates.v1"
+SCHEMA = CANONICAL_RNA_SCHEMA
 
 CANDIDATE_KINDS: tuple[str, ...] = (
     "variant",
@@ -1482,6 +1486,8 @@ def candidates_from_result(
                 f"Unsupported Isovar RNA result schema {schema!r}; supported: "
                 + ", ".join(sorted(_SCHEMA_ADAPTERS))
             )
+        if isinstance(schema, str):
+            warn_if_historical_schema(schema)
         try:
             candidate_set = adapter(result)
         except (KeyError, TypeError) as error:
@@ -1625,3 +1631,137 @@ def reconstruct_candidates(
     for extra in sets[1:]:
         combined = combined.merge(extra)
     return combined
+
+
+RNA_CANDIDATES_TSV_COLUMNS: tuple[str, ...] = (
+    "schema",
+    "sample_id",
+    "source",
+    "reference_name",
+    "candidate_id",
+    "kind",
+    "amino_acids",
+    "nucleotide_sequence",
+    "target_intervals",
+    "ends_with_stop_codon",
+    "starts_at_reference_start",
+    "completeness",
+    "partial",
+    "ambiguous",
+    "reads",
+    "fragments",
+    "umis",
+    "cells",
+    "evidence_set_id",
+    "gene_ids",
+    "gene_names",
+    "transcript_ids",
+    "orf_id",
+    "species",
+    "translation_table",
+    "reasons",
+    "source_schema",
+)
+
+
+def export_rna_candidates(
+    result: Any,
+    *,
+    sample_id: str | None = None,
+    source: str | None = None,
+    **export_options: Any,
+) -> dict[str, Any]:
+    """Export any Isovar result as one canonical ``isovar.rna_candidates.v1`` dict."""
+    return candidates_from_result(
+        result, sample_id=sample_id, source=source, **export_options
+    ).to_dict()
+
+
+def load_rna_candidates(
+    source: str | Path | Mapping[str, Any],
+    *,
+    sample_id: str | None = None,
+    source_name: str | None = None,
+) -> RNACandidateSet:
+    """Load and validate an :class:`RNACandidateSet` from JSON/JSON.gz or a mapping.
+
+    Accepts the canonical ``isovar.rna_candidates.v1`` exchange format as well
+    as legacy per-family Isovar JSON result files.
+    """
+    payload = read_json(source) if isinstance(source, (str, Path)) else source
+    return candidates_from_result(payload, sample_id=sample_id, source=source_name)
+
+
+def rna_candidates_tsv_path(path: str | Path) -> Path:
+    """Return the companion TSV path beside a unified RNA candidates JSON file."""
+    stem = json_stem(Path(path).expanduser())
+    return stem.with_name(stem.name + ".tsv")
+
+
+def rna_candidates_tsv_rows(candidate_set: RNACandidateSet) -> list[dict[str, Any]]:
+    """Project an :class:`RNACandidateSet` into flat TSV row dictionaries."""
+    rows: list[dict[str, Any]] = []
+    for cand in candidate_set:
+        rows.append({
+            "schema": SCHEMA,
+            "sample_id": candidate_set.sample_id,
+            "source": candidate_set.source,
+            "reference_name": candidate_set.reference_name or "",
+            "candidate_id": cand.candidate_id,
+            "kind": cand.kind,
+            "amino_acids": cand.amino_acids,
+            "nucleotide_sequence": cand.nucleotide_sequence,
+            "target_intervals": ";".join(f"{a}-{b}" for a, b in cand.target_intervals),
+            "ends_with_stop_codon": cand.ends_with_stop_codon,
+            "starts_at_reference_start": (
+                "" if cand.starts_at_reference_start is None else cand.starts_at_reference_start
+            ),
+            "completeness": cand.completeness,
+            "partial": cand.partial,
+            "ambiguous": cand.ambiguous,
+            "reads": "" if cand.rna_support.reads is None else cand.rna_support.reads,
+            "fragments": "" if cand.rna_support.fragments is None else cand.rna_support.fragments,
+            "umis": "" if cand.rna_support.umis is None else cand.rna_support.umis,
+            "cells": "" if cand.rna_support.cells is None else cand.rna_support.cells,
+            "evidence_set_id": cand.rna_support.evidence_set_id or "",
+            "gene_ids": ";".join(cand.gene_ids),
+            "gene_names": ";".join(cand.gene_names),
+            "transcript_ids": ";".join(cand.transcript_ids),
+            "orf_id": cand.orf_id or "",
+            "species": cand.species or "",
+            "translation_table": cand.translation_table,
+            "reasons": ";".join(cand.reasons),
+            "source_schema": cand.origin.get("source_schema", ""),
+        })
+    return rows
+
+
+def write_rna_candidates(
+    candidates_or_result: Any,
+    path: str | Path,
+    *,
+    write_tsv: bool = True,
+    sample_id: str | None = None,
+    source: str | None = None,
+) -> dict[str, Path]:
+    """Write a canonical ``isovar.rna_candidates.v1`` JSON/JSON.gz (and optional TSV)."""
+    candidate_set = candidates_from_result(
+        candidates_or_result, sample_id=sample_id, source=source
+    )
+    out_path = Path(path).expanduser()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    write_json(out_path, candidate_set.to_dict())
+    written: dict[str, Path] = {"json": out_path}
+    if write_tsv:
+        tsv_path = rna_candidates_tsv_path(out_path)
+        with tsv_path.open("w", newline="") as handle:
+            writer = csv.DictWriter(
+                handle,
+                fieldnames=RNA_CANDIDATES_TSV_COLUMNS,
+                delimiter="\t",
+                lineterminator="\n",
+            )
+            writer.writeheader()
+            writer.writerows(rna_candidates_tsv_rows(candidate_set))
+        written["tsv"] = tsv_path
+    return written

@@ -14,7 +14,7 @@
 
 from importlib import import_module
 
-__version__ = "1.118.0"
+__version__ = "1.119.0"
 
 # Lazily resolved top-level public API so importing ``isovar`` (or its CLI)
 # stays fast and avoids loading heavy runtime dependencies until needed.
@@ -91,6 +91,10 @@ _LAZY_EXPORTS = {
     "RNACandidateSet": (".rna_candidates", "RNACandidateSet"),
     "candidates_from_result": (".rna_candidates", "candidates_from_result"),
     "reconstruct_candidates": (".rna_candidates", "reconstruct_candidates"),
+    "export_rna_candidates": (".rna_candidates", "export_rna_candidates"),
+    "load_rna_candidates": (".rna_candidates", "load_rna_candidates"),
+    "write_rna_candidates": (".rna_candidates", "write_rna_candidates"),
+    "LEGACY_SCHEMA_REGISTRY": (".legacy_schemas", "LEGACY_SCHEMA_REGISTRY"),
     "export_patient_background_pairs": (".patient_background", "export_patient_background_pairs"),
     "reconstruct_cell_groups": (".cell_reconstruction", "reconstruct_cell_groups"),
     "reconstruct_cell_groups_for_samples": (".cell_reconstruction", "reconstruct_cell_groups_for_samples"),

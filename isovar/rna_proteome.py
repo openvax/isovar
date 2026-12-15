@@ -13,6 +13,7 @@ from orfdata import (
 
 from .dna import reverse_complement_dna
 from .genetic_code import standard_genetic_code
+from .legacy_schemas import warn_if_historical_schema
 from .proteome import (
     PROTEIN_TARGET,
     from_protein_hypotheses,
@@ -557,6 +558,8 @@ def from_rna_result(result, *, reference):
     if schema not in handlers:
         raise ValueError(f"Unsupported Isovar RNA result schema {schema!r}; supported: "
                          + ", ".join(sorted(handlers) + ['isovar.protein_hypotheses.v2']))
+    if isinstance(schema, str):
+        warn_if_historical_schema(schema)
     try:
         for build in _declared_builds(schema, result):
             if build != reference.genome_build:
