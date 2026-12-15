@@ -34,7 +34,6 @@ from .dna import reverse_complement_dna
 from .genetic_code import standard_genetic_code
 from .isovar_result import IsovarResult
 from .json_files import json_stem, read_json, write_json
-from .legacy_schemas import CANONICAL_RNA_SCHEMA, warn_if_historical_schema
 from .protein_hypotheses import export_protein_hypotheses
 from .rna_evidence import evidence_set, rna_support
 from .rna_validation import (
@@ -50,8 +49,6 @@ from .rna_validation import (
 )
 from .sv_rna_orf_export import export_sv_rna_orfs
 from .variant_rna_orfs import variant_orf_translation_table
-
-SCHEMA = CANONICAL_RNA_SCHEMA
 
 CANDIDATE_KINDS: tuple[str, ...] = (
     "variant",
@@ -261,7 +258,7 @@ class RNACandidate:
                 True
                 if (kind == "sv" and sv_mode == "exploratory_orf")
                 else False
-                if (kind == "variant" and origin.get("source_schema") == "isovar.protein_hypotheses.v2")
+                if (kind == "variant" and origin.get("initiator_coerced") is False)
                 else bool(start)
             ),
             require_atg=(kind == "sv" and sv_mode == "exploratory_orf"),
@@ -303,7 +300,6 @@ class RNACandidateSet:
     reference_name: str | None = None
     species: str | None = None
     evidence_sets: dict[str, dict[str, Any]] = field(default_factory=dict)
-    source_schemas: tuple[str, ...] = ()
     unresolved: tuple[dict[str, Any], ...] = ()
     limitations: tuple[str, ...] = ()
     metadata: dict[str, Any] = field(default_factory=dict)
@@ -320,7 +316,6 @@ class RNACandidateSet:
             seen.add(candidate.candidate_id)
         object.__setattr__(self, "candidates", candidates)
         object.__setattr__(self, "evidence_sets", deepcopy(dict(self.evidence_sets)))
-        object.__setattr__(self, "source_schemas", tuple(dict.fromkeys(self.source_schemas)))
         object.__setattr__(self, "unresolved", tuple(deepcopy(dict(u)) for u in self.unresolved))
         object.__setattr__(self, "limitations", tuple(dict.fromkeys(self.limitations)))
         object.__setattr__(self, "metadata", deepcopy(dict(self.metadata)))
@@ -387,7 +382,6 @@ class RNACandidateSet:
             reference_name=self.reference_name or other.reference_name,
             species=self.species if self.species == other.species else (self.species or other.species),
             evidence_sets=merged_evidence,
-            source_schemas=self.source_schemas + other.source_schemas,
             unresolved=self.unresolved + other.unresolved,
             limitations=self.limitations + other.limitations,
             metadata={**self.metadata, **other.metadata},
@@ -397,7 +391,6 @@ class RNACandidateSet:
         from . import __version__
 
         return {
-            "schema": SCHEMA,
             "isovar_version": __version__,
             "sample_id": self.sample_id,
             "source": self.source,
@@ -405,7 +398,6 @@ class RNACandidateSet:
             "interval_convention": "zero_based_half_open",
             "reference_name": self.reference_name,
             "species": self.species,
-            "source_schemas": list(self.source_schemas),
             "candidates": [c.to_dict() for c in self.candidates],
             "unresolved": [deepcopy(u) for u in self.unresolved],
             "evidence_sets": {k: deepcopy(self.evidence_sets[k]) for k in sorted(self.evidence_sets)},
@@ -415,8 +407,8 @@ class RNACandidateSet:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> RNACandidateSet:
-        if not isinstance(data, Mapping) or data.get("schema") != SCHEMA:
-            raise ValueError(f"Expected {SCHEMA} payload")
+        if not isinstance(data, Mapping) or "schema" in data:
+            raise ValueError("Expected an RNACandidateSet JSON object")
         if data.get("interval_convention") != "zero_based_half_open":
             raise ValueError("Unsupported Isovar interval convention")
         sample_id, source = validate_evidence_scope(data.get("sample_id"), data.get("source"))
@@ -453,7 +445,6 @@ class RNACandidateSet:
             reference_name=data.get("reference_name"),
             species=data.get("species"),
             evidence_sets=dict(evidence_sets),
-            source_schemas=tuple(data.get("source_schemas") or ()),
             unresolved=unresolved,
             limitations=tuple(data.get("limitations") or ()),
             metadata=dict(data.get("metadata") or {}),
@@ -567,7 +558,7 @@ def _from_protein_hypotheses(result: Mapping[str, Any]) -> RNACandidateSet:
                     translation_table=tables[0],
                     reasons=tuple(reasons),
                     origin={
-                        "source_schema": result["schema"],
+                        "initiator_coerced": False,
                         "event_id": event["event_id"],
                         "variant": deepcopy(variant),
                         "isovar_rank": row.get("isovar_rank"),
@@ -590,7 +581,6 @@ def _from_protein_hypotheses(result: Mapping[str, Any]) -> RNACandidateSet:
         reference_name=next(iter(builds), None) if len(builds) == 1 else None,
         species=next(iter(species_set), None) if len(species_set) == 1 else None,
         evidence_sets=dict(evidence_sets),
-        source_schemas=(result["schema"],),
         unresolved=tuple(unresolved),
         limitations=(),
         metadata={"isovar_version": result.get("isovar_version")},
@@ -700,7 +690,6 @@ def _from_variant_rna_orfs(result: Mapping[str, Any]) -> RNACandidateSet:
                 translation_table=effective_table,
                 reasons=tuple(reasons),
                 origin={
-                    "source_schema": schema,
                     "variant": deepcopy(result.get("variant")),
                     "model_id": row["model_id"],
                     "rna_candidate_id": row["rna_candidate_id"],
@@ -740,7 +729,6 @@ def _from_variant_rna_orfs(result: Mapping[str, Any]) -> RNACandidateSet:
         reference_name=(result.get("variant") or {}).get("reference_name"),
         species=next(iter(species_set), None) if len(species_set) == 1 else None,
         evidence_sets=dict(evidence_sets),
-        source_schemas=(schema,),
         unresolved=tuple(unresolved),
         limitations=tuple(result.get("limitations") or ()),
         metadata={"assembly_state": result.get("assembly_state")},
@@ -851,7 +839,6 @@ def _sv_export_candidates(
                     transcript_ids=transcripts,
                     reasons=tuple(row.get("uncertainty_flags") or ()),
                     origin={
-                        "source_schema": export["schema"],
                         "sv_mode": "exploratory_orf",
                         "event_id": export["event_id"],
                         "sv_candidate_id": row["candidate_id"],
@@ -886,7 +873,6 @@ def _from_sv_orfs(result: Mapping[str, Any]) -> RNACandidateSet:
         source=source,
         reference_name=result.get("reference_name"),
         evidence_sets=evidence_sets,
-        source_schemas=(result["schema"],),
         unresolved=tuple(unresolved),
         limitations=tuple(result.get("limitations") or ()),
         metadata={"event_id": result["event_id"]},
@@ -968,7 +954,6 @@ def _from_sv_native(result: Mapping[str, Any]) -> RNACandidateSet:
                     },
                     transcript_ids=transcripts,
                     origin={
-                        "source_schema": result["schema"],
                         "sv_mode": "annotated_frame",
                         "event_id": event_id,
                         "path_id": path["path_id"],
@@ -1008,7 +993,6 @@ def _from_sv_native(result: Mapping[str, Any]) -> RNACandidateSet:
         source=source,
         reference_name=result.get("reference_name"),
         evidence_sets=evidence_sets,
-        source_schemas=(result["schema"],),
         unresolved=tuple(unresolved),
         limitations=tuple(result.get("limitations") or ()),
         metadata={"event_id": event_id},
@@ -1085,7 +1069,6 @@ def _from_fusion(result: Mapping[str, Any]) -> RNACandidateSet:
                     transcript_ids=transcripts,
                     reasons=tuple(result.get("reasons") or ()),
                     origin={
-                        "source_schema": result["schema"],
                         "event_id": result["event_id"],
                         "path_id": path["path_id"],
                         "translation_index": idx,
@@ -1113,7 +1096,6 @@ def _from_fusion(result: Mapping[str, Any]) -> RNACandidateSet:
         source=source,
         reference_name=result.get("reference_name"),
         evidence_sets={},
-        source_schemas=(result["schema"],),
         unresolved=tuple(unresolved),
         limitations=(),
         metadata={"event_id": result["event_id"], "status": status},
@@ -1209,7 +1191,6 @@ def _from_viral(result: Mapping[str, Any]) -> RNACandidateSet:
                     translation_table=table,
                     reasons=tuple(reasons),
                     origin={
-                        "source_schema": result["schema"],
                         "sequence_id": row["id"],
                         "coding_index": idx,
                         "orientation": orientation,
@@ -1231,7 +1212,6 @@ def _from_viral(result: Mapping[str, Any]) -> RNACandidateSet:
         source=source,
         reference_name=ref_name,
         evidence_sets={},
-        source_schemas=(result["schema"],),
         unresolved=tuple(unresolved),
         limitations=tuple(result.get("limitations") or ()),
         metadata={"selected_contigs": list(result.get("selected_contigs", ()))},
@@ -1328,7 +1308,6 @@ def _from_antigen_isoforms(result: Mapping[str, Any]) -> RNACandidateSet:
                         translation_table=table,
                         reasons=tuple(reasons),
                         origin={
-                            "source_schema": result["schema"],
                             "isoform_id": row["id"],
                             "coding_index": idx,
                             "query_interval": [lo, hi],
@@ -1350,7 +1329,6 @@ def _from_antigen_isoforms(result: Mapping[str, Any]) -> RNACandidateSet:
         source=source,
         reference_name=next(iter(builds), None) if len(builds) == 1 else None,
         evidence_sets={},
-        source_schemas=(result["schema"],),
         unresolved=tuple(unresolved),
         limitations=tuple(result.get("limitations") or ()),
         metadata={"quantification_attached": result.get("quantification") is not None},
@@ -1407,7 +1385,6 @@ def _from_isovar_results(
                 reference_name=extra.reference_name,
                 species=extra.species,
                 evidence_sets=extra.evidence_sets,
-                source_schemas=extra.source_schemas,
                 unresolved=extra.unresolved,
                 limitations=extra.limitations,
                 metadata=extra.metadata,
@@ -1416,8 +1393,17 @@ def _from_isovar_results(
     return combined
 
 
-_SCHEMA_ADAPTERS = {
-    SCHEMA: RNACandidateSet.from_dict,
+def is_candidate_set_dict(data: Any) -> bool:
+    """Return True if ``data`` is a serialized :class:`RNACandidateSet` mapping."""
+    return (
+        isinstance(data, Mapping)
+        and "schema" not in data
+        and "candidates" in data
+        and "evidence_sets" in data
+    )
+
+
+_RESULT_ADAPTERS = {
     "isovar.protein_hypotheses.v2": _from_protein_hypotheses,
     "isovar.variant_rna_orfs.v1": _from_variant_rna_orfs,
     "isovar.variant_rna_orfs.v2": _from_variant_rna_orfs,
@@ -1445,11 +1431,8 @@ def candidates_from_result(
         - an existing :class:`RNACandidateSet`;
         - a single :class:`IsovarResult` or iterable of ``IsovarResult``
           (including any attached ``nc_orf_result`` and ``sv_rna_result``);
-        - any Isovar RNA JSON result dict across all 6 families
-          (``protein_hypotheses.v2``, ``variant_rna_orfs.v1/v2``,
-          ``sv_rna_candidates.v5``, ``sv_rna_orfs.v4``, ``fusion_rna.v3``,
-          ``viral_sequences.v1``, ``antigen_isoforms.v1``, or
-          ``rna_candidates.v1``);
+        - a serialized :class:`RNACandidateSet` dict or any per-family Isovar
+          RNA JSON result dict across all 6 families;
         - an iterable of heterogeneous results from the same sample/source
           (merged into one :class:`RNACandidateSet`).
     sample_id, source : str, optional
@@ -1479,19 +1462,20 @@ def candidates_from_result(
     if isinstance(result, Mapping):
         if export_options:
             raise ValueError("export_options apply only to IsovarResult inputs")
-        schema = result.get("schema")
-        adapter = _SCHEMA_ADAPTERS.get(schema)
-        if adapter is None:
-            raise ValueError(
-                f"Unsupported Isovar RNA result schema {schema!r}; supported: "
-                + ", ".join(sorted(_SCHEMA_ADAPTERS))
-            )
-        if isinstance(schema, str):
-            warn_if_historical_schema(schema)
-        try:
-            candidate_set = adapter(result)
-        except (KeyError, TypeError) as error:
-            raise ValueError(f"Malformed {schema} result: {error}") from error
+        if is_candidate_set_dict(result):
+            candidate_set = RNACandidateSet.from_dict(result)
+        else:
+            schema = result.get("schema")
+            adapter = _RESULT_ADAPTERS.get(schema)
+            if adapter is None:
+                raise ValueError(
+                    f"Unsupported Isovar RNA result {schema!r}; pass an RNACandidateSet, "
+                    "its serialized dict, or one of: " + ", ".join(sorted(_RESULT_ADAPTERS))
+                )
+            try:
+                candidate_set = adapter(result)
+            except (KeyError, TypeError) as error:
+                raise ValueError(f"Malformed {schema} result: {error}") from error
         if sample_id is not None and candidate_set.sample_id != sample_id:
             raise ValueError("Supplied sample_id disagrees with the RNA result")
         if source is not None and candidate_set.source != source:
@@ -1634,7 +1618,6 @@ def reconstruct_candidates(
 
 
 RNA_CANDIDATES_TSV_COLUMNS: tuple[str, ...] = (
-    "schema",
     "sample_id",
     "source",
     "reference_name",
@@ -1660,7 +1643,6 @@ RNA_CANDIDATES_TSV_COLUMNS: tuple[str, ...] = (
     "species",
     "translation_table",
     "reasons",
-    "source_schema",
 )
 
 
@@ -1671,7 +1653,7 @@ def export_rna_candidates(
     source: str | None = None,
     **export_options: Any,
 ) -> dict[str, Any]:
-    """Export any Isovar result as one canonical ``isovar.rna_candidates.v1`` dict."""
+    """Export any Isovar result as a plain serialized :class:`RNACandidateSet` dict."""
     return candidates_from_result(
         result, sample_id=sample_id, source=source, **export_options
     ).to_dict()
@@ -1683,11 +1665,7 @@ def load_rna_candidates(
     sample_id: str | None = None,
     source_name: str | None = None,
 ) -> RNACandidateSet:
-    """Load and validate an :class:`RNACandidateSet` from JSON/JSON.gz or a mapping.
-
-    Accepts the canonical ``isovar.rna_candidates.v1`` exchange format as well
-    as legacy per-family Isovar JSON result files.
-    """
+    """Load and validate an :class:`RNACandidateSet` from JSON/JSON.gz or a mapping."""
     payload = read_json(source) if isinstance(source, (str, Path)) else source
     return candidates_from_result(payload, sample_id=sample_id, source=source_name)
 
@@ -1703,7 +1681,6 @@ def rna_candidates_tsv_rows(candidate_set: RNACandidateSet) -> list[dict[str, An
     rows: list[dict[str, Any]] = []
     for cand in candidate_set:
         rows.append({
-            "schema": SCHEMA,
             "sample_id": candidate_set.sample_id,
             "source": candidate_set.source,
             "reference_name": candidate_set.reference_name or "",
@@ -1731,7 +1708,6 @@ def rna_candidates_tsv_rows(candidate_set: RNACandidateSet) -> list[dict[str, An
             "species": cand.species or "",
             "translation_table": cand.translation_table,
             "reasons": ";".join(cand.reasons),
-            "source_schema": cand.origin.get("source_schema", ""),
         })
     return rows
 
@@ -1744,7 +1720,7 @@ def write_rna_candidates(
     sample_id: str | None = None,
     source: str | None = None,
 ) -> dict[str, Path]:
-    """Write a canonical ``isovar.rna_candidates.v1`` JSON/JSON.gz (and optional TSV)."""
+    """Write a serialized :class:`RNACandidateSet` JSON/JSON.gz (and optional TSV)."""
     candidate_set = candidates_from_result(
         candidates_or_result, sample_id=sample_id, source=source
     )

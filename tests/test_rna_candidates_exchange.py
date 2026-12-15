@@ -1,4 +1,4 @@
-"""Lossless JSON/JSON.gz exchange round-trip, CLI, and legacy schema tests (#813)."""
+"""Lossless JSON/JSON.gz round-trip and CLI tests for RNACandidateSet."""
 
 from copy import deepcopy
 import csv
@@ -6,7 +6,6 @@ import gzip
 from hashlib import md5
 import json
 from pathlib import Path
-import warnings
 
 from orfdata import Proteome, ReferenceContext
 import pysam
@@ -14,7 +13,6 @@ import pytest
 
 from isovar import (
     CANDIDATE_KINDS,
-    LEGACY_SCHEMA_REGISTRY,
     RNACandidateSet,
     candidates_from_result,
     export_rna_candidates,
@@ -25,7 +23,6 @@ from isovar import (
     write_rna_candidates,
 )
 from isovar.cli import commands
-from isovar.legacy_schemas import CANONICAL_RNA_SCHEMA
 from tests.test_antigen_isoforms import reconstruct as isoform_reconstruct, target_models
 from tests.test_fusion import example as fusion_example
 from tests.test_proteome_adapter import REFERENCE, exported as exported_hypotheses
@@ -89,7 +86,8 @@ def test_lossless_json_and_json_gz_roundtrip_all_six_families(tmp_path, noncodin
 
     for family, (raw_result, ref_ctx) in family_results.items():
         exported = export_rna_candidates(raw_result)
-        assert exported["schema"] == CANONICAL_RNA_SCHEMA
+        assert "schema" not in exported
+        assert "source_schemas" not in exported
         expected_set = candidates_from_result(raw_result)
         assert family in expected_set.kinds
 
@@ -162,7 +160,7 @@ def test_cli_rna_candidates_to_proteome_pipeline(tmp_path):
     assert set(restored.kinds) == {"antigen_isoform", "fusion"}
     assert fasta_out.read_text().count(">") == len(restored)
 
-    # Feed canonical isovar.rna_candidates.v1 directly into isovar rna-proteome
+    # Feed plain RNACandidateSet JSON directly into isovar rna-proteome
     ref = ReferenceContext(9606, "human", "test", "test", "1")
     ref_json = tmp_path / "ref.json"
     ref_json.write_text(json.dumps(ref.to_dict()))
@@ -178,24 +176,9 @@ def test_cli_rna_candidates_to_proteome_pipeline(tmp_path):
     assert {p.producer.origin for p in proteome} == {"antigen_isoform", "fusion"}
 
 
-def test_legacy_schema_registry_and_historical_v1_warning(noncoding_rna):
-    assert LEGACY_SCHEMA_REGISTRY["isovar.protein_hypotheses.v1"].status == "retired"
-    assert LEGACY_SCHEMA_REGISTRY["isovar.variant_rna_orfs.v1"].status == "deprecated"
-    assert LEGACY_SCHEMA_REGISTRY["isovar.sv_rna_orfs.v4"].replacement == CANONICAL_RNA_SCHEMA
-
-    _, model, observations = noncoding_rna
-    variant, evidence = observations(split=True)
-    v1 = assess_variant_orfs(variant, evidence, [model])
-    v1["schema"] = "isovar.variant_rna_orfs.v1"
-    for row in v1["protein_candidates"]:
-        row.pop("translation_table", None)
-        row.pop("translation_table_source", None)
-
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        adapted = candidates_from_result(v1)
-    assert len(adapted) >= 1
-    assert any(
-        issubclass(w.category, DeprecationWarning) and "variant_rna_orfs.v1" in str(w.message)
-        for w in caught
-    )
+def test_plain_candidate_set_rejects_foreign_schema_field():
+    exported = export_rna_candidates(exported_hypotheses())
+    assert "schema" not in exported
+    bad = dict(exported, schema="some.foreign.schema.v1")
+    with pytest.raises(ValueError, match="RNACandidateSet"):
+        RNACandidateSet.from_dict(bad)

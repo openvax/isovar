@@ -1,10 +1,9 @@
-"""Convert Isovar RNA results into the canonical ``isovar.rna_candidates.v1`` format.
+"""Convert Isovar RNA results into a unified ``RNACandidateSet`` JSON/TSV export.
 
 Accepts one or more recorded Isovar RNA JSON/JSON.gz files from any of the six
 target families (small variants, ncORFs, structural variants, fusions, viral
-sequences, antigen isoforms) or existing ``isovar.rna_candidates.v1`` exports,
-and writes one validated unified exchange JSON/JSON.gz (plus optional TSV and
-protein FASTA).
+sequences, antigen isoforms) or existing ``RNACandidateSet`` exports, and
+writes one validated JSON/JSON.gz (plus optional TSV and protein FASTA).
 """
 
 from pathlib import Path
@@ -29,7 +28,7 @@ def make_parser(prog="isovar rna-candidates"):
     add_output_file_arg(
         parser,
         required=True,
-        help="Unified isovar.rna_candidates.v1 JSON or JSON.gz output path",
+        help="Unified RNACandidateSet JSON or JSON.gz output path",
     )
     parser.add_argument(
         "--no-tsv",
