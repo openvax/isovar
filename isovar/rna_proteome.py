@@ -13,7 +13,6 @@ from orfdata import (
 
 from .dna import reverse_complement_dna
 from .genetic_code import standard_genetic_code
-from .legacy_schemas import warn_if_historical_schema
 from .proteome import (
     PROTEIN_TARGET,
     from_protein_hypotheses,
@@ -41,7 +40,7 @@ class _Snapshot:
     def __init__(self, value, reference, source):
         self.reference = reference
         self.sample, self.source = validate_evidence_scope(value.get('sample_id'), source)
-        self.schema = value['schema'].removeprefix('isovar.')
+        self.schema = (value.get('schema') or 'rna_candidates').removeprefix('isovar.')
         self.digest = sha256(canonical_json(value).encode()).hexdigest()
         self.version = value.get('producer', {}).get('version') or value.get('isovar_version')
         self.records, self.links, self.proteins, self.evidence = [], [], [], {}
@@ -491,9 +490,6 @@ def _rna_candidates(value, reference):
 
 
 def _declared_builds(schema, result):
-    if schema == 'isovar.rna_candidates.v1':
-        ref = result.get('reference_name')
-        return [ref] if isinstance(ref, str) and ref else []
     if schema in ('isovar.variant_rna_orfs.v1', 'isovar.variant_rna_orfs.v2'):
         return [result['variant']['reference_name']]
     if schema == 'isovar.viral_sequences.v1':
@@ -534,7 +530,7 @@ def from_rna_result(result, *, reference):
         records, RNA evidence, placements and unresolved outcomes. No grouping
         by amino-acid sequence and no observed translation evidence are added.
     """
-    from .rna_candidates import RNACandidateSet
+    from .rna_candidates import RNACandidateSet, is_candidate_set_dict
 
     if isinstance(result, RNACandidateSet):
         result = result.to_dict()
@@ -542,11 +538,15 @@ def from_rna_result(result, *, reference):
         raise ValueError("Expected an Isovar RNA result JSON object")
     if not isinstance(reference, ReferenceContext) or not reference.is_genomic:
         raise ValueError("A genomic ORFdata ReferenceContext is required")
+    if is_candidate_set_dict(result):
+        ref_name = result.get('reference_name')
+        if isinstance(ref_name, str) and ref_name and ref_name != reference.genome_build:
+            raise ValueError(f"Isovar build {ref_name!r} conflicts with {reference.genome_build!r}")
+        return _rna_candidates(result, reference)
     schema = result.get('schema')
     if schema == 'isovar.protein_hypotheses.v2':
         return from_protein_hypotheses(result, reference=reference)
     handlers = {
-        'isovar.rna_candidates.v1': _rna_candidates,
         'isovar.sv_rna_orfs.v4': _sv,
         'isovar.variant_rna_orfs.v1': _variant,
         'isovar.variant_rna_orfs.v2': _variant,
@@ -558,8 +558,6 @@ def from_rna_result(result, *, reference):
     if schema not in handlers:
         raise ValueError(f"Unsupported Isovar RNA result schema {schema!r}; supported: "
                          + ", ".join(sorted(handlers) + ['isovar.protein_hypotheses.v2']))
-    if isinstance(schema, str):
-        warn_if_historical_schema(schema)
     try:
         for build in _declared_builds(schema, result):
             if build != reference.genome_build:

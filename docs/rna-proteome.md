@@ -6,10 +6,10 @@ candidate, original source metadata and unresolved outcome. It does not rerun
 assembly, fill sequence from reference, select a winning frame, or add evidence
 of protein expression.
 
-| Input schema | Mapping |
+| Input | Mapping |
 |---|---|
-| `isovar.rna_candidates.v1` *(canonical)* | Unified candidate exchange format across all 6 target families |
-| `isovar.protein_hypotheses.v2` | Legacy small-variant hypothesis adapter |
+| `RNACandidateSet` (or its JSON export) | Unified candidate set across all 6 target families |
+| `isovar.protein_hypotheses.v2` | Per-family small-variant hypothesis adapter |
 | `isovar.sv_rna_orfs.v4` | Every exploratory nucleotide candidate and occurrence |
 | `isovar.sv_rna_candidates.v5` | Annotated-frame translations, all retained paths and the shared exploratory ORF mapping |
 | `isovar.fusion_rna.v3` | Every supplied-path translation, including partial/ambiguous models |

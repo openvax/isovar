@@ -59,10 +59,11 @@ antigen-isoform reconstructors and merges their normalized outputs into one
   contigs, or isoforms with zero candidates or search limitations are preserved
   in `candidate_set.unresolved` and `candidate_set.limitations`.
 
-## Canonical Exchange Format (`isovar.rna_candidates.v1`)
+## Serialization & CLI
 
-`isovar.rna_candidates.v1` is the single canonical serialized format replacing
-per-family `.v1`–`.v5` JSON dispatch tables in downstream packages:
+`RNACandidateSet` serializes directly as plain typed JSON / JSON.gz (with no
+versioned `"schema"` string dispatch) plus an optional flat companion TSV across
+all six target families:
 
 ```python
 from isovar import export_rna_candidates, load_rna_candidates, write_rna_candidates
@@ -81,19 +82,7 @@ isovar rna-candidates --input variants.json --input isoforms.json \
   --output sample.rna_candidates.json.gz --output-fasta sample.candidates.fasta
 ```
 
-### SV Consolidation & Legacy Schema Retirement
-
-- **Single SV representation**: `isovar.rna_candidates.v1` merges both
-  annotated-frame SV translations (`origin.sv_mode == "annotated_frame"`) and
-  exploratory ATG ORFs (`origin.sv_mode == "exploratory_orf"`) into one
-  canonical candidate list, retiring the redundant `sv_rna_candidates.v5` vs
-  `sv_rna_orfs.v4` split for downstream consumers.
-- **Legacy schema registry (`isovar.LEGACY_SCHEMA_REGISTRY`)**:
-  - `isovar.protein_hypotheses.v1` — retired.
-  - `isovar.variant_rna_orfs.v1` — deprecated (emits `DeprecationWarning`;
-    scheduled for removal in `2.0.0`).
-  - Per-family schemas (`protein_hypotheses.v2`, `variant_rna_orfs.v2`,
-    `sv_rna_candidates.v5`, `sv_rna_orfs.v4`, `fusion_rna.v3`,
-    `viral_sequences.v1`, `antigen_isoforms.v1`) — deprecated for cross-package
-    exchange; scheduled for removal from compatibility shims in `2.0.0` once
-    Topiary and Vaxrank migrate exclusively to `isovar.rna_candidates.v1`.
+Annotated-frame SV translations (`origin.sv_mode == "annotated_frame"`) and
+exploratory ATG ORFs (`origin.sv_mode == "exploratory_orf"`) are consolidated
+into one `RNACandidateSet`, removing the separate SV candidate/ORF split for
+downstream consumers.

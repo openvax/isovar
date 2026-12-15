@@ -35,7 +35,7 @@ COMMANDS = {
     "run": ("isovar_main", "Run the complete RNA-to-protein pipeline and result filters"),
     "protein-sequences": ("isovar_protein_sequences", "Export candidate protein sequences"),
     "rna-candidates": ("isovar_rna_candidates",
-                       "Convert Isovar RNA results into the unified isovar.rna_candidates.v1 exchange format"),
+                       "Convert Isovar RNA results into a unified RNACandidateSet JSON/TSV export"),
     "protein-hypotheses": ("isovar_protein_hypotheses",
                            "Export every protein hypothesis and translation with scoped RNA evidence"),
     "translations": ("isovar_translations", "Export individual RNA translations"),
