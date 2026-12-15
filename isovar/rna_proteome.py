@@ -432,7 +432,67 @@ def _antigen_isoform(value, reference):
     return graph.finish()
 
 
+def _rna_candidates(value, reference):
+    from .rna_candidates import RNACandidateSet
+
+    candidate_set = RNACandidateSet.from_dict(value)
+    graph = _Snapshot(value, reference, candidate_set.source)
+    event = graph.record(
+        'event', 'rna_candidates',
+        {k: v for k, v in value.items() if k not in ('candidates', 'evidence_sets', 'unresolved')},
+        status='limited' if candidate_set.limitations else 'retained' if candidate_set.candidates else 'zero_product',
+    )
+    for eid, payload in sorted(candidate_set.evidence_sets.items()):
+        graph.add_evidence(eid, payload)
+    for idx, item in enumerate(candidate_set.unresolved):
+        unres = graph.record('unresolved', f'unresolved:{idx}', item, status=item.get('status') or item.get('state') or 'unresolved')
+        graph.link(event, unres, 'has_unresolved', index=idx)
+    origin_map = {
+        'variant': 'reference_cds',
+        'ncorf': 'nc_orf',
+        'fusion': 'fusion',
+        'viral': 'viral',
+        'antigen_isoform': 'antigen_isoform',
+    }
+    for idx, candidate in enumerate(candidate_set.candidates):
+        payload = candidate.to_dict()
+        record = graph.record('hypothesis', candidate.candidate_id, payload, status=candidate.completeness)
+        graph.link(event, record, 'has_hypothesis', index=idx)
+        if candidate.rna_support.evidence_set_id is not None and candidate.rna_support.evidence_set_id in graph.evidence:
+            graph.support(candidate.rna_support.to_dict(), record)
+        if candidate.kind == 'sv':
+            origin = 'sv_orf' if candidate.origin.get('sv_mode') == 'exploratory_orf' else 'sv_translation'
+        else:
+            origin = origin_map[candidate.kind]
+        extra_kwargs = {}
+        if origin == 'viral':
+            ref_orfs = candidate.origin.get('reference_orfs') or ()
+            viral_ref = None
+            for ref in ref_orfs:
+                ctx_dict = ref.get('reference_context') if isinstance(ref, Mapping) else None
+                if isinstance(ctx_dict, Mapping):
+                    viral_ref = ReferenceContext(**ctx_dict)
+                    break
+            extra_kwargs['producer_reference'] = viral_ref if viral_ref is not None else reference
+            extra_kwargs['taxon_id'] = viral_ref.taxon_id if viral_ref is not None else reference.taxon_id
+            extra_kwargs['host_taxon_ids'] = (reference.taxon_id,)
+            extra_kwargs['host_source'] = 'isovar_rna_alignment'
+        orf_ids = (candidate.orf_id,) if candidate.orf_id else ()
+        graph.protein(
+            record, candidate.candidate_id, candidate.amino_acids, origin,
+            start=candidate.starts_at_reference_start, stop=candidate.ends_with_stop_codon,
+            gene_ids=candidate.gene_ids, gene_names=candidate.gene_names,
+            transcript_ids=candidate.transcript_ids, orf_ids=orf_ids,
+            orf_kind=candidate.origin.get('orf_type'),
+            **extra_kwargs,
+        )
+    return graph.finish()
+
+
 def _declared_builds(schema, result):
+    if schema == 'isovar.rna_candidates.v1':
+        ref = result.get('reference_name')
+        return [ref] if isinstance(ref, str) and ref else []
     if schema in ('isovar.variant_rna_orfs.v1', 'isovar.variant_rna_orfs.v2'):
         return [result['variant']['reference_name']]
     if schema == 'isovar.viral_sequences.v1':
@@ -473,6 +533,10 @@ def from_rna_result(result, *, reference):
         records, RNA evidence, placements and unresolved outcomes. No grouping
         by amino-acid sequence and no observed translation evidence are added.
     """
+    from .rna_candidates import RNACandidateSet
+
+    if isinstance(result, RNACandidateSet):
+        result = result.to_dict()
     if not isinstance(result, Mapping):
         raise ValueError("Expected an Isovar RNA result JSON object")
     if not isinstance(reference, ReferenceContext) or not reference.is_genomic:
@@ -481,6 +545,7 @@ def from_rna_result(result, *, reference):
     if schema == 'isovar.protein_hypotheses.v2':
         return from_protein_hypotheses(result, reference=reference)
     handlers = {
+        'isovar.rna_candidates.v1': _rna_candidates,
         'isovar.sv_rna_orfs.v4': _sv,
         'isovar.variant_rna_orfs.v1': _variant,
         'isovar.variant_rna_orfs.v2': _variant,

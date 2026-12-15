@@ -46,6 +46,7 @@ nav:
       - Phasing: phasing.md
       - Matched-normal evidence: matched-normal-evidence.md
   - Exports and evidence:
+      - Unified RNA candidates: rna-candidates.md
       - Protein hypotheses and Proteome adapter: protein-hypotheses.md
       - Reference-completion hypotheses: reference-completion.md
       - RNA Proteomes: rna-proteome.md
