@@ -34,6 +34,8 @@ COMMANDS = {
     "isoforms": ("isovar_isoforms", "Reconstruct and quantify CTA or other targeted antigen isoforms"),
     "run": ("isovar_main", "Run the complete RNA-to-protein pipeline and result filters"),
     "protein-sequences": ("isovar_protein_sequences", "Export candidate protein sequences"),
+    "rna-candidates": ("isovar_rna_candidates",
+                       "Convert Isovar RNA results into the unified isovar.rna_candidates.v1 exchange format"),
     "protein-hypotheses": ("isovar_protein_hypotheses",
                            "Export every protein hypothesis and translation with scoped RNA evidence"),
     "translations": ("isovar_translations", "Export individual RNA translations"),
@@ -72,7 +74,7 @@ COMMAND_GROUPS = (
         "protein-sequences", "translations", "variant-sequences", "variant-reads",
         "allele-reads", "allele-counts", "reference-contexts")),
     ("RNA hypotheses and interpretation", (
-        "protein-hypotheses", "variant-rna-paths", "allele-interpretations", "rna-features", "rna-origin")),
+        "rna-candidates", "protein-hypotheses", "variant-rna-paths", "allele-interpretations", "rna-features", "rna-origin")),
     ("Structural variants and fusions", ("sv-source", "sv-rna", "sv-audit", "fusion-rna")),
     ("Viral and isoform evidence", ("viral-rna", "isoforms")),
     ("Proteome and patient background", ("rna-proteome", "patient-background-pairs", "normal-evidence")),

@@ -15,7 +15,7 @@ from isovar.cli import commands
 
 
 # Structured-input commands: no --vcf and no hyphenated legacy script.
-JSON_COMMANDS = {"rna-origin", "rna-features", "variant-rna-paths", "fusion-rna", "sv-rna", "allele-interpretations", "sv-audit"}
+JSON_COMMANDS = {"rna-candidates", "rna-origin", "rna-features", "variant-rna-paths", "fusion-rna", "sv-rna", "allele-interpretations", "sv-audit"}
 
 @pytest.mark.parametrize("name", commands.COMMANDS)
 def test_dispatch_passes_options_unchanged_to_the_existing_handler(name, monkeypatch):
