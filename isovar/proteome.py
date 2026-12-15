@@ -17,6 +17,7 @@ from orfdata import ReferenceContext as ProteomeReferenceContext
 
 from .protein_hypotheses import SCHEMA, export_protein_hypotheses
 from .rna_evidence import content_identifier
+from .rna_validation import validate_evidence_scope, validate_rna_evidence_set
 
 PROTEIN_TARGET = "protein"
 
@@ -64,22 +65,7 @@ def validate_rna_evidence(evidence_id, payload, sample_id, source):
     None
         Raises ValueError for mismatched scope, identities or counts.
     """
-    if not isinstance(payload, Mapping):
-        raise ValueError("RNA evidence must be a JSON object")
-    scope = payload.get("evidence_scope")
-    if not isinstance(scope, (tuple, list)) or list(scope) != [sample_id, source]:
-        raise ValueError("RNA evidence scope does not match sample_id and source")
-    for unit in ("read", "fragment"):
-        ids, count = payload.get(unit + "_ids"), payload.get(unit + "s")
-        if (not isinstance(ids, (tuple, list))
-                or any(not isinstance(value, str) or not value for value in ids)
-                or len(set(ids)) != len(ids) or type(count) is not int or count != len(ids)):
-            raise ValueError(f"RNA evidence {unit} identities and counts disagree")
-    expected = content_identifier("evidence", sorted(payload["read_ids"]))
-    if evidence_id != expected or payload.get("evidence_set_id") != evidence_id:
-        raise ValueError("RNA evidence set identity disagrees with its recorded reads")
-    if payload['fragments'] > payload['reads'] or bool(payload['fragments']) != bool(payload['reads']):
-        raise ValueError("RNA evidence read and fragment counts disagree")
+    validate_rna_evidence_set(evidence_id, payload, sample_id, source)
 
 
 def rna_support_link(support, target, evidence_records):
@@ -154,9 +140,7 @@ def from_protein_hypotheses(export, *, reference):
         raise ValueError(f"Expected {SCHEMA} export")
     if not isinstance(reference, ProteomeReferenceContext) or not reference.is_genomic:
         raise ValueError("A genomic ORFdata ReferenceContext is required")
-    sample_id, source = export.get("sample_id"), export.get("source")
-    if any(not isinstance(value, str) or not value.strip() for value in (sample_id, source)):
-        raise ValueError("Isovar sample_id and source must be nonempty strings")
+    sample_id, source = validate_evidence_scope(export.get("sample_id"), export.get("source"))
     if export.get("evidence_scope") != [sample_id, source]:
         raise ValueError("Isovar evidence scope does not match sample_id and source")
     if export.get("interval_convention") != "zero_based_half_open":
@@ -271,8 +255,42 @@ def from_protein_hypotheses(export, *, reference):
     return Proteome.from_proteins(entries, reference=reference, records=records, links=links)
 
 
-def to_proteome(isovar_results, *, sample_id, source, reference, **export_options):
-    """Export native Isovar results and adapt them using the offline mapping."""
+def to_proteome(isovar_results, *, reference, sample_id=None, source=None, **export_options):
+    """Adapt native Isovar results or recorded RNA JSON results to an ORFdata Proteome.
+
+    Accepts an iterable of :class:`isovar.IsovarResult` (requiring ``sample_id``
+    and ``source``), any single recorded Isovar RNA JSON result dict (across
+    small-variant, ncORF, SV, fusion, viral, and antigen-isoform schemas), or a
+    sequence of recorded RNA JSON result dicts to merge.
+    """
+    from .rna_proteome import from_rna_result
+
+    if isinstance(isovar_results, Mapping):
+        if export_options:
+            raise ValueError("export_options apply only to IsovarResult inputs")
+        if sample_id is not None and isovar_results.get("sample_id") != sample_id:
+            raise ValueError("Supplied sample_id disagrees with the RNA result")
+        recorded_source = (
+            isovar_results.get("source")
+            or (isovar_results.get("provenance") or {}).get("source")
+        )
+        if source is not None and recorded_source != source:
+            raise ValueError("Supplied source disagrees with the RNA result")
+        return from_rna_result(isovar_results, reference=reference)
+
+    results = list(isovar_results)
+    if results and all(isinstance(item, Mapping) for item in results):
+        if export_options:
+            raise ValueError("export_options apply only to IsovarResult inputs")
+        proteome = None
+        for item in results:
+            converted = from_rna_result(item, reference=reference)
+            proteome = converted if proteome is None else proteome.merge(converted)
+        assert proteome is not None
+        return proteome
+
+    if sample_id is None or source is None:
+        raise ValueError("sample_id and source are required for IsovarResult inputs")
     export = export_protein_hypotheses(
-        isovar_results, sample_id=sample_id, source=source, **export_options)
+        results, sample_id=sample_id, source=source, **export_options)
     return from_protein_hypotheses(export, reference=reference)

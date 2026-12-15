@@ -17,8 +17,8 @@ from pathlib import Path
 
 from . import __version__
 from .coding_interval_support import coding_interval_support
-from .genetic_code import translate_cdna
 from .json_files import json_stem, write_json
+from .rna_validation import validate_translation
 from .protein_differences import summarize_protein_differences
 from .protein_reference_comparison import reference_comparison
 from .protein_sequence_helpers import covered_protein_groups
@@ -79,11 +79,6 @@ def variant_event_id(variant):
                                           variant.ref, variant.alt])
 
 
-def _starts_at_annotated_start_codon(translation):
-    """Whether translation begins at the annotated start codon, as Isovar frames it."""
-    return starts_at_annotated_start_codon(translation)
-
-
 def validate_translation_sequence(translation):
     """The exported cDNA, frame and protein must agree (a length cap may shorten the protein).
 
@@ -98,12 +93,17 @@ def validate_translation_sequence(translation):
         Raises ValueError when observed cDNA, frame, amino acids or stop state disagree.
     """
     orf = translation.variant_orf
-    amino_acids, stop = translate_cdna(
-        orf.cdna_sequence[orf.offset_to_first_complete_codon:], first_codon_is_start=False,
-        translation_table=translation.reference_context.translation_table)
-    if (amino_acids[:len(translation.amino_acids)] != translation.amino_acids
-            or (translation.ends_with_stop_codon and not (stop and amino_acids == translation.amino_acids))):
-        raise ValueError("Translation cDNA, frame and amino acids disagree")
+    try:
+        validate_translation(
+            orf.cdna_sequence[orf.offset_to_first_complete_codon:],
+            translation.amino_acids,
+            translation.ends_with_stop_codon,
+            table=translation.reference_context.translation_table,
+            start=False,
+            allow_truncated=True,
+        )
+    except ValueError as error:
+        raise ValueError("Translation cDNA, frame and amino acids disagree") from error
 
 
 def translation_edit_records_and_descriptions(translation, known_variants):
@@ -162,7 +162,7 @@ def _translation(translation, event_id, evidence, known_variants, labels):
         nucleotide_sequence=cdna, nucleotide_sequence_id=content_identifier("nt", cdna),
         translated_interval=[offset, offset + translated],
         variant_cdna_interval=[orf.variant_cdna_interval_start, orf.variant_cdna_interval_end],
-        starts_at_annotated_start_codon=_starts_at_annotated_start_codon(translation),
+        starts_at_annotated_start_codon=starts_at_annotated_start_codon(translation),
         reference_context=dict(
             strand=context.strand, transcript_ids=[t.id for t in transcripts],
             transcript_names=[getattr(t, "name", None) for t in transcripts],

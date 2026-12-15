@@ -11,60 +11,35 @@ from orfdata import (
     ReferenceContext,
 )
 
-from .genetic_code import standard_genetic_code, translate_cdna_with_initiator
+from .dna import reverse_complement_dna
+from .genetic_code import standard_genetic_code
 from .proteome import (
     PROTEIN_TARGET,
     from_protein_hypotheses,
     producer_record,
     rna_support_link,
-    validate_rna_evidence,
 )
 from .rna_evidence import canonical_json
+from .rna_validation import (
+    extract_coding_sequence,
+    index_unique_rows,
+    validate_evidence_scope,
+    validate_interval,
+    validate_json_rows,
+    validate_rna_evidence_set,
+    validate_rna_support_counts,
+    validate_translation,
+)
 from .sv_rna_orf_export import export_sv_rna_orfs
 from .variant_rna_orfs import variant_orf_translation_table
-
-
-def _rows(value, name):
-    if not isinstance(value, list) or any(not isinstance(row, Mapping) for row in value):
-        raise ValueError(f"{name} must be an array of JSON objects")
-    return value
-
-
-def _indexed(rows, field):
-    result = {}
-    for row in rows:
-        key = row.get(field)
-        if not isinstance(key, str) or not key or key in result:
-            raise ValueError(f"Missing or duplicate {field}")
-        result[key] = row
-    return result
-
-
-def _translation(sequence, protein, stop, *, table=1, start=False):
-    if not isinstance(sequence, str) or not isinstance(protein, str) or not protein or type(stop) is not bool:
-        raise ValueError("A protein candidate needs nucleotide/protein sequences and stop status")
-    if len(sequence) != 3 * (len(protein) + int(stop)):
-        raise ValueError("RNA coding interval and protein length disagree")
-    amino, observed_stop = translate_cdna_with_initiator(
-        sequence, translation_table=table, starts_at_reference_start=start)
-    if amino != protein or observed_stop != stop:
-        raise ValueError("RNA coding sequence and protein translation disagree")
-
-
-def _coding_sequence(sequence, interval):
-    if (not isinstance(sequence, str) or not isinstance(interval, (list, tuple)) or len(interval) != 2
-            or any(type(i) is not int for i in interval) or not 0 <= interval[0] < interval[1] <= len(sequence)):
-        raise ValueError("Invalid RNA coding interval")
-    return sequence[interval[0]:interval[1]]
 
 
 class _Snapshot:
     """Build one source-qualified record graph without selecting a protein."""
 
     def __init__(self, value, reference, source):
-        self.reference, self.sample, self.source = reference, value.get('sample_id'), source
-        if any(not isinstance(v, str) or not v.strip() for v in (self.sample, source)):
-            raise ValueError("Isovar sample_id and source must be nonempty strings")
+        self.reference = reference
+        self.sample, self.source = validate_evidence_scope(value.get('sample_id'), source)
         self.schema = value['schema'].removeprefix('isovar.')
         self.digest = sha256(canonical_json(value).encode()).hexdigest()
         self.version = value.get('producer', {}).get('version') or value.get('isovar_version')
@@ -80,7 +55,7 @@ class _Snapshot:
         self.links.append(ProducerLink(parent.key, child.key, 'record', relation, payload))
 
     def add_evidence(self, evidence_id, payload):
-        validate_rna_evidence(evidence_id, payload, self.sample, self.source)
+        validate_rna_evidence_set(evidence_id, payload, self.sample, self.source)
         prior = self.evidence.get(evidence_id)
         if prior is not None:
             if prior.to_dict()['payload'] != dict(payload):
@@ -99,13 +74,16 @@ class _Snapshot:
         if link is not None:
             self.links.append(link)
 
-    def protein(self, record, native_id, amino, origin, *, start, stop, **identities):
+    def protein(self, record, native_id, amino, origin, *, start, stop,
+                producer_reference=None, taxon_id=None, **identities):
+        effective_reference = self.reference if producer_reference is None else producer_reference
+        effective_taxon = self.reference.taxon_id if taxon_id is None else taxon_id
         producer = ProducerInfo(
             origin=origin, method='rna_assembly', tool='isovar', native_id=native_id,
             tool_version=self.version, exporter='isovar', sample_id=self.sample, run_id=self.source,
-            reference=self.reference, source_sha256=self.digest,
+            reference=effective_reference, source_sha256=self.digest,
             start_complete=start, stop_complete=stop, **identities)
-        protein = ProteinSequence.from_producer(amino, taxon_id=self.reference.taxon_id, producer=producer)
+        protein = ProteinSequence.from_producer(amino, taxon_id=effective_taxon, producer=producer)
         self.proteins.append(protein)
         self.links.append(ProducerLink(record.key, protein.accession, PROTEIN_TARGET, 'has_sequence'))
 
@@ -117,18 +95,16 @@ class _Snapshot:
 def _sv(value, reference):
     if value.get('interval_convention') != 'zero_based_half_open':
         raise ValueError("Unsupported Isovar interval convention")
-    candidates = _rows(value.get('candidates'), 'SV candidates')
-    _indexed(candidates, 'candidate_id')
+    candidates = validate_json_rows(value.get('candidates'), 'SV candidates')
+    index_unique_rows(candidates, 'candidate_id')
     graph = _Snapshot(value, reference, value.get('source'))
     event = graph.record('event', value['event_id'], {k: v for k, v in value.items() if k != 'candidates'},
                          status='limited' if value['limitations'] else 'retained' if candidates else 'zero_product')
     for index, candidate in enumerate(candidates):
         cid = candidate['candidate_id']
         dna, amino, stop = candidate['nucleotide_sequence'], candidate['amino_acids'], candidate['ends_with_stop_codon']
-        if not dna.startswith('ATG'):
-            raise ValueError("Exploratory SV ORFs must retain their ATG start")
-        _translation(dna, amino, stop, start=True)
-        occurrences = _rows(candidate.get('occurrences'), 'SV occurrences')
+        validate_translation(dna, amino, stop, start=True, require_atg=True)
+        occurrences = validate_json_rows(candidate.get('occurrences'), 'SV occurrences')
         if not occurrences or candidate.get('initiation_observed') is not False or candidate.get('translation_observed') is not False:
             raise ValueError("SV RNA candidates require occurrences and unobserved initiation/translation")
         record = graph.record('hypothesis', cid, {k: v for k, v in candidate.items() if k != 'occurrences'},
@@ -167,10 +143,10 @@ def _sv(value, reference):
 
 
 def _variant(value, reference):
-    candidates = _rows(value.get('protein_candidates'), 'Protein candidates')
-    _indexed(candidates, 'candidate_id')
-    models = _indexed(_rows(value.get('models'), 'ORF models'), 'model_id')
-    rna = _indexed(_rows(value.get('rna_candidates'), 'RNA candidates'), 'rna_candidate_id')
+    candidates = validate_json_rows(value.get('protein_candidates'), 'Protein candidates')
+    index_unique_rows(candidates, 'candidate_id')
+    models = index_unique_rows(validate_json_rows(value.get('models'), 'ORF models'), 'model_id')
+    rna = index_unique_rows(validate_json_rows(value.get('rna_candidates'), 'RNA candidates'), 'rna_candidate_id')
     graph = _Snapshot(value, reference, value.get('source'))
     excluded = {'protein_candidates', 'models', 'rna_candidates', 'evidence_sets'}
     event = graph.record('event', 'variant', {k: v for k, v in value.items() if k not in excluded},
@@ -202,11 +178,11 @@ def _variant(value, reference):
         amino, stop, start = candidate['protein_sequence'], candidate['ends_with_stop_codon'], candidate['starts_at_reference_start']
         if type(start) is not bool or candidate.get('initiation_observed') is not False or candidate.get('translation_observed') is not False:
             raise ValueError("Variant RNA candidates must retain unobserved initiation/translation and start status")
-        dna = _coding_sequence(candidate['nucleotide_sequence'], candidate['coding_interval'])
+        dna = extract_coding_sequence(candidate['nucleotide_sequence'], candidate['coding_interval'])
         if start and dna[:3] != model['start_codon']:
             raise ValueError("RNA start codon disagrees with the selected ORF model")
         table = variant_orf_translation_table(candidate, model, schema=value['schema'])
-        _translation(dna, amino, stop, table=table, start=start)
+        validate_translation(dna, amino, stop, table=table, start=start)
         record = graph.record('hypothesis', cid, candidate, status=candidate['evidence_state'])
         graph.link(event, record, 'has_hypothesis', index=index)
         graph.link(model_records[mid], record, 'supplies_frame')
@@ -228,7 +204,7 @@ def _variant(value, reference):
 
 def _fusion(value, reference):
     graph = _Snapshot(value, reference, value.get('provenance', {}).get('source'))
-    observations = _rows(value['evidence']['observations'], 'Fusion observations')
+    observations = validate_json_rows(value['evidence']['observations'], 'Fusion observations')
     if value['provenance'].get('sample_id') != graph.sample or any(o['sample_id'] != graph.sample for o in observations):
         raise ValueError("Fusion RNA evidence scope does not match sample_id")
     support = value['evidence']['support']
@@ -249,19 +225,19 @@ def _fusion(value, reference):
 
 def _path_translations(graph, event, values, *, origin):
     """Map all annotated-frame products without choosing a transcript winner."""
-    paths = _rows(values, 'RNA paths')
-    _indexed(paths, 'path_id')
+    paths = validate_json_rows(values, 'RNA paths')
+    index_unique_rows(paths, 'path_id')
     for i, path in enumerate(paths):
         record = graph.record('path', path['path_id'], {k: v for k, v in path.items() if k != 'translations'},
                               status=path['frame_status'])
         graph.link(event, record, 'has_path', index=i)
-        for j, row in enumerate(_rows(path.get('translations', []), 'RNA translations')):
-            dna = _coding_sequence(path['sequence'], (row['translation_start'], row['translation_end']))
+        for j, row in enumerate(validate_json_rows(path.get('translations', []), 'RNA translations')):
+            dna = extract_coding_sequence(path['sequence'], (row['translation_start'], row['translation_end']))
             if type(row['complete_5prime']) is not bool or row.get('translation_observed') is not False:
                 raise ValueError("RNA candidates must retain unobserved translation and start status")
             if row['complete_5prime'] and dna[:3] not in standard_genetic_code.start_codons:
                 raise ValueError("RNA start codon is unavailable")
-            _translation(dna, row['amino_acids'], row['ends_with_stop_codon'], start=row['complete_5prime'])
+            validate_translation(dna, row['amino_acids'], row['ends_with_stop_codon'], start=row['complete_5prime'])
             tid = path['path_id'] + ':translation:' + str(j)
             translation = graph.record('translation', tid, row, status=path['frame_status'])
             graph.link(record, translation, 'has_translation', index=j)
@@ -299,6 +275,182 @@ def _native_sv(value, reference):
     return graph.finish()
 
 
+def _viral(value, reference):
+    sequences = validate_json_rows(value.get('sequences'), 'Viral sequences')
+    index_unique_rows(sequences, 'id')
+    support = value.get('support')
+    if not isinstance(support, Mapping):
+        raise ValueError("Viral sequences require a support record")
+    validate_json_rows(support.get('witnesses', []), 'Viral witnesses')
+    graph = _Snapshot(value, reference, value.get('source'))
+    truncated = bool((value.get('discovery') or {}).get('truncated'))
+    has_coding = any(row.get('coding') for row in sequences)
+    event = graph.record(
+        'event', 'viral',
+        {k: v for k, v in value.items() if k not in ('sequences', 'support')},
+        status='limited' if truncated else 'retained' if has_coding else 'zero_product',
+    )
+    evidence = graph.record(
+        'evidence', 'original_rna', support, support='rna_sequence',
+        scope={'sample': graph.sample, 'read_set': graph.source},
+    )
+    graph.link(evidence, event, 'supports_rna_sequence')
+    for seq_index, row in enumerate(sequences):
+        seq = row.get('sequence')
+        if not isinstance(seq, str) or not seq:
+            raise ValueError("Viral sequence entry requires a nonempty nucleotide sequence")
+        if 'rna_support' in row:
+            validate_rna_support_counts(row['rna_support'], name='Viral RNA support')
+        coding_rows = validate_json_rows(row.get('coding', []), 'Viral coding predictions')
+        seq_record = graph.record(
+            'sequence', row['id'],
+            {k: v for k, v in row.items() if k != 'coding'},
+            status=row.get('sequence_status', 'observed'),
+        )
+        graph.link(event, seq_record, 'has_sequence', index=seq_index)
+        for coding_index, coding in enumerate(coding_rows):
+            lo, hi = validate_interval(
+                (coding['query_start'], coding['query_end']),
+                len(seq),
+                name='viral coding interval',
+                allow_empty=False,
+            )
+            orientation = coding.get('orientation', '+')
+            if orientation not in ('+', '-'):
+                raise ValueError(f"Invalid viral coding orientation: {orientation!r}")
+            expected_dna = seq[lo:hi] if orientation == '+' else reverse_complement_dna(seq[lo:hi])
+            dna = coding.get('coding_sequence', expected_dna)
+            if dna != expected_dna:
+                raise ValueError("Viral coding sequence disagrees with its query interval and orientation")
+            table = coding.get('translation_table', 1)
+            validate_translation(
+                dna, coding['amino_acids'], coding['observed_stop'],
+                table=table, start=coding['complete_start'],
+                allow_trailing_partial_codon=True,
+            )
+            ref_orfs = validate_json_rows(coding.get('reference_orfs', []), 'Viral reference ORFs')
+            viral_refs = []
+            seen_ref_keys = set()
+            for ref in ref_orfs:
+                ctx_dict = ref.get('reference_context')
+                if isinstance(ctx_dict, Mapping):
+                    ctx = ReferenceContext(**ctx_dict)
+                    if ctx.key not in seen_ref_keys:
+                        seen_ref_keys.add(ctx.key)
+                        viral_refs.append(ctx)
+            taxa = {ctx.taxon_id for ctx in viral_refs}
+            if len(taxa) > 1:
+                raise ValueError("Viral coding prediction has conflicting source taxa")
+            viral_ref = viral_refs[0] if viral_refs else None
+            cid = coding.get('id') or f"{row['id']}:coding:{coding_index}"
+            coding_record = graph.record(
+                'coding', cid, coding, status=coding.get('status', 'partial_CDS'),
+            )
+            graph.link(seq_record, coding_record, 'has_coding', index=coding_index)
+            gene_names = tuple(sorted({r['gene_name'] for r in ref_orfs if r.get('gene_name')}))
+            orf_ids = tuple(sorted({r['protein_id'] for r in ref_orfs if r.get('protein_id')}))
+            graph.protein(
+                coding_record, cid, coding['amino_acids'], 'viral',
+                start=coding['complete_start'], stop=coding['observed_stop'],
+                producer_reference=viral_ref if viral_ref is not None else reference,
+                taxon_id=viral_ref.taxon_id if viral_ref is not None else reference.taxon_id,
+                host_taxon_ids=(reference.taxon_id,),
+                host_source='isovar_rna_alignment',
+                gene_names=gene_names,
+                orf_ids=orf_ids,
+            )
+    return graph.finish()
+
+
+def _antigen_isoform(value, reference):
+    targets = validate_json_rows(value.get('targets', []), 'Antigen isoform targets')
+    target_by_tid = {}
+    for target in targets:
+        ref = target.get('reference')
+        if not isinstance(ref, Mapping) or not isinstance(ref.get('transcript_id'), str):
+            raise ValueError("Antigen isoform target requires a reference transcript_id")
+        target_by_tid[ref['transcript_id']] = target
+    isoforms = validate_json_rows(value.get('isoforms'), 'Antigen isoforms')
+    partials = validate_json_rows(value.get('partial_sequences', []), 'Antigen partial sequences')
+    index_unique_rows(isoforms + partials, 'id')
+    support = value.get('support')
+    if not isinstance(support, Mapping):
+        raise ValueError("Antigen isoforms require a support record")
+    validate_json_rows(support.get('witnesses', []), 'Antigen isoform witnesses')
+    graph = _Snapshot(value, reference, value.get('source'))
+    truncated = bool((value.get('discovery') or {}).get('truncated'))
+    has_coding = any(row.get('coding') for row in isoforms + partials)
+    event = graph.record(
+        'event', 'antigen_isoforms',
+        {k: v for k, v in value.items() if k not in ('isoforms', 'partial_sequences', 'support')},
+        status='limited' if truncated else 'retained' if has_coding else 'zero_product',
+    )
+    evidence = graph.record(
+        'evidence', 'original_rna', support, support='rna_sequence',
+        scope={'sample': graph.sample, 'read_set': graph.source},
+    )
+    graph.link(evidence, event, 'supports_rna_sequence')
+    groups = (('isoform', 'has_isoform', isoforms), ('partial_sequence', 'has_partial_sequence', partials))
+    for record_kind, relation, rows in groups:
+        for seq_index, row in enumerate(rows):
+            seq = row.get('sequence')
+            if not isinstance(seq, str) or not seq:
+                raise ValueError("Antigen isoform entry requires a nonempty nucleotide sequence")
+            if 'rna_support' in row:
+                validate_rna_support_counts(row['rna_support'], name='Antigen isoform RNA support')
+            coding_rows = validate_json_rows(row.get('coding', []), 'Antigen isoform coding predictions')
+            seq_record = graph.record(
+                record_kind, row['id'],
+                {k: v for k, v in row.items() if k != 'coding'},
+                status=row.get('sequence_status', 'observed'),
+            )
+            graph.link(event, seq_record, relation, index=seq_index)
+            for coding_index, coding in enumerate(coding_rows):
+                dna = extract_coding_sequence(seq, (coding['query_start'], coding['query_end']))
+                table = coding.get('translation_table', 1)
+                validate_translation(
+                    dna, coding['amino_acids'], coding['observed_stop'],
+                    table=table, start=coding['complete_start'],
+                )
+                cid = f"{row['id']}:coding:{coding_index}"
+                coding_record = graph.record(
+                    'coding', cid, coding, status=coding.get('status', 'partial_CDS'),
+                )
+                graph.link(seq_record, coding_record, 'has_coding', index=coding_index)
+                transcript_ids = tuple(sorted(set(coding.get('transcript_ids', ()))))
+                gene_ids = tuple(sorted(set(row.get('gene_ids', ()))))
+                gene_names = tuple(sorted({
+                    target_by_tid[tid]['gene_name']
+                    for tid in transcript_ids
+                    if tid in target_by_tid and target_by_tid[tid].get('gene_name')
+                }))
+                graph.protein(
+                    coding_record, cid, coding['amino_acids'], 'antigen_isoform',
+                    start=coding['complete_start'], stop=coding['observed_stop'],
+                    gene_ids=gene_ids, gene_names=gene_names, transcript_ids=transcript_ids,
+                )
+    return graph.finish()
+
+
+def _declared_builds(schema, result):
+    if schema in ('isovar.variant_rna_orfs.v1', 'isovar.variant_rna_orfs.v2'):
+        return [result['variant']['reference_name']]
+    if schema == 'isovar.viral_sequences.v1':
+        assembly = (result.get('reference') or {}).get('assembly')
+        return [assembly] if isinstance(assembly, str) and assembly and assembly != 'custom' else []
+    if schema == 'isovar.antigen_isoforms.v1':
+        builds = []
+        assembly = (result.get('reference') or {}).get('assembly')
+        if isinstance(assembly, str) and assembly and assembly != 'custom':
+            builds.append(assembly)
+        for target in validate_json_rows(result.get('targets', []), 'Antigen isoform targets'):
+            ref = target.get('reference')
+            if isinstance(ref, Mapping) and ref.get('reference_name'):
+                builds.append(ref['reference_name'])
+        return builds
+    return [result['reference_name']]
+
+
 def from_rna_result(result, *, reference):
     """Adapt native or offline RNA results without inferring protein expression.
 
@@ -306,9 +458,10 @@ def from_rna_result(result, *, reference):
     ----------
     result : dict
         An Isovar protein-hypotheses v2, SV ORF v4, SV reconstruction v5,
-        fusion RNA v3 or variant RNA ORF v1 result. Native SV results retain
-        annotated-frame products and use the same exploratory-ORF mapping as
-        compact v4 exports. A JSON round trip uses exactly the same mapping.
+        fusion RNA v3, variant RNA ORF v1/v2, viral sequences v1, or antigen
+        isoforms v1 result. Native SV results retain annotated-frame products
+        and use the same exploratory-ORF mapping as compact v4 exports. A JSON
+        round trip uses exactly the same mapping.
     reference : orfdata.ReferenceContext
         Explicit genomic reference. Recorded builds and complete ORF model
         contexts must agree. Unrecorded species/annotation remain caller claims.
@@ -327,16 +480,22 @@ def from_rna_result(result, *, reference):
     schema = result.get('schema')
     if schema == 'isovar.protein_hypotheses.v2':
         return from_protein_hypotheses(result, reference=reference)
-    handlers = {'isovar.sv_rna_orfs.v4': _sv, 'isovar.variant_rna_orfs.v1': _variant,
-                'isovar.variant_rna_orfs.v2': _variant,
-                'isovar.fusion_rna.v3': _fusion, 'isovar.sv_rna_candidates.v5': _native_sv}
+    handlers = {
+        'isovar.sv_rna_orfs.v4': _sv,
+        'isovar.variant_rna_orfs.v1': _variant,
+        'isovar.variant_rna_orfs.v2': _variant,
+        'isovar.fusion_rna.v3': _fusion,
+        'isovar.sv_rna_candidates.v5': _native_sv,
+        'isovar.viral_sequences.v1': _viral,
+        'isovar.antigen_isoforms.v1': _antigen_isoform,
+    }
     if schema not in handlers:
         raise ValueError(f"Unsupported Isovar RNA result schema {schema!r}; supported: "
                          + ", ".join(sorted(handlers) + ['isovar.protein_hypotheses.v2']))
     try:
-        build = result['variant']['reference_name'] if handlers[schema] is _variant else result['reference_name']
-        if build != reference.genome_build:
-            raise ValueError(f"Isovar build {build!r} conflicts with {reference.genome_build!r}")
+        for build in _declared_builds(schema, result):
+            if build != reference.genome_build:
+                raise ValueError(f"Isovar build {build!r} conflicts with {reference.genome_build!r}")
         return handlers[schema](result, reference)
     except (KeyError, TypeError) as error:
         raise ValueError(f"Malformed {schema} result: {error}") from error

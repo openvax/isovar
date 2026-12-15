@@ -9,7 +9,7 @@ import json
 from orfdata import Proteome, ReferenceContext
 import pytest
 
-from isovar import export_sv_rna_orfs, from_rna_result, reconstruct_fusion
+from isovar import export_sv_rna_orfs, from_rna_result, reconstruct_fusion, to_proteome
 from isovar.cli import commands
 from tests.test_fusion import example
 from tests.test_proteome_adapter import exported, records_of, REFERENCE
@@ -287,3 +287,119 @@ def test_cli_merge_conflict_says_to_use_a_distinct_source(tmp_path, capsys):
     with pytest.raises(SystemExit):
         commands.run(args)
     assert 'distinct --source' in capsys.readouterr().err
+
+
+def test_viral_sequences_adapt_to_proteome_with_host_and_viral_provenance(tmp_path):
+    import gzip as gzip_mod
+    from hashlib import md5
+    from pathlib import Path
+    import pysam
+    from tests.test_viral_sequences import read as viral_read, reconstruct as viral_reconstruct
+
+    text = gzip_mod.decompress((Path(__file__).parent / 'data/viral/hpv16-GDC.fa.gz').read_bytes()).decode()
+    dna = ''.join(text.splitlines()[1:])
+    sequences = {'HPV16': dna, 'host': 'ACGT' * 250}
+    fasta = tmp_path / 'reference.fa'
+    fasta.write_text(''.join('>%s\n%s\n' % row for row in sequences.items()))
+    header = pysam.AlignmentHeader.from_dict(dict(
+        SQ=[dict(SN=name, LN=len(seq), M5=md5(seq.encode()).hexdigest()) for name, seq in sequences.items()],
+        RG=[dict(ID='a', SM='sample')],
+    ))
+    hpv_inputs = (sequences, fasta, header)
+    observed = dna[538:882]
+    result = viral_reconstruct(
+        tmp_path,
+        hpv_inputs,
+        [viral_read(hpv_inputs, 'observed-E7', 'HPV16', 538, sequence=observed, length=344)],
+        contigs=['HPV16'],
+    )
+    before = deepcopy(result)
+    host_ref = ReferenceContext(9606, 'human', 'GRCh38', 'Ensembl', '115')
+    proteome = from_rna_result(result, reference=host_ref)
+    assert result == before
+    assert len(proteome) == sum(len(row['coding']) for row in result['sequences'])
+    assert len(proteome) >= 1
+    assert all(p.producer.origin == 'viral' for p in proteome)
+    assert all(p.producer.host_taxon_ids == (9606,) for p in proteome)
+    assert all(p.producer.host_source == 'isovar_rna_alignment' for p in proteome)
+    assert any(len(p.sequence) == 98 and p.producer.start_complete and p.producer.stop_complete for p in proteome)
+    assert to_proteome(result, reference=host_ref).identity == proteome.identity
+    offline = from_rna_result(json.loads(json.dumps(result)), reference=host_ref)
+    assert offline.identity == proteome.identity
+    out_path = tmp_path / 'viral.proteome.json.gz'
+    proteome.save(out_path)
+    assert Proteome.load(out_path).identity == proteome.identity
+
+    # Tampered coding sequence or translation fails validation
+    bad = deepcopy(result)
+    bad['sequences'][0]['coding'][0]['amino_acids'] = 'MMMM'
+    with pytest.raises(ValueError, match='disagree'):
+        from_rna_result(bad, reference=host_ref)
+
+    # Declared assembly mismatch fails validation
+    wrong_build = deepcopy(result)
+    wrong_build['reference']['assembly'] = 'GRCh37'
+    with pytest.raises(ValueError, match='conflicts'):
+        from_rna_result(wrong_build, reference=host_ref)
+
+
+def test_antigen_isoforms_adapt_to_proteome_and_merge_in_cli(tmp_path):
+    from tests.test_antigen_isoforms import reconstruct as isoform_reconstruct, target_models
+    from tests.test_sv_rna import aligned
+
+    targets, paths = target_models('+')
+    reads = aligned('full1', targets[0].reference.sequence, paths[0])
+    full_dir = tmp_path / 'full'
+    full_dir.mkdir()
+    result = isoform_reconstruct(full_dir, reads, targets)
+    before = deepcopy(result)
+    iso_ref = ReferenceContext(9606, 'human', 'test', 'test', '1')
+    proteome = from_rna_result(result, reference=iso_ref)
+    assert result == before
+    expected_coding = sum(len(r['coding']) for r in result['isoforms'] + result['partial_sequences'])
+    assert len(proteome) == expected_coding
+    assert all(p.producer.origin == 'antigen_isoform' for p in proteome)
+    assert all(p.producer.gene_names == ('CTA',) for p in proteome)
+    assert all(p.producer.gene_ids == ('G',) for p in proteome)
+    assert records_of(proteome, 'isoform')
+    assert to_proteome(result, reference=iso_ref).identity == proteome.identity
+    assert from_rna_result(json.loads(json.dumps(result)), reference=iso_ref).identity == proteome.identity
+
+    # Partial-only reads preserve partial_sequence records and partial coding products
+    partial_reads = aligned('partial1', targets[0].reference.sequence[:120], paths[0][:120])
+    partial_dir = tmp_path / 'partial'
+    partial_dir.mkdir()
+    partial_result = isoform_reconstruct(partial_dir, partial_reads, targets)
+    partial_proteome = from_rna_result(partial_result, reference=iso_ref)
+    assert records_of(partial_proteome, 'partial_sequence')
+    assert any(p.producer.stop_complete is False for p in partial_proteome)
+
+    # Merge antigen_isoform + fusion via to_proteome([...]) and CLI
+    fusion, refs, fusion_reads = example(partial=1)
+    fusion_result = reconstruct_fusion(fusion, refs, fusion_reads)
+    merged = to_proteome([result, fusion_result], reference=iso_ref)
+    assert {p.producer.origin for p in merged} == {'antigen_isoform', 'fusion'}
+
+    ref_json = tmp_path / 'ref.json'
+    ref_json.write_text(json.dumps(iso_ref.to_dict()))
+    iso_json = tmp_path / 'isoforms.json'
+    iso_json.write_text(json.dumps(result))
+    fus_json = tmp_path / 'fusion.json'
+    fus_json.write_text(json.dumps(fusion_result))
+    cli_out = tmp_path / 'combined.proteome.json.gz'
+    commands.run([
+        'rna-proteome',
+        '--input', str(iso_json),
+        '--input', str(fus_json),
+        '--reference-context', str(ref_json),
+        '--output', str(cli_out),
+    ])
+    assert Proteome.load(cli_out).identity == merged.identity
+
+    # Corrupt translation and mismatched reference build fail
+    bad = deepcopy(result)
+    bad['isoforms'][0]['coding'][0]['amino_acids'] = 'MMMM'
+    with pytest.raises(ValueError, match='disagree'):
+        from_rna_result(bad, reference=iso_ref)
+    with pytest.raises(ValueError, match='conflicts'):
+        from_rna_result(result, reference=REFERENCE)
