@@ -14,7 +14,7 @@
 
 from importlib import import_module
 
-__version__ = "1.115.0"
+__version__ = "1.116.0"
 
 # Lazily resolved top-level public API so importing ``isovar`` (or its CLI)
 # stays fast and avoids loading heavy runtime dependencies until needed.
@@ -47,6 +47,12 @@ _LAZY_EXPORTS = {
     "sv_callset_report": (".sv_callset_support", "sv_callset_report"),
     "write_sv_callset_tsv": (".sv_callset_support", "write_sv_callset_tsv"),
     "write_sv_callset_pdf": (".sv_callset_support", "write_sv_callset_pdf"),
+    "SVSource": (".sv_inventory", "SVSource"),
+    "UnavailableSource": (".sv_inventory", "UnavailableSource"),
+    "SVAdjacency": (".sv_inventory", "SVAdjacency"),
+    "load_sv_source_adjacencies": (".sv_inventory", "load_sv_source_adjacencies"),
+    "reconcile_sv_inventory": (".sv_inventory", "reconcile_sv_inventory"),
+    "write_sv_inventory_tsv": (".sv_inventory", "write_sv_inventory_tsv"),
     "isovar_results_to_dataframe": (".dataframe_helpers", "isovar_results_to_dataframe"),
     "IsovarResult": (".isovar_result", "IsovarResult"),
     "KnownVariants": (".known_variants", "KnownVariants"),
