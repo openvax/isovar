@@ -1,0 +1,1627 @@
+"""Unified RNA candidate model across all six Isovar target families.
+
+Every RNA reconstruction modality in Isovar — canonical small variants,
+noncanonical ORFs (ncORFs/uORFs), structural variants, fusions, viral
+sequences, and cancer-testis / antigen isoforms — maps into one typed
+:class:`RNACandidate` record inside an :class:`RNACandidateSet`.
+
+Biological invariants preserved across every adapter:
+
+- No silent reference-filling of RNA gaps or missing starts/stops.
+- Every coding nucleotide sequence is validated against its amino-acid
+  translation, stop status, start status, and genetic code table.
+- ``target_intervals`` use uniform 0-based, half-open amino-acid semantics:
+  mutation spans for variants/ncORFs, split-codon or inter-codon junction
+  boundaries for SVs/fusions (excluding termination-only junctions), and
+  full-protein intervals ``((0, len(amino_acids)),)`` for foreign viral and
+  antigen-isoform targets.
+- Partial, ambiguous, limited, and unresolved outcomes stay explicit rather
+  than being silently dropped or ranked away.
+- Read/fragment/UMI/cell counts retain their sample/source evidence scope.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping, Sequence
+from copy import deepcopy
+from dataclasses import dataclass, field
+from hashlib import sha256
+from typing import Any
+
+from .dna import reverse_complement_dna
+from .genetic_code import standard_genetic_code
+from .isovar_result import IsovarResult
+from .protein_hypotheses import export_protein_hypotheses
+from .rna_evidence import evidence_set, rna_support
+from .rna_validation import (
+    extract_coding_sequence,
+    index_unique_rows,
+    junction_target_intervals,
+    validate_evidence_scope,
+    validate_interval,
+    validate_json_rows,
+    validate_rna_evidence_set,
+    validate_rna_support_counts,
+    validate_translation,
+)
+from .sv_rna_orf_export import export_sv_rna_orfs
+from .variant_rna_orfs import variant_orf_translation_table
+
+SCHEMA = "isovar.rna_candidates.v1"
+
+CANDIDATE_KINDS: tuple[str, ...] = (
+    "variant",
+    "ncorf",
+    "sv",
+    "fusion",
+    "viral",
+    "antigen_isoform",
+)
+
+_COMPLETENESS_VALUES = frozenset(("complete", "partial", "unknown"))
+_SUPPORT_CORE_KEYS = frozenset(("reads", "fragments", "umis", "cells", "evidence_set_id", "scope"))
+
+
+def _completeness_flags(
+    starts_at_reference_start: bool | None,
+    ends_with_stop_codon: bool,
+) -> tuple[str, bool]:
+    if starts_at_reference_start is True and ends_with_stop_codon is True:
+        return "complete", False
+    if starts_at_reference_start is False or ends_with_stop_codon is False:
+        return "partial", True
+    return "unknown", True
+
+
+def _nonempty_str_tuple(values: Iterable[Any], *, sort: bool = True) -> tuple[str, ...]:
+    cleaned = [v for v in values if isinstance(v, str) and v]
+    if sort:
+        return tuple(sorted(set(cleaned)))
+    return tuple(dict.fromkeys(cleaned))
+
+
+@dataclass(frozen=True)
+class RNASupport:
+    """Source-qualified RNA read, fragment, UMI, and cell support."""
+
+    reads: int | None = None
+    fragments: int | None = None
+    umis: int | None = None
+    cells: int | None = None
+    evidence_set_id: str | None = None
+    scope: str | None = None
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        for name in ("reads", "fragments", "umis", "cells"):
+            value = getattr(self, name)
+            if value is not None and (type(value) is not int or value < 0):
+                raise ValueError(f"RNASupport.{name} must be a nonnegative int or None")
+        if self.reads is not None and self.fragments is not None:
+            if self.fragments > self.reads or bool(self.fragments) != bool(self.reads):
+                raise ValueError("RNASupport reads and fragments disagree")
+        if self.evidence_set_id is not None and (
+            not isinstance(self.evidence_set_id, str) or not self.evidence_set_id
+        ):
+            raise ValueError("RNASupport.evidence_set_id must be a nonempty string or None")
+        if self.scope is not None and (not isinstance(self.scope, str) or not self.scope):
+            raise ValueError("RNASupport.scope must be a nonempty string or None")
+        object.__setattr__(self, "extra", deepcopy(dict(self.extra)))
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "reads": self.reads,
+            "fragments": self.fragments,
+            "umis": self.umis,
+            "cells": self.cells,
+            "evidence_set_id": self.evidence_set_id,
+            "scope": self.scope,
+        }
+        if self.extra:
+            payload["extra"] = deepcopy(self.extra)
+        return payload
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any] | None) -> RNASupport:
+        if data is None:
+            return cls()
+        if not isinstance(data, Mapping):
+            raise ValueError("RNASupport payload must be a JSON object")
+        extra = dict(data.get("extra") or {})
+        for key, value in data.items():
+            if key not in _SUPPORT_CORE_KEYS and key != "extra":
+                extra[key] = value
+        return cls(
+            reads=data.get("reads"),
+            fragments=data.get("fragments"),
+            umis=data.get("umis"),
+            cells=data.get("cells"),
+            evidence_set_id=data.get("evidence_set_id"),
+            scope=data.get("scope"),
+            extra=extra,
+        )
+
+
+@dataclass(frozen=True)
+class RNACandidate:
+    """Unified, translation-verified RNA candidate across all six Isovar families."""
+
+    candidate_id: str
+    kind: str
+    amino_acids: str
+    nucleotide_sequence: str
+    target_intervals: tuple[tuple[int, int], ...]
+    ends_with_stop_codon: bool
+    starts_at_reference_start: bool | None
+    completeness: str
+    partial: bool
+    ambiguous: bool
+    rna_support: RNASupport
+    coding_support: dict[str, Any] = field(default_factory=dict)
+    gene_ids: tuple[str, ...] = ()
+    gene_names: tuple[str, ...] = ()
+    transcript_ids: tuple[str, ...] = ()
+    orf_id: str | None = None
+    species: str | None = None
+    counterfactual_protein: str | None = None
+    reference_protein: str | None = None
+    translation_table: int = 1
+    reasons: tuple[str, ...] = ()
+    origin: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.candidate_id, str) or not self.candidate_id.strip():
+            raise ValueError("RNACandidate.candidate_id must be a nonempty string")
+        if self.kind not in CANDIDATE_KINDS:
+            raise ValueError(
+                f"Unknown RNACandidate.kind {self.kind!r}; expected one of {CANDIDATE_KINDS}"
+            )
+        if not isinstance(self.amino_acids, str) or not self.amino_acids:
+            raise ValueError("RNACandidate.amino_acids must be a nonempty string")
+        if not isinstance(self.nucleotide_sequence, str) or not self.nucleotide_sequence:
+            raise ValueError("RNACandidate.nucleotide_sequence must be a nonempty string")
+        if type(self.ends_with_stop_codon) is not bool:
+            raise ValueError("RNACandidate.ends_with_stop_codon must be a bool")
+        if (
+            self.starts_at_reference_start is not None
+            and type(self.starts_at_reference_start) is not bool
+        ):
+            raise ValueError("RNACandidate.starts_at_reference_start must be a bool or None")
+        if self.completeness not in _COMPLETENESS_VALUES:
+            raise ValueError(
+                f"Unknown RNACandidate.completeness {self.completeness!r}"
+            )
+        if type(self.partial) is not bool or type(self.ambiguous) is not bool:
+            raise ValueError("RNACandidate.partial and ambiguous must be booleans")
+        if not isinstance(self.rna_support, RNASupport):
+            raise TypeError("RNACandidate.rna_support must be an RNASupport instance")
+        if type(self.translation_table) is not int or self.translation_table < 1:
+            raise ValueError("RNACandidate.translation_table must be a positive integer")
+        intervals = tuple(
+            validate_interval(pair, len(self.amino_acids), name="target_interval", allow_empty=True)
+            for pair in self.target_intervals
+        )
+        object.__setattr__(self, "target_intervals", intervals)
+        object.__setattr__(self, "coding_support", deepcopy(dict(self.coding_support)))
+        object.__setattr__(self, "gene_ids", tuple(self.gene_ids))
+        object.__setattr__(self, "gene_names", tuple(self.gene_names))
+        object.__setattr__(self, "transcript_ids", tuple(self.transcript_ids))
+        object.__setattr__(self, "reasons", tuple(self.reasons))
+        object.__setattr__(self, "origin", deepcopy(dict(self.origin)))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "candidate_id": self.candidate_id,
+            "kind": self.kind,
+            "amino_acids": self.amino_acids,
+            "nucleotide_sequence": self.nucleotide_sequence,
+            "target_intervals": [list(pair) for pair in self.target_intervals],
+            "ends_with_stop_codon": self.ends_with_stop_codon,
+            "starts_at_reference_start": self.starts_at_reference_start,
+            "completeness": self.completeness,
+            "partial": self.partial,
+            "ambiguous": self.ambiguous,
+            "rna_support": self.rna_support.to_dict(),
+            "coding_support": deepcopy(self.coding_support),
+            "gene_ids": list(self.gene_ids),
+            "gene_names": list(self.gene_names),
+            "transcript_ids": list(self.transcript_ids),
+            "orf_id": self.orf_id,
+            "species": self.species,
+            "counterfactual_protein": self.counterfactual_protein,
+            "reference_protein": self.reference_protein,
+            "translation_table": self.translation_table,
+            "reasons": list(self.reasons),
+            "origin": deepcopy(self.origin),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> RNACandidate:
+        if not isinstance(data, Mapping):
+            raise ValueError("RNACandidate payload must be a JSON object")
+        kind = data["kind"]
+        dna = data["nucleotide_sequence"]
+        aa = data["amino_acids"]
+        stop = data["ends_with_stop_codon"]
+        start = data.get("starts_at_reference_start")
+        table = data.get("translation_table", 1)
+        origin = data.get("origin") or {}
+        sv_mode = origin.get("sv_mode")
+        # Re-verify nucleotide/protein consistency on load.
+        validate_translation(
+            dna,
+            aa,
+            stop,
+            table=table,
+            start=(
+                True
+                if (kind == "sv" and sv_mode == "exploratory_orf")
+                else False
+                if (kind == "variant" and origin.get("source_schema") == "isovar.protein_hypotheses.v2")
+                else bool(start)
+            ),
+            require_atg=(kind == "sv" and sv_mode == "exploratory_orf"),
+            allow_trailing_partial_codon=(kind == "viral"),
+        )
+        return cls(
+            candidate_id=data["candidate_id"],
+            kind=kind,
+            amino_acids=aa,
+            nucleotide_sequence=dna,
+            target_intervals=tuple(tuple(pair) for pair in data.get("target_intervals", ())),
+            ends_with_stop_codon=stop,
+            starts_at_reference_start=start,
+            completeness=data["completeness"],
+            partial=data["partial"],
+            ambiguous=data["ambiguous"],
+            rna_support=RNASupport.from_dict(data.get("rna_support")),
+            coding_support=dict(data.get("coding_support") or {}),
+            gene_ids=tuple(data.get("gene_ids") or ()),
+            gene_names=tuple(data.get("gene_names") or ()),
+            transcript_ids=tuple(data.get("transcript_ids") or ()),
+            orf_id=data.get("orf_id"),
+            species=data.get("species"),
+            counterfactual_protein=data.get("counterfactual_protein"),
+            reference_protein=data.get("reference_protein"),
+            translation_table=table,
+            reasons=tuple(data.get("reasons") or ()),
+            origin=dict(origin),
+        )
+
+
+@dataclass(frozen=True)
+class RNACandidateSet:
+    """Source-scoped collection of unified :class:`RNACandidate` records."""
+
+    candidates: tuple[RNACandidate, ...]
+    sample_id: str
+    source: str
+    reference_name: str | None = None
+    species: str | None = None
+    evidence_sets: dict[str, dict[str, Any]] = field(default_factory=dict)
+    source_schemas: tuple[str, ...] = ()
+    unresolved: tuple[dict[str, Any], ...] = ()
+    limitations: tuple[str, ...] = ()
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        validate_evidence_scope(self.sample_id, self.source)
+        candidates = tuple(self.candidates)
+        seen: set[str] = set()
+        for candidate in candidates:
+            if not isinstance(candidate, RNACandidate):
+                raise TypeError("RNACandidateSet.candidates must contain RNACandidate objects")
+            if candidate.candidate_id in seen:
+                raise ValueError(f"Duplicate RNACandidate.candidate_id: {candidate.candidate_id!r}")
+            seen.add(candidate.candidate_id)
+        object.__setattr__(self, "candidates", candidates)
+        object.__setattr__(self, "evidence_sets", deepcopy(dict(self.evidence_sets)))
+        object.__setattr__(self, "source_schemas", tuple(dict.fromkeys(self.source_schemas)))
+        object.__setattr__(self, "unresolved", tuple(deepcopy(dict(u)) for u in self.unresolved))
+        object.__setattr__(self, "limitations", tuple(dict.fromkeys(self.limitations)))
+        object.__setattr__(self, "metadata", deepcopy(dict(self.metadata)))
+
+    def __len__(self) -> int:
+        return len(self.candidates)
+
+    def __iter__(self):
+        return iter(self.candidates)
+
+    def __getitem__(self, index):
+        return self.candidates[index]
+
+    @property
+    def kinds(self) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(c.kind for c in self.candidates))
+
+    def by_kind(self, kind: str) -> tuple[RNACandidate, ...]:
+        if kind not in CANDIDATE_KINDS:
+            raise ValueError(f"Unknown candidate kind {kind!r}; expected one of {CANDIDATE_KINDS}")
+        return tuple(c for c in self.candidates if c.kind == kind)
+
+    def merge(self, other: RNACandidateSet) -> RNACandidateSet:
+        """Combine two candidate sets from the same sample/source without dropping provenance."""
+        if not isinstance(other, RNACandidateSet):
+            raise TypeError("RNACandidateSet.merge expects an RNACandidateSet")
+        if self.sample_id != other.sample_id or self.source != other.source:
+            raise ValueError(
+                "Cannot merge RNACandidateSet from different sample_id/source scopes "
+                f"({self.sample_id!r}/{self.source!r} vs {other.sample_id!r}/{other.source!r})"
+            )
+        if (
+            self.reference_name
+            and other.reference_name
+            and self.reference_name != other.reference_name
+        ):
+            raise ValueError(
+                f"Conflicting reference_name in RNACandidateSet.merge: "
+                f"{self.reference_name!r} vs {other.reference_name!r}"
+            )
+        merged_evidence = deepcopy(self.evidence_sets)
+        for eid, payload in other.evidence_sets.items():
+            if eid in merged_evidence and merged_evidence[eid] != payload:
+                raise ValueError(f"Conflicting RNA evidence set {eid!r}")
+            merged_evidence[eid] = deepcopy(payload)
+
+        merged_candidates = list(self.candidates)
+        by_id = {c.candidate_id: c for c in self.candidates}
+        for candidate in other.candidates:
+            existing = by_id.get(candidate.candidate_id)
+            if existing is not None:
+                if existing.to_dict() != candidate.to_dict():
+                    raise ValueError(
+                        f"Conflicting RNACandidate with duplicate id {candidate.candidate_id!r}"
+                    )
+                continue
+            by_id[candidate.candidate_id] = candidate
+            merged_candidates.append(candidate)
+
+        return RNACandidateSet(
+            candidates=tuple(merged_candidates),
+            sample_id=self.sample_id,
+            source=self.source,
+            reference_name=self.reference_name or other.reference_name,
+            species=self.species if self.species == other.species else (self.species or other.species),
+            evidence_sets=merged_evidence,
+            source_schemas=self.source_schemas + other.source_schemas,
+            unresolved=self.unresolved + other.unresolved,
+            limitations=self.limitations + other.limitations,
+            metadata={**self.metadata, **other.metadata},
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        from . import __version__
+
+        return {
+            "schema": SCHEMA,
+            "isovar_version": __version__,
+            "sample_id": self.sample_id,
+            "source": self.source,
+            "evidence_scope": [self.sample_id, self.source],
+            "interval_convention": "zero_based_half_open",
+            "reference_name": self.reference_name,
+            "species": self.species,
+            "source_schemas": list(self.source_schemas),
+            "candidates": [c.to_dict() for c in self.candidates],
+            "unresolved": [deepcopy(u) for u in self.unresolved],
+            "evidence_sets": {k: deepcopy(self.evidence_sets[k]) for k in sorted(self.evidence_sets)},
+            "limitations": list(self.limitations),
+            "metadata": deepcopy(self.metadata),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> RNACandidateSet:
+        if not isinstance(data, Mapping) or data.get("schema") != SCHEMA:
+            raise ValueError(f"Expected {SCHEMA} payload")
+        if data.get("interval_convention") != "zero_based_half_open":
+            raise ValueError("Unsupported Isovar interval convention")
+        sample_id, source = validate_evidence_scope(data.get("sample_id"), data.get("source"))
+        if data.get("evidence_scope") != [sample_id, source]:
+            raise ValueError("Isovar evidence_scope does not match sample_id and source")
+        evidence_sets = data.get("evidence_sets")
+        if not isinstance(evidence_sets, Mapping):
+            raise ValueError("RNACandidateSet evidence_sets must be a JSON object")
+        for eid, payload in evidence_sets.items():
+            validate_rna_evidence_set(eid, payload, sample_id, source)
+        raw_candidates = validate_json_rows(data.get("candidates"), "RNA candidates")
+        candidates = tuple(RNACandidate.from_dict(row) for row in raw_candidates)
+        for candidate in candidates:
+            eid = candidate.rna_support.evidence_set_id
+            if eid is not None and eid in evidence_sets:
+                ev = evidence_sets[eid]
+                if (
+                    candidate.rna_support.reads is not None
+                    and candidate.rna_support.reads != ev["reads"]
+                ) or (
+                    candidate.rna_support.fragments is not None
+                    and candidate.rna_support.fragments != ev["fragments"]
+                ):
+                    raise ValueError(
+                        f"RNACandidate {candidate.candidate_id!r} support disagrees with evidence set {eid!r}"
+                    )
+        unresolved = tuple(
+            dict(row) for row in validate_json_rows(data.get("unresolved", []), "Unresolved outcomes")
+        )
+        return cls(
+            candidates=candidates,
+            sample_id=sample_id,
+            source=source,
+            reference_name=data.get("reference_name"),
+            species=data.get("species"),
+            evidence_sets=dict(evidence_sets),
+            source_schemas=tuple(data.get("source_schemas") or ()),
+            unresolved=unresolved,
+            limitations=tuple(data.get("limitations") or ()),
+            metadata=dict(data.get("metadata") or {}),
+        )
+
+    def to_proteome(self, *, reference):
+        """Adapt this unified candidate set into an ``orfdata.Proteome``."""
+        from .rna_proteome import from_rna_result
+
+        return from_rna_result(self.to_dict(), reference=reference)
+
+
+def _from_protein_hypotheses(result: Mapping[str, Any]) -> RNACandidateSet:
+    if result.get("interval_convention") != "zero_based_half_open":
+        raise ValueError("Unsupported Isovar interval convention")
+    sample_id, source = validate_evidence_scope(result.get("sample_id"), result.get("source"))
+    if result.get("evidence_scope") != [sample_id, source]:
+        raise ValueError("Isovar evidence scope does not match sample_id and source")
+    evidence_sets = result.get("evidence_sets")
+    if not isinstance(evidence_sets, Mapping):
+        raise ValueError("protein_hypotheses export requires evidence_sets")
+    for eid, payload in evidence_sets.items():
+        validate_rna_evidence_set(eid, payload, sample_id, source)
+
+    events = validate_json_rows(result.get("events"), "protein_hypotheses events")
+    candidates: list[RNACandidate] = []
+    unresolved: list[dict[str, Any]] = []
+    builds: set[str] = set()
+    species_set: set[str] = set()
+    for ann in result.get("annotation") or ():
+        if isinstance(ann, Mapping):
+            if ann.get("reference_name"):
+                builds.add(ann["reference_name"])
+            if ann.get("species"):
+                species_set.add(ann["species"])
+
+    for event in events:
+        variant = event.get("variant") or {}
+        if variant.get("reference_name"):
+            builds.add(variant["reference_name"])
+        hyps = validate_json_rows(event.get("protein_hypotheses"), "protein_hypotheses")
+        if not hyps:
+            unresolved.append({
+                "kind": "variant",
+                "event_id": event["event_id"],
+                "variant": deepcopy(variant),
+                "reason": "no_reconstructed_protein_hypotheses",
+                "allele_support": deepcopy(event.get("allele_support")),
+                "filters": deepcopy(event.get("filters")),
+            })
+            continue
+        filters = event.get("filters") or {}
+        passes_all = filters.get("passes_all_filters", True)
+        for row in hyps:
+            translations = validate_json_rows(row.get("translations"), "translations")
+            if not translations:
+                raise ValueError("protein_hypotheses entry requires at least one translation")
+            aa = row["amino_acids"]
+            stop = row["ends_with_stop_codon"]
+            coding_dnas: list[str] = []
+            tables: list[int] = []
+            for tr in translations:
+                table = tr["reference_context"]["translation_table"]
+                dna = extract_coding_sequence(tr["nucleotide_sequence"], tr["translated_interval"])
+                # Legacy protein_hypotheses translates codon 0 without initiator coercion.
+                validate_translation(dna, aa, stop, table=table, start=False)
+                coding_dnas.append(dna)
+                tables.append(table)
+            primary_tr = translations[0]
+            ref_comp = primary_tr.get("reference_comparison") or {}
+            m_start, m_end = validate_interval(
+                row["mutation_interval"], len(aa), name="mutation_interval", allow_empty=True
+            )
+            intervals: tuple[tuple[int, int], ...] = (
+                ((m_start, m_end),)
+                if row["contains_mutation"] and (m_start, m_end) != (len(aa), len(aa))
+                else ()
+            )
+            n_term = row["n_terminus"]
+            starts: bool | None = (
+                True if n_term == "annotated_start_codon" else False if n_term == "local_window" else None
+            )
+            completeness, partial = _completeness_flags(starts, stop)
+            reasons: list[str] = []
+            if passes_all is False:
+                reasons.append("isovar_filters_failed")
+            coding_sup = primary_tr.get("coding_support") or {}
+            if coding_sup and coding_sup.get("fully_tiled") is False:
+                reasons.append("coding_interval_not_observed")
+            candidates.append(
+                RNACandidate(
+                    candidate_id=row["hypothesis_id"],
+                    kind="variant",
+                    amino_acids=aa,
+                    nucleotide_sequence=coding_dnas[0],
+                    target_intervals=intervals,
+                    ends_with_stop_codon=stop,
+                    starts_at_reference_start=starts,
+                    completeness=completeness,
+                    partial=partial,
+                    ambiguous=(n_term == "mixed"),
+                    rna_support=RNASupport.from_dict(row.get("rna_support")),
+                    coding_support=coding_sup,
+                    gene_ids=_nonempty_str_tuple(row.get("gene_ids", ())),
+                    gene_names=_nonempty_str_tuple(row.get("gene_names", ())),
+                    transcript_ids=_nonempty_str_tuple(row.get("transcript_ids", ())),
+                    orf_id=None,
+                    species=next(iter(species_set), None) if len(species_set) == 1 else None,
+                    counterfactual_protein=ref_comp.get("reference_allele_counterfactual_protein"),
+                    reference_protein=ref_comp.get("reference_protein_window"),
+                    translation_table=tables[0],
+                    reasons=tuple(reasons),
+                    origin={
+                        "source_schema": result["schema"],
+                        "event_id": event["event_id"],
+                        "variant": deepcopy(variant),
+                        "isovar_rank": row.get("isovar_rank"),
+                        "representative": row.get("representative"),
+                        "frameshift": row.get("frameshift"),
+                        "contains_mutation": row.get("contains_mutation"),
+                        "filters": deepcopy(filters),
+                        "phased_variants": deepcopy(event.get("phased_variants")),
+                        "observed_edits": deepcopy(primary_tr.get("observed_edits", [])),
+                        "difference_summary": deepcopy(row.get("difference_summary")),
+                        "translation_count": len(translations),
+                    },
+                )
+            )
+
+    return RNACandidateSet(
+        candidates=tuple(candidates),
+        sample_id=sample_id,
+        source=source,
+        reference_name=next(iter(builds), None) if len(builds) == 1 else None,
+        species=next(iter(species_set), None) if len(species_set) == 1 else None,
+        evidence_sets=dict(evidence_sets),
+        source_schemas=(result["schema"],),
+        unresolved=tuple(unresolved),
+        limitations=(),
+        metadata={"isovar_version": result.get("isovar_version")},
+    )
+
+
+def _variant_orf_frame(row: Mapping[str, Any], reference: Mapping[str, Any], schema: str):
+    length = len(row["nucleotide_sequence"])
+    coding_start, _ = validate_interval(row["coding_interval"], length, name="coding_interval")
+    variant_start, _ = validate_interval(row["variant_cdna_interval"], length, name="variant_cdna_interval")
+    model = reference.get("model")
+    resolved = reference.get("resolved_transcript") or {}
+    strand = resolved.get("strand") if "strand" in resolved else (model.get("strand") if isinstance(model, Mapping) else None)
+    if strand is not None and strand not in ("+", "-"):
+        raise ValueError("Isovar reference strand must be + or -")
+    table = variant_orf_translation_table(row, reference, schema=schema)
+    return strand, (variant_start - coding_start) % 3, table
+
+
+def _from_variant_rna_orfs(result: Mapping[str, Any]) -> RNACandidateSet:
+    sample_id, source = validate_evidence_scope(result.get("sample_id"), result.get("source"))
+    evidence_sets = result.get("evidence_sets")
+    if not isinstance(evidence_sets, Mapping):
+        raise ValueError("Variant RNA ORFs require evidence_sets")
+    for eid, payload in evidence_sets.items():
+        validate_rna_evidence_set(eid, payload, sample_id, source)
+
+    models_list = validate_json_rows(result.get("models"), "ORF models")
+    models = index_unique_rows(models_list, "model_id")
+    raw_candidates = validate_json_rows(result.get("protein_candidates"), "Protein candidates")
+    index_unique_rows(raw_candidates, "candidate_id")
+
+    schema = result["schema"]
+    model_frames: dict[tuple[str, str], set[tuple[Any, int, int | None]]] = {}
+    rna_frames: dict[str, set[tuple[Any, int, int | None]]] = {}
+    for row in raw_candidates:
+        ref = models[row["model_id"]]["reference"]
+        strand, phase, table = _variant_orf_frame(row, ref, schema)
+        orientation = strand or (ref.get("reference_key"), (ref.get("resolved_transcript") or {}).get("id"))
+        rna_frames.setdefault(row["rna_candidate_id"], set()).add((orientation, phase, table))
+        model_frames.setdefault((row["rna_candidate_id"], row["model_id"]), set()).add(
+            (orientation, phase, table)
+        )
+
+    candidates: list[RNACandidate] = []
+    species_set: set[str] = set()
+    for row in raw_candidates:
+        ref = models[row["model_id"]]["reference"]
+        strand, phase, table = _variant_orf_frame(row, ref, schema)
+        effective_table = 1 if table is None else table
+        aa = row["protein_sequence"]
+        stop = row["ends_with_stop_codon"]
+        starts = row["starts_at_reference_start"]
+        if type(starts) is not bool:
+            raise ValueError("Variant RNA candidate starts_at_reference_start must be bool")
+        dna = extract_coding_sequence(row["nucleotide_sequence"], row["coding_interval"])
+        if starts and dna[:3] != ref["start_codon"]:
+            raise ValueError("RNA start codon disagrees with the selected ORF model")
+        validate_translation(dna, aa, stop, table=effective_table, start=starts)
+
+        m_start, m_end = validate_interval(
+            row["mutation_interval"], len(aa), name="mutation_interval", allow_empty=True
+        )
+        changed = row.get("focal_amino_acid_change")
+        if changed is not None and type(changed) is not bool:
+            raise ValueError("Isovar focal_amino_acid_change must be boolean or null")
+        intervals: tuple[tuple[int, int], ...] = (
+            ((m_start, m_end),) if changed is True and (m_start, m_end) != (len(aa), len(aa)) else ()
+        )
+        completeness, partial = _completeness_flags(starts, stop)
+        ambiguous = strand is None or len(model_frames[(row["rna_candidate_id"], row["model_id"])]) > 1
+        reasons: list[str] = []
+        coding_sup = row.get("coding_support") or {}
+        if coding_sup and coding_sup.get("fully_tiled") is False:
+            reasons.append("coding_interval_not_observed")
+        model_kind = ref.get("kind")
+        if model_kind not in ("annotated", "extra_orf"):
+            raise ValueError(f"Unknown ORF model kind: {model_kind!r}")
+        cand_kind = "variant" if model_kind == "annotated" else "ncorf"
+        sp = (ref.get("resolved_transcript") or {}).get("species") or (
+            (ref.get("reference_context") or {}).get("species")
+        )
+        if sp:
+            species_set.add(sp)
+        gene_id = ref.get("source_gene_id") if ref.get("on_source_transcript") else None
+        candidates.append(
+            RNACandidate(
+                candidate_id=row["candidate_id"],
+                kind=cand_kind,
+                amino_acids=aa,
+                nucleotide_sequence=dna,
+                target_intervals=intervals,
+                ends_with_stop_codon=stop,
+                starts_at_reference_start=starts,
+                completeness=completeness,
+                partial=partial,
+                ambiguous=ambiguous,
+                rna_support=RNASupport.from_dict(row.get("rna_support")),
+                coding_support=coding_sup,
+                gene_ids=(gene_id,) if gene_id else (),
+                gene_names=(row["gene_name"],) if row.get("gene_name") else (),
+                transcript_ids=(row["transcript_id"],) if row.get("transcript_id") else (),
+                orf_id=row.get("orf_id"),
+                species=sp,
+                counterfactual_protein=row.get("reference_allele_counterfactual_protein"),
+                reference_protein=row.get("reference_protein_window"),
+                translation_table=effective_table,
+                reasons=tuple(reasons),
+                origin={
+                    "source_schema": schema,
+                    "variant": deepcopy(result.get("variant")),
+                    "model_id": row["model_id"],
+                    "rna_candidate_id": row["rna_candidate_id"],
+                    "orf_type": ref.get("orf_type"),
+                    "model_kind": model_kind,
+                    "frameshift": row.get("frameshift"),
+                    "reference_strand": strand,
+                    "variant_codon_phase": phase,
+                    "competing_reference_frames": len(rna_frames[row["rna_candidate_id"]]),
+                    "observed_edits": deepcopy(row.get("observed_edits", [])),
+                    "phased_germline_variants": deepcopy(row.get("phased_germline_variants", [])),
+                    "phased_co_somatic_variants": deepcopy(row.get("phased_co_somatic_variants", [])),
+                    "unexplained_edit_count": row.get("unexplained_edit_count"),
+                    "translation_table_source": row.get("translation_table_source"),
+                    "annotation_comparison": deepcopy(row.get("annotation_comparison")),
+                    "focal_allele_comparison": deepcopy(row.get("focal_allele_comparison")),
+                },
+            )
+        )
+
+    unresolved = [
+        {
+            "kind": "ncorf" if m["reference"].get("kind") == "extra_orf" else "variant",
+            "model_id": m["model_id"],
+            "orf_id": m["reference"].get("orf_id"),
+            "state": m.get("state"),
+            "reason": m.get("reason"),
+            "variant": deepcopy(result.get("variant")),
+        }
+        for m in models_list
+        if m.get("state") != "rna_frame_candidates"
+    ]
+    return RNACandidateSet(
+        candidates=tuple(candidates),
+        sample_id=sample_id,
+        source=source,
+        reference_name=(result.get("variant") or {}).get("reference_name"),
+        species=next(iter(species_set), None) if len(species_set) == 1 else None,
+        evidence_sets=dict(evidence_sets),
+        source_schemas=(schema,),
+        unresolved=tuple(unresolved),
+        limitations=tuple(result.get("limitations") or ()),
+        metadata={"assembly_state": result.get("assembly_state")},
+    )
+
+
+def _sv_export_candidates(
+    export: Mapping[str, Any],
+    *,
+    observations: Mapping[str, Any] | None = None,
+) -> tuple[list[RNACandidate], dict[str, dict[str, Any]]]:
+    if export.get("interval_convention") != "zero_based_half_open":
+        raise ValueError("Unsupported Isovar interval convention")
+    sample_id, source = validate_evidence_scope(export.get("sample_id"), export.get("source"))
+    raw_candidates = validate_json_rows(export.get("candidates"), "SV candidates")
+    index_unique_rows(raw_candidates, "candidate_id")
+
+    candidates: list[RNACandidate] = []
+    evidence_sets: dict[str, dict[str, Any]] = {}
+    ev_keys = ("evidence_set_id", "evidence_scope", "reads", "fragments", "read_ids", "fragment_ids")
+
+    def _register_ev(support: Mapping[str, Any]) -> None:
+        eid = support.get("evidence_set_id")
+        if eid is not None:
+            payload = {k: support.get(k) for k in ev_keys}
+            validate_rna_evidence_set(eid, payload, sample_id, source)
+            if eid in evidence_sets and evidence_sets[eid] != payload:
+                raise ValueError(f"Conflicting SV RNA evidence set {eid!r}")
+            evidence_sets[eid] = payload
+
+    for row in raw_candidates:
+        dna = row["nucleotide_sequence"]
+        aa = row["amino_acids"]
+        stop = row["ends_with_stop_codon"]
+        validate_translation(dna, aa, stop, start=True, require_atg=True)
+        occurrences = validate_json_rows(row.get("occurrences"), "SV occurrences")
+        if (
+            not occurrences
+            or row.get("initiation_observed") is not False
+            or row.get("translation_observed") is not False
+        ):
+            raise ValueError("SV RNA candidates require occurrences and unobserved initiation/translation")
+        union_support = row["rna_support"]
+        _register_ev(union_support)
+        measured = [o for o in occurrences if "rna_support" in o]
+        for occ in measured:
+            scoped = occ["rna_support"]
+            if scoped.get("scope") != "full_interval_junction_linked_witnesses_for_occurrence":
+                raise ValueError("SV occurrence RNA support must be measured for that occurrence")
+            _register_ev(scoped)
+            if bool(occ["witnesses"]) != bool(scoped["reads"]):
+                raise ValueError("SV occurrence witnesses and RNA support disagree")
+            for ids in ("read_ids", "fragment_ids"):
+                if not set(scoped[ids]) <= set(union_support[ids]):
+                    raise ValueError("SV occurrence support lies outside the candidate union")
+            if observations is not None:
+                expected = evidence_set(
+                    scoped["evidence_scope"],
+                    {tuple(observations[w["observation"]]["identity"]) for w in occ["witnesses"]},
+                )
+                for ids in ("read_ids", "fragment_ids"):
+                    if set(scoped[ids]) != set(expected[ids]):
+                        raise ValueError("SV occurrence support disagrees with original observations")
+        if measured and len(measured) == len(occurrences):
+            for ids in ("read_ids", "fragment_ids"):
+                if set(union_support[ids]) != {v for o in measured for v in o["rna_support"][ids]}:
+                    raise ValueError("SV candidate union disagrees with occurrence support")
+
+        for idx, occ in enumerate(occurrences):
+            lo, hi = occ["query_interval"]
+            if type(lo) is not int or type(hi) is not int or lo < 0 or hi - lo != len(dna):
+                raise ValueError("SV occurrence interval disagrees with its nucleotide sequence")
+            occ_support_dict: Mapping[str, Any] | None = None
+            if "rna_support" in occ:
+                occ_support_dict = occ["rna_support"]
+            elif observations is not None:
+                occ_support_dict = rna_support(
+                    {tuple(observations[w["observation"]]["identity"]) for w in occ["witnesses"]}
+                )
+            elif not occ["witnesses"]:
+                occ_support_dict = {"reads": 0, "fragments": 0}
+            elif len(occurrences) == 1:
+                occ_support_dict = union_support
+
+            starts: bool | None = True if occ.get("annotated_start") else None
+            completeness, partial = _completeness_flags(starts, stop)
+            transcripts = _nonempty_str_tuple(
+                c.get("transcript_id") for c in occ.get("reference_comparisons", ())
+            )
+            intervals = junction_target_intervals(occ.get("junctions", ()), lo, len(aa))
+            candidates.append(
+                RNACandidate(
+                    candidate_id=f"{row['candidate_id']}:occurrence:{idx}",
+                    kind="sv",
+                    amino_acids=aa,
+                    nucleotide_sequence=dna,
+                    target_intervals=intervals,
+                    ends_with_stop_codon=stop,
+                    starts_at_reference_start=starts,
+                    completeness=completeness,
+                    partial=partial,
+                    ambiguous=(occ.get("frame_status") != "translated" or not occ.get("annotated_start")),
+                    rna_support=RNASupport.from_dict(occ_support_dict),
+                    coding_support={
+                        "candidate_union_support": deepcopy(union_support),
+                        "witness_count": len(occ.get("witnesses", ())),
+                    },
+                    transcript_ids=transcripts,
+                    reasons=tuple(row.get("uncertainty_flags") or ()),
+                    origin={
+                        "source_schema": export["schema"],
+                        "sv_mode": "exploratory_orf",
+                        "event_id": export["event_id"],
+                        "sv_candidate_id": row["candidate_id"],
+                        "occurrence_index": idx,
+                        "path_id": occ["path_id"],
+                        "coding_start": lo,
+                        "frame_status": occ.get("frame_status"),
+                        "annotated_start": occ.get("annotated_start"),
+                        "junctions": deepcopy(occ.get("junctions", [])),
+                        "reference_comparisons": deepcopy(occ.get("reference_comparisons", [])),
+                        "start_evidence_summary": deepcopy(row.get("start_evidence_summary")),
+                    },
+                )
+            )
+    return candidates, evidence_sets
+
+
+def _from_sv_orfs(result: Mapping[str, Any]) -> RNACandidateSet:
+    sample_id, source = validate_evidence_scope(result.get("sample_id"), result.get("source"))
+    candidates, evidence_sets = _sv_export_candidates(result)
+    unresolved: list[dict[str, Any]] = []
+    if not candidates or result.get("limitations"):
+        unresolved.append({
+            "kind": "sv",
+            "event_id": result["event_id"],
+            "status": "limited" if result.get("limitations") else "zero_product",
+            "limitations": list(result.get("limitations") or ()),
+        })
+    return RNACandidateSet(
+        candidates=tuple(candidates),
+        sample_id=sample_id,
+        source=source,
+        reference_name=result.get("reference_name"),
+        evidence_sets=evidence_sets,
+        source_schemas=(result["schema"],),
+        unresolved=tuple(unresolved),
+        limitations=tuple(result.get("limitations") or ()),
+        metadata={"event_id": result["event_id"]},
+    )
+
+
+def _from_sv_native(result: Mapping[str, Any]) -> RNACandidateSet:
+    sample_id, source = validate_evidence_scope(result.get("sample_id"), result.get("source"))
+    paths = validate_json_rows(result.get("paths"), "SV RNA paths")
+    index_unique_rows(paths, "path_id")
+
+    candidates: list[RNACandidate] = []
+    unresolved: list[dict[str, Any]] = []
+    event_id = result["event_id"]
+
+    for path in paths:
+        translations = validate_json_rows(path.get("translations", []), "SV path translations")
+        for idx, row in enumerate(translations):
+            lo, hi = validate_interval(
+                (row["translation_start"], row["translation_end"]),
+                len(path["sequence"]),
+                name="SV translation interval",
+                allow_empty=False,
+            )
+            dna = path["sequence"][lo:hi]
+            if type(row["complete_5prime"]) is not bool or row.get("translation_observed") is not False:
+                raise ValueError("RNA candidates must retain unobserved translation and start status")
+            if row["complete_5prime"] and dna[:3] not in standard_genetic_code.start_codons:
+                raise ValueError("RNA start codon is unavailable")
+            aa = row["amino_acids"]
+            stop = row["ends_with_stop_codon"]
+            validate_translation(dna, aa, stop, start=row["complete_5prime"])
+
+            departures = {e["departure"] for e in row.get("frame_evidence", ()) if "departure" in e}
+            junctions = [
+                j
+                for j in path.get("junctions", ())
+                if not j.get("annotated")
+                and (not departures or departures.intersection(j.get("query_interval", ())))
+            ]
+            frag_supports = [
+                j["direct_support"]["fragments"]
+                for j in junctions
+                if isinstance(j.get("direct_support"), Mapping)
+                and j["direct_support"].get("fragments") is not None
+            ]
+            read_supports = [
+                j["direct_support"]["reads"]
+                for j in junctions
+                if isinstance(j.get("direct_support"), Mapping)
+                and j["direct_support"].get("reads") is not None
+            ]
+            support = RNASupport(
+                reads=min(read_supports) if read_supports else None,
+                fragments=min(frag_supports) if frag_supports else None,
+                scope="minimum_direct_junction_fragments",
+            )
+            completeness, partial = _completeness_flags(row["complete_5prime"], stop)
+            transcripts = _nonempty_str_tuple(
+                list(row.get("transcript_ids", ()))
+                + [r.get("transcript_id") for r in row.get("acceptor_frames", ())]
+            )
+            intervals = junction_target_intervals(junctions, lo, len(aa))
+            candidates.append(
+                RNACandidate(
+                    candidate_id=f"{event_id}:{path['path_id']}:translation:{idx}",
+                    kind="sv",
+                    amino_acids=aa,
+                    nucleotide_sequence=dna,
+                    target_intervals=intervals,
+                    ends_with_stop_codon=stop,
+                    starts_at_reference_start=row["complete_5prime"],
+                    completeness=completeness,
+                    partial=partial,
+                    ambiguous=(path.get("frame_status") != "translated"),
+                    rna_support=support,
+                    coding_support={
+                        "voting_support": deepcopy((path.get("sequence_evidence") or {}).get("voting_support")),
+                    },
+                    transcript_ids=transcripts,
+                    origin={
+                        "source_schema": result["schema"],
+                        "sv_mode": "annotated_frame",
+                        "event_id": event_id,
+                        "path_id": path["path_id"],
+                        "translation_index": idx,
+                        "coding_start": lo,
+                        "frame_status": path.get("frame_status"),
+                        "junctions": deepcopy(junctions),
+                        "frame_evidence": deepcopy(row.get("frame_evidence", [])),
+                    },
+                )
+            )
+        if not translations and not (path.get("exploratory_orfs") or {}).get("candidates"):
+            unresolved.append({
+                "kind": "sv",
+                "event_id": event_id,
+                "path_id": path["path_id"],
+                "frame_status": path.get("frame_status"),
+            })
+
+    exploratory_export = export_sv_rna_orfs(result)
+    exploratory_candidates, evidence_sets = _sv_export_candidates(
+        exploratory_export, observations=result.get("observations")
+    )
+    candidates.extend(exploratory_candidates)
+
+    if not candidates or result.get("limitations"):
+        unresolved.append({
+            "kind": "sv",
+            "event_id": event_id,
+            "status": "limited" if result.get("limitations") else "zero_product",
+            "limitations": list(result.get("limitations") or ()),
+        })
+
+    return RNACandidateSet(
+        candidates=tuple(candidates),
+        sample_id=sample_id,
+        source=source,
+        reference_name=result.get("reference_name"),
+        evidence_sets=evidence_sets,
+        source_schemas=(result["schema"],),
+        unresolved=tuple(unresolved),
+        limitations=tuple(result.get("limitations") or ()),
+        metadata={"event_id": event_id},
+    )
+
+
+def _from_fusion(result: Mapping[str, Any]) -> RNACandidateSet:
+    provenance = result.get("provenance") or {}
+    sample_id, source = validate_evidence_scope(result.get("sample_id"), provenance.get("source"))
+    observations = validate_json_rows(result["evidence"]["observations"], "Fusion observations")
+    if provenance.get("sample_id") != sample_id or any(o["sample_id"] != sample_id for o in observations):
+        raise ValueError("Fusion RNA evidence scope does not match sample_id")
+    support = result["evidence"]["support"]
+    fragments = {(o["sample_id"], o["library_id"], o["fragment_id"]) for o in observations}
+    reads = {(o["sample_id"], o["library_id"], o["read_id"]) for o in observations}
+    if (
+        type(support["reads"]) is not int
+        or type(support["fragments"]) is not int
+        or len(reads) != len(observations)
+        or support["reads"] != len(reads)
+        or support["fragments"] != len(fragments)
+    ):
+        raise ValueError("Fusion RNA support disagrees with its original observations")
+
+    paths = validate_json_rows(result.get("paths"), "Fusion paths")
+    index_unique_rows(paths, "path_id")
+    candidates: list[RNACandidate] = []
+    unresolved: list[dict[str, Any]] = []
+    status = result["status"]
+
+    for path in paths:
+        seq = path["sequence"]
+        if path.get("sequence_sha256") and sha256(seq.encode()).hexdigest() != path["sequence_sha256"]:
+            raise ValueError("Isovar fusion sequence checksum mismatch")
+        junctions = validate_json_rows(path.get("junctions", []), "Fusion junctions")
+        direct_support = junctions[0]["direct_support"] if junctions else support
+        translations = validate_json_rows(path.get("translations", []), "Fusion translations")
+        for idx, row in enumerate(translations):
+            lo, hi = validate_interval(
+                (row["translation_start"], row["translation_end"]),
+                len(seq),
+                name="Fusion translation interval",
+                allow_empty=False,
+            )
+            dna = seq[lo:hi]
+            if type(row["complete_5prime"]) is not bool or row.get("translation_observed") is not False:
+                raise ValueError("RNA candidates must retain unobserved translation and start status")
+            if row["complete_5prime"] and dna[:3] not in standard_genetic_code.start_codons:
+                raise ValueError("RNA start codon is unavailable")
+            aa = row["amino_acids"]
+            stop = row["ends_with_stop_codon"]
+            validate_translation(dna, aa, stop, start=row["complete_5prime"])
+            completeness, partial = _completeness_flags(row["complete_5prime"], stop)
+            intervals = junction_target_intervals(junctions, lo, len(aa))
+            transcripts = _nonempty_str_tuple(
+                list(row.get("transcript_ids", ()))
+                + [r.get("transcript_id") for r in row.get("acceptor_frames", ())]
+                + list((path.get("compatible_transcripts") or {}).get("acceptor", ()))
+            )
+            candidates.append(
+                RNACandidate(
+                    candidate_id=f"{result['event_id']}:translation:{idx}",
+                    kind="fusion",
+                    amino_acids=aa,
+                    nucleotide_sequence=dna,
+                    target_intervals=intervals,
+                    ends_with_stop_codon=stop,
+                    starts_at_reference_start=row["complete_5prime"],
+                    completeness=completeness,
+                    partial=partial,
+                    ambiguous=(status != "translated"),
+                    rna_support=RNASupport.from_dict(direct_support),
+                    coding_support={"total_fusion_support": deepcopy(support)},
+                    transcript_ids=transcripts,
+                    reasons=tuple(result.get("reasons") or ()),
+                    origin={
+                        "source_schema": result["schema"],
+                        "event_id": result["event_id"],
+                        "path_id": path["path_id"],
+                        "translation_index": idx,
+                        "coding_start": lo,
+                        "status": status,
+                        "donor": deepcopy(result.get("donor")),
+                        "acceptor": deepcopy(result.get("acceptor")),
+                        "junctions": deepcopy(junctions),
+                        "acceptor_frames": deepcopy(row.get("acceptor_frames", [])),
+                        "frame_evidence": deepcopy(row.get("frame_evidence", [])),
+                    },
+                )
+            )
+    if not candidates:
+        unresolved.append({
+            "kind": "fusion",
+            "event_id": result["event_id"],
+            "status": status,
+            "reasons": list(result.get("reasons") or ()),
+        })
+
+    return RNACandidateSet(
+        candidates=tuple(candidates),
+        sample_id=sample_id,
+        source=source,
+        reference_name=result.get("reference_name"),
+        evidence_sets={},
+        source_schemas=(result["schema"],),
+        unresolved=tuple(unresolved),
+        limitations=(),
+        metadata={"event_id": result["event_id"], "status": status},
+    )
+
+
+def _from_viral(result: Mapping[str, Any]) -> RNACandidateSet:
+    sample_id, source = validate_evidence_scope(result.get("sample_id"), result.get("source"))
+    sequences = validate_json_rows(result.get("sequences"), "Viral sequences")
+    index_unique_rows(sequences, "id")
+    support = result.get("support")
+    if not isinstance(support, Mapping):
+        raise ValueError("Viral sequences require a support record")
+
+    candidates: list[RNACandidate] = []
+    unresolved: list[dict[str, Any]] = []
+    for row in sequences:
+        seq = row.get("sequence")
+        if not isinstance(seq, str) or not seq:
+            raise ValueError("Viral sequence entry requires a nonempty nucleotide sequence")
+        if "rna_support" in row:
+            validate_rna_support_counts(row["rna_support"], name="Viral RNA support")
+        coding_rows = validate_json_rows(row.get("coding", []), "Viral coding predictions")
+        if not coding_rows:
+            unresolved.append({
+                "kind": "viral",
+                "sequence_id": row["id"],
+                "viral_contigs": list(row.get("viral_contigs", ())),
+                "coding_status": row.get("coding_status"),
+                "sequence_status": row.get("sequence_status"),
+            })
+            continue
+        for idx, coding in enumerate(coding_rows):
+            lo, hi = validate_interval(
+                (coding["query_start"], coding["query_end"]),
+                len(seq),
+                name="viral coding interval",
+                allow_empty=False,
+            )
+            orientation = coding.get("orientation", "+")
+            if orientation not in ("+", "-"):
+                raise ValueError(f"Invalid viral coding orientation: {orientation!r}")
+            expected_dna = seq[lo:hi] if orientation == "+" else reverse_complement_dna(seq[lo:hi])
+            dna = coding.get("coding_sequence", expected_dna)
+            if dna != expected_dna:
+                raise ValueError("Viral coding sequence disagrees with its query interval and orientation")
+            aa = coding["amino_acids"]
+            stop = coding["observed_stop"]
+            starts = coding["complete_start"]
+            table = coding.get("translation_table", 1)
+            validate_translation(
+                dna, aa, stop, table=table, start=starts, allow_trailing_partial_codon=True
+            )
+            ref_orfs = validate_json_rows(coding.get("reference_orfs", []), "Viral reference ORFs")
+            species_vals = {
+                r["reference_context"].get("species")
+                for r in ref_orfs
+                if isinstance(r.get("reference_context"), Mapping)
+                and r["reference_context"].get("species")
+            }
+            if len(species_vals) > 1:
+                raise ValueError("Viral coding prediction has conflicting source species")
+            ref_proteins = {r["reference_amino_acids"] for r in ref_orfs if r.get("reference_amino_acids")}
+            protein_ids = _nonempty_str_tuple(r.get("protein_id") for r in ref_orfs)
+            gene_names = _nonempty_str_tuple(r.get("gene_name") for r in ref_orfs)
+            completeness, partial = _completeness_flags(starts, stop)
+            reasons: list[str] = []
+            if coding.get("all_bases_observed") is False:
+                reasons.append("coding_interval_not_observed")
+            candidates.append(
+                RNACandidate(
+                    candidate_id=coding.get("id") or f"{row['id']}:coding:{idx}",
+                    kind="viral",
+                    amino_acids=aa,
+                    nucleotide_sequence=dna,
+                    target_intervals=((0, len(aa)),),
+                    ends_with_stop_codon=stop,
+                    starts_at_reference_start=starts,
+                    completeness=completeness,
+                    partial=partial,
+                    ambiguous=False,
+                    rna_support=RNASupport.from_dict(row.get("rna_support")),
+                    coding_support={
+                        "all_bases_observed": coding.get("all_bases_observed"),
+                        "whole_cds_segments": deepcopy(coding.get("whole_cds_segments", [])),
+                        "compatible_fragments": row.get("compatible_fragments"),
+                        "unique_fragments": row.get("unique_fragments"),
+                    },
+                    gene_names=gene_names,
+                    orf_id=protein_ids[0] if len(protein_ids) == 1 else None,
+                    species=next(iter(species_vals), None),
+                    reference_protein=next(iter(ref_proteins), None) if len(ref_proteins) == 1 else None,
+                    translation_table=table,
+                    reasons=tuple(reasons),
+                    origin={
+                        "source_schema": result["schema"],
+                        "sequence_id": row["id"],
+                        "coding_index": idx,
+                        "orientation": orientation,
+                        "query_interval": [lo, hi],
+                        "viral_contigs": list(row.get("viral_contigs", ())),
+                        "other_contigs": list(row.get("other_contigs", ())),
+                        "sequence_status": row.get("sequence_status"),
+                        "coding_status": coding.get("status"),
+                        "reference_orfs": deepcopy(ref_orfs),
+                    },
+                )
+            )
+
+    assembly = (result.get("reference") or {}).get("assembly")
+    ref_name = assembly if isinstance(assembly, str) and assembly and assembly != "custom" else None
+    return RNACandidateSet(
+        candidates=tuple(candidates),
+        sample_id=sample_id,
+        source=source,
+        reference_name=ref_name,
+        evidence_sets={},
+        source_schemas=(result["schema"],),
+        unresolved=tuple(unresolved),
+        limitations=tuple(result.get("limitations") or ()),
+        metadata={"selected_contigs": list(result.get("selected_contigs", ()))},
+    )
+
+
+def _from_antigen_isoforms(result: Mapping[str, Any]) -> RNACandidateSet:
+    sample_id, source = validate_evidence_scope(result.get("sample_id"), result.get("source"))
+    targets = validate_json_rows(result.get("targets", []), "Antigen isoform targets")
+    target_by_tid: dict[str, Mapping[str, Any]] = {}
+    builds: set[str] = set()
+    for target in targets:
+        ref = target.get("reference")
+        if not isinstance(ref, Mapping) or not isinstance(ref.get("transcript_id"), str):
+            raise ValueError("Antigen isoform target requires a reference transcript_id")
+        target_by_tid[ref["transcript_id"]] = target
+        if ref.get("reference_name"):
+            builds.add(ref["reference_name"])
+    assembly = (result.get("reference") or {}).get("assembly")
+    if isinstance(assembly, str) and assembly and assembly != "custom":
+        builds.add(assembly)
+
+    isoforms = validate_json_rows(result.get("isoforms"), "Antigen isoforms")
+    partials = validate_json_rows(result.get("partial_sequences", []), "Antigen partial sequences")
+    index_unique_rows(isoforms + partials, "id")
+
+    candidates: list[RNACandidate] = []
+    unresolved: list[dict[str, Any]] = []
+    for is_partial_seq, rows in ((False, isoforms), (True, partials)):
+        for row in rows:
+            seq = row.get("sequence")
+            if not isinstance(seq, str) or not seq:
+                raise ValueError("Antigen isoform entry requires a nonempty nucleotide sequence")
+            if "rna_support" in row:
+                validate_rna_support_counts(row["rna_support"], name="Antigen isoform RNA support")
+            coding_rows = validate_json_rows(row.get("coding", []), "Antigen isoform coding predictions")
+            if not coding_rows:
+                unresolved.append({
+                    "kind": "antigen_isoform",
+                    "isoform_id": row["id"],
+                    "gene_ids": list(row.get("gene_ids", ())),
+                    "sequence_status": row.get("sequence_status"),
+                    "is_partial_sequence": is_partial_seq,
+                })
+                continue
+            for idx, coding in enumerate(coding_rows):
+                lo, hi = validate_interval(
+                    (coding["query_start"], coding["query_end"]),
+                    len(seq),
+                    name="antigen isoform coding interval",
+                    allow_empty=False,
+                )
+                dna = seq[lo:hi]
+                aa = coding["amino_acids"]
+                stop = coding["observed_stop"]
+                starts = coding["complete_start"]
+                table = coding.get("translation_table", 1)
+                validate_translation(dna, aa, stop, table=table, start=starts)
+                completeness, partial = _completeness_flags(starts, stop)
+                transcript_ids = _nonempty_str_tuple(coding.get("transcript_ids", ()))
+                gene_ids = _nonempty_str_tuple(row.get("gene_ids", ()))
+                gene_names = _nonempty_str_tuple(
+                    target_by_tid[tid].get("gene_name")
+                    for tid in transcript_ids
+                    if tid in target_by_tid
+                )
+                reasons: list[str] = []
+                if row.get("sequence_status") == "not_observed":
+                    reasons.append("sequence_not_observed")
+                if coding.get("all_bases_observed") is False:
+                    reasons.append("coding_interval_not_observed")
+                candidates.append(
+                    RNACandidate(
+                        candidate_id=f"{row['id']}:coding:{idx}",
+                        kind="antigen_isoform",
+                        amino_acids=aa,
+                        nucleotide_sequence=dna,
+                        target_intervals=((0, len(aa)),),
+                        ends_with_stop_codon=stop,
+                        starts_at_reference_start=starts,
+                        completeness=completeness,
+                        partial=partial,
+                        ambiguous=False,
+                        rna_support=RNASupport.from_dict(row.get("rna_support")),
+                        coding_support={
+                            "all_bases_observed": coding.get("all_bases_observed"),
+                            "whole_cds_segments": deepcopy(coding.get("whole_cds_segments", [])),
+                            "compatible_fragments": row.get("compatible_fragments"),
+                            "unique_fragments": row.get("unique_fragments"),
+                        },
+                        gene_ids=gene_ids,
+                        gene_names=gene_names,
+                        transcript_ids=transcript_ids,
+                        translation_table=table,
+                        reasons=tuple(reasons),
+                        origin={
+                            "source_schema": result["schema"],
+                            "isoform_id": row["id"],
+                            "coding_index": idx,
+                            "query_interval": [lo, hi],
+                            "origin": row.get("origin"),
+                            "sequence_status": row.get("sequence_status"),
+                            "coding_status": coding.get("status"),
+                            "is_partial_sequence": is_partial_seq,
+                            "annotated_transcript_ids": list(row.get("annotated_transcript_ids", ())),
+                            "reaches_annotated_transcript_ends": row.get(
+                                "reaches_annotated_transcript_ends"
+                            ),
+                        },
+                    )
+                )
+
+    return RNACandidateSet(
+        candidates=tuple(candidates),
+        sample_id=sample_id,
+        source=source,
+        reference_name=next(iter(builds), None) if len(builds) == 1 else None,
+        evidence_sets={},
+        source_schemas=(result["schema"],),
+        unresolved=tuple(unresolved),
+        limitations=tuple(result.get("limitations") or ()),
+        metadata={"quantification_attached": result.get("quantification") is not None},
+    )
+
+
+def _from_isovar_results(
+    results: Sequence[IsovarResult],
+    *,
+    sample_id: str | None = None,
+    source: str | None = None,
+    **export_options: Any,
+) -> RNACandidateSet:
+    inferred_samples = {r.sample_id for r in results if getattr(r, "sample_id", None)}
+    effective_sample = sample_id
+    if effective_sample is None and len(inferred_samples) == 1:
+        effective_sample = next(iter(inferred_samples))
+    effective_source = source
+    if effective_sample is None or effective_source is None:
+        raise ValueError("sample_id and source are required when adapting IsovarResult objects")
+    validate_evidence_scope(effective_sample, effective_source)
+
+    small_variant_results: list[IsovarResult] = []
+    attached_sets: list[RNACandidateSet] = []
+    for item in results:
+        sv_res = getattr(item, "sv_rna_result", None)
+        if isinstance(sv_res, Mapping):
+            sv_raw = dict(sv_res)
+            sv_raw.setdefault("sample_id", effective_sample)
+            sv_raw.setdefault("source", effective_source)
+            attached_sets.append(candidates_from_result(sv_raw))
+        else:
+            small_variant_results.append(item)
+        nc_res = getattr(item, "nc_orf_result", None)
+        if isinstance(nc_res, Mapping):
+            nc_raw = dict(nc_res)
+            nc_raw.setdefault("sample_id", effective_sample)
+            nc_raw.setdefault("source", effective_source)
+            attached_sets.append(candidates_from_result(nc_raw))
+
+    export = export_protein_hypotheses(
+        small_variant_results,
+        sample_id=effective_sample,
+        source=effective_source,
+        **export_options,
+    )
+    combined = _from_protein_hypotheses(export)
+    for extra in attached_sets:
+        if extra.sample_id != effective_sample or extra.source != effective_source:
+            extra = RNACandidateSet(
+                candidates=extra.candidates,
+                sample_id=effective_sample,
+                source=effective_source,
+                reference_name=extra.reference_name,
+                species=extra.species,
+                evidence_sets=extra.evidence_sets,
+                source_schemas=extra.source_schemas,
+                unresolved=extra.unresolved,
+                limitations=extra.limitations,
+                metadata=extra.metadata,
+            )
+        combined = combined.merge(extra)
+    return combined
+
+
+_SCHEMA_ADAPTERS = {
+    SCHEMA: RNACandidateSet.from_dict,
+    "isovar.protein_hypotheses.v2": _from_protein_hypotheses,
+    "isovar.variant_rna_orfs.v1": _from_variant_rna_orfs,
+    "isovar.variant_rna_orfs.v2": _from_variant_rna_orfs,
+    "isovar.sv_rna_candidates.v5": _from_sv_native,
+    "isovar.sv_rna_orfs.v4": _from_sv_orfs,
+    "isovar.fusion_rna.v3": _from_fusion,
+    "isovar.viral_sequences.v1": _from_viral,
+    "isovar.antigen_isoforms.v1": _from_antigen_isoforms,
+}
+
+
+def candidates_from_result(
+    result: Any,
+    *,
+    sample_id: str | None = None,
+    source: str | None = None,
+    **export_options: Any,
+) -> RNACandidateSet:
+    """Normalize any Isovar result into one typed :class:`RNACandidateSet`.
+
+    Parameters
+    ----------
+    result : RNACandidateSet, IsovarResult, Mapping, or iterable
+        Accepts:
+        - an existing :class:`RNACandidateSet`;
+        - a single :class:`IsovarResult` or iterable of ``IsovarResult``
+          (including any attached ``nc_orf_result`` and ``sv_rna_result``);
+        - any Isovar RNA JSON result dict across all 6 families
+          (``protein_hypotheses.v2``, ``variant_rna_orfs.v1/v2``,
+          ``sv_rna_candidates.v5``, ``sv_rna_orfs.v4``, ``fusion_rna.v3``,
+          ``viral_sequences.v1``, ``antigen_isoforms.v1``, or
+          ``rna_candidates.v1``);
+        - an iterable of heterogeneous results from the same sample/source
+          (merged into one :class:`RNACandidateSet`).
+    sample_id, source : str, optional
+        Required when adapting ``IsovarResult`` objects (unless ``sample_id``
+        is already set on the results). For dict results that already record
+        their scope, optional values are checked for agreement.
+    **export_options
+        Forwarded to :func:`isovar.export_protein_hypotheses` for
+        ``IsovarResult`` inputs.
+
+    Returns
+    -------
+    RNACandidateSet
+        Translation-verified candidates with unified ``target_intervals``,
+        scoped RNA support, and explicit unresolved/limitation metadata.
+    """
+    if isinstance(result, RNACandidateSet):
+        if sample_id is not None and result.sample_id != sample_id:
+            raise ValueError("Supplied sample_id disagrees with RNACandidateSet")
+        if source is not None and result.source != source:
+            raise ValueError("Supplied source disagrees with RNACandidateSet")
+        return result
+
+    if isinstance(result, IsovarResult):
+        return _from_isovar_results([result], sample_id=sample_id, source=source, **export_options)
+
+    if isinstance(result, Mapping):
+        if export_options:
+            raise ValueError("export_options apply only to IsovarResult inputs")
+        schema = result.get("schema")
+        adapter = _SCHEMA_ADAPTERS.get(schema)
+        if adapter is None:
+            raise ValueError(
+                f"Unsupported Isovar RNA result schema {schema!r}; supported: "
+                + ", ".join(sorted(_SCHEMA_ADAPTERS))
+            )
+        try:
+            candidate_set = adapter(result)
+        except (KeyError, TypeError) as error:
+            raise ValueError(f"Malformed {schema} result: {error}") from error
+        if sample_id is not None and candidate_set.sample_id != sample_id:
+            raise ValueError("Supplied sample_id disagrees with the RNA result")
+        if source is not None and candidate_set.source != source:
+            raise ValueError("Supplied source disagrees with the RNA result")
+        return candidate_set
+
+    if isinstance(result, Iterable) and not isinstance(result, (str, bytes)):
+        items = list(result)
+        if not items:
+            if sample_id is None or source is None:
+                raise ValueError("sample_id and source are required for an empty result sequence")
+            return RNACandidateSet(candidates=(), sample_id=sample_id, source=source)
+        if all(isinstance(item, IsovarResult) for item in items):
+            return _from_isovar_results(items, sample_id=sample_id, source=source, **export_options)
+        combined: RNACandidateSet | None = None
+        for item in items:
+            adapted = candidates_from_result(item, sample_id=sample_id, source=source)
+            combined = adapted if combined is None else combined.merge(adapted)
+        assert combined is not None
+        return combined
+
+    raise TypeError(f"Unsupported Isovar result type: {type(result).__name__}")
+
+
+def reconstruct_candidates(
+    *,
+    sample_id: str,
+    source: str,
+    alignment_file: Any = None,
+    variants: Any = None,
+    sv_variants: Any = None,
+    nc_orf_catalog: Any = None,
+    germline_variants: Any = None,
+    variant_orf_inputs: Sequence[tuple[Any, Any, Any]] = (),
+    fusion_inputs: Sequence[tuple[Any, Any, Any]] = (),
+    viral_genome_fasta: Any = None,
+    viral_contigs: Iterable[str] | None = None,
+    viral_reference_profile: str | None = None,
+    viral_reference_name: str | None = None,
+    isoform_targets: Iterable[Any] | None = None,
+    read_collector: Any = None,
+    protein_sequence_creator: Any = None,
+    run_isovar_kwargs: Mapping[str, Any] | None = None,
+    viral_kwargs: Mapping[str, Any] | None = None,
+    isoform_kwargs: Mapping[str, Any] | None = None,
+) -> RNACandidateSet:
+    """Reconstruct RNA candidates across any combination of the 6 target families.
+
+    Dispatches each requested target modality to its underlying Isovar
+    reconstructor without changing biological semantics, then normalizes and
+    merges all outputs into a single :class:`RNACandidateSet`.
+    """
+    validate_evidence_scope(sample_id, source)
+    sets: list[RNACandidateSet] = []
+
+    if variants is not None or sv_variants is not None:
+        if alignment_file is None:
+            raise ValueError("alignment_file is required for variant / SV reconstruction")
+        from .main import run_isovar
+
+        kwargs: dict[str, Any] = dict(run_isovar_kwargs or {})
+        if read_collector is not None:
+            kwargs.setdefault("read_collector", read_collector)
+        if protein_sequence_creator is not None:
+            kwargs.setdefault("protein_sequence_creator", protein_sequence_creator)
+        if nc_orf_catalog is not None:
+            kwargs.setdefault("nc_orf_catalog", nc_orf_catalog)
+        if germline_variants is not None:
+            kwargs.setdefault("germline_variants", germline_variants)
+        if sv_variants is not None:
+            kwargs.setdefault("sv_variants", sv_variants)
+        results = run_isovar(variants or (), alignment_file, **kwargs)
+        sets.append(candidates_from_result(results, sample_id=sample_id, source=source))
+
+    if variant_orf_inputs:
+        from .variant_rna_orfs import reconstruct_variant_orfs
+
+        for variant, read_evidence, reference_orfs in variant_orf_inputs:
+            orf_res = reconstruct_variant_orfs(
+                variant,
+                read_evidence,
+                reference_orfs,
+                sample_id=sample_id,
+                source=source,
+                protein_sequence_creator=protein_sequence_creator,
+            )
+            sets.append(candidates_from_result(orf_res))
+
+    if fusion_inputs:
+        from .fusion import reconstruct_fusion
+
+        for fusion, references, reads in fusion_inputs:
+            fus_res = reconstruct_fusion(fusion, references, reads)
+            sets.append(candidates_from_result(fus_res))
+
+    if viral_genome_fasta is not None:
+        if alignment_file is None:
+            raise ValueError("alignment_file is required for viral sequence reconstruction")
+        from .viral_sequences import reconstruct_viral_sequences
+
+        v_kwargs: dict[str, Any] = dict(viral_kwargs or {})
+        if read_collector is not None:
+            v_kwargs.setdefault("read_collector", read_collector)
+        viral_res = reconstruct_viral_sequences(
+            alignment_file,
+            genome_fasta=viral_genome_fasta,
+            sample_id=sample_id,
+            source=source,
+            contigs=viral_contigs,
+            reference_profile=viral_reference_profile,
+            reference_name=viral_reference_name,
+            **v_kwargs,
+        )
+        sets.append(candidates_from_result(viral_res))
+
+    if isoform_targets is not None:
+        if alignment_file is None:
+            raise ValueError("alignment_file is required for antigen isoform reconstruction")
+        from .antigen_isoforms import reconstruct_antigen_isoforms
+
+        i_kwargs: dict[str, Any] = dict(isoform_kwargs or {})
+        if read_collector is not None:
+            i_kwargs.setdefault("read_collector", read_collector)
+        iso_res = reconstruct_antigen_isoforms(
+            alignment_file,
+            targets=isoform_targets,
+            sample_id=sample_id,
+            source=source,
+            **i_kwargs,
+        )
+        sets.append(candidates_from_result(iso_res))
+
+    if not sets:
+        return RNACandidateSet(candidates=(), sample_id=sample_id, source=source)
+
+    combined = sets[0]
+    for extra in sets[1:]:
+        combined = combined.merge(extra)
+    return combined
