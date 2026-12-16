@@ -772,10 +772,14 @@ def _sv_export_candidates(
         ):
             raise ValueError("SV RNA candidates require occurrences and unobserved initiation/translation")
         union_support = row["rna_support"]
+        if not isinstance(union_support, Mapping):
+            raise ValueError("SV candidate rna_support must be a JSON object")
         _register_ev(union_support)
         measured = [o for o in occurrences if "rna_support" in o]
         for occ in measured:
             scoped = occ["rna_support"]
+            if not isinstance(scoped, Mapping):
+                raise ValueError("SV occurrence rna_support must be a JSON object")
             if scoped.get("scope") != "full_interval_junction_linked_witnesses_for_occurrence":
                 raise ValueError("SV occurrence RNA support must be measured for that occurrence")
             _register_ev(scoped)
