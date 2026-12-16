@@ -22,7 +22,7 @@ logger = get_logger(__name__)
 def make_parser(prog='isovar variant-rna-paths'):
     parser = HelpArgumentParser(prog=prog, description=__doc__)
     add_rna_args(parser)
-    parser.set_defaults(min_mapping_quality=0)
+    parser.set_defaults(min_mapping_quality=0, _default_soft_clip_policy="drop")
     add_input_arg(parser, required=True, help='Explicit literal variant, assembly and versioned models JSON')
     add_source_arg(parser, required=True, help='Original RNA library identity; keep cultures/libraries separate')
     add_output_file_arg(parser, required=True, help='New JSON or JSON.gz output file')

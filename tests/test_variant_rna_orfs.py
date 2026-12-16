@@ -250,12 +250,28 @@ def test_colo829_dynll2_original_rna_separates_merged_and_single_read_spans():
     candidate = max(candidates, key=lambda p: p['rna_support']['fragments'])
     assert candidate['reference_protein_window'] == 'MPSLGALRCVCLWCV'
     assert candidate['mutation_interval'] == [4, 5]
-    assert candidate['rna_support']['fragments'] == 35
-    assert candidate['coding_support']['allele_observation_span_support']['fragments'] == 13
-    assert candidate['coding_support']['single_read_span_support']['fragments'] == 7
-    assert candidate['coding_support']['minimum_fragment_depth'] == 17
+    # Under default soft_clip_policy='screened', SRR8615617.62501082 retains its
+    # multi-fragment-supported 30-bp tandem-repeat prefix at chr17:58089846,
+    # truthfully separating that non-linear molecule from the 34 linear c17norep133 fragments.
+    assert candidate['rna_support']['fragments'] == 34
+    assert candidate['coding_support']['allele_observation_span_support']['fragments'] == 12
+    assert candidate['coding_support']['single_read_span_support']['fragments'] == 6
+    assert candidate['coding_support']['minimum_fragment_depth'] == 16
     assert candidate['sequence_extent'] == 'partial_coding_candidate'
     assert not candidate['translation_observed']
+
+    # Strict drop policy discards the 30-bp tandem-repeat clip, recovering the pre-#827 linear count.
+    with pysam.AlignmentFile(path) as bam:
+        drop_evidence = ReadCollector(soft_clip_policy='drop').read_evidence_for_variant(variant, bam)
+    drop_result = reconstruct_variant_orfs(variant, drop_evidence, [reference], sample_id='COLO829', source='SRR8615617')
+    drop_candidate = max(
+        (p for p in drop_result['protein_candidates'] if p['protein_sequence'] == 'MPSLEALRCVCLWCV'),
+        key=lambda p: p['rna_support']['fragments'],
+    )
+    assert drop_candidate['rna_support']['fragments'] == 35
+    assert drop_candidate['coding_support']['allele_observation_span_support']['fragments'] == 13
+    assert drop_candidate['coding_support']['single_read_span_support']['fragments'] == 7
+    assert drop_candidate['coding_support']['minimum_fragment_depth'] == 17
 
 
 def test_coding_models_share_one_placement_of_each_rna_sequence(noncoding_rna, monkeypatch):
