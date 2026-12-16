@@ -28,9 +28,12 @@ from .rna_path_assembly import extend_path_both_directions, supported_alternativ
 from .rna_path_geometry import interval_contains, merge_intervals
 from .sv_rna_collection import collect_sv_records
 from .sv_rna_event import (
+    MIN_RETAINED_INTRON_OVERHANG,
     OrientedAdjacency,
     SvObservationStore,
+    coding_splice_donors,
     contains_seed,
+    retained_intron_seeds,
     sv_path_seeds,
 )
 from .sv_rna_result import build_sv_path_result
@@ -95,6 +98,7 @@ class _SvConfig:
     max_extension_segments: int
     assemble: bool
     include_regional_candidates: bool
+    include_retained_introns: bool
     exon_anchored_clips: bool
     breakpoint_window: int
     max_breakpoint_shift: int
@@ -147,6 +151,7 @@ class _SvConfig:
             max_extension_segments=self.max_extension_segments,
             assemble=self.assemble,
             include_regional_candidates=self.include_regional_candidates,
+            include_retained_introns=self.include_retained_introns,
             exon_anchored_clips=self.exon_anchored_clips,
             breakpoint_window=self.breakpoint_window,
             max_breakpoint_shift=self.max_breakpoint_shift,
@@ -170,6 +175,7 @@ class _SvCollected:
     event: OrientedAdjacency
     anchored: Any
     exonic: Any
+    splice_donors: Any
     acquisition: dict[str, Any]
     header: dict[str, Any]
     store: SvObservationStore
@@ -250,6 +256,8 @@ def _validate_sv_rna_inputs(config: _SvConfig) -> _SvConfig:
         raise ValueError("Peptide lengths must be positive integers")
     if type(config.include_regional_candidates) is not bool:
         raise ValueError("include_regional_candidates must be a boolean")
+    if type(config.include_retained_introns) is not bool:
+        raise ValueError("include_retained_introns must be a boolean")
     if type(config.exon_anchored_clips) is not bool:
         raise ValueError("exon_anchored_clips must be a boolean")
     references = tuple(config.references)
@@ -301,7 +309,7 @@ def _collect_sv_observations(bam, config: _SvConfig) -> _SvCollected:
     for r in config.references:
         spans[r.contig, r.strand].append((r.exons[0][0], r.exons[-1][1]))
         exon_spans[r.contig, r.strand].extend(r.exons)
-    if config.exon_anchored_clips:
+    if config.exon_anchored_clips or config.include_retained_introns:
         exon_spans = {key: merge_intervals(intervals) for key, intervals in exon_spans.items()}
 
     def anchored(position):
@@ -310,6 +318,12 @@ def _collect_sv_observations(bam, config: _SvConfig) -> _SvCollected:
 
     def exonic(position):
         return interval_contains(exon_spans.get((position[0], position[2]), ()), position[1])
+
+    splice_donors = (
+        coding_splice_donors(models, exonic)
+        if (config.include_retained_introns and config.include_regional_candidates and models)
+        else frozenset()
+    )
 
     records, acquisition = collect_sv_records(
         bam, config.regions, config.references, config.max_records, config.max_queries,
@@ -321,15 +335,75 @@ def _collect_sv_observations(bam, config: _SvConfig) -> _SvCollected:
         header, config.sample_id, config.source,
     )
     store.sequence_overlaps = config.exon_anchored_clips
-    inclusion_splices, mapq_255_excluded = _collect_inclusion_splices(store, config)
     now, lazy, competing = store.classify(
-        event, annotated, anchored, exonic if config.exon_anchored_clips else None
+        event, annotated, anchored,
+        exonic if config.exon_anchored_clips else None,
+        splice_donors=splice_donors or None,
     )
+    # On-demand short-read intron flank fetch: only when a coding exon donor
+    # already shows >= min_alternative_fragments exon-overlapping readthrough
+    # fragments, fetch up to 500 bp into that intron so short reads can tile
+    # downstream to a stop codon without adding I/O on normal loci (#823).
+    active_donors = [
+        donor_key
+        for donor_key, ids in lazy.get("regional_retained_intron", {}).items()
+        if len({i[:2] for i in ids}) >= config.min_alternative_fragments
+    ]
+    if active_donors and not (set(acquisition["limitations"]) & {"query_limit", "record_limit"}):
+        lengths = dict(zip(bam.references, bam.lengths))
+        record_map = {sam_record_id(r): r for r in records}
+        queries = acquisition["queries"]
+        extra_added = False
+        limitations = set(acquisition["limitations"])
+        for left_pos, _intron_pos in sorted(active_donors):
+            contig, base, strand = left_pos
+            if contig not in lengths:
+                continue
+            if strand == "+":
+                q_start, q_end = base + 1, min(lengths[contig], base + 1 + 500)
+            else:
+                q_start, q_end = max(0, base - 500), base
+            if q_start >= q_end:
+                continue
+            if queries >= config.max_queries or len(record_map) >= config.max_records:
+                limitations.add("query_limit" if queries >= config.max_queries else "record_limit")
+                break
+            queries += 1
+            for read in bam.fetch(contig, q_start, q_end):
+                if read.query_name is None:
+                    continue
+                key = sam_record_id(read)
+                if key in record_map:
+                    continue
+                if len(record_map) >= config.max_records:
+                    limitations.add("record_limit")
+                    break
+                record_map[key] = read
+                extra_added = True
+        if extra_added:
+            records = [record_map[k] for k in sorted(record_map)]
+            acquisition = dict(
+                acquisition,
+                queries=queries,
+                records=len(records),
+                limitations=sorted(limitations),
+            )
+            store = SvObservationStore(
+                records, config.read_collector, config.max_extension_segments,
+                header, config.sample_id, config.source,
+            )
+            store.sequence_overlaps = config.exon_anchored_clips
+            now, lazy, competing = store.classify(
+                event, annotated, anchored,
+                exonic if config.exon_anchored_clips else None,
+                splice_donors=splice_donors or None,
+            )
+    inclusion_splices, mapq_255_excluded = _collect_inclusion_splices(store, config)
     return _SvCollected(
         models=models, annotated=annotated, reference_peptides=reference_peptides, event=event,
-        anchored=anchored, exonic=exonic, acquisition=acquisition, header=header, store=store,
-        inclusion_splices=inclusion_splices, mapq_255_excluded=mapq_255_excluded,
-        now=now, lazy=lazy, competing=competing,
+        anchored=anchored, exonic=exonic, splice_donors=splice_donors, acquisition=acquisition,
+        header=header, store=store, inclusion_splices=inclusion_splices,
+        mapq_255_excluded=mapq_255_excluded, now=now, lazy=lazy, competing=competing,
     )
 
 
@@ -392,7 +466,8 @@ def _seed_and_extend_paths(collected: _SvCollected, config: _SvConfig) -> _SeedS
         exonic=collected.exonic if config.exon_anchored_clips else None,
         exon_clipped=store.exon_clipped,
     )
-    queue = [(relation, key, ids) for relation in ("splice_ambiguous_event_junction", "regional_novel_junction")
+    queue = [(relation, key, ids)
+             for relation in ("splice_ambiguous_event_junction", "regional_novel_junction", "regional_retained_intron")
              for key, ids in sorted(collected.lazy[relation].items(),
                                     key=lambda item: (-len({i[:2] for i in item[1]}), repr(item[0])))
              if len({i[:2] for i in ids}) >= config.min_alternative_fragments]
@@ -402,8 +477,9 @@ def _seed_and_extend_paths(collected: _SvCollected, config: _SvConfig) -> _SeedS
         state.seed_rows.extend(dict(relation=relation, left=list(left), right=list(right),
                                     fragments=len({i[:2] for i in ids}), unexplored=True, paths=[],
                                     reason="regional_candidate_search_disabled")
-                               for relation, (left, right), ids in queue if relation == "regional_novel_junction")
-        queue = [row for row in queue if row[0] != "regional_novel_junction"]
+                               for relation, (left, right), ids in queue
+                               if relation in ("regional_novel_junction", "regional_retained_intron"))
+        queue = [row for row in queue if row[0] not in ("regional_novel_junction", "regional_retained_intron")]
     if not config.references:
         state.notes.add("reference_models_unavailable")
     if collected.mapq_255_excluded:
@@ -412,21 +488,25 @@ def _seed_and_extend_paths(collected: _SvCollected, config: _SvConfig) -> _SeedS
     def batches():
         """(seeds, gated): event seeds first; other joins are built only if reached."""
         yield first, False
-        for k, (_, key, ids) in enumerate(queue):
+        for k, (relation, key, ids) in enumerate(queue):
             if len(state.paths) >= config.max_paths:
                 state.notes.add("path_limit")
-                state.seed_rows.extend(dict(relation=relation, left=list(left), right=list(right),
-                                            fragments=len({i[:2] for i in ids}), unexplored=True, paths=[])
-                                       for relation, (left, right), ids in queue[k:])
+                state.seed_rows.extend(dict(relation=rel, left=list(left), right=list(right),
+                                            fragments=len({i[:2] for i in seg_ids}), unexplored=True, paths=[])
+                                       for rel, (left, right), seg_ids in queue[k:])
                 return
             if len(ids) > config.max_extension_segments:
                 state.notes.add("seed_segment_limit")
             chosen = sorted(ids)[:config.max_extension_segments]
-            yield sv_path_seeds(
-                [o for identity in chosen for o in store.build(identity)],
-                collected.event, collected.annotated, collected.anchored,
-                collected.competing, key=key,
-            ), True
+            obs_batch = [o for identity in chosen for o in store.build(identity)]
+            if relation == "regional_retained_intron":
+                yield retained_intron_seeds(obs_batch, key), True
+            else:
+                yield sv_path_seeds(
+                    obs_batch,
+                    collected.event, collected.annotated, collected.anchored,
+                    collected.competing, key=key,
+                ), True
 
     thresholds = config.thresholds
     for batch, gated in batches():
@@ -436,10 +516,19 @@ def _seed_and_extend_paths(collected: _SvCollected, config: _SvConfig) -> _SeedS
                 continue
             seen.add(core)
             fragments = len(seed["fragments"])
+            is_retained_intron = seed["relation"] == "regional_retained_intron"
+            if is_retained_intron:
+                left_pos = core_positions[MIN_RETAINED_INTRON_OVERHANG - 1]
+                right_pos = core_positions[MIN_RETAINED_INTRON_OVERHANG]
+                unplaced_bases = ""
+            else:
+                left_pos = core_positions[0]
+                right_pos = core_positions[-1]
+                unplaced_bases = core_sequence[1:-1]
             row = dict(relation=seed["relation"], kinds=sorted(seed["kinds"]),
-                       left=list(core_positions[0]) if core_positions[0] else None,
-                       right=list(core_positions[-1]) if core_positions[-1] else None,
-                       unplaced_bases=core_sequence[1:-1], fragments=fragments,
+                       left=list(left_pos) if left_pos else None,
+                       right=list(right_pos) if right_pos else None,
+                       unplaced_bases=unplaced_bases, fragments=fragments,
                        reads=len({o.identity for o, _ in seed["observations"]}), paths=[])
             if seed["relation"] == "exon_anchored_clip_partner_unplaced":
                 row["core_sequence"] = core_sequence
@@ -497,6 +586,7 @@ def _build_sv_path_results(
             lambda *path: sv_frame_evidence(
                 *path, collected.models, config.min_anchor_bases,
                 collected.reference_peptides, config.peptide_lengths,
+                allow_retained_introns=bool(collected.splice_donors),
             ),
             lambda *path: exploratory_orfs(
                 *path, config.references, store.cell_umi.support,
@@ -506,6 +596,7 @@ def _build_sv_path_results(
                 witness_groups=witness_groups,
             ),
             junction_cache=junction_cache,
+            splice_donors=collected.splice_donors,
         )
         results.append(result)
         result["reconstruction_scopes"] = sorted(state.reconstruction_scopes[sequence, positions])
@@ -577,7 +668,8 @@ def reconstruct_sv_rna(bam, *, event_id, reference_name, donor, acceptor, region
                        min_local_variant_fraction=SV_MIN_LOCAL_VARIANT_FRACTION, max_records=SV_MAX_RECORDS,
                        max_queries=SV_MAX_QUERIES, max_paths=SV_MAX_PATHS,
                        max_extension_segments=SV_MAX_EXTENSION_SEGMENTS, assemble=SV_ASSEMBLE,
-                       include_regional_candidates=True, exon_anchored_clips=False,
+                       include_regional_candidates=True, include_retained_introns=True,
+                       exon_anchored_clips=False,
                        breakpoint_window=SV_BREAKPOINT_WINDOW, max_breakpoint_shift=SV_MAX_BREAKPOINT_SHIFT,
                        annotated_junction_tolerance=SV_ANNOTATED_JUNCTION_TOLERANCE,
                        peptide_lengths=FUSION_PEPTIDE_LENGTHS,
@@ -724,6 +816,7 @@ def reconstruct_sv_rna(bam, *, event_id, reference_name, donor, acceptor, region
         max_records=max_records, max_queries=max_queries, max_paths=max_paths,
         max_extension_segments=max_extension_segments, assemble=assemble,
         include_regional_candidates=include_regional_candidates,
+        include_retained_introns=include_retained_introns,
         exon_anchored_clips=exon_anchored_clips,
         breakpoint_window=breakpoint_window,
         max_breakpoint_shift=max_breakpoint_shift,

@@ -352,10 +352,19 @@ def _support(groups, result, collector, event, annotated, options, exonic=None):
 
     for index, path in enumerate(result['paths']):
         positions = stream.positions[index]
+        retained_junctions = [
+            j for j in path.get('junctions', ()) if j.get('relation') == 'regional_retained_intron'
+        ]
         reported, evidence = build_sv_path_result(path['sequence'], positions, set(), store, event, annotated, [], {},
                                           lambda *args: {}, lambda *args: None, junction_cache=junction_cache,
                                           linked_intervals=linked[index])
-        path['junctions'] = reported['junctions']
+        if retained_junctions:
+            path['junctions'] = sorted(
+                list(reported['junctions']) + retained_junctions,
+                key=lambda j: tuple(j['query_interval']),
+            )
+        else:
+            path['junctions'] = reported['junctions']
         used.update(evidence)
         path['sequence_evidence']['voting_support_scope'] = 'bounded_discovery'
         path['full_interval_support'] = support(stream.interval_witnesses(index, 0, len(positions), path['junctions']))

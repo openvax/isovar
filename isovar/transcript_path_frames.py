@@ -303,6 +303,7 @@ def _legacy_readings(assessment: TranscriptFrameAssessment) -> dict | None:
         translation_start=reading.translation_start, translation_end=reading.translation_end,
         amino_acids=reading.amino_acids, ends_with_stop_codon=reading.ends_with_stop_codon,
         complete_5prime=reading.complete_5prime, departure=reading.departure,
+        departure_relation=reading.departure_relation,
         substitutions=list(reading.substitutions), anchors=[list(anchor) for anchor in reading.anchors])
         for reading in assessment.readings], reference_reading=bool(assessment.collinear_readings),
         other_departures=assessment.other_departures, anchors=anchors)
@@ -310,12 +311,14 @@ def _legacy_readings(assessment: TranscriptFrameAssessment) -> dict | None:
 
 def sv_frame_evidence(sequence: str, positions: PathPositions, departures: Mapping[int, str],
                       models: Sequence[TranscriptPathModel], min_anchor: int,
-                      reference_peptides: set[str], lengths: Sequence[int]) -> dict:
+                      reference_peptides: set[str], lengths: Sequence[int],
+                      *, allow_retained_introns: bool = False) -> dict:
     """Group translations across all anchored models; keep every alternative."""
     groups, unresolved, reference_readings, other_departures = {}, [], [], 0
     for model in models:
         result = _legacy_readings(assess_transcript_path(
-            sequence, positions, model, min_anchor_bases=min_anchor, permitted_departures=departures))
+            sequence, positions, model, min_anchor_bases=min_anchor,
+            permitted_departures=departures, allow_retained_introns=allow_retained_introns))
         if result is None:
             continue
         reference = model.reference
@@ -342,7 +345,8 @@ def sv_frame_evidence(sequence: str, positions: PathPositions, departures: Mappi
             groups[key]["frame_evidence"].append(dict(
                 transcript_id=reference.transcript_id, annotation=reference.annotation,
                 basis="exact_collinear_CDS_anchor", anchors=reading["anchors"],
-                departure=reading["departure"], departure_relation=departures[reading["departure"]],
+                departure=reading["departure"],
+                departure_relation=reading["departure_relation"] or departures[reading["departure"]],
                 frame_preserving_substitutions=reading["substitutions"],
                 complete_5prime=reading["complete_5prime"],
                 upstream_frame_assumed=not reading["complete_5prime"]))

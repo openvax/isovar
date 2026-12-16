@@ -6,8 +6,102 @@ from collections import defaultdict
 
 from .rna_observation import RnaObservationStore, alignment_gaps
 from .rna_path_assembly import SEQUENCE_BRIDGE_BASES
-from .rna_path_geometry import reverse_position
+from .rna_path_geometry import next_position, reverse_position
 from .sv_rna_relations import LINKAGE_STATUSES
+
+MIN_RETAINED_INTRON_OVERHANG = 10
+
+
+def coding_splice_donors(models, exonic):
+    """Return coding exon 3' donor -> intron-entry base pairs not exonic in another model."""
+    donors = set()
+    for model in models:
+        ref = model.reference
+        if ref.cds_start is None or ref.cds_end is None:
+            continue
+        limit = min(ref.cds_end, len(model.positions)) - 1
+        for offset in range(max(0, ref.cds_start), max(0, limit)):
+            left = model.positions[offset]
+            expected_next = model.positions[offset + 1]
+            intron_entry = next_position(left)
+            if expected_next != intron_entry and not exonic(intron_entry):
+                donors.add((left, intron_entry))
+    return frozenset(donors)
+
+
+def index_splice_donors_by_contig(donors):
+    """Group ``(left, intron_entry)`` donor pairs by contig for fast read screening."""
+    by_contig = defaultdict(list)
+    for left, intron_entry in donors:
+        by_contig[left[0]].append((left, intron_entry))
+    return dict(by_contig)
+
+
+def retained_intron_boundaries(read, donors_by_contig, min_overhang=MIN_RETAINED_INTRON_OVERHANG):
+    """Return coding exon-intron donor pairs contiguously spanned by ``read``."""
+    contig = read.reference_name
+    candidates = donors_by_contig.get(contig)
+    if not candidates:
+        return ()
+    ref_start = read.reference_start
+    ref_end = read.reference_end
+    if ref_start is None or ref_end is None:
+        return ()
+    blocks = None
+    found = []
+    for left, intron_entry in candidates:
+        base = left[1]
+        if left[2] == "+":
+            need_lo = base - min_overhang + 1
+            need_hi = base + 1 + min_overhang
+        else:
+            need_lo = base - min_overhang
+            need_hi = base + min_overhang
+        if ref_start > need_lo or ref_end < need_hi:
+            continue
+        if blocks is None:
+            blocks = read.get_blocks()
+        if any(blk_lo <= need_lo and blk_hi >= need_hi for blk_lo, blk_hi in blocks):
+            found.append((left, intron_entry))
+    return tuple(found)
+
+
+def retained_intron_seeds(observations, key, min_overhang=MIN_RETAINED_INTRON_OVERHANG):
+    """Build 2*min_overhang boundary seeds from observations spanning a retained-intron donor."""
+    left, intron_entry = key
+    seeds = {}
+    for o in observations:
+        positions = o.positions
+        seq = o.sequence
+        n = len(positions)
+        for i in range(min_overhang - 1, n - min_overhang):
+            if positions[i] != left or positions[i + 1] != intron_entry:
+                continue
+            start = i - min_overhang + 1
+            end = i + 1 + min_overhang
+            window_pos = positions[start:end]
+            if any(p is None for p in window_pos):
+                continue
+            # Require contiguous genomic progression across the entire seed window.
+            if any(window_pos[k + 1] != next_position(window_pos[k]) for k in range(len(window_pos) - 1)):
+                continue
+            seed = seeds.setdefault(
+                (seq[start:end], window_pos),
+                dict(
+                    relation="regional_retained_intron",
+                    fragments=set(),
+                    observations=[],
+                    kinds={"retained_intron"},
+                    near_breakpoint=False,
+                ),
+            )
+            seed["fragments"].add(o.fragment)
+            seed["observations"].append((o, start))
+            break
+    return sorted(
+        seeds.items(),
+        key=lambda item: (-len(item[1]["fragments"]), item[0][0], repr(item[0][1])),
+    )
 
 
 def _distance(position, breakpoint, side):
@@ -404,18 +498,26 @@ class SvObservationStore(RnaObservationStore):
         self.gaps = defaultdict(dict)
         self.gap_kinds = defaultdict(set)
         self.exon_clipped = set()
+        self.retained_introns = defaultdict(set)
 
-    def classify(self, event, annotated, anchored, exonic=None):
+    def classify(self, event, annotated, anchored, exonic=None, splice_donors=None):
         """Sort segments by their CIGAR joins, without building single records.
 
         Returns segments to build now (multi-record paths, joins at or across
         the event, possible breakpoint clips); ``lazy[relation][canonical
-        join]`` segments for splice-ambiguous and regional unannotated joins;
-        and fragments of annotated joins crossing the event.
+        join]`` segments for splice-ambiguous, regional novel, and regional
+        retained-intron candidates; and fragments of annotated joins crossing
+        the event.
         """
         now, lazy, competing = set(), defaultdict(lambda: defaultdict(set)), defaultdict(set)
         breakpoints = [(b.contig, b.position) for b in (event.donor, event.acceptor)]
+        donors_by_contig = index_splice_donors_by_contig(splice_donors) if splice_donors else None
         for identity, records in self.groups.items():
+            if donors_by_contig:
+                for rec in records:
+                    for donor_key in retained_intron_boundaries(rec, donors_by_contig):
+                        self.retained_introns[donor_key].add(identity)
+                        lazy["regional_retained_intron"][donor_key].add(identity)
             if len(records) > 1:
                 now.add(identity)
                 continue

@@ -11,6 +11,7 @@ LINKAGE_STATUSES = (
     # and a breakpoint join between annotated splice sites.
     "splice_ambiguous_event_junction",
     "regional_novel_junction",  # Unannotated join not crossing the event.
+    "regional_retained_intron",  # Contiguous readthrough past a coding exon donor into an intron.
 )
 
 # Joins which reproduce the adjacency or connect its two sides: the
@@ -23,3 +24,6 @@ EVENT_LINKED_RELATIONS = LINKAGE_STATUSES[:3]
 # Relations which cross the event, including splice-ambiguous joins: the
 # junctions an exploratory ORF must cross. This is not event-linked evidence.
 EVENT_CROSSING_RELATIONS = LINKAGE_STATUSES[:4]
+
+# Departure relations representing exon-to-intron readthrough (retained intron).
+RETAINED_INTRON_RELATIONS = ("regional_retained_intron", "retained_intron_entry")

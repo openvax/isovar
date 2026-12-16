@@ -8,8 +8,8 @@ from hashlib import sha256
 
 from .dna import reverse_complement_dna
 from .fusion import FusionBlock
-from .rna_path_geometry import PathSpans, path_breaks, position_runs, reverse_position
-from .sv_rna_event import is_forward_splice
+from .rna_path_geometry import PathSpans, next_position, path_breaks, position_runs, reverse_position
+from .sv_rna_event import MIN_RETAINED_INTRON_OVERHANG, is_forward_splice
 from .sv_rna_relations import LINKAGE_STATUSES
 
 
@@ -36,7 +36,7 @@ def _junction_summary(direct, segments, kinds, left, right, store):
 
 
 def build_sv_path_result(sequence, positions, voters, store, event, annotated, adjacency, clip_support, frame_evidence,
-                 orf_evidence, junction_cache=None, linked_intervals=None):
+                 orf_evidence, junction_cache=None, linked_intervals=None, splice_donors=None):
     """Serialize one path with junction, sequence and frame evidence.
 
     Parameters
@@ -115,6 +115,37 @@ def build_sv_path_result(sequence, positions, voters, store, event, annotated, a
             junction_cache[key] = _junction_summary(
                 direct, {o.identity for o, *_ in direct}, {"clip"}, None, None, store)
         rows.append((i, j, "breakpoint_clip_partner_unplaced", assignment, False, junction_cache[key]))
+    if splice_donors:
+        n_pos = len(positions)
+        for i in range(MIN_RETAINED_INTRON_OVERHANG - 1, n_pos - MIN_RETAINED_INTRON_OVERHANG):
+            pair = (positions[i], positions[i + 1])
+            if pair not in splice_donors:
+                continue
+            segments = set(store.retained_introns.get(pair, ()))
+            if not segments:
+                continue
+            # Require contiguous genomic progression across both exon and intron
+            # overhangs so 1-3 bp junction-homology placements past an exon end
+            # are never misclassified as retained introns.
+            win = positions[i - MIN_RETAINED_INTRON_OVERHANG + 1 : i + 1 + MIN_RETAINED_INTRON_OVERHANG]
+            if any(p is None for p in win) or any(
+                win[k + 1] != next_position(win[k]) for k in range(len(win) - 1)
+            ):
+                continue
+            key = ("retained_intron", pair[0], pair[1])
+            if key not in junction_cache:
+                direct = []
+                for identity in sorted(segments):
+                    for obs in store.built.get(identity, ()):
+                        obs_pos = obs.positions
+                        for k in range(len(obs_pos) - 1):
+                            if obs_pos[k] == pair[0] and obs_pos[k + 1] == pair[1]:
+                                direct.append((obs, k, k + 1, "retained_intron"))
+                                break
+                junction_cache[key] = _junction_summary(
+                    direct, segments, {"retained_intron"}, pair[0], pair[1], store
+                )
+            rows.append((i, i + 1, "regional_retained_intron", None, False, junction_cache[key]))
     junctions, evidence = [], {}
     for i, j, relation, assignment, is_annotated, summary in sorted(rows, key=lambda row: row[:2]):
         evidence.update(summary['evidence'])
