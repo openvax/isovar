@@ -482,3 +482,27 @@ def test_min_flank_base_quality_cli_round_trip():
     )
     custom_args = parser.parse_args(["--bam", "x.bam", "--vcf", "x.vcf", "--min-flank-base-quality", "0"])
     assert protein_sequence_creator_kwargs_from_args(custom_args)["min_flank_base_quality"] == 0
+
+
+def test_splice_clip_targets_skip_gtf_only_genome_without_transcript_fasta():
+    """GTF-only pyensembl.Genome without transcript FASTAs must not crash ReadCollector (#831)."""
+    from isovar.read_collector import _annotated_splice_clip_targets_for_variant
+
+    class _TxNoFasta:
+        exons = [SimpleNamespace(start=101, end=150), SimpleNamespace(start=501, end=560)]
+        strand = "+"
+
+        @property
+        def sequence(self):
+            raise ValueError("Missing transcript FASTA source")
+
+    class _VariantWithTx:
+        def __init__(self, inner, transcripts):
+            self._inner = inner
+            self.transcripts = transcripts
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    wrapped = _VariantWithTx(Variant("chr15", 136, "G", "T", genome=None), [_TxNoFasta()])
+    assert _annotated_splice_clip_targets_for_variant(wrapped) is None
