@@ -39,9 +39,6 @@ isovar = ["data/references/*.json"]
 "Bug Tracker" = "https://github.com/openvax/isovar/issues"
 
 [project.optional-dependencies]
-# Compatibility aliases: figures, reports, and Biotite sequence checks are in the base install.
-plot = []
-report = []
 test = ["pypdf>=5,<7", "osteosarc>=0.15.5,<0.16"]  # PDF text inspection and Sid test reads in tests.
 
 [dependency-groups]

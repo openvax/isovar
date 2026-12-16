@@ -1,4 +1,4 @@
-datacache>=1.38.0,<2
+datacache>=1.38.0,<3
 pyensembl>=2.36.0,<3
 # Require varcode>=14.6.2 (preserves MutantTranscript.protein_completeness,
 # deep-intronic het SNP resilience, unified closed/open MutantTranscript

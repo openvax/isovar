@@ -220,7 +220,10 @@ def _annotated_splice_clip_targets_for_variant(variant):
     right_targets: dict[int, set[tuple[int, str]]] = {}
     for transcript in transcripts:
         exons = getattr(transcript, "exons", None)
-        t_seq = getattr(transcript, "sequence", None)
+        try:
+            t_seq = getattr(transcript, "sequence", None)
+        except ValueError:
+            continue
         strand = getattr(transcript, "strand", None)
         if not exons or not t_seq or strand not in ("+", "-"):
             continue
