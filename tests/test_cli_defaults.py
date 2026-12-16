@@ -228,7 +228,7 @@ def test_phasing_calibration_cli(monkeypatch, tmp_path):
     for name in ("read_collector_from_args", "protein_sequence_creator_from_args",
                  "filter_threshold_dict_from_args", "alignment_file_from_args"):
         monkeypatch.setattr(main_args, name, lambda args: None)
-    monkeypatch.setattr(main_args, "variant_collection_from_args", lambda args: [variant])
+    monkeypatch.setattr(main_args, "variant_collection_from_args", lambda args, **_kw: [variant])
     monkeypatch.setattr(main_args, "germline_variants_from_args", lambda *args: [])
     monkeypatch.setattr(main_args, "run_isovar", lambda **kwargs: kwargs)
     received = main_args.run_isovar_from_parsed_args(args)
@@ -242,7 +242,7 @@ def test_phasing_calibration_cli(monkeypatch, tmp_path):
     # Rows from calibrate-phasing keep the reference's "chr" contig names, and
     # VCF-style rows keep the anchor base; both name the same normalized loci.
     deletion = Variant("1", 20, "AG", "A", normalize_contig_names=False)
-    monkeypatch.setattr(main_args, "variant_collection_from_args", lambda args: [variant, deletion])
+    monkeypatch.setattr(main_args, "variant_collection_from_args", lambda args, **_kw: [variant, deletion])
     profile.write_text(json.dumps([
         dict(contig="chr1", start=10, ref="A", alt="G", ref_to_alt=0.1, alt_to_ref=0.02),
         dict(contig="chr1", start=20, ref="AG", alt="A", ref_to_alt=0.2, alt_to_ref=0.03)]))
@@ -279,6 +279,7 @@ def test_structural_variant_records_are_skipped_with_a_warning(monkeypatch, capl
     collection = VariantCollection([snv, sv])
     monkeypatch.setattr(validation, "_varcode_variant_collection_from_args", lambda args: collection)
     caplog.set_level("WARNING", logger="isovar")  # Earlier CLI tests may have raised the CLI level.
+    assert list(validation.variant_collection_from_args(None, allow_structural=True)) == list(collection)
     assert list(validation.variant_collection_from_args(None)) == [snv]
     assert "Skipping 1 structural variant record(s)" in caplog.text
     assert "isovar sv-audit" in caplog.text
@@ -286,3 +287,22 @@ def test_structural_variant_records_are_skipped_with_a_warning(monkeypatch, capl
                         lambda args: VariantCollection([sv]))
     with pytest.raises(validation.CommandInputError, match="All 1 input variants are structural"):
         validation.variant_collection_from_args(None)
+    assert list(validation.variant_collection_from_args(None, allow_structural=True)) == [sv]
+
+
+def test_isovar_cli_inherits_repeatable_germline_vcf_and_retires_sv_vcf(capsys):
+    parser = make_isovar_arg_parser()
+    empty = parser.parse_args(["--bam", "unused.bam"])
+    assert empty.germline_vcf == []
+    repeated = parser.parse_args([
+        "--bam", "unused.bam",
+        "--germline-vcf", "g1.vcf",
+        "--germline-vcf", "g2.vcf",
+    ])
+    assert repeated.germline_vcf == ["g1.vcf", "g2.vcf"]
+    for flag in ("--sv-vcf", "--sv-source-profile"):
+        assert flag not in parser.format_help()
+        with pytest.raises(SystemExit) as error:
+            parser.parse_args(["--bam", "unused.bam", flag, "val"])
+        assert error.value.code == 2
+        assert f"unrecognized arguments: {flag}" in capsys.readouterr().err

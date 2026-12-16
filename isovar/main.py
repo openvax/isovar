@@ -307,8 +307,11 @@ def run_isovar(
 
     Parameters
     ----------
-    variants : varcode.VariantCollection, iterable of varcode.Variant or str
-        Somatic variants, or the path of a VCF file.
+    variants : varcode.VariantCollection, iterable of varcode.Variant / StructuralVariant, or path-like
+        Somatic variants, or the path of a VCF file (including structural
+        variants). ``StructuralVariant`` entries are automatically partitioned
+        and reconstructed via :func:`isovar.run_sv_variants` alongside any
+        explicit ``sv_variants``.
 
     alignment_file : pysam.AlignmentFile, SampleGroup, PooledAlignmentFiles, or str
         Aligned tumor RNA reads, the path of a BAM/CRAM file, or an explicitly
@@ -372,13 +375,13 @@ def run_isovar(
         counts. Workers open BAM/CRAM handles with 1 htslib decompression
         thread each to bound total CPU usage.
 
-    germline_variants : varcode.VariantCollection, iterable of varcode.Variant, str or None
-        Variants from a matched normal sample, or the path of their VCF
-        (loaded with the somatic variants' genome, PASS records only). An
-        assembled cDNA edit that is one of these is reported as known
-        germline. Edits that are other input `variants` are co-somatic;
-        anything else stays unexplained. Reads are also collected at each
-        germline variant that a result's reads cover
+    germline_variants : varcode.GermlineContext, varcode.VariantCollection, iterable of varcode.Variant, path-like, sequence of paths, or None
+        Variants from a matched normal sample, a ``varcode.GermlineContext``,
+        or the path(s) of their VCF(s) (loaded with the somatic variants'
+        genome, PASS records only). An assembled cDNA edit that is one of
+        these is reported as known germline. Edits that are other input
+        `variants` are co-somatic; anything else stays unexplained. Reads are
+        also collected at each germline variant that a result's reads cover
         (`IsovarResult.germline_read_evidence`), so `IsovarReadPhasing` can
         tell whether it is in cis or trans.
 
@@ -439,28 +442,74 @@ def run_isovar(
 
     if variants is None:
         variants = ()
-    elif isinstance(variants, str):
-        variants = load_vcf(variants)
+    elif isinstance(variants, (str, os.PathLike)):
+        variants = load_vcf(os.fspath(variants), parse_structural_variants=True)
 
-    variants = tuple(variants)
-    for variant in variants:
+    sv_record_ids = {}
+    for source_entries in (getattr(variants, "source_to_metadata_dict", None) or {}).values():
+        if not isinstance(source_entries, dict):
+            continue
+        for variant, meta in source_entries.items():
+            if variant in sv_record_ids or not isinstance(meta, dict):
+                continue
+            raw_id = meta.get("id")
+            if isinstance(raw_id, str) and raw_id and raw_id != ".":
+                sv_record_ids[variant] = raw_id
+
+    all_variants = tuple(variants)
+    small_variants = tuple(v for v in all_variants if not getattr(v, "is_structural", False))
+    partitioned_sv_variants = tuple(v for v in all_variants if getattr(v, "is_structural", False))
+    for variant in small_variants:
         require_literal_variant(variant)
 
+    genome = next(
+        (getattr(v, "genome", None) for v in small_variants if getattr(v, "genome", None) is not None),
+        None,
+    )
+    if genome is None:
+        genome = next(
+            (getattr(v, "genome", None) for v in partitioned_sv_variants if getattr(v, "genome", None) is not None),
+            None,
+        )
+
+    provided_germline_context = None
     germline_collection = None
-    if isinstance(germline_variants, str):
-        germline_collection = load_vcf(
-            germline_variants, genome=variants[0].genome if variants else None)
+    if isinstance(germline_variants, GermlineContext):
+        provided_germline_context = germline_variants
+        germline_collection = germline_variants.variants
+        germline_variants = germline_collection
+    elif isinstance(germline_variants, (str, os.PathLike)):
+        germline_collection = load_vcf(os.fspath(germline_variants), genome=genome)
         germline_variants = germline_collection
     elif isinstance(germline_variants, VariantCollection):
         germline_collection = germline_variants
-    germline_variants = tuple(germline_variants or ())
+    elif germline_variants is not None:
+        germline_items = tuple(germline_variants)
+        if germline_items and all(isinstance(item, (str, os.PathLike)) for item in germline_items):
+            collections = [load_vcf(os.fspath(path), genome=genome) for path in germline_items]
+            germline_collection = (
+                collections[0] if len(collections) == 1 else VariantCollection.union(*collections)
+            )
+            germline_variants = germline_collection
+        else:
+            germline_variants = germline_items
+    raw_germline = tuple(germline_variants or ())
+    germline_variants = tuple(
+        v for v in raw_germline if not getattr(v, "is_structural", False)
+    )
     for variant in germline_variants:
         require_literal_variant(variant)
-    known_variants = KnownVariants(somatic=variants, germline=germline_variants)
-    germline_context = (
-        GermlineContext.from_variants(
-            germline_collection if germline_collection is not None else germline_variants)
-        if germline_variants else None)
+    known_variants = KnownVariants(somatic=small_variants, germline=germline_variants)
+    if provided_germline_context is not None:
+        germline_context = provided_germline_context
+    elif germline_variants:
+        germline_context = GermlineContext.from_variants(
+            germline_collection
+            if (germline_collection is not None and len(germline_collection) == len(germline_variants))
+            else germline_variants
+        )
+    else:
+        germline_context = None
 
     worker_alignment_spec = (
         _resolve_worker_alignment_spec(alignment_file) if num_workers > 1 else None
@@ -499,7 +548,6 @@ def run_isovar(
         if protein_sequence_creator is None:
             protein_sequence_creator = ProteinSequenceCreator()
 
-        genome = variants[0].genome if variants else None
         raw_bam_name = getattr(alignment_file, "filename", None)
         if isinstance(raw_bam_name, bytes):
             raw_bam_name = raw_bam_name.decode("utf-8", errors="replace")
@@ -507,8 +555,12 @@ def run_isovar(
         effective_sample_id = resolved_sample_id or "sample"
 
         results = None
-        if num_workers > 1 and len(variants) > 1 and worker_alignment_spec is not None:
-            chunks = _partition_indexed_variants(variants, num_workers)
+        if (
+            num_workers > 1
+            and len(small_variants) > 1
+            and worker_alignment_spec is not None
+        ):
+            chunks = _partition_indexed_variants(small_variants, num_workers)
             if len(chunks) > 1:
                 payloads = [
                     (
@@ -551,7 +603,7 @@ def run_isovar(
             resolved_nc_catalog, resolved_nc_index = resolve_nc_orf_catalog(
                 nc_orf_catalog, genome=genome)
             ordered_pairs = _run_phase1_for_variants(
-                list(enumerate(variants)),
+                list(enumerate(small_variants)),
                 alignment_file,
                 transcript_id_whitelist=transcript_id_whitelist,
                 read_collector=read_collector,
@@ -567,32 +619,35 @@ def run_isovar(
                 rna_source_name=rna_source_name,
             )
             results = [res for _, res in ordered_pairs]
-        if germline_variants:
-            results = [
-                result.clone_with_updates(germline_read_evidence=evidence)
-                for result, evidence in zip(results, germline_read_evidence(
-                    results, germline_variants, alignment_file, read_collector))]
-        results = annotate_phased_variants(
-            results,
-            min_shared_fragments_for_phasing,
-            phasing_error_rate=phasing_error_rate,
-            max_p_value_for_phasing=max_p_value_for_phasing,
-            phasing_error_rates=phasing_error_rates)
-        refined_effects = refine_predicted_effects_with_phasing(
-            results,
-            transcript_id_whitelist=transcript_id_whitelist,
-            germline=germline_context)
-        if refined_effects:
-            results = [
-                apply_filters(
-                    result.clone_with_updates(predicted_effect=refined_effects[result.variant]),
-                    filter_thresholds=filter_thresholds,
-                    filter_flags=filter_flags)
-                if result.variant in refined_effects else result
-                for result in results
-            ]
-        if sv_variants is not None:
-            from .sv_integration import run_sv_variants
+        if results:
+            if germline_variants:
+                results = [
+                    result.clone_with_updates(germline_read_evidence=evidence)
+                    for result, evidence in zip(results, germline_read_evidence(
+                        results, germline_variants, alignment_file, read_collector))]
+            results = annotate_phased_variants(
+                results,
+                min_shared_fragments_for_phasing,
+                phasing_error_rate=phasing_error_rate,
+                max_p_value_for_phasing=max_p_value_for_phasing,
+                phasing_error_rates=phasing_error_rates)
+            refined_effects = refine_predicted_effects_with_phasing(
+                results,
+                transcript_id_whitelist=transcript_id_whitelist,
+                germline=germline_context)
+            if refined_effects:
+                results = [
+                    apply_filters(
+                        result.clone_with_updates(predicted_effect=refined_effects[result.variant]),
+                        filter_thresholds=filter_thresholds,
+                        filter_flags=filter_flags)
+                    if result.variant in refined_effects else result
+                    for result in results
+                ]
+        if partitioned_sv_variants or sv_variants is not None:
+            from varcode.structural_variant import StructuralVariant
+            from .sv_integration import extract_vcf_record_ids, run_sv_variants
+            from .sv_sources import SVSourceRecord
 
             if isinstance(alignment_file, PooledAlignmentFiles):
                 raise ValueError(
@@ -600,8 +655,15 @@ def run_isovar(
                     "alignment inputs directly; run SV reconstruction per library or supply "
                     "a single alignment_file."
                 )
+            combined_sv_inputs = list(partitioned_sv_variants)
+            if sv_variants is not None:
+                sv_record_ids.update(extract_vcf_record_ids(sv_variants))
+                if isinstance(sv_variants, (str, os.PathLike, SVSourceRecord, StructuralVariant)):
+                    combined_sv_inputs.append(sv_variants)
+                else:
+                    combined_sv_inputs.extend(sv_variants)
             sv_results = run_sv_variants(
-                sv_variants,
+                combined_sv_inputs,
                 alignment_file,
                 genome=sv_genome if sv_genome is not None else genome,
                 sv_source_profile=sv_source_profile,
@@ -613,6 +675,7 @@ def run_isovar(
                 sample_id=effective_sample_id,
                 source=rna_source_name,
                 sv_options=sv_options,
+                record_ids=sv_record_ids or None,
             )
             if resolved_sample_id is not None or resolved_library_ids is not None:
                 sv_results = [
