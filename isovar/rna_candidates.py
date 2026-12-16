@@ -35,7 +35,7 @@ from .genetic_code import standard_genetic_code
 from .isovar_result import IsovarResult
 from .json_files import json_stem, read_json, write_json
 from .protein_hypotheses import export_protein_hypotheses
-from .rna_evidence import evidence_set, rna_support
+from .rna_evidence import canonical_json, evidence_set, rna_support
 from .rna_validation import (
     extract_coding_sequence,
     index_unique_rows,
@@ -474,12 +474,15 @@ def _from_protein_hypotheses(result: Mapping[str, Any]) -> RNACandidateSet:
     unresolved: list[dict[str, Any]] = []
     builds: set[str] = set()
     species_set: set[str] = set()
+    ensembl_releases: set[str] = set()
     for ann in result.get("annotation") or ():
         if isinstance(ann, Mapping):
             if ann.get("reference_name"):
                 builds.add(ann["reference_name"])
             if ann.get("species"):
                 species_set.add(ann["species"])
+            if ann.get("ensembl_release"):
+                ensembl_releases.add(str(ann["ensembl_release"]))
 
     for event in events:
         variant = event.get("variant") or {}
@@ -574,6 +577,11 @@ def _from_protein_hypotheses(result: Mapping[str, Any]) -> RNACandidateSet:
                 )
             )
 
+    metadata: dict[str, Any] = {"isovar_version": result.get("isovar_version")}
+    if len(builds) > 1:
+        metadata["declared_builds"] = sorted(builds)
+    if ensembl_releases:
+        metadata["ensembl_releases"] = sorted(ensembl_releases)
     return RNACandidateSet(
         candidates=tuple(candidates),
         sample_id=sample_id,
@@ -583,7 +591,7 @@ def _from_protein_hypotheses(result: Mapping[str, Any]) -> RNACandidateSet:
         evidence_sets=dict(evidence_sets),
         unresolved=tuple(unresolved),
         limitations=(),
-        metadata={"isovar_version": result.get("isovar_version")},
+        metadata=metadata,
     )
 
 
@@ -634,8 +642,14 @@ def _from_variant_rna_orfs(result: Mapping[str, Any]) -> RNACandidateSet:
         aa = row["protein_sequence"]
         stop = row["ends_with_stop_codon"]
         starts = row["starts_at_reference_start"]
-        if type(starts) is not bool:
-            raise ValueError("Variant RNA candidate starts_at_reference_start must be bool")
+        if (
+            type(starts) is not bool
+            or row.get("initiation_observed") is not False
+            or row.get("translation_observed") is not False
+        ):
+            raise ValueError(
+                "Variant RNA candidates must retain unobserved initiation/translation and start status"
+            )
         dna = extract_coding_sequence(row["nucleotide_sequence"], row["coding_interval"])
         if starts and dna[:3] != ref["start_codon"]:
             raise ValueError("RNA start codon disagrees with the selected ORF model")
@@ -722,6 +736,18 @@ def _from_variant_rna_orfs(result: Mapping[str, Any]) -> RNACandidateSet:
         for m in models_list
         if m.get("state") != "rna_frame_candidates"
     ]
+    model_ref_contexts: list[dict[str, Any]] = []
+    seen_ref_ctx: set[str] = set()
+    for m in models_list:
+        ref_ctx = (m.get("reference") or {}).get("reference_context")
+        if isinstance(ref_ctx, Mapping):
+            key = canonical_json(ref_ctx)
+            if key not in seen_ref_ctx:
+                seen_ref_ctx.add(key)
+                model_ref_contexts.append(dict(ref_ctx))
+    variant_meta: dict[str, Any] = {"assembly_state": result.get("assembly_state")}
+    if model_ref_contexts:
+        variant_meta["model_reference_contexts"] = model_ref_contexts
     return RNACandidateSet(
         candidates=tuple(candidates),
         sample_id=sample_id,
@@ -731,7 +757,7 @@ def _from_variant_rna_orfs(result: Mapping[str, Any]) -> RNACandidateSet:
         evidence_sets=dict(evidence_sets),
         unresolved=tuple(unresolved),
         limitations=tuple(result.get("limitations") or ()),
-        metadata={"assembly_state": result.get("assembly_state")},
+        metadata=variant_meta,
     )
 
 
@@ -885,6 +911,17 @@ def _from_sv_orfs(result: Mapping[str, Any]) -> RNACandidateSet:
 
 def _from_sv_native(result: Mapping[str, Any]) -> RNACandidateSet:
     sample_id, source = validate_evidence_scope(result.get("sample_id"), result.get("source"))
+    for row in (result.get("cell_umi_evidence") or {}).get("reads", ()):
+        scope = row.get("scope")
+        if scope is None:
+            continue
+        if not isinstance(scope, Mapping):
+            raise ValueError("Invalid SV RNA cell/UMI evidence scope")
+        if any(
+            scope.get(key) is not None and scope[key] != expected
+            for key, expected in (("sample_id", sample_id), ("source", source))
+        ):
+            raise ValueError("SV RNA cell/UMI evidence scope contradicts sample_id or source")
     paths = validate_json_rows(result.get("paths"), "SV RNA paths")
     index_unique_rows(paths, "path_id")
 
@@ -1113,6 +1150,7 @@ def _from_viral(result: Mapping[str, Any]) -> RNACandidateSet:
     support = result.get("support")
     if not isinstance(support, Mapping):
         raise ValueError("Viral sequences require a support record")
+    validate_json_rows(support.get("witnesses", []), "Viral witnesses")
 
     candidates: list[RNACandidate] = []
     unresolved: list[dict[str, Any]] = []
@@ -1162,6 +1200,14 @@ def _from_viral(result: Mapping[str, Any]) -> RNACandidateSet:
             }
             if len(species_vals) > 1:
                 raise ValueError("Viral coding prediction has conflicting source species")
+            taxon_vals = {
+                r["reference_context"].get("taxon_id")
+                for r in ref_orfs
+                if isinstance(r.get("reference_context"), Mapping)
+                and r["reference_context"].get("taxon_id") is not None
+            }
+            if len(taxon_vals) > 1:
+                raise ValueError("Viral coding prediction has conflicting source taxa")
             ref_proteins = {r["reference_amino_acids"] for r in ref_orfs if r.get("reference_amino_acids")}
             protein_ids = _nonempty_str_tuple(r.get("protein_id") for r in ref_orfs)
             gene_names = _nonempty_str_tuple(r.get("gene_name") for r in ref_orfs)
@@ -1241,6 +1287,11 @@ def _from_antigen_isoforms(result: Mapping[str, Any]) -> RNACandidateSet:
     isoforms = validate_json_rows(result.get("isoforms"), "Antigen isoforms")
     partials = validate_json_rows(result.get("partial_sequences", []), "Antigen partial sequences")
     index_unique_rows(isoforms + partials, "id")
+    support = result.get("support")
+    if support is not None:
+        if not isinstance(support, Mapping):
+            raise ValueError("Antigen isoforms require a support record")
+        validate_json_rows(support.get("witnesses", []), "Antigen isoform witnesses")
 
     candidates: list[RNACandidate] = []
     unresolved: list[dict[str, Any]] = []
@@ -1327,6 +1378,9 @@ def _from_antigen_isoforms(result: Mapping[str, Any]) -> RNACandidateSet:
                     )
                 )
 
+    iso_meta: dict[str, Any] = {"quantification_attached": result.get("quantification") is not None}
+    if len(builds) > 1:
+        iso_meta["declared_builds"] = sorted(builds)
     return RNACandidateSet(
         candidates=tuple(candidates),
         sample_id=sample_id,
@@ -1335,7 +1389,7 @@ def _from_antigen_isoforms(result: Mapping[str, Any]) -> RNACandidateSet:
         evidence_sets={},
         unresolved=tuple(unresolved),
         limitations=tuple(result.get("limitations") or ()),
-        metadata={"quantification_attached": result.get("quantification") is not None},
+        metadata=iso_meta,
     )
 
 
