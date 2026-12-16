@@ -46,7 +46,7 @@ def test_cli_replays_original_slice_without_downloads_or_reference_padding(tmp_p
     fasta = tmp_path / 'reference.fa'
     fasta.write_bytes(gzip.decompress((DATA / manifest['reference_fasta']['path']).read_bytes()))
     output = tmp_path / 'result'
-    run(['viral', '--bam', str(DATA / 'original-rna.bam'), '--genome-fasta', str(fasta),
+    run(['viral-rna', '--bam', str(DATA / 'original-rna.bam'), '--genome-fasta', str(fasta),
          '--sample-id', 'SiHa-1', '--alignment-reference', 'custom', '--contig', 'HPV16',
          '--max-discovery-reads', '500', '--max-paths', '32',
          '--reference-cache', str(tmp_path / 'cache'), '--output-dir', str(output)])

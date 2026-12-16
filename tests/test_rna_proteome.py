@@ -34,12 +34,9 @@ def test_sv_native_and_offline_keep_all_placements_and_zero_support(tmp_path):
     other['exploratory_orfs']['candidates'][0]['full_interval_support']['witnesses'] = []
     result['paths'].append(other)
     before = deepcopy(result)
-    export = export_sv_rna_orfs(result)
     native = from_rna_result(result, reference=SV_REFERENCE)
     offline = from_rna_result(json.loads(json.dumps(result)), reference=SV_REFERENCE)
     assert native.identity == offline.identity and result == before
-    compact = from_rna_result(export, reference=SV_REFERENCE)
-    assert [p.accession for p in native] == [p.accession for p in compact]
     assert native.identity == candidates_from_result(result).to_proteome(reference=SV_REFERENCE).identity
     assert len(native) == 2
     assert {p.sequence for p in native} == {'MKMK'}
@@ -56,21 +53,10 @@ def test_sv_native_and_offline_keep_all_placements_and_zero_support(tmp_path):
     assert Proteome.load(path).identity == native.identity
 
 
-def test_old_sv_export_keeps_unknown_placement_support_unlinked():
-    result = reconstruction()
-    other = deepcopy(result['paths'][0])
-    other['path_id'] = 'second'
-    result['paths'].append(other)
-    export = export_sv_rna_orfs(result)
-    for occurrence in export['candidates'][0]['occurrences']:
-        del occurrence['rna_support']
-    proteome = from_rna_result(export, reference=SV_REFERENCE)
-    hypotheses = records_of(proteome, 'hypothesis')
-    assert len(hypotheses) == 2
-    assert all(h.payload['rna_support']['evidence_set_id'] is None for h in hypotheses)
-    assert not any(link.target in {h.key for h in hypotheses} and link.relation == 'supports_rna_sequence'
-                   for link in proteome.links)
-    assert len(proteome) == 2
+def test_retired_sv_orfs_v4_schema_is_rejected():
+    export = export_sv_rna_orfs(reconstruction())
+    with pytest.raises(ValueError, match="Unsupported.*isovar.sv_rna_orfs.v4"):
+        from_rna_result(export, reference=SV_REFERENCE)
 
 
 def test_zero_candidate_limited_sv_result_retains_the_event():
@@ -163,10 +149,10 @@ def test_dispatch_rejects_unknown_schema_build_and_corrupt_translation():
         from_rna_result({'schema': 'not-isovar'}, reference=REFERENCE)
     with pytest.raises(ValueError, match='conflicts'):
         from_rna_result(reconstruction(), reference=REFERENCE)
-    export = export_sv_rna_orfs(reconstruction())
-    export['candidates'][0]['amino_acids'] = 'MMMM'
+    corrupt = reconstruction()
+    corrupt['paths'][0]['exploratory_orfs']['candidates'][0]['amino_acids'] = 'MMMM'
     with pytest.raises(ValueError, match='translation disagree'):
-        from_rna_result(export, reference=SV_REFERENCE)
+        from_rna_result(corrupt, reference=SV_REFERENCE)
 
 
 def test_native_sv_keeps_annotated_frame_products_and_original_paths(tmp_path):
@@ -197,22 +183,21 @@ def test_cli_combines_validated_sources_and_keeps_empty_results(tmp_path):
     for source in ['library-A', 'library-B']:
         raw = reconstruction()
         raw['source'] = source
-        value = export_sv_rna_orfs(raw)
         path = tmp_path / (source + '.json.gz')
-        path.write_bytes(gzip.compress(json.dumps(value).encode()))
+        path.write_bytes(gzip.compress(json.dumps(raw).encode()))
         paths.append(str(path))
-        converted = from_rna_result(value, reference=SV_REFERENCE)
+        converted = from_rna_result(raw, reference=SV_REFERENCE)
         expected = converted if expected is None else expected.merge(converted)
     output, fasta = tmp_path / 'combined.json.gz', tmp_path / 'combined.fasta'
-    commands.run(['proteome', '--input', paths[0], '--input', paths[1],
-                  '--reference-context', str(reference), '--output', str(output), '--fasta', str(fasta)])
+    commands.run(['rna-proteome', '--input', paths[0], '--input', paths[1],
+                  '--reference-context', str(reference), '--output', str(output), '--output-fasta', str(fasta)])
     assert Proteome.load(output).identity == expected.identity
     assert fasta.read_text().count('>') == 2
-    empty = export_sv_rna_orfs(dict(reconstruction(), paths=[]))
+    empty = dict(reconstruction(), paths=[])
     empty_path = tmp_path / 'empty.json'
     empty_path.write_text(json.dumps(empty))
-    commands.run(['proteome', '--input', str(empty_path), '--reference-context', str(reference),
-                  '--output', str(output), '--fasta', str(fasta)])
+    commands.run(['rna-proteome', '--input', str(empty_path), '--reference-context', str(reference),
+                  '--output', str(output), '--output-fasta', str(fasta)])
     restored = Proteome.load(output)
     assert len(restored) == 0 and records_of(restored, 'event')
     assert fasta.read_text() == ''
@@ -220,18 +205,18 @@ def test_cli_combines_validated_sources_and_keeps_empty_results(tmp_path):
 
 def test_cli_rejects_collisions_and_reference_mismatch_before_writing(tmp_path, capsys):
     input_path = tmp_path / 'input.json'
-    input_path.write_text(json.dumps(export_sv_rna_orfs(reconstruction())))
+    input_path.write_text(json.dumps(reconstruction()))
     reference = tmp_path / 'reference.json'
     reference.write_text(json.dumps(REFERENCE.to_dict()))
     before = input_path.read_bytes()
     with pytest.raises(SystemExit):
-        commands.run(['proteome', '--input', str(input_path), '--reference-context', str(reference),
+        commands.run(['rna-proteome', '--input', str(input_path), '--reference-context', str(reference),
                       '--output', str(input_path)])
     assert 'distinct' in capsys.readouterr().err
     assert input_path.read_bytes() == before
     output = tmp_path / 'output.json.gz'
     with pytest.raises(SystemExit):
-        commands.run(['proteome', '--input', str(input_path), '--reference-context', str(reference),
+        commands.run(['rna-proteome', '--input', str(input_path), '--reference-context', str(reference),
                       '--output', str(output)])
     assert 'conflicts' in capsys.readouterr().err and not output.exists()
 
@@ -250,16 +235,6 @@ def test_fusion_evidence_cannot_be_relabelled_or_inflated():
         from_rna_result(result, reference=FUSION_REFERENCE)
 
 
-def test_sv_occurrence_support_must_be_part_of_the_union():
-    from isovar.rna_evidence import evidence_set
-
-    export = export_sv_rna_orfs(reconstruction())
-    candidate = export['candidates'][0]
-    candidate['occurrences'][0]['rna_support'].update(evidence_set(['sample', 'source'], [('rg', 'unrelated', 0)]))
-    with pytest.raises(ValueError, match='outside the candidate union'):
-        from_rna_result(export, reference=SV_REFERENCE)
-
-
 def test_native_sv_unknown_cell_labels_remain_unknown_and_conflicts_fail():
     from isovar.cell_umi import missing_label_row
 
@@ -276,14 +251,6 @@ def test_native_sv_unknown_cell_labels_remain_unknown_and_conflicts_fail():
         from_rna_result(result, reference=SV_REFERENCE)
 
 
-def test_candidate_union_cannot_masquerade_as_measured_occurrence_support():
-    export = export_sv_rna_orfs(reconstruction())
-    candidate = export['candidates'][0]
-    candidate['occurrences'][0]['rna_support'] = deepcopy(candidate['rna_support'])
-    with pytest.raises(ValueError, match='measured for that occurrence'):
-        from_rna_result(export, reference=SV_REFERENCE)
-
-
 def test_cli_merge_conflict_says_to_use_a_distinct_source(tmp_path, capsys):
     reference = tmp_path / 'reference.json'
     reference.write_text(json.dumps(dict(taxon_id=9606, species='human', genome_build='GRCh38',
@@ -296,7 +263,7 @@ def test_cli_merge_conflict_says_to_use_a_distinct_source(tmp_path, capsys):
     export['evidence_sets'][key]['reprocessed'] = True
     second = tmp_path / 'second.json'
     second.write_text(json.dumps(export))
-    args = ['proteome', '--input', str(first), '--input', str(second), '--reference-context', str(reference),
+    args = ['rna-proteome', '--input', str(first), '--input', str(second), '--reference-context', str(reference),
             '--output', str(tmp_path / 'out.json.gz')]
     with pytest.raises(SystemExit):
         commands.run(args)

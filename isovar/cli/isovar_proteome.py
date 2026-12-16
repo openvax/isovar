@@ -12,7 +12,7 @@ from pathlib import Path
 from ..logging import configure_cli_logging, get_logger
 from .help import HelpArgumentParser
 from .input_args import add_input_arg
-from .output_args import add_hidden_alias, add_log_level_arg, add_output_file_arg
+from .output_args import add_log_level_arg, add_output_file_arg
 from .validation import check_output_path, input_error
 
 logger = get_logger(__name__)
@@ -31,7 +31,6 @@ def make_parser(prog="isovar rna-proteome"):
     add_output_file_arg(parser, required=True, help='ORFdata Proteome JSON or JSON.gz output file')
     parser.add_argument('--output-fasta', dest='fasta', metavar='FILE',
                         help='Also write all retained protein hypotheses as FASTA')
-    add_hidden_alias(parser, '--fasta', dest='fasta')
     add_log_level_arg(parser)
     return parser
 

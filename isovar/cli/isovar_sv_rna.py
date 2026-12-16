@@ -66,7 +66,6 @@ def make_parser(prog="isovar sv-rna"):
         parser,
         dest="sv_scratch_dir",
         type=Path,
-        aliases=("--sv-scratch-dir",),
         help="Optional directory for --dense-support temporary files (default: system temporary "
              "directory); choose another disk if more space is needed",
         group=group,

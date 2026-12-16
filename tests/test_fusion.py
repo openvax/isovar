@@ -13,7 +13,7 @@ from isovar.sid_data import restore_records
 from isovar import FusionBlock, FusionBreakpoint, FusionRead, FusionReference, FusionTranscript, reconstruct_fusion
 from isovar.cli import commands
 from isovar.cli.isovar_fusion import make_parser
-from isovar.fusion import FUSION_REASON_ALIASES, fusion_from_dict, normalize_fusion_reason
+from isovar.fusion import fusion_from_dict
 from tests.testing_helpers import fusion_input
 from .data.osteosarc.expansion.references import translate
 
@@ -241,11 +241,11 @@ def test_json_cli_defaults_and_round_trip(tmp_path):
     args = make_parser().parse_args(["--input", str(source), "--output", str(output)])
     for key in ("peptide_lengths", "min_fragments"):
         assert getattr(args,key) == signature(reconstruct_fusion).parameters[key].default
-    commands.run(["fusion", "--input", str(source), "--output", str(output)])
+    commands.run(["fusion-rna", "--input", str(source), "--output", str(output)])
     assert json.loads(output.read_text()) == json.loads(json.dumps(reconstruct_fusion(fusion, refs, reads)))
     source.write_text('{}')
     with pytest.raises(SystemExit) as error:
-        commands.run(["fusion", "--input", str(source), "--output", str(output)])
+        commands.run(["fusion-rna", "--input", str(source), "--output", str(output)])
     assert error.value.code == 2
 
 
@@ -292,21 +292,3 @@ def test_original_osteosarc_rna_windows_remain_unresolved_not_fake_proteins():
             assert record.has_tag("SA")
         checked.append((entry["event"], entry["sample"]))
     assert len(checked) == 5
-
-
-def test_fusion_reason_normalization_preserves_legacy_saved_results():
-    assert FUSION_REASON_ALIASES == {
-        "no_exact_collinear_annotated_donor": "no_orf_source",
-        "junction_before_donor_CDS": "junction_before_orf_source",
-    }
-    assert normalize_fusion_reason("no_exact_collinear_annotated_donor") == "no_orf_source"
-    assert normalize_fusion_reason("no_orf_source") == "no_orf_source"
-    assert (
-        normalize_fusion_reason("junction_before_donor_CDS:ENST00000304842")
-        == "junction_before_orf_source:ENST00000304842"
-    )
-    assert (
-        normalize_fusion_reason("junction_before_orf_source:ENST00000304842")
-        == "junction_before_orf_source:ENST00000304842"
-    )
-    assert normalize_fusion_reason("donor_CDS_unavailable:noncoding") == "donor_CDS_unavailable:noncoding"

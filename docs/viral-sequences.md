@@ -4,7 +4,7 @@ When RNA has been aligned to GDC **GRCh38.d1.vd1**, Isovar can recover observed
 viral nucleotide paths directly. No VCF, gene list or human GTF is required:
 
 ```sh
-isovar viral \
+isovar viral-rna \
     --bam tumor-rna.bam \
     --genome-fasta GRCh38.d1.vd1.fa \
     --sample-id tumor-1 \
@@ -33,7 +33,7 @@ For a combined human/viral custom alignment, pass `--assembly` (`reference_name`
 in `reconstruct_viral_sequences`, e.g. `GRCh38` or `GRCh37`) to apply
 assembly-dependent BAM/FASTA alias rules (such as GRCh37 accession aliases and
 mitochondrial separation) and share one `--library-cache` index with compatible
-`isovar isoforms` or `isovar cohort` runs; omitting it leaves the reference
+`isovar isoforms` or `isovar cohort-report` runs; omitting it leaves the reference
 context custom (`None`) rather than assuming `GRCh38`.
 
 The output directory contains:
@@ -189,7 +189,7 @@ The full combined reference is downloadable from the GDC sources below. For
 memory-limited verification, minimap2 supports `-I 100M --split-prefix` with a
 temporary prefix to merge split-reference results before computing MAPQ.
 `-K 1m` bounds query batching; it does not bound the full reference index. These
-are external alignment steps, not additional `isovar viral` options. See the
+are external alignment steps, not additional `isovar viral-rna` options. See the
 [minimap2 manual](https://github.com/lh3/minimap2/blob/v2.31/minimap2.1).
 
 Sources: [GDC reference files](https://gdc.cancer.gov/about-data/gdc-data-processing/gdc-reference-files)

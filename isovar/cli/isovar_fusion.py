@@ -29,7 +29,6 @@ def make_parser(prog="isovar fusion-rna"):
     add_output_dir_arg(
         parser,
         dest="plot_dir",
-        aliases=("--plot-dir",),
         help="Also write PNG/SVG/vector PDF panels in a new UTC-stamped directory",
     )
     parser.add_argument("--dpi", type=dpi, default=PLOT_DPI, help="PNG resolution (default: %(default)s)")

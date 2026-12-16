@@ -40,7 +40,7 @@ competitors, excludes duplicate-marked reads, and excludes soft-clipped bases.
 It does not interpret MAPQ-zero RNA as uniquely assigned evidence. BAM files
 need no coordinate index; the original-template index supplies the queries.
 A persistent cache requires a seekable BAM. SAM/CRAM use a private context;
-CRAM may need `--reference-fasta`.
+CRAM may need `--genome-fasta`.
 
 ```python
 import pysam
@@ -147,7 +147,7 @@ python examples/prepare_ddx17_rna_paths.py \
   --original-audit reports/hcc1395_colo829/ddx17_audit \
   --genome-fasta /path/to/GRCh38_full_analysis_set_plus_decoy_hla.fa \
   --output-dir ddx17-inputs
-isovar cohort --manifest ddx17-inputs/manifest.json --output-dir ddx17-report
+isovar cohort-report --manifest ddx17-inputs/manifest.json --output-dir ddx17-report
 ```
 
 Use a new output directory. Ensembl 87 supplies annotated CDS boundaries; its

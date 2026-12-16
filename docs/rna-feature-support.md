@@ -106,7 +106,7 @@ Isovar's common read policy and optional reusable RNA library index.
 
 ```sh
 isovar rna-features --bam original.bam --features features.json \
-  --sample-id biopsy-T2 --source-id library-A \
+  --sample-id biopsy-T2 --source library-A \
   --sampling-profile library.json --output support.json \
   --library-cache rna-index
 ```

@@ -14,7 +14,7 @@
 
 from importlib import import_module
 
-__version__ = "1.123.0"
+__version__ = "2.0.0"
 
 # Lazily resolved top-level public API so importing ``isovar`` (or its CLI)
 # stays fast and avoids loading heavy runtime dependencies until needed.
@@ -153,13 +153,11 @@ _LAZY_EXPORTS = {
     "VariantReadAssessment": (".variant_read_assessment", "VariantReadAssessment"),
     "VariantSequence": (".variant_sequence", "VariantSequence"),
     "VariantSequenceCreator": (".variant_sequence_creator", "VariantSequenceCreator"),
-    "FUSION_REASON_ALIASES": (".fusion", "FUSION_REASON_ALIASES"),
     "FusionBlock": (".fusion", "FusionBlock"),
     "FusionBreakpoint": (".fusion", "FusionBreakpoint"),
     "FusionRead": (".fusion", "FusionRead"),
     "FusionReference": (".fusion", "FusionReference"),
     "FusionTranscript": (".fusion", "FusionTranscript"),
-    "normalize_fusion_reason": (".fusion", "normalize_fusion_reason"),
     "reconstruct_fusion": (".fusion", "reconstruct_fusion"),
     "reconstruct_sv_rna": (".sv_rna", "reconstruct_sv_rna"),
     "export_sv_rna_orfs": (".sv_rna_orf_export", "export_sv_rna_orfs"),

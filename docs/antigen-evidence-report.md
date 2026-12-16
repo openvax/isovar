@@ -24,7 +24,7 @@ Repeat any input option, including `--small-variant-tsv`, for additional sources
 events or panels. Every supplied JSON must have the expected versioned Isovar
 schema. By default, every input must have the report's `sample_id`.
 The command writes `tumor-1-antigens.pdf` and `tumor-1-antigens.json` by
-default; `--summary-json PATH` changes the latter path. Omitting an input marks
+default; `--output-json PATH` changes the latter path. Omitting an input marks
 that category **not assessed**. A zero within a supplied export means the
 selected source was assessed and had zero support by that export's criterion.
 
@@ -43,8 +43,8 @@ sample and source. Unknown mappings, repeated input paths and mismatched native
 IDs are rejected. The Python `compose` API accepts an iterable of small-variant
 paths and an `input_sample_ids` mapping from supplied paths to native sample IDs.
 
-`evidence-report` writes three companions: a PDF, a per-call TSV (`--per-call`)
-and full per-call protein hypotheses with their witness sets (`--evidence-json`,
+`evidence-report` writes three companions: a PDF, a per-call TSV (`--output-tsv`)
+and full per-call protein hypotheses with their witness sets (`--output-json`,
 default PDF stem plus `.json`). The new JSON schema is
 `isovar.evidence_report.v1`; nested protein exports keep their native schema.
 Output paths must be distinct from one another and from the inputs.

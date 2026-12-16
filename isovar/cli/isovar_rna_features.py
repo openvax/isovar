@@ -22,7 +22,6 @@ def make_parser(prog="isovar rna-features"):
         parser,
         required=True,
         dest="source_id",
-        aliases=("--source-id",),
         help="Stable identity of the original RNA library",
     )
     parser.add_argument("--sampling-profile", help="JSON library geometry and whole-library denominators")

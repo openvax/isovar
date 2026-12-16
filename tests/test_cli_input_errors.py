@@ -51,7 +51,7 @@ def usage_error(capsys, args):
     (["run", "--vcf", VCF, "--bam", BAM, "--min-alt-rna-fraction", "2.0"], "between 0 and 1"),
     (["run", "--vcf", VCF, "--bam", BAM, "--min-protein-sequence-support-fraction", "2"], "between 0 and 1"),
     (["reference-contexts", "--vcf", VCF, "--reference-context-size", "-7"], "positive integer"),
-    (["fusion", "--input", "x.json", "--output", "y.json", "--dpi", "10"], "at least 72 dpi"),
+    (["fusion-rna", "--input", "x.json", "--output", "y.json", "--dpi", "10"], "at least 72 dpi"),
 ])
 def test_bad_inputs_are_usage_errors(capsys, tmp_path, args, expected):
     if "--output" not in args:
@@ -98,7 +98,7 @@ def test_input_decoders_report_malformed_json_as_value_errors(decode, data, expe
         decode(data)
 
 
-@pytest.mark.parametrize("command", ["fusion", "sv-rna"])
+@pytest.mark.parametrize("command", ["fusion-rna", "sv-rna"])
 def test_json_commands_report_malformed_input_as_usage_errors(capsys, tmp_path, command):
     event = tmp_path / "input.json"
     event.write_text(json.dumps({}))

@@ -40,21 +40,19 @@ def test_fusion_cli_figures_are_optional_and_timestamped(tmp_path):
     fusion,refs,reads=example()
     source=tmp_path/"input.json"
     source.write_text(json.dumps(dict(fusion=asdict(fusion),references=[asdict(r) for r in refs],reads=[asdict(r) for r in reads])))
-    commands.run(["fusion","--input",str(source),"--output",str(tmp_path/"result.json"),
-                  "--plot-dir",str(tmp_path/"figures"),"--dpi","80"])
+    commands.run(["fusion-rna","--input",str(source),"--output",str(tmp_path/"result.json"),
+                  "--output-dir",str(tmp_path/"figures"),"--dpi","80"])
     assert len(list((tmp_path/"figures").glob("20*Z/*/all-figures.pdf")))==1
 
 
-def test_fusion_figures_accept_legacy_and_canonical_orf_source_reasons():
+def test_fusion_figures_display_canonical_orf_source_reasons():
     pytest.importorskip("matplotlib")
     fusion, refs, reads = example()
     result = reconstruct_fusion(fusion, (), reads)
     assert result["reasons"] == ["no_orf_source"]
     for reason, expected_phrase in [
         ("junction_before_orf_source:donor.1", "before the annotated ORF source"),
-        ("junction_before_donor_CDS:donor.1", "before the annotated ORF source"),
         ("no_orf_source", "No annotated ORF source"),
-        ("no_exact_collinear_annotated_donor", "No annotated ORF source"),
     ]:
         saved = dict(result, reasons=[reason])
         panels = dict(fusion_figures(saved, refs))

@@ -29,7 +29,6 @@ def make_parser(prog="isovar cohort-report"):
     add_library_cache_arg(
         parser,
         dest="library_cache_dir",
-        aliases=("--library-cache-dir",),
         help="Retain verified original-RNA indexes for reuse across cohort runs and compatible tasks",
     )
     add_log_level_arg(parser)

@@ -180,7 +180,7 @@ def test_same_name_unqualified_reference_retains_rna_with_explicit_coding_gap(tm
 def test_command_exports_predicted_proteins_without_a_gtf(tmp_path, hpv_inputs):
     reconstruct(tmp_path, hpv_inputs, [read(hpv_inputs, "E7", "HPV16", 538, length=344)], contigs=["HPV16"])
     output = tmp_path / "out"
-    run(["viral", "--bam", str(tmp_path / "rna.bam"), "--genome-fasta", str(hpv_inputs[1]),
+    run(["viral-rna", "--bam", str(tmp_path / "rna.bam"), "--genome-fasta", str(hpv_inputs[1]),
          "--sample-id", "sample", "--contig", "HPV16", "--alignment-reference", "custom",
          "--reference-cache", str(tmp_path / "cache"), "--output-dir", str(output)])
     result = json.loads((output / "viral.json").read_text())

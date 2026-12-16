@@ -76,7 +76,7 @@ The equivalent CLI uses that panel and writes a new output file:
 
 ```sh
 isovar rna-origin --bam tumor-rna.bam --hypotheses origin-panel.json \
-    --sample-id tumor-1 --source-id rna-library-1 --output origin-cli.json
+    --sample-id tumor-1 --source rna-library-1 --output origin-cli.json
 ```
 
 An optional panel `reference_name` records the declared reference identity.

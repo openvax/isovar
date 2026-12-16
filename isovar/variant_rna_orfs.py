@@ -42,36 +42,31 @@ def variant_orf_translation_table(candidate, reference, *, schema):
     Parameters
     ----------
     candidate : dict
-        Exported protein candidate. V2 requires an effective integer table and
+        Exported protein candidate. Requires an effective integer table and
         provenance consistent with its source reference.
     reference : dict
         The candidate's model ``reference`` record, whose declared table is
         preserved independently of the effective decoding table.
     schema : str
-        Native export schema. Historical v1 retains its original source-table
-        convention, including None (standard decoding); it is not re-inferred.
+        Native export schema; must be ``isovar.variant_rna_orfs.v2``.
 
     Returns
     -------
-    int or None
-        Validated table ID, or the historical v1 undeclared-code value.
+    int
+        Validated NCBI genetic-code table ID.
     """
     declared = reference['translation_table']
     if declared is not None:
         genetic_code_by_id(declared)
-    if schema == 'isovar.variant_rna_orfs.v1':
-        table = declared
-    elif schema == SCHEMA:
-        table = candidate.get('translation_table')
-        if type(table) is not int:
-            raise ValueError('Native ORF candidate requires an integer translation_table')
-        source = 'reference_context' if declared is None else 'orf_model'
-        if candidate.get('translation_table_source') != source or (declared is not None and table != declared):
-            raise ValueError('Native ORF translation table disagrees with its source declaration/provenance')
-    else:
+    if schema != SCHEMA:
         raise ValueError('Unsupported native variant-ORF schema: %r' % schema)
-    if table is not None:
-        genetic_code_by_id(table)
+    table = candidate.get('translation_table')
+    if type(table) is not int:
+        raise ValueError('Native ORF candidate requires an integer translation_table')
+    source = 'reference_context' if declared is None else 'orf_model'
+    if candidate.get('translation_table_source') != source or (declared is not None and table != declared):
+        raise ValueError('Native ORF translation table disagrees with its source declaration/provenance')
+    genetic_code_by_id(table)
     return table
 
 

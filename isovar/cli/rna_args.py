@@ -393,28 +393,6 @@ def read_evidence_generator_from_args(args):
         variants=variants,
         alignment_file=samfile)
 
-def variant_reads_generator_from_args(args):
-    """
-    Creates a generator of (Variant, list of AlleleRead) from parsed
-    arguments, where all AlleleRead objects must have alleles matching
-    the variant.
-    """
-    for variant, read_evidence in read_evidence_generator_from_args(args):
-        yield variant, read_evidence.alt_reads
-
-
-def allele_reads_generator_from_args(args):
-    """
-    Creates a generator of (Variant, list of AlleleRead) from parsed
-    arguments, including all reads at each variant locus.
-    """
-    for variant, read_evidence in read_evidence_generator_from_args(args):
-        yield variant, (
-            list(read_evidence.ref_reads)
-            + list(read_evidence.alt_reads)
-            + list(read_evidence.other_reads)
-        )
-
 
 def allele_counts_dataframe_from_args(args):
     """

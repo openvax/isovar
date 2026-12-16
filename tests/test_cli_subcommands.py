@@ -265,7 +265,7 @@ def test_output_and_short_flag_conventions_are_consistent():
     import argparse
 
     allowed_short_flags = {"-h", "-o", "-f", "-q"}
-    deprecated_visible = {
+    deprecated_removed = {
         "--plot-dir",
         "--summary-json",
         "--evidence-json",
@@ -273,6 +273,7 @@ def test_output_and_short_flag_conventions_are_consistent():
         "--reference-fasta",
         "--library-cache-dir",
         "--sv-scratch-dir",
+        "--fasta",
     }
     leaves = _leaf_parsers()
     problems = []
@@ -283,8 +284,8 @@ def test_output_and_short_flag_conventions_are_consistent():
             for opt in action.option_strings:
                 if opt.startswith("-") and not opt.startswith("--") and opt not in allowed_short_flags:
                     problems.append("%s: unexpected short flag %s" % (path, opt))
-                if opt in deprecated_visible:
-                    problems.append("%s: deprecated flag %s should be a hidden alias" % (path, opt))
+                if opt in deprecated_removed:
+                    problems.append("%s: retired legacy flag %s should not be registered" % (path, opt))
             if "--output" in action.option_strings:
                 if "-o" not in action.option_strings:
                     problems.append("%s: --output missing -o short flag" % path)
@@ -305,39 +306,34 @@ def test_version_option_has_explicit_help_text():
     assert "isovar" in (version_actions[0].help or "").lower()
 
 
-@pytest.mark.parametrize("alias,canonical", sorted(commands.COMMAND_ALIASES.items()))
-def test_deprecated_command_aliases_dispatch_with_stderr_warning(alias, canonical, monkeypatch, capsys):
-    calls = []
-    module_name = commands.COMMANDS[canonical][0]
-    handler = import_module("isovar.cli." + module_name)
-    monkeypatch.setattr(handler, "run", lambda args, **kw: calls.append((args, kw)))
-    commands.run([alias, "--help"])
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert ("'isovar %s' is deprecated; use 'isovar %s'" % (alias, canonical)) in captured.err
-    assert calls == [(["--help"], {"prog": "isovar " + canonical})]
+@pytest.mark.parametrize("retired_alias", ["fusion", "viral", "proteome", "cohort"])
+def test_retired_command_aliases_are_rejected(retired_alias, capsys):
+    with pytest.raises(SystemExit) as error:
+        commands.run([retired_alias, "--help"])
+    assert error.value.code == 2
+    assert "invalid choice" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
-    "command,legacy_args,canonical_args,attr",
+    "command,retired_args",
     [
-        ("fusion-rna", ["--input", "in.json", "-o", "out.json", "--plot-dir", "figs"], ["--input", "in.json", "--output", "out.json", "--output-dir", "figs"], "plot_dir"),
-        ("antigen-report", ["--sample-id", "s1", "-o", "out.pdf", "--summary-json", "s.json"], ["--sample-id", "s1", "--output", "out.pdf", "--output-json", "s.json"], "summary_json"),
-        ("evidence-report", ["--sample-id", "s1", "--bam", "a.bam", "-o", "out.pdf", "--per-call", "c.tsv", "--evidence-json", "e.json"], ["--sample-id", "s1", "--bam", "a.bam", "--output", "out.pdf", "--output-tsv", "c.tsv", "--output-json", "e.json"], "per_call"),
-        ("rna-proteome", ["--input", "in.json", "--reference-context", "ref.json", "-o", "out.json", "--fasta", "out.fa"], ["--input", "in.json", "--reference-context", "ref.json", "--output", "out.json", "--output-fasta", "out.fa"], "fasta"),
-        ("sv-rna", ["--input", "in.json", "--bam", "a.bam", "-o", "out.json", "--sv-scratch-dir", "/tmp"], ["--input", "in.json", "--bam", "a.bam", "--output", "out.json", "--scratch-dir", "/tmp"], "sv_scratch_dir"),
-        ("sv-audit", ["--manifest", "m.json", "--output-dir", "out", "--library-cache-dir", "cache"], ["--manifest", "m.json", "--output-dir", "out", "--library-cache", "cache"], "library_cache_dir"),
-        ("variant-rna-paths", ["--input", "in.json", "--bam", "a.bam", "--source", "L1", "-o", "out.json", "--reference-fasta", "ref.fa"], ["--input", "in.json", "--bam", "a.bam", "--source", "L1", "--output", "out.json", "--genome-fasta", "ref.fa"], "reference_fasta"),
-        ("rna-origin", ["--bam", "a.bam", "--hypotheses", "h.json", "--sample-id", "s1", "--source-id", "L1", "-o", "out.json"], ["--bam", "a.bam", "--hypotheses", "h.json", "--sample-id", "s1", "--source", "L1", "--output", "out.json"], "source_id"),
-        ("rna-features", ["--bam", "a.bam", "--features", "f.json", "--sample-id", "s1", "--source-id", "L1", "-o", "out.json"], ["--bam", "a.bam", "--features", "f.json", "--sample-id", "s1", "--source", "L1", "--output", "out.json"], "source_id"),
+        ("fusion-rna", ["--input", "in.json", "-o", "out.json", "--plot-dir", "figs"]),
+        ("antigen-report", ["--sample-id", "s1", "-o", "out.pdf", "--summary-json", "s.json"]),
+        ("evidence-report", ["--sample-id", "s1", "--bam", "a.bam", "-o", "out.pdf", "--per-call", "c.tsv"]),
+        ("evidence-report", ["--sample-id", "s1", "--bam", "a.bam", "-o", "out.pdf", "--evidence-json", "e.json"]),
+        ("rna-proteome", ["--input", "in.json", "--reference-context", "ref.json", "-o", "out.json", "--fasta", "out.fa"]),
+        ("sv-rna", ["--input", "in.json", "--bam", "a.bam", "-o", "out.json", "--sv-scratch-dir", "/tmp"]),
+        ("sv-audit", ["--manifest", "m.json", "--output-dir", "out", "--library-cache-dir", "cache"]),
+        ("variant-rna-paths", ["--input", "in.json", "--bam", "a.bam", "--source", "L1", "-o", "out.json", "--reference-fasta", "ref.fa"]),
+        ("rna-origin", ["--bam", "a.bam", "--hypotheses", "h.json", "--sample-id", "s1", "--source-id", "L1", "-o", "out.json"]),
+        ("rna-features", ["--bam", "a.bam", "--features", "f.json", "--sample-id", "s1", "--source-id", "L1", "-o", "out.json"]),
     ],
 )
-def test_hidden_flag_aliases_match_canonical_flags(command, legacy_args, canonical_args, attr):
+def test_retired_legacy_flag_aliases_are_rejected(command, retired_args):
     parser = commands.load_subcommand_parser(command)
-    legacy = parser.parse_args(legacy_args)
-    canonical = parser.parse_args(canonical_args)
-    assert getattr(legacy, attr) == getattr(canonical, attr)
-    assert legacy.output == canonical.output if hasattr(legacy, "output") else True
+    with pytest.raises(SystemExit) as error:
+        parser.parse_args(retired_args)
+    assert error.value.code == 2
 
 
 @pytest.mark.parametrize(

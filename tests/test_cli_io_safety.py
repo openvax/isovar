@@ -183,7 +183,7 @@ def test_antigen_report_counts_blank_calls_as_unmeasured_and_guards_its_inputs(t
     assert summary["exonic_reads_by_class"] == {"SNV": [7]}
     with pytest.raises(SystemExit) as error:
         run(["antigen-report", "--sample-id", "T1", "--output", str(tmp_path / "r.pdf"),
-             "--small-variant-tsv", str(tsv), "--summary-json", str(tsv)])
+             "--small-variant-tsv", str(tsv), "--output-json", str(tsv)])
     assert error.value.code == 2 and "would overwrite an input file" in capsys.readouterr().err
     assert tsv.read_text().startswith("sample_id")
 
@@ -194,7 +194,7 @@ def test_cohort_reports_are_never_rendered_from_a_source_selection(tmp_path):
     with pytest.raises(ValueError, match="Reports cover every source"):
         run_cohort(tmp_path / "manifest.json", tmp_path / "out", source_ids=["T1"])
     with pytest.raises(SystemExit) as error:
-        run(["cohort", "--manifest", str(tmp_path / "manifest.json"), "--output-dir", str(tmp_path / "out"),
+        run(["cohort-report", "--manifest", str(tmp_path / "manifest.json"), "--output-dir", str(tmp_path / "out"),
              "--render-only", "--resume"])
     assert error.value.code == 2
 

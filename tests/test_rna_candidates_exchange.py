@@ -114,17 +114,17 @@ def test_lossless_json_and_json_gz_roundtrip_all_six_families(tmp_path, noncodin
             assert p1.identity == p2.identity
 
 
-def test_sv_unified_representation_consolidates_v5_and_v4_split(tmp_path):
+def test_sv_unified_representation_uses_native_v5_and_retires_v4(tmp_path):
     scenario = SVScenario()
     native = scenario.run(write_bam(tmp_path / "sv.bam", scenario.reads()))
     compact = export_sv_rna_orfs(native)
 
     native_set = candidates_from_result(native)
-    compact_set = candidates_from_result(compact)
     assert {"annotated_frame", "exploratory_orf"} == {c.origin["sv_mode"] for c in native_set}
     exploratory_from_native = [c for c in native_set if c.origin["sv_mode"] == "exploratory_orf"]
-    assert [c.candidate_id for c in exploratory_from_native] == [c.candidate_id for c in compact_set]
-    assert [c.amino_acids for c in exploratory_from_native] == [c.amino_acids for c in compact_set]
+    assert exploratory_from_native
+    with pytest.raises(ValueError, match="Unsupported.*isovar.sv_rna_orfs.v4"):
+        candidates_from_result(compact)
 
 
 def test_cli_rna_candidates_to_proteome_pipeline(tmp_path):

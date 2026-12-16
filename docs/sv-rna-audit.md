@@ -7,7 +7,7 @@ The same workflow accepts validated supplied-fusion inputs. Reports consume its
 snapshots; they do not infer frames independently.
 
 Dense views share an [original-template library index](rna-library-index.md)
-automatically. Add `--library-cache-dir rna-indexes` to retain verified indexes
+automatically. Add `--library-cache rna-indexes` to retain verified indexes
 across runs. Cache location does not change source separation or evidence budgets.
 
 ```sh
@@ -80,7 +80,7 @@ is a full example. Its sections are:
   `views` or an explicit `unassessed_reason` for unresolved definitions.
 - Each view names reference-model and optional hypothesis files, explicit
   donor/acceptor/regions inputs, and optional reconstruction budget overrides.
-  `supplied_fusion` names an existing `isovar fusion` input; sample, event,
+  `supplied_fusion` names an existing `isovar fusion-rna` input; sample, event,
   assembly and reference models must agree. Its validated evidence remains in
   the reconstruction result; additional BAM sequence support remains separate.
 - `parameters`, `read_collection`, `assessment`: explicit common budgets and

@@ -13,31 +13,6 @@ from .default_parameters import FUSION_PEPTIDE_LENGTHS, MIN_FUSION_FRAGMENTS
 from .genetic_code import standard_genetic_code
 from .rna_evidence import CELL_UMI_FIELDS
 
-# Legacy fusion reason codes kept readable for saved results (#721).
-FUSION_REASON_ALIASES = {
-    "no_exact_collinear_annotated_donor": "no_orf_source",
-    "junction_before_donor_CDS": "junction_before_orf_source",
-}
-
-
-def normalize_fusion_reason(reason):
-    """Map legacy fusion reason strings to their current canonical names.
-
-    Parameters
-    ----------
-    reason : str
-        Reason string from a current or saved ``isovar.fusion_rna`` result,
-        optionally carrying a ``:<transcript_id>`` suffix.
-
-    Returns
-    -------
-    str
-        Canonical reason string with any ``:<transcript_id>`` suffix preserved.
-    """
-    code, separator, suffix = reason.partition(":")
-    canonical = FUSION_REASON_ALIASES.get(code, code)
-    return canonical + separator + suffix if separator else canonical
-
 
 def _integer(value, name):
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:

@@ -1,6 +1,6 @@
 # Supplied fusion RNA
 
-`isovar fusion` checks a fusion transcript that another tool has already
+`isovar fusion-rna` checks a fusion transcript that another tool has already
 assembled. It asks: *do the RNA reads actually show this sequence and its
 junction, and does an annotated reading frame carry across the junction into a
 new protein?* It does not discover fusions, fill gaps with reference sequence,
@@ -17,9 +17,9 @@ Varcode and Vaxrank.
 ## Quick start
 
 ```sh
-isovar fusion --input fusion.json --output result.json
+isovar fusion-rna --input fusion.json --output result.json
 # Optional figures in a new UTC-stamped directory:
-isovar fusion --input fusion.json --output result.json --plot-dir figures/fusions
+isovar fusion-rna --input fusion.json --output result.json --output-dir figures/fusions
 ```
 
 From Python:
@@ -146,7 +146,7 @@ presentation or immunogenicity.
 
 ## Figures
 
-`--plot-dir DIR` writes white-background PNG and SVG panels and a vector PDF to a
+`--output-dir DIR` writes white-background PNG and SVG panels and a vector PDF to a
 new UTC-stamped directory under `DIR`, never overwriting an earlier run. There
 are separate panels for the junction reads, local donor and acceptor
 annotation, and each justified protein. `--dpi` sets PNG resolution (default

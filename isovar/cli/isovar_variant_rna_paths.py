@@ -32,7 +32,6 @@ def make_parser(prog='isovar variant-rna-paths'):
     add_genome_fasta_arg(
         parser,
         dest='reference_fasta',
-        aliases=('--reference-fasta',),
         help='Reference FASTA for decoding CRAM input',
     )
     for name, default in [('max-discovery-reads', 10000), ('max-seed-segments', 10000), ('max-paths', 256),
