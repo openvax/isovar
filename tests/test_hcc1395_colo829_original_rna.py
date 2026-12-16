@@ -57,7 +57,7 @@ def test_hcc1395_prdx5_cdna_mutant_protein():
     proteins = ProteinSequenceCreator().sorted_protein_sequences_for_variant(variant, evidence)
     assert len(proteins) == 1
     protein = proteins[0]
-    assert protein.amino_acids == "GRAHKAEGKVRLLADPTGALGKETDLLLDDSLV"
+    assert protein.amino_acids == "GRAHKAEGKVRLLADPTGALGKETDLLLDDSLVSIF"
     assert (protein.mutation_start_idx, protein.mutation_end_idx) == (19, 20)
     assert protein.amino_acids[19:20] == "L"
     assert protein.num_supporting_fragments == 15

@@ -506,3 +506,110 @@ def test_splice_clip_targets_skip_gtf_only_genome_without_transcript_fasta():
 
     wrapped = _VariantWithTx(Variant("chr15", 136, "G", "T", genome=None), [_TxNoFasta()])
     assert _annotated_splice_clip_targets_for_variant(wrapped) is None
+
+
+# ---------------------------------------------------------------------------
+# 5. #834: Oscillating ONT direct-RNA dips & dangling post-indel trimback
+# ---------------------------------------------------------------------------
+
+
+def test_trim_low_quality_flanks_preserves_oscillating_ont_direct_rna_reads():
+    """#834: pervasive interior Q5-Q9 pore-context dips must not amputate ONT direct-RNA flanks."""
+    # Construct reads with 6 interior Q6-Q9 dips across +/-60 bp, surrounded by Q15-Q30 bases.
+    prefix = "ACGT" * 15  # 60 bp
+    suffix = "TGCA" * 15  # 60 bp
+    quals = [22] * 121
+    for pos in (10, 25, 40, 52, 65, 80, 95, 110):
+        quals[pos] = 7
+    reads = [
+        AlleleRead(
+            prefix=prefix,
+            allele="G",
+            suffix=suffix,
+            name=f"drna_{i}",
+            quality_scores=tuple(quals),
+        )
+        for i in range(3)
+    ]
+    out = trim_low_quality_flanks(reads, min_flank_base_quality=10)
+    assert out == reads
+    assert all(r.prefix == prefix and r.suffix == suffix for r in out)
+
+    # Contrast: terminal read-end decay (never recovers outward) still trims cleanly!
+    tail_quals = [35] * 61 + [35] * 40 + [8, 7, 6, 5, 4, 3, 2, 2, 2, 2] + [2] * 10
+    decay_read = AlleleRead(
+        prefix=prefix,
+        allele="G",
+        suffix=suffix,
+        name="illumina_tail",
+        quality_scores=tuple(tail_quals),
+    )
+    trimmed_decay, = trim_low_quality_flanks([decay_read], min_flank_base_quality=10)
+    assert trimmed_decay.prefix == prefix
+    assert trimmed_decay.suffix == suffix[:40]
+
+
+def test_trim_low_quality_flanks_pulls_back_dangling_post_indel_homopolymer_tail():
+    """#834: trimming right at a low-Q homopolymer indel must not leave a shifted block that poisons consensus."""
+    # Clean read: continuous alignment across 20 bp prefix + 1 bp alt + 20 bp suffix.
+    # Noisy read: 1-bp CIGAR deletion at suffix[10] followed by a 2-bp homopolymer block
+    # and a Q5 base at suffix[12]. Slicing at suffix[12] would leave a shifted 2-bp block
+    # (31, 33, 132, 134) that conflicts with the clean read's (31, 33, 131, 133).
+    prefix = "ACGT" * 5
+    suffix = "TGCA" * 2 + "AAAA" + "TGCA" * 2
+    noisy_quals = [35] * 21 + [35] * 12 + [5, 5, 35, 35, 35, 35, 35, 35]
+    noisy = AlleleRead(
+        prefix=prefix,
+        allele="G",
+        suffix=suffix,
+        name="noisy_indel",
+        reference_blocks=((0, 31, 100, 131), (31, 41, 132, 142)),
+        quality_scores=tuple(noisy_quals),
+    )
+    trimmed, = trim_low_quality_flanks([noisy], min_flank_base_quality=10)
+    # Pulled back past the 1-bp deletion at query offset 31 -> suffix len 10, single clean block!
+    assert len(trimmed.suffix) == 10
+    assert trimmed.reference_blocks == ((0, 31, 100, 131),)
+
+    # Real exon-exon intron (ref gap >= 20) is NEVER pulled back.
+    spliced = AlleleRead(
+        prefix=prefix,
+        allele="G",
+        suffix=suffix,
+        name="spliced_read",
+        reference_blocks=((0, 31, 100, 131), (31, 41, 1131, 1141)),
+        quality_scores=tuple(noisy_quals),
+    )
+    trimmed_spliced, = trim_low_quality_flanks([spliced], min_flank_base_quality=10)
+    assert len(trimmed_spliced.suffix) == 12
+    assert trimmed_spliced.reference_blocks == ((0, 31, 100, 131), (31, 33, 1131, 1133))
+
+
+def test_hcc1395_ont_direct_rna_preserves_ostc_prdx5_and_c8orf76_windows():
+    """#834: default min_flank_base_quality=10 preserves OSTC (25 aa), PRDX5 (20 aa), and C8orf76 (25 aa)."""
+    from pathlib import Path
+    from isovar import run_isovar
+    from .genomes_for_testing import grch38
+
+    bam_path = Path(__file__).parent / "data" / "hcc1395_whole_run" / "SRR23456709.fixture.grch38.bam"
+    variants = [
+        Variant("4", 108650682, "C", "G", grch38),           # OSTC
+        Variant("11", 64320895, "T", "C", grch38),           # PRDX5
+        Variant("8", 123220221, "C", "CGGGCTAC", grch38),    # C8orf76 7-bp insertion
+    ]
+    results = run_isovar(
+        variants=variants,
+        alignment_file=str(bam_path),
+        filter_thresholds={"min_ratio_alt_to_other_fragments": 0.0},
+        nc_orf_catalog=None,
+    )
+    ostc, prdx5, c8orf76 = results
+    assert ostc.top_protein_sequence is not None
+    assert len(ostc.top_protein_sequence.amino_acids) >= 25
+    assert ostc.top_protein_sequence.amino_acids == "METLYRVPLLVLECPNLKLKKPPWL"
+    assert prdx5.top_protein_sequence is not None
+    assert len(prdx5.top_protein_sequence.amino_acids) >= 20
+    assert prdx5.top_protein_sequence.amino_acids == "VRLLADPTGALGKETDLLLD"
+    assert c8orf76.top_protein_sequence is not None
+    assert len(c8orf76.top_protein_sequence.amino_acids) >= 25
+    assert c8orf76.top_protein_sequence.amino_acids == "HPEVKCVGSVARSPDCLGDCILRRI"
