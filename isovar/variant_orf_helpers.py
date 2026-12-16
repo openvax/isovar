@@ -13,9 +13,41 @@
 """Match assembled variant cDNA sequences against reference transcript reading frames."""
 
 from .logging import get_logger
+from .variant_helpers import base0_interval_for_variant
 from .variant_orf import VariantORF
 
 logger = get_logger(__name__)
+
+
+def _exon_5p_distance_for_context(reference_context):
+    """Return distance (nt) from the variant to its enclosing exon's 5' boundary.
+
+    Returns ``None`` if no annotated transcript exon encloses the variant or
+    if transcript exon metadata is unavailable.
+    """
+    transcripts = getattr(reference_context, "transcripts", None)
+    variant = getattr(reference_context, "variant", None)
+    if not transcripts or variant is None:
+        return None
+    try:
+        g_start, g_end = base0_interval_for_variant(variant)
+    except Exception:
+        return None
+    reverse = reference_context.strand == "-"
+    distances = []
+    for transcript in transcripts:
+        exon_intervals = getattr(transcript, "exon_intervals", None)
+        if not exon_intervals:
+            continue
+        for start_1, end_1 in exon_intervals:
+            ex_start = start_1 - 1
+            ex_end = end_1
+            if ex_start <= g_start and g_end <= ex_end:
+                dist = (ex_end - g_end) if reverse else (g_start - ex_start)
+                if dist >= 0:
+                    distances.append(dist)
+                break
+    return min(distances) if distances else None
 
 
 def match_variant_sequence_to_reference_context(
@@ -60,27 +92,48 @@ def match_variant_sequence_to_reference_context(
 
     Returns VariantORF or None
     """
+    exon_5p_dist = _exon_5p_distance_for_context(reference_context)
+    min_combined_anchor = max(2 * min_transcript_prefix_length, 20)
+
     # if we can't get the variant sequence to match this reference
     # context then keep trimming it by coverage until either
     for i in range(max_trimming_attempts + 1):
         # check the reverse-complemented prefix if the reference context is
         # on the negative strand since variant sequence is aligned to
         # genomic DNA (positive strand)
-        variant_prefix_length = len(
-            variant_sequence.suffix if reference_context.strand == "-"
-            else variant_sequence.prefix)
+        if reference_context.strand == "-":
+            variant_prefix_length = len(variant_sequence.suffix)
+            variant_suffix_length = len(variant_sequence.prefix)
+        else:
+            variant_prefix_length = len(variant_sequence.prefix)
+            variant_suffix_length = len(variant_sequence.suffix)
         # VariantORF trims both prefixes to their common length. Checking only
         # the RNA length would let short reference contexts bypass the minimum.
         shared_prefix_length = min(
             variant_prefix_length,
             len(reference_context.sequence_before_variant_locus))
+        shared_suffix_length = min(
+            variant_suffix_length,
+            len(reference_context.sequence_after_variant_locus))
+        exon_boundary_anchored = False
         if shared_prefix_length < min_transcript_prefix_length:
-            logger.debug(
-                "Shared RNA/reference prefix length %d shorter than min allowed %d (iter=%d)",
-                shared_prefix_length,
-                min_transcript_prefix_length,
-                i + 1)
-            return None
+            # When the variant lies within < min_transcript_prefix_length nt of
+            # an annotated exon 5' splice acceptor, unspliced reads terminate at
+            # the exon edge with shared_prefix_length == exon_5p_dist. Allow
+            # frame anchoring if at least 1 exact 5' exon base reaches the
+            # boundary and combined 5'+3' reference context is strong (#823).
+            if (exon_5p_dist is not None
+                    and 0 < exon_5p_dist < min_transcript_prefix_length
+                    and shared_prefix_length >= exon_5p_dist
+                    and shared_prefix_length + shared_suffix_length >= min_combined_anchor):
+                exon_boundary_anchored = True
+            else:
+                logger.debug(
+                    "Shared RNA/reference prefix length %d shorter than min allowed %d (iter=%d)",
+                    shared_prefix_length,
+                    min_transcript_prefix_length,
+                    i + 1)
+                return None
 
         variant_orf = \
             VariantORF.from_variant_sequence_and_reference_context(
@@ -90,9 +143,22 @@ def match_variant_sequence_to_reference_context(
         if variant_orf is None:
             return None
 
-        if min(variant_orf.variant_cdna_interval_start,
-               len(variant_orf.reference_cdna_sequence_before_variant)) < min_transcript_prefix_length:
-            return None
+        actual_shared_prefix = min(
+            variant_orf.variant_cdna_interval_start,
+            len(variant_orf.reference_cdna_sequence_before_variant))
+        if actual_shared_prefix < min_transcript_prefix_length:
+            actual_shared_suffix = min(
+                len(variant_orf.cdna_sequence) - variant_orf.variant_cdna_interval_end,
+                len(variant_orf.reference_cdna_sequence_after_variant))
+            if not (
+                exon_boundary_anchored
+                and exon_5p_dist is not None
+                and actual_shared_prefix >= exon_5p_dist
+                and actual_shared_prefix + actual_shared_suffix >= min_combined_anchor
+                and variant_orf.num_mismatches_before_variant == 0
+                and variant_orf.num_mismatches_after_variant <= max_transcript_mismatches
+            ):
+                return None
 
         n_mismatch_before_variant = (
             variant_orf.num_mismatches_before_variant)

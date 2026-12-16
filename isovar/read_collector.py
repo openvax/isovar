@@ -27,17 +27,19 @@ from .default_parameters import (
     USE_DUPLICATE_READS,
     MIN_READ_MAPPING_QUALITY,
     USE_SOFT_CLIPPED_BASES,
+    RESCUE_ANNOTATED_SPLICE_CLIPS,
     USE_READS_WITHOUT_BASE_QUALITIES,
     MERGE_OVERLAPPING_FRAGMENTS,
     INFER_READ_ENDS, TRIM_ADAPTERS, TRIM_POLY_A, READ_END_PROFILE, MATCH_MITOCHONDRION_BY_LENGTH,
     RNA_PATH_READ_COLLECTOR_DEFAULTS,
 )
 from .base_quality import AlleleQualityFootprint
+from .dna import reverse_complement_dna
 from .locus_read import LocusRead
 from .logging import get_logger
 from .allele_read import AlleleRead
 from .allele_read_helpers import allele_reads_from_locus_reads
-from .variant_helpers import LiteralVariantLocus, require_literal_variant
+from .variant_helpers import LiteralVariantLocus, base0_interval_for_variant, require_literal_variant
 from .read_evidence import ReadEvidence
 from .read_identity import read_group, source_alignments_from_pysam
 from .read_merging import (
@@ -187,6 +189,268 @@ def _slice_reference_blocks(reference_blocks, retained_start, retained_end):
     return tuple(sliced)
 
 
+_MIN_SPLICE_CLIP_SEED_MATCH = 6
+_MAX_SPLICE_CLIP_OVERALIGN = 2
+_MAX_SPLICE_CLIP_ERROR_RATE = 0.1
+
+
+def _annotated_splice_clip_targets_for_variant(variant):
+    """Extract adjacent annotated exon sequences at boundaries of exons enclosing ``variant``.
+
+    Returns ``(left_targets, right_targets)`` or ``None`` if no annotated
+    splice boundary targets are available.
+
+    - ``left_targets`` maps enclosing-exon 0-based inclusive start ``boundary_0``
+      to a tuple of ``(adj_end_0, adj_seq_genomic_plus)``.
+    - ``right_targets`` maps enclosing-exon 0-based exclusive end ``boundary_0``
+      to a tuple of ``(adj_start_0, adj_seq_genomic_plus)``.
+    """
+    try:
+        transcripts = getattr(variant, "transcripts", None)
+    except Exception:
+        return None
+    if not transcripts:
+        return None
+    try:
+        g_start, g_end = base0_interval_for_variant(variant)
+    except Exception:
+        return None
+
+    left_targets: dict[int, set[tuple[int, str]]] = {}
+    right_targets: dict[int, set[tuple[int, str]]] = {}
+    for transcript in transcripts:
+        exons = getattr(transcript, "exons", None)
+        t_seq = getattr(transcript, "sequence", None)
+        strand = getattr(transcript, "strand", None)
+        if not exons or not t_seq or strand not in ("+", "-"):
+            continue
+        offset = 0
+        for idx, exon in enumerate(exons):
+            ex_start_0 = exon.start - 1
+            ex_end_0 = exon.end
+            ex_len = ex_end_0 - ex_start_0
+            if ex_start_0 <= g_start and g_end <= ex_end_0:
+                # Right genomic splice boundary (0-based exclusive ex_end_0).
+                if strand == "+" and idx + 1 < len(exons):
+                    adj = exons[idx + 1]
+                    adj_len = adj.end - adj.start + 1
+                    adj_seq = t_seq[offset + ex_len : offset + ex_len + adj_len]
+                    if adj.start - 1 > ex_end_0 and len(adj_seq) >= _MIN_SPLICE_CLIP_SEED_MATCH:
+                        right_targets.setdefault(ex_end_0, set()).add((adj.start - 1, adj_seq.upper()))
+                elif strand == "-" and idx > 0:
+                    adj = exons[idx - 1]
+                    adj_len = adj.end - adj.start + 1
+                    adj_tx_seq = t_seq[max(0, offset - adj_len) : offset]
+                    if adj.start - 1 > ex_end_0 and len(adj_tx_seq) >= _MIN_SPLICE_CLIP_SEED_MATCH:
+                        right_targets.setdefault(ex_end_0, set()).add(
+                            (adj.start - 1, reverse_complement_dna(adj_tx_seq.upper()))
+                        )
+                # Left genomic splice boundary (0-based inclusive ex_start_0).
+                if strand == "+" and idx > 0:
+                    adj = exons[idx - 1]
+                    adj_len = adj.end - adj.start + 1
+                    adj_seq = t_seq[max(0, offset - adj_len) : offset]
+                    if adj.end < ex_start_0 and len(adj_seq) >= _MIN_SPLICE_CLIP_SEED_MATCH:
+                        left_targets.setdefault(ex_start_0, set()).add((adj.end, adj_seq.upper()))
+                elif strand == "-" and idx + 1 < len(exons):
+                    adj = exons[idx + 1]
+                    adj_len = adj.end - adj.start + 1
+                    adj_tx_seq = t_seq[offset + ex_len : offset + ex_len + adj_len]
+                    if adj.end < ex_start_0 and len(adj_tx_seq) >= _MIN_SPLICE_CLIP_SEED_MATCH:
+                        left_targets.setdefault(ex_start_0, set()).add(
+                            (adj.end, reverse_complement_dna(adj_tx_seq.upper()))
+                        )
+                break
+            offset += ex_len
+
+    if not left_targets and not right_targets:
+        return None
+    return (
+        {k: tuple(sorted(v)) for k, v in left_targets.items()},
+        {k: tuple(sorted(v)) for k, v in right_targets.items()},
+    )
+
+
+def _match_splice_clip_right(clip, target_seq):
+    """Return rescued prefix length (>= seed) of ``clip`` matching ``target_seq``, or 0."""
+    limit = min(len(clip), len(target_seq))
+    if limit < _MIN_SPLICE_CLIP_SEED_MATCH:
+        return 0
+    if clip[:_MIN_SPLICE_CLIP_SEED_MATCH] != target_seq[:_MIN_SPLICE_CLIP_SEED_MATCH]:
+        return 0
+    best_len = _MIN_SPLICE_CLIP_SEED_MATCH
+    mismatches = 0
+    prev_mismatch = -_MIN_SPLICE_CLIP_SEED_MATCH
+    for idx in range(_MIN_SPLICE_CLIP_SEED_MATCH, limit):
+        if clip[idx] == target_seq[idx]:
+            if mismatches / (idx + 1) <= _MAX_SPLICE_CLIP_ERROR_RATE:
+                best_len = idx + 1
+        else:
+            mismatches += 1
+            if idx - prev_mismatch < _MIN_SPLICE_CLIP_SEED_MATCH:
+                break
+            if mismatches / (idx + 1) > _MAX_SPLICE_CLIP_ERROR_RATE:
+                break
+            prev_mismatch = idx
+    return best_len
+
+
+def _match_splice_clip_left(clip, target_seq):
+    """Return rescued suffix length (>= seed) of ``clip`` matching ``target_seq``, or 0."""
+    limit = min(len(clip), len(target_seq))
+    if limit < _MIN_SPLICE_CLIP_SEED_MATCH:
+        return 0
+    if clip[-_MIN_SPLICE_CLIP_SEED_MATCH:] != target_seq[-_MIN_SPLICE_CLIP_SEED_MATCH:]:
+        return 0
+    best_len = _MIN_SPLICE_CLIP_SEED_MATCH
+    mismatches = 0
+    prev_mismatch = -_MIN_SPLICE_CLIP_SEED_MATCH
+    for step in range(_MIN_SPLICE_CLIP_SEED_MATCH, limit):
+        if clip[-1 - step] == target_seq[-1 - step]:
+            if mismatches / (step + 1) <= _MAX_SPLICE_CLIP_ERROR_RATE:
+                best_len = step + 1
+        else:
+            mismatches += 1
+            if step - prev_mismatch < _MIN_SPLICE_CLIP_SEED_MATCH:
+                break
+            if mismatches / (step + 1) > _MAX_SPLICE_CLIP_ERROR_RATE:
+                break
+            prev_mismatch = step
+    return best_len
+
+
+def _rescue_splice_clips(
+    sequence,
+    reference_blocks,
+    splice_junctions,
+    retained_start,
+    retained_end,
+    view_start,
+    view_end,
+    query_alignment_start,
+    query_alignment_end,
+    query_interval,
+    splice_clip_targets,
+):
+    """Rescue splice-verified terminal soft clips against adjacent annotated exons.
+
+    Never fabricates bases: only extends ``retained_start``/``retained_end`` into
+    already-sequenced read bases that match the adjacent annotated exon across
+    the splice junction, attaching the corresponding genomic coordinates and
+    splice junction.
+    """
+    if not splice_clip_targets or not reference_blocks:
+        return retained_start, retained_end, reference_blocks, splice_junctions, None, None
+
+    left_targets, right_targets = splice_clip_targets
+    blocks = list(reference_blocks)
+    junctions = list(splice_junctions)
+    left_rescue = None
+    right_rescue = None
+
+    # Right soft clip rescue
+    if (
+        right_targets
+        and retained_end < view_end
+        and retained_end == query_alignment_end
+    ):
+        last_qs, last_qe, last_rs, last_re = blocks[-1]
+        if last_qe == query_alignment_end:
+            best = None
+            tied = False
+            for overalign in range(_MAX_SPLICE_CLIP_OVERALIGN + 1):
+                boundary_0 = last_re - overalign
+                if boundary_0 <= last_rs:
+                    break
+                if query_interval is not None and last_qe - overalign < query_interval[1]:
+                    break
+                candidates = right_targets.get(boundary_0)
+                if not candidates:
+                    continue
+                clip_upper = sequence[last_qe:view_end].upper()
+                over_upper = sequence[last_qe - overalign : last_qe].upper() if overalign else ""
+                for adj_start_0, adj_seq in candidates:
+                    if overalign and adj_seq[:overalign] != over_upper:
+                        continue
+                    matched = _match_splice_clip_right(clip_upper, adj_seq[overalign:])
+                    if matched <= 0:
+                        continue
+                    cand = (matched, -overalign, boundary_0, adj_start_0, overalign)
+                    if best is None or cand[:2] > best[:2]:
+                        best = cand
+                        tied = False
+                    elif cand[:2] == best[:2] and (boundary_0, adj_start_0) != (best[2], best[3]):
+                        tied = True
+            if best is not None and not tied:
+                matched, _neg_d, boundary_0, adj_start_0, overalign = best
+                if overalign:
+                    blocks[-1] = (last_qs, last_qe - overalign, last_rs, boundary_0)
+                rescued_qs = last_qe - overalign
+                rescued_qe = last_qe + matched
+                rescued_rs = adj_start_0
+                rescued_re = adj_start_0 + overalign + matched
+                blocks.append((rescued_qs, rescued_qe, rescued_rs, rescued_re))
+                junction = (boundary_0, adj_start_0)
+                if junction not in junctions:
+                    junctions.append(junction)
+                retained_end = rescued_qe
+                right_rescue = (rescued_qs, rescued_qe, rescued_rs, rescued_re)
+
+    # Left soft clip rescue
+    if (
+        left_targets
+        and retained_start > view_start
+        and retained_start == query_alignment_start
+    ):
+        first_qs, first_qe, first_rs, first_re = blocks[0]
+        if first_qs == query_alignment_start:
+            best = None
+            tied = False
+            for overalign in range(_MAX_SPLICE_CLIP_OVERALIGN + 1):
+                boundary_0 = first_rs + overalign
+                if boundary_0 >= first_re:
+                    break
+                if query_interval is not None and first_qs + overalign > query_interval[0]:
+                    break
+                candidates = left_targets.get(boundary_0)
+                if not candidates:
+                    continue
+                clip_upper = sequence[view_start:first_qs].upper()
+                over_upper = sequence[first_qs : first_qs + overalign].upper() if overalign else ""
+                for adj_end_0, adj_seq in candidates:
+                    if overalign and adj_seq[-overalign:] != over_upper:
+                        continue
+                    target_slice = adj_seq[:-overalign] if overalign else adj_seq
+                    matched = _match_splice_clip_left(clip_upper, target_slice)
+                    if matched <= 0:
+                        continue
+                    cand = (matched, -overalign, boundary_0, adj_end_0, overalign)
+                    if best is None or cand[:2] > best[:2]:
+                        best = cand
+                        tied = False
+                    elif cand[:2] == best[:2] and (boundary_0, adj_end_0) != (best[2], best[3]):
+                        tied = True
+            if best is not None and not tied:
+                matched, _neg_d, boundary_0, adj_end_0, overalign = best
+                if overalign:
+                    blocks[0] = (first_qs + overalign, first_qe, boundary_0, first_re)
+                rescued_qs = first_qs - matched
+                rescued_qe = first_qs + overalign
+                rescued_re = adj_end_0
+                rescued_rs = adj_end_0 - overalign - matched
+                blocks.insert(0, (rescued_qs, rescued_qe, rescued_rs, rescued_re))
+                junction = (adj_end_0, boundary_0)
+                if junction not in junctions:
+                    junctions.append(junction)
+                retained_start = rescued_qs
+                left_rescue = (rescued_qs, rescued_qe, rescued_rs, rescued_re)
+
+    if left_rescue is None and right_rescue is None:
+        return retained_start, retained_end, reference_blocks, splice_junctions, None, None
+    junctions.sort()
+    return retained_start, retained_end, tuple(blocks), tuple(junctions), left_rescue, right_rescue
+
+
 class ReadCollector:
     """
     ReadCollector holds options related to extracting reads from SAM/BAM alignment files
@@ -207,6 +471,7 @@ class ReadCollector:
         trim_poly_a=TRIM_POLY_A,
         read_filter=None,
         match_mitochondrion_by_length=MATCH_MITOCHONDRION_BY_LENGTH,
+        rescue_annotated_splice_clips=RESCUE_ANNOTATED_SPLICE_CLIPS,
     ):
         """
         Parameters
@@ -263,6 +528,7 @@ class ReadCollector:
         self.use_duplicate_reads = use_duplicate_reads
         self.min_mapping_quality = min_mapping_quality
         self.use_soft_clipped_bases = use_soft_clipped_bases
+        self.rescue_annotated_splice_clips = bool(rescue_annotated_splice_clips)
         self.merge_overlapping_fragments = merge_overlapping_fragments
         self.use_reads_without_base_qualities = use_reads_without_base_qualities
         if read_end_profile is not None:
@@ -389,6 +655,8 @@ class ReadCollector:
         if self.match_mitochondrion_by_length:
             # Recorded only when set, so existing results and their provenance are unchanged.
             parameters["match_mitochondrion_by_length"] = True
+        if not self.rescue_annotated_splice_clips:
+            parameters["rescue_annotated_splice_clips"] = False
         return parameters
 
     def profile_for_read_group(self, group: str) -> ReadEndProfile | None:
@@ -689,14 +957,14 @@ class ReadCollector:
 
         return read_start, read_end, None
 
-    def _retained_read_bounds(self, pysam_aligned_segment, sequence_length, query_interval):
-        """Return ``(retained_start, retained_end, view)`` or ``None`` if blocked by a barrier."""
+    def _retained_read_bounds_with_limits(self, pysam_aligned_segment, sequence_length, query_interval):
+        """Return ``(retained_start, retained_end, view, view_start, view_end)`` or ``None``."""
         view = None
-        retained_start, retained_end = 0, sequence_length
+        view_start, view_end = 0, sequence_length
         if (self.infer_read_ends or self.read_end_profile is not None
                 or self.trim_adapters or self.trim_poly_a):
             view = self.read_sequence_view(pysam_aligned_segment)
-            retained_start, retained_end = view.start, view.end
+            view_start, view_end = view.start, view.end
             if view.barrier_intervals:
                 # One observed allele must fit wholly on one usable side. An
                 # insertion at a barrier cannot be rescued by joining its flanks.
@@ -706,12 +974,23 @@ class ReadCollector:
                               if start <= query_interval[0] <= query_interval[1] <= end]
                 if len(candidates) != 1:
                     return None
-                retained_start, retained_end = candidates[0]
+                view_start, view_end = candidates[0]
+        retained_start, retained_end = view_start, view_end
         if not self.use_soft_clipped_bases:
             retained_start = max(retained_start, pysam_aligned_segment.query_alignment_start)
             retained_end = min(retained_end, pysam_aligned_segment.query_alignment_end)
         if view is not None:
             view = view._replace(start=retained_start, end=retained_end)
+        return retained_start, retained_end, view, view_start, view_end
+
+    def _retained_read_bounds(self, pysam_aligned_segment, sequence_length, query_interval):
+        """Return ``(retained_start, retained_end, view)`` or ``None`` if blocked by a barrier."""
+        bounds = self._retained_read_bounds_with_limits(
+            pysam_aligned_segment, sequence_length, query_interval
+        )
+        if bounds is None:
+            return None
+        retained_start, retained_end, view, _view_start, _view_end = bounds
         return retained_start, retained_end, view
 
     def _apply_read_end_and_clip_trimming(
@@ -721,23 +1000,63 @@ class ReadCollector:
         base0_reference_positions,
         base_qualities,
         query_interval,
+        splice_clip_targets=None,
+        splice_junctions=(),
     ):
-        """Apply optional read-end barrier/trimming and soft-clip exclusion.
+        """Apply optional read-end barrier/trimming, splice-clip rescue, and soft-clip exclusion.
 
-        Returns ``(sequence, base0_reference_positions, base_qualities, retained_start, view)``
+        Returns ``(sequence, base0_reference_positions, base_qualities, retained_start, view, splice_junctions)``
         or ``None`` when an internal read-end barrier excludes the allele.
         """
-        bounds = self._retained_read_bounds(pysam_aligned_segment, len(sequence), query_interval)
+        bounds = self._retained_read_bounds_with_limits(
+            pysam_aligned_segment, len(sequence), query_interval
+        )
         if bounds is None:
             return None
-        retained_start, retained_end, view = bounds
+        retained_start, retained_end, view, view_start, view_end = bounds
+        if (
+            splice_clip_targets
+            and not self.use_soft_clipped_bases
+            and self.rescue_annotated_splice_clips
+        ):
+            blocks = AlleleRead._reference_blocks(base0_reference_positions)
+            (
+                retained_start,
+                retained_end,
+                _new_blocks,
+                splice_junctions,
+                left_rescue,
+                right_rescue,
+            ) = _rescue_splice_clips(
+                sequence=sequence,
+                reference_blocks=blocks,
+                splice_junctions=splice_junctions,
+                retained_start=retained_start,
+                retained_end=retained_end,
+                view_start=view_start,
+                view_end=view_end,
+                query_alignment_start=pysam_aligned_segment.query_alignment_start,
+                query_alignment_end=pysam_aligned_segment.query_alignment_end,
+                query_interval=query_interval,
+                splice_clip_targets=splice_clip_targets,
+            )
+            if left_rescue is not None or right_rescue is not None:
+                base0_reference_positions = list(base0_reference_positions)
+                if left_rescue is not None:
+                    lqs, lqe, lrs, lre = left_rescue
+                    base0_reference_positions[lqs:lqe] = list(range(lrs, lre))
+                if right_rescue is not None:
+                    rqs, rqe, rrs, rre = right_rescue
+                    base0_reference_positions[rqs:rqe] = list(range(rrs, rre))
+                if view is not None:
+                    view = view._replace(start=retained_start, end=retained_end)
         # One slice and one coordinate shift for both policies. Allele and SA
         # intervals came from the unchanged original CIGAR/SEQ.
         if retained_start != 0 or retained_end != len(sequence):
             sequence = sequence[retained_start:retained_end]
             base0_reference_positions = base0_reference_positions[retained_start:retained_end]
             base_qualities = base_qualities[retained_start:retained_end]
-        return sequence, base0_reference_positions, base_qualities, retained_start, view
+        return sequence, base0_reference_positions, base_qualities, retained_start, view, splice_junctions
 
     def locus_read_from_pysam_aligned_segment(
         self,
@@ -749,6 +1068,7 @@ class ReadCollector:
         trimmed_alt=None,
         shared_positions=None,
         library_id=None,
+        splice_clip_targets=None,
     ):
         """
         Create LocusRead from pysam.AlignedSegment object and the start/end indices
@@ -834,12 +1154,19 @@ class ReadCollector:
         footprint = AlleleQualityFootprint.from_alignment(
             source_alignments[0], sequence, base_qualities, base0_reference_positions, query_interval,
             None if normalized_indel_interval is None else normalized_indel_interval[1])
+        splice_junctions = self._splice_junctions(pysam_aligned_segment)
         trimmed = self._apply_read_end_and_clip_trimming(
-            pysam_aligned_segment, sequence, base0_reference_positions, base_qualities, query_interval
+            pysam_aligned_segment,
+            sequence,
+            base0_reference_positions,
+            base_qualities,
+            query_interval,
+            splice_clip_targets=splice_clip_targets,
+            splice_junctions=splice_junctions,
         )
         if trimmed is None:
             return None
-        sequence, base0_reference_positions, base_qualities, retained_start, view = trimmed
+        sequence, base0_reference_positions, base_qualities, retained_start, view, splice_junctions = trimmed
         if read_base0_start_inclusive is not None:
             read_base0_start_inclusive -= retained_start
         if read_base0_end_exclusive is not None:
@@ -854,7 +1181,7 @@ class ReadCollector:
             read_base0_start_inclusive=read_base0_start_inclusive,
             read_base0_end_exclusive=read_base0_end_exclusive,
             source_read_count=1,
-            splice_junctions=self._splice_junctions(pysam_aligned_segment),
+            splice_junctions=splice_junctions,
             source_alignments=source_alignments,
             source_alignment_paths=source_alignment_paths_from_pysam(
                 pysam_aligned_segment, source_alignments, query_interval),
@@ -874,6 +1201,7 @@ class ReadCollector:
         trimmed_ref=None,
         trimmed_alt=None,
         library_id=None,
+        splice_clip_targets=None,
     ):
         """Build a ``CompactLocusRead`` directly from CIGAR blocks without per-base lists/dicts."""
         cigartuples = getattr(pysam_aligned_segment, "cigartuples", None)
@@ -887,6 +1215,7 @@ class ReadCollector:
                 trimmed_ref=trimmed_ref,
                 trimmed_alt=trimmed_alt,
                 library_id=library_id,
+                splice_clip_targets=splice_clip_targets,
             )
             return None if read is None else _CompactLocusRead.from_locus_read(read)
 
@@ -982,10 +1311,39 @@ class ReadCollector:
             None if normalized_indel_interval is None else normalized_indel_interval[1],
         )
 
-        bounds = self._retained_read_bounds(pysam_aligned_segment, len(sequence), query_interval)
+        bounds = self._retained_read_bounds_with_limits(
+            pysam_aligned_segment, len(sequence), query_interval
+        )
         if bounds is None:
             return None
-        retained_start, retained_end, view = bounds
+        retained_start, retained_end, view, view_start, view_end = bounds
+        if (
+            splice_clip_targets
+            and not self.use_soft_clipped_bases
+            and self.rescue_annotated_splice_clips
+        ):
+            (
+                retained_start,
+                retained_end,
+                reference_blocks,
+                splice_junctions,
+                left_rescue,
+                right_rescue,
+            ) = _rescue_splice_clips(
+                sequence=sequence,
+                reference_blocks=reference_blocks,
+                splice_junctions=splice_junctions,
+                retained_start=retained_start,
+                retained_end=retained_end,
+                view_start=view_start,
+                view_end=view_end,
+                query_alignment_start=pysam_aligned_segment.query_alignment_start,
+                query_alignment_end=pysam_aligned_segment.query_alignment_end,
+                query_interval=query_interval,
+                splice_clip_targets=splice_clip_targets,
+            )
+            if (left_rescue is not None or right_rescue is not None) and view is not None:
+                view = view._replace(start=retained_start, end=retained_end)
         if retained_start != 0 or retained_end != len(sequence):
             sequence = sequence[retained_start:retained_end]
             reference_blocks = _slice_reference_blocks(reference_blocks, retained_start, retained_end)
@@ -1060,6 +1418,7 @@ class ReadCollector:
         trimmed_ref=None,
         trimmed_alt=None,
         library_id=None,
+        splice_clip_targets=None,
     ):
         """Return ``LocusRead`` objects overlapping a locus.
 
@@ -1076,6 +1435,7 @@ class ReadCollector:
             trimmed_alt=trimmed_alt,
             compact=False,
             library_id=library_id,
+            splice_clip_targets=splice_clip_targets,
         )
 
     def collect_locus_reads_with_optional_compaction(
@@ -1089,6 +1449,7 @@ class ReadCollector:
         trimmed_alt=None,
         compact=False,
         library_id=None,
+        splice_clip_targets=None,
     ):
         """
         Collect public LocusReads or compact internal equivalents.
@@ -1167,6 +1528,7 @@ class ReadCollector:
                     trimmed_ref=trimmed_ref,
                     trimmed_alt=trimmed_alt,
                     library_id=library_id,
+                    splice_clip_targets=splice_clip_targets,
                 )
                 if read is not None:
                     reads.append(read)
@@ -1181,6 +1543,7 @@ class ReadCollector:
                     trimmed_alt=trimmed_alt,
                     shared_positions=shared_positions,
                     library_id=library_id,
+                    splice_clip_targets=splice_clip_targets,
                 )
             else:
                 extra_kwargs = {"library_id": library_id} if library_id is not None else {}
@@ -1296,6 +1659,15 @@ class ReadCollector:
         kwargs = dict(alignment_file=alignment_file, chromosome=chromosome, **locus.collection_arguments())
         if library_id is not None:
             kwargs["library_id"] = library_id
+        if self.rescue_annotated_splice_clips and not self.use_soft_clipped_bases:
+            splice_clip_targets = _annotated_splice_clip_targets_for_variant(variant)
+            if splice_clip_targets is not None:
+                has_stock_get_locus_reads = (
+                    type(self).get_locus_reads is ReadCollector.get_locus_reads
+                    and "get_locus_reads" not in self.__dict__
+                )
+                if compact or has_stock_get_locus_reads:
+                    kwargs["splice_clip_targets"] = splice_clip_targets
         if compact:
             return self.collect_locus_reads_with_optional_compaction(compact=True, **kwargs)
         return self.get_locus_reads(**kwargs)
@@ -1445,6 +1817,7 @@ class ReadCollector:
         trimmed_base1_start=None,
         trimmed_ref=None,
         trimmed_alt=None,
+        splice_clip_targets=None,
     ):
         """Build a ``CompactLocusRead`` reusing per-read decoded CIGAR/sequence/qualities (#89)."""
         reference_interval_size = base0_end_exclusive - base0_start_inclusive
@@ -1514,16 +1887,46 @@ class ReadCollector:
             None if normalized_indel_interval is None else normalized_indel_interval[1],
         )
 
-        bounds = self._retained_read_bounds(pysam_aligned_segment, len(sequence), query_interval)
+        bounds = self._retained_read_bounds_with_limits(
+            pysam_aligned_segment, len(sequence), query_interval
+        )
         if bounds is None:
             return None
-        retained_start, retained_end, view = bounds
+        retained_start, retained_end, view, view_start, view_end = bounds
         out_sequence = sequence
         out_blocks = reference_blocks
         out_qualities = base_qualities
+        out_junctions = splice_junctions
+        if (
+            splice_clip_targets
+            and not self.use_soft_clipped_bases
+            and self.rescue_annotated_splice_clips
+        ):
+            (
+                retained_start,
+                retained_end,
+                out_blocks,
+                out_junctions,
+                left_rescue,
+                right_rescue,
+            ) = _rescue_splice_clips(
+                sequence=sequence,
+                reference_blocks=out_blocks,
+                splice_junctions=out_junctions,
+                retained_start=retained_start,
+                retained_end=retained_end,
+                view_start=view_start,
+                view_end=view_end,
+                query_alignment_start=pysam_aligned_segment.query_alignment_start,
+                query_alignment_end=pysam_aligned_segment.query_alignment_end,
+                query_interval=query_interval,
+                splice_clip_targets=splice_clip_targets,
+            )
+            if (left_rescue is not None or right_rescue is not None) and view is not None:
+                view = view._replace(start=retained_start, end=retained_end)
         if retained_start != 0 or retained_end != len(sequence):
             out_sequence = sequence[retained_start:retained_end]
-            out_blocks = _slice_reference_blocks(reference_blocks, retained_start, retained_end)
+            out_blocks = _slice_reference_blocks(out_blocks, retained_start, retained_end)
             out_qualities = base_qualities[retained_start:retained_end]
 
         if read_base0_start_inclusive is not None:
@@ -1541,7 +1944,7 @@ class ReadCollector:
             read_base0_start_inclusive=read_base0_start_inclusive,
             read_base0_end_exclusive=read_base0_end_exclusive,
             source_read_count=1,
-            splice_junctions=splice_junctions,
+            splice_junctions=out_junctions,
             source_alignments=source_alignments,
             source_alignment_paths=source_alignment_paths_from_pysam(
                 pysam_aligned_segment, source_alignments, query_interval),
@@ -1561,6 +1964,12 @@ class ReadCollector:
         in ``batch`` (#89).
         """
         per_variant_reads = [[] for _ in batch]
+        per_variant_splice_targets = [
+            _annotated_splice_clip_targets_for_variant(variant)
+            if (self.rescue_annotated_splice_clips and not self.use_soft_clipped_bases)
+            else None
+            for variant, _v_before, _v_after, _args in batch
+        ]
         for aligned_segment in alignment_file.fetch(chromosome, win_start, win_end):
             seg_start = getattr(aligned_segment, "reference_start", None)
             seg_end = getattr(aligned_segment, "reference_end", None)
@@ -1581,7 +1990,10 @@ class ReadCollector:
                     if aligned_segment.get_overlap(v_before, v_after) == 0:
                         continue
                     read = self._compact_locus_read_from_pysam_aligned_segment(
-                        aligned_segment, library_id=library_id, **args
+                        aligned_segment,
+                        library_id=library_id,
+                        splice_clip_targets=per_variant_splice_targets[idx],
+                        **args,
                     )
                     if read is not None:
                         per_variant_reads[idx].append(read)
@@ -1629,6 +2041,7 @@ class ReadCollector:
                     source_alignments=source_alignments,
                     is_primary=is_primary,
                     is_secondary=is_secondary,
+                    splice_clip_targets=per_variant_splice_targets[idx],
                     **args,
                 )
                 if read is not None:

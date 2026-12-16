@@ -14,9 +14,10 @@
 
 from numbers import Integral
 
-from .allele_read_helpers import get_single_allele_from_reads
+from .allele_read_helpers import get_single_allele_from_reads, trim_low_quality_flanks
 from .assembly import iterative_overlap_assembly
 from .default_parameters import (
+    MIN_FLANK_BASE_QUALITY,
     MIN_VARIANT_SEQUENCE_COVERAGE,
     VARIANT_SEQUENCE_LENGTH,
     VARIANT_SEQUENCE_ASSEMBLY,
@@ -44,7 +45,8 @@ class VariantSequenceCreator:
             preferred_sequence_length=VARIANT_SEQUENCE_LENGTH,
             variant_sequence_assembly=VARIANT_SEQUENCE_ASSEMBLY,
             min_assembly_overlap_size=MIN_VARIANT_SEQUENCE_ASSEMBLY_OVERLAP_SIZE,
-            min_flanking_sequence_length=0):
+            min_flanking_sequence_length=0,
+            min_flank_base_quality=MIN_FLANK_BASE_QUALITY):
         """
         Parameters
         ----------
@@ -79,11 +81,17 @@ class VariantSequenceCreator:
             raise ValueError("preferred_sequence_length must be non-negative")
         if min_flanking_sequence_length < 0:
             raise ValueError("min_flanking_sequence_length must be non-negative")
+        if (min_flank_base_quality is not None
+                and (isinstance(min_flank_base_quality, bool)
+                     or not isinstance(min_flank_base_quality, Integral)
+                     or min_flank_base_quality < 0)):
+            raise ValueError("min_flank_base_quality must be a non-negative integer or None")
         self.min_variant_sequence_coverage = min_variant_sequence_coverage
         self.preferred_sequence_length = preferred_sequence_length
         self.variant_sequence_assembly = variant_sequence_assembly
         self.min_assembly_overlap_size = min_assembly_overlap_size
         self.min_flanking_sequence_length = min_flanking_sequence_length
+        self.min_flank_base_quality = 0 if min_flank_base_quality is None else int(min_flank_base_quality)
 
     def reads_to_variant_sequences(
             self,
@@ -111,6 +119,7 @@ class VariantSequenceCreator:
         if len(variant_reads) == 0:
             return []
 
+        variant_reads = trim_low_quality_flanks(variant_reads, self.min_flank_base_quality)
         alt_seq, variant_reads = get_single_allele_from_reads(variant_reads)
 
         # the number of context nucleotides on either side of the variant

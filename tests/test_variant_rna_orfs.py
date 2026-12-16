@@ -250,10 +250,10 @@ def test_colo829_dynll2_original_rna_separates_merged_and_single_read_spans():
     candidate = max(candidates, key=lambda p: p['rna_support']['fragments'])
     assert candidate['reference_protein_window'] == 'MPSLGALRCVCLWCV'
     assert candidate['mutation_interval'] == [4, 5]
-    assert candidate['rna_support']['fragments'] == 30
-    assert candidate['coding_support']['allele_observation_span_support']['fragments'] == 21
-    assert candidate['coding_support']['single_read_span_support']['fragments'] == 15
-    assert candidate['coding_support']['minimum_fragment_depth'] == 24
+    assert candidate['rna_support']['fragments'] == 35
+    assert candidate['coding_support']['allele_observation_span_support']['fragments'] == 13
+    assert candidate['coding_support']['single_read_span_support']['fragments'] == 7
+    assert candidate['coding_support']['minimum_fragment_depth'] == 17
     assert candidate['sequence_extent'] == 'partial_coding_candidate'
     assert not candidate['translation_observed']
 

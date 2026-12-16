@@ -20,6 +20,7 @@ from typing import Iterable, TYPE_CHECKING
 from numbers import Integral
 
 from .default_parameters import (
+    MIN_FLANK_BASE_QUALITY,
     MIN_TRANSCRIPT_PREFIX_LENGTH,
     MAX_REFERENCE_TRANSCRIPT_MISMATCHES,
     COUNT_MISMATCHES_AFTER_VARIANT,
@@ -33,7 +34,11 @@ from .default_parameters import (
     protein_sequence_length_for_peptide_length,
 )
 
-from .allele_read_helpers import get_single_allele_from_reads, group_unique_sequences
+from .allele_read_helpers import (
+    get_single_allele_from_reads,
+    group_unique_sequences,
+    trim_low_quality_flanks,
+)
 from .assembly import iterative_overlap_assembly, merge_identical_sequences
 from .genetic_code import translate_cdna
 from .protein_sequence_helpers import (
@@ -90,7 +95,8 @@ class ProteinSequenceCreator:
             min_assembly_overlap_size=MIN_VARIANT_SEQUENCE_ASSEMBLY_OVERLAP_SIZE,
             protein_sequence_preference=PROTEIN_SEQUENCE_PREFERENCE,
             protein_context_peptide_length=PROTEIN_CONTEXT_PEPTIDE_LENGTH,
-            min_protein_sequence_support_fraction=MIN_PROTEIN_SEQUENCE_SUPPORT_FRACTION):
+            min_protein_sequence_support_fraction=MIN_PROTEIN_SEQUENCE_SUPPORT_FRACTION,
+            min_flank_base_quality=MIN_FLANK_BASE_QUALITY):
         """
         Parameters
         ----------
@@ -157,6 +163,11 @@ class ProteinSequenceCreator:
         if (isinstance(protein_sequence_length, bool)
                 or not isinstance(protein_sequence_length, Integral) or protein_sequence_length < 0):
             raise ValueError("protein_sequence_length must be a non-negative integer or None")
+        if (min_flank_base_quality is not None
+                and (isinstance(min_flank_base_quality, bool)
+                     or not isinstance(min_flank_base_quality, Integral)
+                     or min_flank_base_quality < 0)):
+            raise ValueError("min_flank_base_quality must be a non-negative integer or None")
         self.protein_sequence_preference = protein_sequence_preference
         self.protein_context_peptide_length = protein_context_peptide_length
         self.min_protein_sequence_support_fraction = min_protein_sequence_support_fraction
@@ -167,6 +178,7 @@ class ProteinSequenceCreator:
         self.count_mismatches_after_variant = count_mismatches_after_variant
         self.variant_sequence_assembly = variant_sequence_assembly
         self.min_assembly_overlap_size = min_assembly_overlap_size
+        self.min_flank_base_quality = 0 if min_flank_base_quality is None else int(min_flank_base_quality)
 
         # Two extra bases suffice for a partial leading codon and center odd
         # SNV windows in every phase; support mode keeps three.
@@ -192,7 +204,8 @@ class ProteinSequenceCreator:
             preferred_sequence_length=cdna_length,
             variant_sequence_assembly=self.variant_sequence_assembly,
             min_assembly_overlap_size=self.min_assembly_overlap_size,
-            min_flanking_sequence_length=self.min_transcript_prefix_length)
+            min_flanking_sequence_length=self.min_transcript_prefix_length,
+            min_flank_base_quality=self.min_flank_base_quality)
 
     def candidate_context_lengths(self):
         """A bounded ladder keeps short-context support available for ranking."""
@@ -507,6 +520,7 @@ class ProteinSequenceCreator:
             sequences = initial_variant_sequences_from_reads(
                 reads, max_nucleotides_before_variant=before, max_nucleotides_after_variant=after)
             return trim_variant_sequences(sequences, self.min_variant_sequence_coverage)
+        reads = trim_low_quality_flanks(reads, self.min_flank_base_quality)
         transcript_read_groups = self._transcript_read_groups(reads)
         if transcript_read_groups is None:
             return self._variant_sequences_from_compatible_reads(variant, reads)

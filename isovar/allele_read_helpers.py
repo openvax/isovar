@@ -100,6 +100,78 @@ def group_unique_sequences(
     return groups
 
 
+def trim_low_quality_flanks(allele_reads, min_flank_base_quality):
+    """Trim low-quality flanking bases outward from the variant locus.
+
+    Mirrors ``trim_N_nucleotides`` using per-base Phred qualities so low-quality
+    read-end decay (e.g. Illumina Q2-Q9 tails or ONT quality dips) does not
+    fracture consensus read support or inflate unique assembly substrings.
+
+    The variant allele itself is never modified. Reads with ``quality_scores``
+    unavailable (``None``) or whose flanking bases all meet the threshold are
+    returned as the exact original objects.
+    """
+    if not min_flank_base_quality or min_flank_base_quality <= 0:
+        return list(allele_reads)
+    trimmed = []
+    for read in allele_reads:
+        qualities = getattr(read, "quality_scores", None)
+        if qualities is None:
+            trimmed.append(read)
+            continue
+        plen = len(read.prefix)
+        alen = len(read.allele)
+        slen = len(read.suffix)
+        # Never erase flanks on reads whose variant allele itself fails the quality
+        # threshold; doing so would turn a low-quality discordant read into a
+        # vacuous empty-flank match against every candidate sequence.
+        if any(
+            q is not None and q < min_flank_base_quality
+            for q in qualities[plen : plen + alen]
+        ):
+            trimmed.append(read)
+            continue
+        p_keep = 0
+        for step in range(1, plen + 1):
+            q = qualities[plen - step]
+            if q is not None and q < min_flank_base_quality:
+                break
+            p_keep = step
+        s_keep = 0
+        for step in range(slen):
+            q = qualities[plen + alen + step]
+            if q is not None and q < min_flank_base_quality:
+                break
+            s_keep = step + 1
+        if p_keep == 0 and s_keep == 0 and (plen > 0 or slen > 0):
+            trimmed.append(read)
+            continue
+        start = plen - p_keep
+        end = plen + alen + s_keep
+        if start == 0 and end == len(read.sequence):
+            trimmed.append(read)
+            continue
+        trimmed.append(AlleleRead(
+            prefix=read.prefix[start:] if p_keep else "",
+            allele=read.allele,
+            suffix=read.suffix[:s_keep],
+            name=read.name,
+            source_read_count=read.source_read_count,
+            reference_blocks=AlleleRead._slice_reference_blocks(
+                read.reference_blocks, start, end
+            ),
+            splice_junctions=read.splice_junctions,
+            compatible_transcript_ids=read.compatible_transcript_ids,
+            source_alignments=read.source_alignments,
+            source_alignment_paths=read.source_alignment_paths,
+            source_read_views=read.source_read_views,
+            quality_scores=qualities[start:end],
+            source_allele_qualities=read.source_allele_qualities,
+            is_secondary=getattr(read, "is_secondary", None),
+        ))
+    return trimmed
+
+
 def allele_reads_from_locus_reads(locus_reads):
     """
     Attempt to convert each LocusRead object to an AlleleRead and return
