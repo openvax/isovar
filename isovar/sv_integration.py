@@ -43,7 +43,7 @@ from .read_collector import ReadCollector
 from .read_evidence import ReadEvidence
 from .sv_rna import reconstruct_sv_rna
 from .sv_rna_orf_export import export_sv_rna_orfs
-from .sv_rna_relations import EVENT_LINKED_RELATIONS
+from .sv_rna_relations import EVENT_LINKED_RELATIONS, RETAINED_INTRON_RELATIONS
 from .sv_source_preparation import prepare_sv_source_record
 from .sv_sources import SVSourceRecord, read_sv_source
 from .translation_key import TranslationKey
@@ -300,12 +300,17 @@ def _observation_to_allele_read(obs_key: str, obs: dict[str, Any]) -> AlleleRead
     )
 
 
-def _witness_reads_from_path(path: dict[str, Any], observations: dict[str, Any]) -> list[AlleleRead]:
-    """Collect deduplicated supporting read proxies for an event-linked SV path."""
+def _witness_reads_from_path(path: dict[str, Any], observations: dict[str, Any], *, include_retained_introns: bool = False) -> list[AlleleRead]:
+    """Collect deduplicated supporting read proxies for an SV path."""
     obs_keys: list[str] = []
     seen_keys: set[str] = set()
+    allowed_relations = (
+        set(EVENT_LINKED_RELATIONS) | set(RETAINED_INTRON_RELATIONS)
+        if include_retained_introns
+        else set(EVENT_LINKED_RELATIONS)
+    )
     for j in path.get("junctions") or ():
-        if j.get("relation") in EVENT_LINKED_RELATIONS:
+        if j.get("relation") in allowed_relations:
             for key in j.get("direct_observations") or ():
                 if key not in seen_keys:
                     seen_keys.add(key)
@@ -378,6 +383,7 @@ def reconstruct_sv_protein_sequences(
     max_queries=_DEFAULT_SV_MAX_QUERIES,
     max_paths=_DEFAULT_SV_MAX_PATHS,
     include_regional_candidates=True,
+    include_retained_introns=True,
     exon_anchored_clips=False,
     include_exploratory_orfs=False,
 ):
@@ -457,24 +463,40 @@ def reconstruct_sv_protein_sequences(
             max_queries=max_queries,
             max_paths=max_paths,
             include_regional_candidates=include_regional_candidates,
+            include_retained_introns=include_retained_introns,
             exon_anchored_clips=use_exon_clips,
         )
         view_results.append(res)
         observations = res.get("observations") or {}
 
         for path in res.get("paths") or ():
-            path_reads = _witness_reads_from_path(path, observations)
+            path_reads = _witness_reads_from_path(
+                path, observations, include_retained_introns=include_retained_introns
+            )
             path_has_event_junction = any(
                 j.get("relation") in EVENT_LINKED_RELATIONS
                 for j in (path.get("junctions") or ())
             )
-            if path_has_event_junction:
+            path_has_retained_intron = include_retained_introns and any(
+                j.get("relation") in RETAINED_INTRON_RELATIONS
+                for j in (path.get("junctions") or ())
+            )
+            if path_has_event_junction or path_has_retained_intron:
                 for rd in path_reads:
                     all_event_reads.setdefault(rd.source_alignments, rd)
 
+            admitted_relations = (
+                set(EVENT_LINKED_RELATIONS) | set(RETAINED_INTRON_RELATIONS)
+                if include_retained_introns
+                else set(EVENT_LINKED_RELATIONS)
+            )
             for tr in path.get("translations") or ():
                 dep_rels = tr.get("departure_relations") or ()
-                if not any(rel in EVENT_LINKED_RELATIONS for rel in dep_rels):
+                is_event_linked = any(rel in EVENT_LINKED_RELATIONS for rel in dep_rels)
+                is_retained_intron = include_retained_introns and any(
+                    rel in RETAINED_INTRON_RELATIONS for rel in dep_rels
+                )
+                if not (is_event_linked or is_retained_intron):
                     continue
                 aa = (tr.get("amino_acids") or "").strip().upper().rstrip("*")
                 if not aa:
@@ -485,7 +507,7 @@ def reconstruct_sv_protein_sequences(
                 departures = [
                     int(fe["departure"])
                     for fe in (tr.get("frame_evidence") or ())
-                    if fe.get("departure") is not None and fe.get("departure_relation") in EVENT_LINKED_RELATIONS
+                    if fe.get("departure") is not None and fe.get("departure_relation") in admitted_relations
                 ]
                 mut_start = max(0, (min(departures) - t_start) // 3) if departures else 0
                 mut_start = min(mut_start, max(0, len(aa) - 1))
@@ -505,7 +527,7 @@ def reconstruct_sv_protein_sequences(
                         view_id=view.view_id,
                         path_id=path.get("path_id", ""),
                         departure_relations=dep_rels,
-                        source_kind="sv_rna_annotated",
+                        source_kind="sv_rna_annotated" if is_event_linked else "sv_rna_retained_intron",
                     )
                 )
 
