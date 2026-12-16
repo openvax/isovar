@@ -175,10 +175,19 @@ def _write_chimeric_bam(tmp_path, *, contig_donor="1", contig_acceptor="2", n_re
     return bam_path
 
 
-def _write_sv_vcf(tmp_path, *, contig_donor="1", contig_acceptor="2", name="sv.vcf"):
+def _write_sv_vcf(
+    tmp_path,
+    *,
+    contig_donor="1",
+    contig_acceptor="2",
+    name="sv.vcf",
+    reference_header=None,
+):
     vcf_path = tmp_path / name
+    ref_line = f"##reference={reference_header}\n" if reference_header else ""
     vcf_path.write_text(
         "##fileformat=VCFv4.2\n"
+        f"{ref_line}"
         "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
         f"{contig_donor}\t1030\tBND_DONOR1_ACC2\tT\tT[{contig_acceptor}:2001[\t.\tPASS\tSVTYPE=BND\n"
     )
@@ -280,18 +289,76 @@ def test_load_sv_source_records_rejects_non_sv_object():
         load_sv_source_records([object()], reference_name="GRCh38")
 
 
-def test_cli_run_and_protein_sequences_with_sv_vcf_standalone_and_combined(tmp_path, monkeypatch):
+def test_run_isovar_auto_partitions_structural_variants_from_variants(tmp_path, monkeypatch, caplog):
+    """#830: run_isovar(variants=...) auto-partitions StructuralVariant objects into run_sv_variants."""
+    from varcode import Variant, VariantCollection, load_vcf
+
+    bam_path = _write_chimeric_bam(tmp_path)
+    sv_vcf = _write_sv_vcf(tmp_path)
+    genome = _make_fake_genome()
+    monkeypatch.setattr(StructuralVariant, "effects", lambda self: [])
+
+    # 1. VariantCollection loaded from SV VCF preserves VCF record ID as event_id
+    loaded_svs = load_vcf(str(sv_vcf), genome=genome, parse_structural_variants=True)
+    results = run_isovar(
+        variants=loaded_svs,
+        alignment_file=str(bam_path),
+        read_collector=ReadCollector(use_soft_clipped_bases=True),
+        protein_sequence_creator=ProteinSequenceCreator(),
+        nc_orf_catalog=None,
+    )
+    assert len(results) == 1
+    assert getattr(results[0].variant, "is_structural", False) is True
+    assert results[0].sv_rna_result["event_id"] == "BND_DONOR1_ACC2"
+    assert results[0].top_protein_sequence is not None
+    assert results[0].top_protein_sequence.amino_acids == EXPECTED_CHIMERIC_AA
+
+    # 2. Mixed small Variant + StructuralVariant + unresolved <INS> skips unresolved SV with warning
+    snv = Variant("1", 1010, "G", "A", genome=genome, normalize_contig_names=False)
+    sv = loaded_svs[0]
+    unresolved_ins = StructuralVariant("1", 1050, "INS", ref="A", alt="<INS>", genome=genome)
+    caplog.set_level("WARNING", logger="isovar")
+    mixed = run_isovar(
+        variants=VariantCollection([snv, sv, unresolved_ins]),
+        alignment_file=str(bam_path),
+        read_collector=ReadCollector(use_soft_clipped_bases=True),
+        protein_sequence_creator=ProteinSequenceCreator(),
+        nc_orf_catalog=None,
+    )
+    assert len(mixed) == 2
+    assert mixed[0].variant == snv
+    assert getattr(mixed[1].variant, "is_structural", False) is True
+    assert mixed[1].top_protein_sequence.amino_acids == EXPECTED_CHIMERIC_AA
+    assert "Skipping unresolved structural variant" in caplog.text
+
+    # 3. Path-like variants input parses structural variants directly
+    monkeypatch.setattr("varcode.reference.infer_genome", lambda name: (genome, False))
+    monkeypatch.setattr("varcode.vcf.infer_genome", lambda name: (genome, False))
+    sv_vcf_with_ref = _write_sv_vcf(tmp_path, name="sv_ref.vcf", reference_header="GRCh38")
+    from_path = run_isovar(
+        variants=sv_vcf_with_ref,
+        alignment_file=str(bam_path),
+        read_collector=ReadCollector(use_soft_clipped_bases=True),
+        nc_orf_catalog=None,
+    )
+    assert len(from_path) == 1
+    assert from_path[0].sv_rna_result["event_id"] == "BND_DONOR1_ACC2"
+    assert from_path[0].top_protein_sequence.amino_acids == EXPECTED_CHIMERIC_AA
+
+
+def test_cli_run_and_protein_sequences_with_sv_in_vcf_standalone_and_combined(tmp_path, monkeypatch):
     bam_path = _write_chimeric_bam(tmp_path)
     sv_vcf = _write_sv_vcf(tmp_path)
     genome = _make_fake_genome()
     monkeypatch.setattr(StructuralVariant, "effects", lambda self: [])
     monkeypatch.setattr("varcode.reference.infer_genome", lambda name: (genome, False))
+    monkeypatch.setattr("varcode.vcf.infer_genome", lambda name: (genome, False))
 
-    # 1. Standalone `isovar run --sv-vcf ...`
+    # 1. Standalone `isovar run --vcf <sv.vcf> ...`
     run_out = tmp_path / "sv_run.csv"
     commands.run([
         "run",
-        "--sv-vcf", str(sv_vcf),
+        "--vcf", str(sv_vcf),
         "--genome", "GRCh38",
         "--bam", str(bam_path),
         "--use-soft-clipped-bases",
@@ -303,11 +370,11 @@ def test_cli_run_and_protein_sequences_with_sv_vcf_standalone_and_combined(tmp_p
     assert df_run.loc[0, "protein_sequence"] == EXPECTED_CHIMERIC_AA
     assert df_run.loc[0, "num_alt_fragments"] == 3
 
-    # 2. Standalone `isovar protein-sequences --sv-vcf ...`
+    # 2. Standalone `isovar protein-sequences --vcf <sv.vcf> ...`
     prot_out = tmp_path / "sv_proteins.csv"
     commands.run([
         "protein-sequences",
-        "--sv-vcf", str(sv_vcf),
+        "--vcf", str(sv_vcf),
         "--genome", "GRCh38",
         "--bam", str(bam_path),
         "--use-soft-clipped-bases",
@@ -321,15 +388,15 @@ def test_cli_run_and_protein_sequences_with_sv_vcf_standalone_and_combined(tmp_p
     assert df_prot.loc[0, "num_supporting_fragments"] == 3
 
 
-def test_cli_run_combined_small_variants_and_sv_vcf(tmp_path, monkeypatch):
-    """Combined `--vcf` (b16 small variants) + `--sv-vcf` emits both in one unified DataFrame."""
-    sv_vcf = _write_sv_vcf(tmp_path)
+def test_cli_run_combined_small_variants_and_sv_via_repeatable_vcf(tmp_path, monkeypatch):
+    """Repeatable `--vcf` (b16 small variants + SV VCF) emits both in one unified DataFrame."""
+    sv_vcf = _write_sv_vcf(tmp_path, reference_header="GRCm38")
     monkeypatch.setattr(StructuralVariant, "effects", lambda self: [])
     out_csv = tmp_path / "combined_run.csv"
     commands.run([
         "run",
         "--vcf", data_path("data/b16.f10/b16.vcf"),
-        "--sv-vcf", str(sv_vcf),
+        "--vcf", str(sv_vcf),
         "--bam", data_path("data/b16.f10/b16.combined.sorted.bam"),
         "--output", str(out_csv),
         "--log-level", "ERROR",
@@ -340,13 +407,24 @@ def test_cli_run_combined_small_variants_and_sv_vcf(tmp_path, monkeypatch):
     assert df["passes_all_filters"].iloc[:4].sum() == 2
 
 
-def test_cli_sv_vcf_without_genome_or_vcf_reports_usage_error(tmp_path, capsys):
+def test_cli_sv_vcf_flag_is_retired_and_headerless_sv_vcf_requires_genome(tmp_path, capsys):
     sv_vcf = _write_sv_vcf(tmp_path)
     out_csv = tmp_path / "err.csv"
     with pytest.raises(SystemExit) as err:
         commands.run([
             "run",
             "--sv-vcf", str(sv_vcf),
+            "--bam", data_path("data/b16.f10/b16.combined.sorted.bam"),
+            "--output", str(out_csv),
+            "--log-level", "ERROR",
+        ])
+    assert err.value.code == 2
+    assert "--sv-vcf" in capsys.readouterr().err
+
+    with pytest.raises(SystemExit) as err:
+        commands.run([
+            "run",
+            "--vcf", str(sv_vcf),
             "--bam", data_path("data/b16.f10/b16.combined.sorted.bam"),
             "--output", str(out_csv),
             "--log-level", "ERROR",

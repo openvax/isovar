@@ -284,3 +284,35 @@ def test_run_isovar_rejects_a_variant_that_is_both_somatic_and_germline():
     vcf, bam = data_path("data/b16.f10/b16.vcf"), data_path("data/b16.f10/b16.combined.sorted.bam")
     with pytest.raises(ValueError, match="both somatic and germline"):
         run_isovar(vcf, bam, germline_variants=vcf)
+
+
+def test_command_accepts_repeatable_germline_vcf_and_germline_context(tmp_path):
+    import pandas as pd
+    from varcode import GermlineContext, load_vcf
+    from isovar.cli.commands import run as isovar_cli
+    from .testing_helpers import data_path
+
+    vcf, bam = data_path("data/b16.f10/b16.vcf"), data_path("data/b16.f10/b16.combined.sorted.bam")
+    header = [line for line in open(vcf) if line.startswith("#")]
+    germline_a = tmp_path / "germline_a.vcf"
+    germline_b = tmp_path / "germline_b.vcf"
+    germline_a.write_text("".join(header) + "chr9\t82927200\t.\tA\tG\t.\tPASS\t.\n")
+    germline_b.write_text("".join(header) + "chr13\t104000000\t.\tC\tT\t.\tPASS\t.\n")
+    output = tmp_path / "results.csv"
+    isovar_cli([
+        "run", "--vcf", vcf, "--bam", bam,
+        "--germline-vcf", str(germline_a),
+        "--germline-vcf", str(germline_b),
+        "--output", str(output), "--log-level", "WARNING",
+    ])
+    table = pd.read_csv(output)
+    assert len(table) == 4
+    assert "num_germline_variants_in_top_protein_sequence" in table.columns
+
+    # Python API also accepts GermlineContext and sequence of germline VCF paths directly
+    somatic = load_vcf(vcf)
+    ctx = GermlineContext.from_germline_vcf(str(germline_a), genome=somatic[0].genome)
+    res_ctx = run_isovar(somatic, bam, germline_variants=ctx)
+    res_paths = run_isovar(somatic, bam, germline_variants=[germline_a, germline_b])
+    assert len(res_ctx) == len(somatic)
+    assert len(res_paths) == len(somatic)

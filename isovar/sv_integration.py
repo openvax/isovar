@@ -17,6 +17,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import Set
 from dataclasses import dataclass
+import os
 from pathlib import Path
 from typing import Any
 
@@ -150,17 +151,50 @@ def _resolve_genome(genome=None, reference_name=None):
     return None
 
 
-def _wrap_structural_variant(variant, index):
+def _has_resolved_sv_adjacencies(variant) -> bool:
+    junctions = getattr(variant, "junctions", None)
+    if not junctions:
+        return False
+    return all(
+        getattr(end, "keeps", None) in ("left", "right")
+        for pair in junctions
+        for end in pair
+    )
+
+
+def extract_vcf_record_ids(variants) -> dict[Any, str]:
+    """Extract non-empty VCF ID values from a ``VariantCollection`` if available."""
+    source_meta = getattr(variants, "source_to_metadata_dict", None)
+    if not isinstance(source_meta, dict):
+        return {}
+    ids: dict[Any, str] = {}
+    for entries in source_meta.values():
+        if not isinstance(entries, dict):
+            continue
+        for variant, meta in entries.items():
+            if variant in ids or not isinstance(meta, dict):
+                continue
+            raw_id = meta.get("id")
+            if isinstance(raw_id, str) and raw_id and raw_id != ".":
+                ids[variant] = raw_id
+    return ids
+
+
+def _wrap_structural_variant(variant, index, *, record_id=None):
     if not getattr(variant, "is_structural", False):
         raise ValueError(
             "sv_variants entries must be structural variants, SVSourceRecord, or VCF paths; "
             f"got {type(variant).__name__}: {variant!r}"
         )
-    record_id = getattr(variant, "short_description", None) or f"sv_{index}"
+    resolved_id = (
+        record_id
+        if isinstance(record_id, str) and record_id and record_id != "."
+        else (getattr(variant, "short_description", None) or f"sv_{index}")
+    )
     return SVSourceRecord(
         line_number=index,
         original_row=str(variant),
-        record_id=record_id,
+        record_id=resolved_id,
         state="resolved_adjacency",
         reasons=(),
         interpreted_alt=getattr(variant, "alt", None),
@@ -178,6 +212,7 @@ def load_sv_source_records(
     genome=None,
     reference_name=None,
     sv_source_profile="standard",
+    record_ids=None,
 ):
     """Normalize SV inputs (VCF paths, ``SVSourceRecord`` or ``StructuralVariant``) into resolved records.
 
@@ -193,6 +228,8 @@ def load_sv_source_records(
         loading an SV VCF without a ``genome``.
     sv_source_profile : str
         Source profile passed to :func:`isovar.read_sv_source` (default ``"standard"``).
+    record_ids : Mapping[StructuralVariant, str] or None
+        Optional mapping from ``StructuralVariant`` to its original VCF record ID.
 
     Returns
     -------
@@ -208,14 +245,18 @@ def load_sv_source_records(
         or (getattr(resolved_genome, "reference_name", None) if resolved_genome is not None else None)
     )
 
-    if isinstance(sv_variants, (str, Path, SVSourceRecord, StructuralVariant)):
+    merged_record_ids = extract_vcf_record_ids(sv_variants)
+    if record_ids:
+        merged_record_ids.update(record_ids)
+
+    if isinstance(sv_variants, (str, os.PathLike, SVSourceRecord, StructuralVariant)):
         items = [sv_variants]
     else:
         items = list(sv_variants)
 
     records: list[SVSourceRecord] = []
     for idx, item in enumerate(items, 1):
-        if isinstance(item, (str, Path)):
+        if isinstance(item, (str, os.PathLike)):
             path = Path(item)
             if ref_name is None:
                 raise ValueError(
@@ -251,13 +292,26 @@ def load_sv_source_records(
                 resolved_genome = _resolve_genome(None, ref_name)
             records.append(item)
         elif getattr(item, "is_structural", False):
+            if not _has_resolved_sv_adjacencies(item):
+                logger.warning(
+                    "Skipping unresolved structural variant %s (%s)",
+                    getattr(item, "short_description", item),
+                    getattr(item, "sv_type", "SV"),
+                )
+                continue
             if resolved_genome is None and getattr(item, "genome", None) is not None:
                 resolved_genome = item.genome
                 ref_name = ref_name or getattr(resolved_genome, "reference_name", None)
             elif resolved_genome is None and getattr(item, "reference_name", None):
                 ref_name = ref_name or item.reference_name
                 resolved_genome = _resolve_genome(None, ref_name)
-            records.append(_wrap_structural_variant(item, idx))
+            records.append(
+                _wrap_structural_variant(
+                    item,
+                    idx,
+                    record_id=merged_record_ids.get(item),
+                )
+            )
         else:
             raise ValueError(
                 "sv_variants entries must be structural variants, SVSourceRecord, or VCF paths; "
@@ -628,6 +682,7 @@ def run_sv_variants(
     sample_id="sample",
     source="rna",
     sv_options=None,
+    record_ids=None,
 ):
     """Reconstruct RNA-backed SV translations and return unified ``IsovarResult`` objects."""
     records, resolved_genome = load_sv_source_records(
@@ -635,6 +690,7 @@ def run_sv_variants(
         genome=genome,
         reference_name=reference_name,
         sv_source_profile=sv_source_profile,
+        record_ids=record_ids,
     )
     if not records:
         return []
@@ -699,6 +755,7 @@ def sv_protein_sequences_generator(
     sample_id="sample",
     source="rna",
     sv_options=None,
+    record_ids=None,
 ):
     """Yield ``(StructuralVariant, list[ProteinSequence])`` pairs for ``protein-sequences``."""
     records, resolved_genome = load_sv_source_records(
@@ -706,6 +763,7 @@ def sv_protein_sequences_generator(
         genome=genome,
         reference_name=reference_name,
         sv_source_profile=sv_source_profile,
+        record_ids=record_ids,
     )
     if not records:
         return

@@ -45,13 +45,11 @@ def make_isovar_arg_parser(**kwargs):
     **kwargs : dict
         Passed directly to argparse.ArgumentParser
     """
+    from varcode.cli.variant_args import add_germline_args
+
     parser = make_protein_sequences_arg_parser(**kwargs)
     add_filter_args(parser)
-    parser.add_argument_group("Matched germline").add_argument(
-        "--germline-vcf",
-        help="Variants from a matched normal. Assembled cDNA edits that are one of "
-             "these are reported as known germline; edits that are other input "
-             "variants are co-somatic; the rest stay unexplained.")
+    add_germline_args(parser)
     group = parser.add_argument_group("Read phasing")
     group.add_argument("--phasing-error-rate", type=open_fraction, default=PHASING_ERROR_RATE,
                        help="Wrong-allele probability floor; use a calibrated value for the reads "
@@ -88,8 +86,9 @@ def _phasing_error_rates_from_args(args, variants):
 
     # Rows may spell a locus as VCF does ("chr7", anchored alleles) or as
     # calibrate-phasing and Varcode do; normalize each the way the inputs were.
-    genome = next(iter(variants)).genome if len(variants) else None
-    by_key = {_locus(v): v for v in variants}
+    small = [v for v in variants if not getattr(v, "is_structural", False)]
+    genome = next(iter(small)).genome if small else (next(iter(variants)).genome if len(variants) else None)
+    by_key = {_locus(v): v for v in small}
     try:
         with open(path) as handle:
             rows = json.load(handle)
@@ -143,7 +142,7 @@ def run_isovar_from_parsed_args(args, *, alignment_file=None, read_collector=Non
         read_collector = read_collector_from_args(args)
     protein_sequence_creator = protein_sequence_creator_from_args(args)
     filter_thresholds = filter_threshold_dict_from_args(args)
-    variants = variant_collection_from_args(args)
+    variants = variant_collection_from_args(args, allow_structural=True)
     germline_variants = germline_variants_from_args(args, variants)
     sv_kwargs = sv_kwargs_from_args(args, variants)
     if alignment_file is None:

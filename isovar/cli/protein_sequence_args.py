@@ -15,11 +15,9 @@
 
 from ..default_parameters import MAX_PROTEIN_SEQUENCES_PER_VARIANT
 
-from .rna_args import alignment_file_from_args, read_collector_from_args, read_evidence_generator_from_args
+from .rna_args import alignment_file_from_args, read_collector_from_args
 from .validation import (
-    CommandInputError,
     non_negative_int,
-    sv_genome_from_args,
     variant_collection_from_args,
 )
 from .translation_args import (
@@ -58,20 +56,12 @@ def protein_sequence_creator_from_args(args):
 
 
 def add_sv_args(parser):
-    """Add optional structural-variant reconstruction arguments (``--sv-vcf``)."""
+    """Add optional structural-variant reconstruction arguments.
+
+    Structural variants are supplied through the standard repeatable ``--vcf``
+    option alongside small variants and partitioned automatically.
+    """
     sv_group = parser.add_argument_group("Structural variants")
-    sv_group.add_argument(
-        "--sv-vcf",
-        action="append",
-        default=None,
-        metavar="VCF",
-        help="Optional SV VCF (e.g. Manta somaticSV.vcf.gz) to reconstruct from the same "
-             "--bam via SV-RNA assembly and emit in the unified output (may be repeated).")
-    sv_group.add_argument(
-        "--sv-source-profile",
-        choices=("standard", "colo829_paulin_paz_v2", "hcc1395_svscope_2026"),
-        default="standard",
-        help="SV VCF interpretation profile passed to read_sv_source (default: %(default)s).")
     sv_group.add_argument(
         "--include-sv-exploratory-orfs",
         action="store_true",
@@ -80,25 +70,11 @@ def add_sv_args(parser):
     return sv_group
 
 
-def sv_kwargs_from_args(args, variants):
-    """Build keyword arguments for SV reconstruction when ``--sv-vcf`` is supplied."""
-    sv_vcfs = getattr(args, "sv_vcf", None)
-    if not sv_vcfs:
-        return {}
-    sv_genome = sv_genome_from_args(args, variants)
-    if sv_genome is None:
-        raise CommandInputError(
-            "--sv-vcf requires a reference genome (pass --genome or supply small variants with --vcf)"
-        )
-    sv_options = {}
+def sv_kwargs_from_args(args, variants=None):
+    """Build optional SV reconstruction keyword overrides from parsed args."""
     if getattr(args, "include_sv_exploratory_orfs", False):
-        sv_options["include_exploratory_orfs"] = True
-    return dict(
-        sv_variants=list(sv_vcfs),
-        sv_source_profile=getattr(args, "sv_source_profile", "standard"),
-        sv_genome=sv_genome,
-        sv_options=sv_options or None,
-    )
+        return dict(sv_options={"include_exploratory_orfs": True})
+    return {}
 
 
 def make_protein_sequences_arg_parser(**kwargs):
@@ -122,41 +98,56 @@ def protein_sequences_generator_from_args(args):
     """
     Uses parsed commandline arguments to load variants and aligned
     reads and uses them to generate sequence (Variant, list of ProteinSequence)
-    pairs, optionally including SV-RNA translations when ``--sv-vcf`` is given.
+    pairs, automatically partitioning structural variants into SV-RNA
+    reconstruction alongside small variants.
     """
-    sv_vcfs = getattr(args, "sv_vcf", None)
     protein_sequence_creator = protein_sequence_creator_from_args(args)
-    if not sv_vcfs:
-        read_evidence_generator = read_evidence_generator_from_args(args)
-        return protein_sequence_creator.protein_sequences_from_read_evidence_generator(
-            read_evidence_generator
-        )
-
-    from ..sv_integration import sv_protein_sequences_generator
-
-    variants = variant_collection_from_args(args)
-    sv_kwargs = sv_kwargs_from_args(args, variants)
+    variants = variant_collection_from_args(args, allow_structural=True)
+    small_variants = tuple(v for v in variants if not getattr(v, "is_structural", False))
+    sv_variants = tuple(v for v in variants if getattr(v, "is_structural", False))
     read_collector = read_collector_from_args(args)
+
+    if not sv_variants:
+        def _generate_small():
+            with alignment_file_from_args(args) as alignment_file:
+                read_evidence_gen = read_collector.read_evidence_generator(
+                    variants=small_variants,
+                    alignment_file=alignment_file,
+                )
+                yield from protein_sequence_creator.protein_sequences_from_read_evidence_generator(
+                    read_evidence_gen
+                )
+
+        return _generate_small()
+
+    from ..sv_integration import extract_vcf_record_ids, sv_protein_sequences_generator
+
+    sv_kwargs = sv_kwargs_from_args(args, variants)
+    sv_record_ids = extract_vcf_record_ids(variants)
+    sv_genome = next(
+        (getattr(v, "genome", None) for v in variants if getattr(v, "genome", None) is not None),
+        None,
+    )
 
     def _generate():
         with alignment_file_from_args(args) as alignment_file:
-            if len(variants):
+            if small_variants:
                 read_evidence_gen = read_collector.read_evidence_generator(
-                    variants=variants,
+                    variants=small_variants,
                     alignment_file=alignment_file,
                 )
                 yield from protein_sequence_creator.protein_sequences_from_read_evidence_generator(
                     read_evidence_gen
                 )
             yield from sv_protein_sequences_generator(
-                sv_kwargs["sv_variants"],
+                sv_variants,
                 alignment_file,
-                genome=sv_kwargs["sv_genome"],
-                sv_source_profile=sv_kwargs["sv_source_profile"],
+                genome=sv_genome,
                 read_collector=read_collector,
                 protein_sequence_creator=protein_sequence_creator,
                 source=getattr(args, "bam", "rna") or "rna",
-                sv_options=sv_kwargs["sv_options"],
+                sv_options=sv_kwargs.get("sv_options"),
+                record_ids=sv_record_ids or None,
             )
 
     return _generate()

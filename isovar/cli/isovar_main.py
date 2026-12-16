@@ -52,7 +52,7 @@ def isovar_results_dataframe_from_args(args):
             raise CommandInputError("--library-cache on 'isovar run' requires --library-cpm")
         if scratch_dir is not None:
             raise CommandInputError("--scratch-dir on 'isovar run' requires --library-cpm")
-        variants = variant_collection_from_args(args)
+        variants = variant_collection_from_args(args, allow_structural=True)
         germline_variants = germline_variants_from_args(args, variants)
         sv_kwargs = sv_kwargs_from_args(args, variants)
         try:

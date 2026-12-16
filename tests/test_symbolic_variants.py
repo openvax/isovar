@@ -35,8 +35,14 @@ def test_structural_variant_is_rejected_before_interpreting_alleles(kind, legacy
         ProteinSequenceCreator().variant_sequences_from_reads(variant, [])
     with pytest.raises(ValueError, match="structural variants"):
         reference_contexts_for_variant(variant)
-    # Fail before opening this nonexistent alignment, also for one-shot inputs.
     with pytest.raises(ValueError, match="structural variants"):
+        list(ReadCollector().read_evidence_generator(iter([variant]), None))
+
+
+def test_run_isovar_still_rejects_non_structural_symbolic_allele_before_opening_bam():
+    # Non-structural symbolic alleles fail before opening a nonexistent BAM, also for one-shot inputs.
+    variant = SimpleNamespace(start=100, ref="C", alt="<DEL>")
+    with pytest.raises(ValueError, match="literal nucleotide"):
         run_isovar(iter([variant]), "/nonexistent/unsupported-sv.bam")
 
 

@@ -50,27 +50,15 @@ open_fraction = _bounded(float, lambda value: 0 < value < 1, "strictly between 0
 dpi = _bounded(int, lambda value: value >= 72, "a resolution of at least 72 dpi")
 
 
-def _has_small_variant_inputs(args):
-    if args is None:
-        return True
-    return any(
-        getattr(args, name, None)
-        for name in ("vcf", "maf", "variant", "json_variants")
-    )
+def variant_collection_from_args(args, *, allow_structural=False):
+    """Load requested variants, reporting input problems as CommandInputError.
 
-
-def variant_collection_from_args(args):
-    """Load the requested small variants, reporting input problems as CommandInputError.
-
-    Structural-variant records (symbolic or breakend ALTs) are skipped with a
-    warning: they need ``--sv-vcf`` or ``isovar sv-source`` / ``isovar sv-audit``.
-    When ``--sv-vcf`` is supplied without small-variant inputs, an empty
-    ``VariantCollection`` is returned.
+    When ``allow_structural`` is ``False`` (default, for small-variant-only
+    commands), structural-variant records (symbolic or breakend ALTs) are
+    skipped with a warning and rejected if no small variants remain.
+    Commands that support unified SV-RNA reconstruction (``isovar run``,
+    ``isovar protein-sequences``) pass ``allow_structural=True``.
     """
-    if getattr(args, "sv_vcf", None) and not _has_small_variant_inputs(args):
-        from varcode import VariantCollection
-
-        return VariantCollection([])
     loader = _varcode_variant_collection_from_args
     if loader is None:
         from varcode.cli import variant_collection_from_args as loader
@@ -81,47 +69,40 @@ def variant_collection_from_args(args):
         if "genome" in message.lower() and "--genome" not in message:
             message += " (specify the reference with --genome)"
         raise CommandInputError(message) from error
+    if allow_structural:
+        return variants
     structural = [v for v in variants if getattr(v, "is_structural", False)]
     if not structural:
         return variants
     examples = ", ".join(v.short_description for v in structural[:3])
     if len(structural) == len(variants):
         raise CommandInputError(
-            "All %d input variants are structural variants (%s); use isovar sv-source and "
-            "isovar sv-audit for them" % (len(structural), examples))
-    logger.warning("Skipping %d structural variant record(s) (%s%s); use isovar sv-source and "
-                   "isovar sv-audit for them", len(structural), examples,
-                   ", ..." if len(structural) > 3 else "")
+            "All %d input variants are structural variants (%s); use isovar run, "
+            "isovar protein-sequences, isovar sv-source, or isovar sv-audit for them"
+            % (len(structural), examples))
+    logger.warning(
+        "Skipping %d structural variant record(s) (%s%s); use isovar run, "
+        "isovar protein-sequences, isovar sv-source, or isovar sv-audit for them",
+        len(structural), examples, ", ..." if len(structural) > 3 else "")
     return variants.filter(lambda v: not getattr(v, "is_structural", False))
 
 
 def germline_variants_from_args(args, variants):
-    """Matched germline variants from --germline-vcf, with the somatic variants' genome."""
-    path = getattr(args, "germline_vcf", None)
-    if path is None:
+    """Matched germline variants from ``--germline-vcf`` via ``varcode.cli``."""
+    raw = getattr(args, "germline_vcf", None)
+    if not raw:
         return None
-    from varcode import load_vcf
+    from varcode.cli import germline_context_from_args
+
     genome = next(iter(variants)).genome if len(variants) else getattr(args, "genome", None)
     try:
-        return load_vcf(path, genome=genome)
+        context = germline_context_from_args(args, genome=genome)
     except (OSError, ValueError) as error:
-        raise CommandInputError("Cannot load --germline-vcf %s: %s" % (path, error)) from error
-
-
-def sv_genome_from_args(args, variants):
-    """Resolve genome/reference for --sv-vcf from loaded small variants or --genome."""
-    if len(variants):
-        return next(iter(variants)).genome
-    genome_arg = getattr(args, "genome", None)
-    if not genome_arg:
-        return None
-    from varcode.reference import infer_genome
-
-    try:
-        resolved, _ = infer_genome(genome_arg)
-        return resolved
-    except (OSError, ValueError) as error:
-        raise CommandInputError("Cannot resolve --genome %s for --sv-vcf: %s" % (genome_arg, error)) from error
+        paths = raw if isinstance(raw, str) else ", ".join(str(p) for p in raw)
+        raise CommandInputError(
+            "Cannot load --germline-vcf %s: %s" % (paths, error)
+        ) from error
+    return context.variants if context is not None else None
 
 
 def check_output_path(path, *, allow_stdout=False):
