@@ -588,15 +588,14 @@ def test_trim_low_quality_flanks_pulls_back_dangling_post_indel_homopolymer_tail
 def test_hcc1395_ont_direct_rna_preserves_ostc_prdx5_and_c8orf76_windows():
     """#834: default min_flank_base_quality=10 preserves OSTC (25 aa), PRDX5 (20 aa), and C8orf76 (25 aa)."""
     from pathlib import Path
-    from pyensembl import EnsemblRelease
     from isovar import run_isovar
+    from .genomes_for_testing import grch38
 
     bam_path = Path(__file__).parent / "data" / "hcc1395_whole_run" / "SRR23456709.fixture.grch38.bam"
-    genome = EnsemblRelease(93)
     variants = [
-        Variant("4", 108650682, "C", "G", genome),           # OSTC
-        Variant("11", 64320895, "T", "C", genome),           # PRDX5
-        Variant("8", 123220221, "C", "CGGGCTAC", genome),    # C8orf76 7-bp insertion
+        Variant("4", 108650682, "C", "G", grch38),           # OSTC
+        Variant("11", 64320895, "T", "C", grch38),           # PRDX5
+        Variant("8", 123220221, "C", "CGGGCTAC", grch38),    # C8orf76 7-bp insertion
     ]
     results = run_isovar(
         variants=variants,

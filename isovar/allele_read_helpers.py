@@ -102,7 +102,7 @@ def group_unique_sequences(
 
 # Flank quality-trimming geometry constants (#834).
 _FLANK_OSCILLATION_RADIUS = 75
-_FLANK_OSCILLATION_MIN_INTERIOR_DIPS = 4
+_FLANK_OSCILLATION_MIN_INTERIOR_DIPS = 7
 _DANGLING_INDEL_MAX_TAIL = 12
 _DANGLING_INDEL_MAX_REF_GAP = 20
 
@@ -111,10 +111,10 @@ def _count_interior_low_quality_dips(qualities, plen, alen, min_flank_base_quali
     """Count distinct low-Q runs inside +/-75 bp that recover back to >= threshold.
 
     Terminal read-end decay never recovers outward and therefore contributes 0.
-    Pervasive interior dips (4+ per read across the majority of reads, typical
-    of native ONT direct-RNA pore-context oscillations) signal that outward
-    single-base trimming would amputate valid coding flanks rather than remove
-    rare tail errors (#834).
+    Pervasive interior dips (7+ per read across the majority of reads, i.e. a
+    dip roughly every ~20 bp as in native ONT direct-RNA pore-context
+    oscillations) signal that outward single-base trimming would amputate valid
+    coding flanks rather than remove rare tail errors (#834).
     """
     def _side_dips(seq):
         dips = 0
@@ -202,7 +202,7 @@ def trim_low_quality_flanks(allele_reads, min_flank_base_quality):
 
     Two safeguards prevent truncation on nanopore data (#834):
     - When at least half of quality-bearing reads at the locus exhibit pervasive
-      interior low-Q oscillations (4+ distinct dips within +/-75 bp that recover
+      interior low-Q oscillations (7+ distinct dips within +/-75 bp that recover
       back to ``>= min_flank_base_quality``, typical of native ONT direct-RNA),
       outward single-base trimming is skipped so valid coding windows are not
       amputated.

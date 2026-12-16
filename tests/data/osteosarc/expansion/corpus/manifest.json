@@ -1366,8 +1366,8 @@
             "contains_mutation": true,
             "frameshift": false,
             "ends_with_stop_codon": false,
-            "supporting_reads": 34,
-            "supporting_template_names": 34,
+            "supporting_reads": 35,
+            "supporting_template_names": 35,
             "supporting_read_names": [
               "050f0f95-9578-44f7-a831-1edb1fbbc2df_0",
               "07b08431-3373-411a-b92d-eb3bb7f0a7c2_0",
@@ -1395,6 +1395,7 @@
               "694cdd94-7e50-4d8a-9c83-af051179d617_0",
               "6a4cd875-7a47-4915-9c7a-450901e2a08a_0",
               "6d505164-2b32-4413-8422-ed774dadd644_0",
+              "75bae4d7-f6a7-4a59-b0e7-c5bb8343831f_0",
               "7703d4b7-1c24-4540-b472-7f0af84c140e_0",
               "77602395-6c56-45cb-9756-0a2616eee214_0",
               "793bf469-b401-424e-bbd3-479c1bad5521_0",
@@ -1538,8 +1539,8 @@
             "contains_mutation": true,
             "frameshift": false,
             "ends_with_stop_codon": false,
-            "supporting_reads": 34,
-            "supporting_template_names": 34,
+            "supporting_reads": 35,
+            "supporting_template_names": 35,
             "supporting_read_names": [
               "050f0f95-9578-44f7-a831-1edb1fbbc2df_0",
               "07b08431-3373-411a-b92d-eb3bb7f0a7c2_0",
@@ -1567,6 +1568,7 @@
               "694cdd94-7e50-4d8a-9c83-af051179d617_0",
               "6a4cd875-7a47-4915-9c7a-450901e2a08a_0",
               "6d505164-2b32-4413-8422-ed774dadd644_0",
+              "75bae4d7-f6a7-4a59-b0e7-c5bb8343831f_0",
               "7703d4b7-1c24-4540-b472-7f0af84c140e_0",
               "77602395-6c56-45cb-9756-0a2616eee214_0",
               "793bf469-b401-424e-bbd3-479c1bad5521_0",
@@ -2061,11 +2063,11 @@
         },
         "stages": {
           "stage": "independent_protein_validation",
-          "translations_with_mutation": 31,
+          "translations_with_mutation": 35,
           "reference_matching_rejected": 2,
           "reference_context_count": 1,
-          "translation_count": 31,
-          "rna_candidate_count": 33
+          "translation_count": 35,
+          "rna_candidate_count": 37
         },
         "passes_all_filters": true,
         "filter_values": {
@@ -2088,17 +2090,17 @@
         },
         "proteins": [
           {
-            "amino_acids": "PTLSKELYALGVVDGLHTVHGTYYIQVCALVRCGGLG",
-            "length": 37,
+            "amino_acids": "SNGLCCYLLYERPTLSKELYALGVVDGLHTVHGTYYIQVCALVRCGGLG",
+            "length": 49,
             "mutation_interval": [
-              12,
-              13
+              24,
+              25
             ],
             "contains_mutation": true,
             "frameshift": false,
             "ends_with_stop_codon": false,
-            "supporting_reads": 18,
-            "supporting_template_names": 18,
+            "supporting_reads": 19,
+            "supporting_template_names": 19,
             "supporting_read_names": [
               "072db695-1472-405f-b304-aac5c1bebdba_0",
               "0888e88e-4960-4551-b9a1-c7965925cc71_0",
@@ -2117,63 +2119,20 @@
               "d036846d-01c2-4cd0-8fa2-cdfffe5a7917_0",
               "d06de40c-5cbf-4842-9744-88490a657603_0",
               "d39c9dc6-ec08-4b22-ab69-c5eb39b83fbe_0",
+              "dfc56ca9-f895-46c5-90fe-6b2c28b232a0_0",
               "ea626a9f-1d9b-4d80-816c-62de8c451b16_0"
             ],
             "retained_cdna_min_coverages": [
-              16
+              14
             ],
-            "mutation_containing_peptide_windows": 13,
+            "mutation_containing_peptide_windows": 25,
             "checks": [
               {
                 "status": "ok",
                 "transcript_version": "ENST00000303498.9",
                 "protein_version": "ENSP00000306477.5",
-                "protein_start_1based": 431,
-                "expected_amino_acids": "PTLSKELYALGVVDGLHTVHGTYYIQVCALVRCGGLG",
-                "expected_stop": false,
-                "matches_expected": true,
-                "frame": 1,
-                "genetic_code": 1
-              },
-              {
-                "status": "ok",
-                "transcript_version": "ENST00000383778.5",
-                "protein_version": "ENSP00000373288.4",
-                "protein_start_1based": 411,
-                "expected_amino_acids": "PTLSKELYALGVVDGLHTVHGTYYIQVCALVRCGGLG",
-                "expected_stop": false,
-                "matches_expected": true,
-                "frame": 1,
-                "genetic_code": 1
-              },
-              {
-                "status": "ok",
-                "transcript_version": "ENST00000437172.5",
-                "protein_version": "ENSP00000400995.1",
-                "protein_start_1based": 433,
-                "expected_amino_acids": "PTLSKELYALGVVDGLHTVHGTYYIQVCALVRCGGLG",
-                "expected_stop": false,
-                "matches_expected": true,
-                "frame": 1,
-                "genetic_code": 1
-              },
-              {
-                "status": "ok",
-                "transcript_version": "ENST00000449107.5",
-                "protein_version": "ENSP00000388212.1",
-                "protein_start_1based": 433,
-                "expected_amino_acids": "PTLSKELYALGVVDGLHTVHGTYYIQVCALVRCGGLG",
-                "expected_stop": false,
-                "matches_expected": true,
-                "frame": 1,
-                "genetic_code": 1
-              },
-              {
-                "status": "ok",
-                "transcript_version": "ENST00000303498.9",
-                "protein_version": "ENSP00000306477.5",
-                "protein_start_1based": 431,
-                "expected_amino_acids": "PTLSKELYALGVVDGLHTVHGTYYIQVCALVRCGGLG",
+                "protein_start_1based": 419,
+                "expected_amino_acids": "SNGLCCYLLYERPTLSKELYALGVVDGLHTVHGTYYIQVCALVRCGGLG",
                 "expected_stop": false,
                 "matches_expected": true,
                 "frame": 2,
@@ -2183,8 +2142,8 @@
                 "status": "ok",
                 "transcript_version": "ENST00000383778.5",
                 "protein_version": "ENSP00000373288.4",
-                "protein_start_1based": 411,
-                "expected_amino_acids": "PTLSKELYALGVVDGLHTVHGTYYIQVCALVRCGGLG",
+                "protein_start_1based": 399,
+                "expected_amino_acids": "SNGLCCYLLYERPTLSKELYALGVVDGLHTVHGTYYIQVCALVRCGGLG",
                 "expected_stop": false,
                 "matches_expected": true,
                 "frame": 2,
@@ -2194,8 +2153,8 @@
                 "status": "ok",
                 "transcript_version": "ENST00000437172.5",
                 "protein_version": "ENSP00000400995.1",
-                "protein_start_1based": 433,
-                "expected_amino_acids": "PTLSKELYALGVVDGLHTVHGTYYIQVCALVRCGGLG",
+                "protein_start_1based": 421,
+                "expected_amino_acids": "SNGLCCYLLYERPTLSKELYALGVVDGLHTVHGTYYIQVCALVRCGGLG",
                 "expected_stop": false,
                 "matches_expected": true,
                 "frame": 2,
@@ -2205,8 +2164,8 @@
                 "status": "ok",
                 "transcript_version": "ENST00000449107.5",
                 "protein_version": "ENSP00000388212.1",
-                "protein_start_1based": 433,
-                "expected_amino_acids": "PTLSKELYALGVVDGLHTVHGTYYIQVCALVRCGGLG",
+                "protein_start_1based": 421,
+                "expected_amino_acids": "SNGLCCYLLYERPTLSKELYALGVVDGLHTVHGTYYIQVCALVRCGGLG",
                 "expected_stop": false,
                 "matches_expected": true,
                 "frame": 2,
@@ -2283,11 +2242,11 @@
         },
         "stages": {
           "stage": "independent_protein_validation",
-          "translations_with_mutation": 31,
+          "translations_with_mutation": 35,
           "reference_matching_rejected": 2,
           "reference_context_count": 1,
-          "translation_count": 31,
-          "rna_candidate_count": 33
+          "translation_count": 35,
+          "rna_candidate_count": 37
         },
         "passes_all_filters": true,
         "filter_values": {
@@ -2310,17 +2269,17 @@
         },
         "proteins": [
           {
-            "amino_acids": "PTLSKELYALGVVDGLHTVHGTYYIQVCALVRCGGLG",
-            "length": 37,
+            "amino_acids": "SNGLCCYLLYERPTLSKELYALGVVDGLHTVHGTYYIQVCALVRCGGLG",
+            "length": 49,
             "mutation_interval": [
-              12,
-              13
+              24,
+              25
             ],
             "contains_mutation": true,
             "frameshift": false,
             "ends_with_stop_codon": false,
-            "supporting_reads": 18,
-            "supporting_template_names": 18,
+            "supporting_reads": 19,
+            "supporting_template_names": 19,
             "supporting_read_names": [
               "072db695-1472-405f-b304-aac5c1bebdba_0",
               "0888e88e-4960-4551-b9a1-c7965925cc71_0",
@@ -2339,63 +2298,20 @@
               "d036846d-01c2-4cd0-8fa2-cdfffe5a7917_0",
               "d06de40c-5cbf-4842-9744-88490a657603_0",
               "d39c9dc6-ec08-4b22-ab69-c5eb39b83fbe_0",
+              "dfc56ca9-f895-46c5-90fe-6b2c28b232a0_0",
               "ea626a9f-1d9b-4d80-816c-62de8c451b16_0"
             ],
             "retained_cdna_min_coverages": [
-              16
+              14
             ],
-            "mutation_containing_peptide_windows": 13,
+            "mutation_containing_peptide_windows": 25,
             "checks": [
               {
                 "status": "ok",
                 "transcript_version": "ENST00000303498.9",
                 "protein_version": "ENSP00000306477.5",
-                "protein_start_1based": 431,
-                "expected_amino_acids": "PTLSKELYALGVVDGLHTVHGTYYIQVCALVRCGGLG",
-                "expected_stop": false,
-                "matches_expected": true,
-                "frame": 1,
-                "genetic_code": 1
-              },
-              {
-                "status": "ok",
-                "transcript_version": "ENST00000383778.5",
-                "protein_version": "ENSP00000373288.4",
-                "protein_start_1based": 411,
-                "expected_amino_acids": "PTLSKELYALGVVDGLHTVHGTYYIQVCALVRCGGLG",
-                "expected_stop": false,
-                "matches_expected": true,
-                "frame": 1,
-                "genetic_code": 1
-              },
-              {
-                "status": "ok",
-                "transcript_version": "ENST00000437172.5",
-                "protein_version": "ENSP00000400995.1",
-                "protein_start_1based": 433,
-                "expected_amino_acids": "PTLSKELYALGVVDGLHTVHGTYYIQVCALVRCGGLG",
-                "expected_stop": false,
-                "matches_expected": true,
-                "frame": 1,
-                "genetic_code": 1
-              },
-              {
-                "status": "ok",
-                "transcript_version": "ENST00000449107.5",
-                "protein_version": "ENSP00000388212.1",
-                "protein_start_1based": 433,
-                "expected_amino_acids": "PTLSKELYALGVVDGLHTVHGTYYIQVCALVRCGGLG",
-                "expected_stop": false,
-                "matches_expected": true,
-                "frame": 1,
-                "genetic_code": 1
-              },
-              {
-                "status": "ok",
-                "transcript_version": "ENST00000303498.9",
-                "protein_version": "ENSP00000306477.5",
-                "protein_start_1based": 431,
-                "expected_amino_acids": "PTLSKELYALGVVDGLHTVHGTYYIQVCALVRCGGLG",
+                "protein_start_1based": 419,
+                "expected_amino_acids": "SNGLCCYLLYERPTLSKELYALGVVDGLHTVHGTYYIQVCALVRCGGLG",
                 "expected_stop": false,
                 "matches_expected": true,
                 "frame": 2,
@@ -2405,8 +2321,8 @@
                 "status": "ok",
                 "transcript_version": "ENST00000383778.5",
                 "protein_version": "ENSP00000373288.4",
-                "protein_start_1based": 411,
-                "expected_amino_acids": "PTLSKELYALGVVDGLHTVHGTYYIQVCALVRCGGLG",
+                "protein_start_1based": 399,
+                "expected_amino_acids": "SNGLCCYLLYERPTLSKELYALGVVDGLHTVHGTYYIQVCALVRCGGLG",
                 "expected_stop": false,
                 "matches_expected": true,
                 "frame": 2,
@@ -2416,8 +2332,8 @@
                 "status": "ok",
                 "transcript_version": "ENST00000437172.5",
                 "protein_version": "ENSP00000400995.1",
-                "protein_start_1based": 433,
-                "expected_amino_acids": "PTLSKELYALGVVDGLHTVHGTYYIQVCALVRCGGLG",
+                "protein_start_1based": 421,
+                "expected_amino_acids": "SNGLCCYLLYERPTLSKELYALGVVDGLHTVHGTYYIQVCALVRCGGLG",
                 "expected_stop": false,
                 "matches_expected": true,
                 "frame": 2,
@@ -2427,8 +2343,8 @@
                 "status": "ok",
                 "transcript_version": "ENST00000449107.5",
                 "protein_version": "ENSP00000388212.1",
-                "protein_start_1based": 433,
-                "expected_amino_acids": "PTLSKELYALGVVDGLHTVHGTYYIQVCALVRCGGLG",
+                "protein_start_1based": 421,
+                "expected_amino_acids": "SNGLCCYLLYERPTLSKELYALGVVDGLHTVHGTYYIQVCALVRCGGLG",
                 "expected_stop": false,
                 "matches_expected": true,
                 "frame": 2,
@@ -10421,11 +10337,12 @@
         },
         "stages": {
           "stage": "independent_protein_validation",
-          "reference_matching_rejected": 45,
-          "translations_with_mutation": 15,
+          "translations_without_mutation": 8,
+          "reference_matching_rejected": 14,
+          "translations_with_mutation": 47,
           "reference_context_count": 1,
-          "translation_count": 15,
-          "rna_candidate_count": 60
+          "translation_count": 55,
+          "rna_candidate_count": 69
         },
         "passes_all_filters": false,
         "filter_values": {
@@ -10448,17 +10365,17 @@
         },
         "proteins": [
           {
-            "amino_acids": "AAKSAAKAVKPKVVKPKKAAPKKK",
-            "length": 24,
+            "amino_acids": "SPKKAKVAKPKKAAKSAAKAVKPKVVKPKKAAPKKK",
+            "length": 36,
             "mutation_interval": [
-              12,
-              13
+              24,
+              25
             ],
             "contains_mutation": true,
             "frameshift": false,
             "ends_with_stop_codon": true,
-            "supporting_reads": 47,
-            "supporting_template_names": 47,
+            "supporting_reads": 42,
+            "supporting_template_names": 42,
             "supporting_read_names": [
               "00038dbd-c4d4-4689-b4cd-ee9c0276bbd2_0",
               "00613546-282b-429a-852c-06f1efe9b515_0",
@@ -10480,45 +10397,64 @@
               "01b06b2e-9ece-494e-8ba7-1f94b3299b7e_0",
               "01b90fc2-b3f1-42f1-979d-66b6aeddb7e1_0",
               "01c342ce-3b8d-4d47-8db7-e51f08f36011_0",
-              "01cfe581-6151-4fba-82e3-b67ce9322ec5_0",
               "01d210aa-da4d-48d2-905d-4e8ee325aacd_0",
               "01fbd162-222e-4941-9fd7-9706d632feba_0",
               "01fddfa4-6dbc-4bef-91a9-e4232afe7495_0",
               "01fe23f1-c200-4ca7-ac88-a76ba6c2e7b6_0",
               "01ff403d-8650-40cc-9b7a-e116fbdb28e6_0",
-              "0205565d-e169-4dc8-b049-fb120ee77cf8_0",
-              "022b3b40-6f87-4451-a6da-382f99a8646a_0",
               "02716787-aede-4bb2-a6ca-5d61a7c9408a_0",
               "0295df9f-546d-4c7a-b2bb-df3a0b0f88e3_0",
               "029c00e9-9f39-4126-8dab-8cbfcf150c32_0",
               "02c442c0-55d9-44d7-b7d5-0912be48895e_0",
-              "02c7c621-5872-43f3-81a4-641f55075218_0",
               "0c82dc37-b41a-4d03-ad22-899db0890768_0",
               "14c44a94-cdd4-460f-9341-85662bd67d24_0",
               "20356d30-b69c-4a10-bf85-e16b86a6fede_0",
               "28bdf920-1efc-45d4-999b-cf4b212fe6b7_0",
               "29615d57-4846-4f8a-953d-72bcd2a2cfde_0",
               "3b524375-2ca6-4836-92a6-c0e96703294c_0",
-              "5ef257a3-31d5-49ed-89d8-ab250354dbc0_0",
               "7a6c7107-f169-4ad0-9866-8a13917f8d1f_0",
               "822a4619-2b6a-4332-9c6a-b5886b542c72_0",
               "97011504-0105-4c7c-ad12-75c13e68ecb6_0",
               "994850df-e3dd-4512-a65b-3e4cde6ba3a4_0",
-              "b7927892-a77e-46e9-8c42-03a431f186d5_0",
+              "b4a9cf25-0d2e-4ec6-8cca-ea94407c1747_1",
               "ce7c72f1-c123-499e-892a-8f923e7acea5_0",
               "d74e415f-9478-4c83-9e4d-6229ac57e187_0"
             ],
             "retained_cdna_min_coverages": [
-              44
+              28,
+              29,
+              34
             ],
-            "mutation_containing_peptide_windows": 0,
+            "mutation_containing_peptide_windows": 12,
             "checks": [
               {
                 "status": "ok",
                 "transcript_version": "ENST00000343677.3",
                 "protein_version": "ENSP00000339566.2",
-                "protein_start_1based": 185,
-                "expected_amino_acids": "AAKSAAKAVKPKVVKPKKAAPKKK",
+                "protein_start_1based": 173,
+                "expected_amino_acids": "SPKKAKVAKPKKAAKSAAKAVKPKVVKPKKAAPKKK",
+                "expected_stop": true,
+                "matches_expected": true,
+                "frame": 1,
+                "genetic_code": 1
+              },
+              {
+                "status": "ok",
+                "transcript_version": "ENST00000343677.3",
+                "protein_version": "ENSP00000339566.2",
+                "protein_start_1based": 173,
+                "expected_amino_acids": "SPKKAKVAKPKKAAKSAAKAVKPKVVKPKKAAPKKK",
+                "expected_stop": true,
+                "matches_expected": true,
+                "frame": 1,
+                "genetic_code": 1
+              },
+              {
+                "status": "ok",
+                "transcript_version": "ENST00000343677.3",
+                "protein_version": "ENSP00000339566.2",
+                "protein_start_1based": 173,
+                "expected_amino_acids": "SPKKAKVAKPKKAAKSAAKAVKPKVVKPKKAAPKKK",
                 "expected_stop": true,
                 "matches_expected": true,
                 "frame": 1,
@@ -10595,11 +10531,12 @@
         },
         "stages": {
           "stage": "independent_protein_validation",
-          "reference_matching_rejected": 45,
-          "translations_with_mutation": 15,
+          "translations_without_mutation": 8,
+          "reference_matching_rejected": 14,
+          "translations_with_mutation": 39,
           "reference_context_count": 1,
-          "translation_count": 15,
-          "rna_candidate_count": 60
+          "translation_count": 47,
+          "rna_candidate_count": 61
         },
         "passes_all_filters": false,
         "filter_values": {
@@ -10622,17 +10559,17 @@
         },
         "proteins": [
           {
-            "amino_acids": "AAKSAAKAVKPKVVKPKKAAPKKK",
-            "length": 24,
+            "amino_acids": "SPKKAKVAKPKKAAKSAAKAVKPKVVKPKKAAPKKK",
+            "length": 36,
             "mutation_interval": [
-              12,
-              13
+              24,
+              25
             ],
             "contains_mutation": true,
             "frameshift": false,
             "ends_with_stop_codon": true,
-            "supporting_reads": 47,
-            "supporting_template_names": 47,
+            "supporting_reads": 41,
+            "supporting_template_names": 41,
             "supporting_read_names": [
               "00038dbd-c4d4-4689-b4cd-ee9c0276bbd2_0",
               "00613546-282b-429a-852c-06f1efe9b515_0",
@@ -10654,45 +10591,63 @@
               "01b06b2e-9ece-494e-8ba7-1f94b3299b7e_0",
               "01b90fc2-b3f1-42f1-979d-66b6aeddb7e1_0",
               "01c342ce-3b8d-4d47-8db7-e51f08f36011_0",
-              "01cfe581-6151-4fba-82e3-b67ce9322ec5_0",
               "01d210aa-da4d-48d2-905d-4e8ee325aacd_0",
               "01fbd162-222e-4941-9fd7-9706d632feba_0",
               "01fddfa4-6dbc-4bef-91a9-e4232afe7495_0",
               "01fe23f1-c200-4ca7-ac88-a76ba6c2e7b6_0",
               "01ff403d-8650-40cc-9b7a-e116fbdb28e6_0",
-              "0205565d-e169-4dc8-b049-fb120ee77cf8_0",
-              "022b3b40-6f87-4451-a6da-382f99a8646a_0",
               "02716787-aede-4bb2-a6ca-5d61a7c9408a_0",
               "0295df9f-546d-4c7a-b2bb-df3a0b0f88e3_0",
               "029c00e9-9f39-4126-8dab-8cbfcf150c32_0",
               "02c442c0-55d9-44d7-b7d5-0912be48895e_0",
-              "02c7c621-5872-43f3-81a4-641f55075218_0",
               "0c82dc37-b41a-4d03-ad22-899db0890768_0",
               "14c44a94-cdd4-460f-9341-85662bd67d24_0",
               "20356d30-b69c-4a10-bf85-e16b86a6fede_0",
               "28bdf920-1efc-45d4-999b-cf4b212fe6b7_0",
               "29615d57-4846-4f8a-953d-72bcd2a2cfde_0",
               "3b524375-2ca6-4836-92a6-c0e96703294c_0",
-              "5ef257a3-31d5-49ed-89d8-ab250354dbc0_0",
               "7a6c7107-f169-4ad0-9866-8a13917f8d1f_0",
               "822a4619-2b6a-4332-9c6a-b5886b542c72_0",
               "97011504-0105-4c7c-ad12-75c13e68ecb6_0",
               "994850df-e3dd-4512-a65b-3e4cde6ba3a4_0",
-              "b7927892-a77e-46e9-8c42-03a431f186d5_0",
               "ce7c72f1-c123-499e-892a-8f923e7acea5_0",
               "d74e415f-9478-4c83-9e4d-6229ac57e187_0"
             ],
             "retained_cdna_min_coverages": [
-              44
+              28,
+              29,
+              33
             ],
-            "mutation_containing_peptide_windows": 0,
+            "mutation_containing_peptide_windows": 12,
             "checks": [
               {
                 "status": "ok",
                 "transcript_version": "ENST00000343677.3",
                 "protein_version": "ENSP00000339566.2",
-                "protein_start_1based": 185,
-                "expected_amino_acids": "AAKSAAKAVKPKVVKPKKAAPKKK",
+                "protein_start_1based": 173,
+                "expected_amino_acids": "SPKKAKVAKPKKAAKSAAKAVKPKVVKPKKAAPKKK",
+                "expected_stop": true,
+                "matches_expected": true,
+                "frame": 1,
+                "genetic_code": 1
+              },
+              {
+                "status": "ok",
+                "transcript_version": "ENST00000343677.3",
+                "protein_version": "ENSP00000339566.2",
+                "protein_start_1based": 173,
+                "expected_amino_acids": "SPKKAKVAKPKKAAKSAAKAVKPKVVKPKKAAPKKK",
+                "expected_stop": true,
+                "matches_expected": true,
+                "frame": 1,
+                "genetic_code": 1
+              },
+              {
+                "status": "ok",
+                "transcript_version": "ENST00000343677.3",
+                "protein_version": "ENSP00000339566.2",
+                "protein_start_1based": 173,
+                "expected_amino_acids": "SPKKAKVAKPKKAAKSAAKAVKPKVVKPKKAAPKKK",
                 "expected_stop": true,
                 "matches_expected": true,
                 "frame": 1,
@@ -15607,10 +15562,10 @@
         "stages": {
           "stage": "independent_protein_validation",
           "translations_with_mutation": 112,
-          "reference_matching_rejected": 21,
+          "reference_matching_rejected": 22,
           "reference_context_count": 1,
           "translation_count": 112,
-          "rna_candidate_count": 133
+          "rna_candidate_count": 134
         },
         "passes_all_filters": true,
         "filter_values": {
@@ -15633,11 +15588,11 @@
         },
         "proteins": [
           {
-            "amino_acids": "MVLLSTLGIVFQGEGPPISSCDTRTMANCERTFIAIKPDGVQRGL",
+            "amino_acids": "VLLSTLGIVFQGEGPPISSCDTRTMANCERTFIAIKPDGVQRGLV",
             "length": 45,
             "mutation_interval": [
-              23,
-              24
+              22,
+              23
             ],
             "contains_mutation": true,
             "frameshift": false,
@@ -15696,44 +15651,44 @@
                 "status": "ok",
                 "transcript_version": "ENST00000013034.3",
                 "protein_version": "ENSP00000013034.3",
-                "protein_start_1based": 1,
-                "expected_amino_acids": "MVLLSTLGIVFQGEGPPISSCDTRTMANCERTFIAIKPDGVQRGL",
+                "protein_start_1based": 2,
+                "expected_amino_acids": "VLLSTLGIVFQGEGPPISSCDTRTMANCERTFIAIKPDGVQRGLV",
                 "expected_stop": false,
                 "matches_expected": true,
-                "frame": 4,
+                "frame": 2,
                 "genetic_code": 1
               },
               {
                 "status": "ok",
                 "transcript_version": "ENST00000555572.1",
                 "protein_version": "ENSP00000451932.1",
-                "protein_start_1based": 1,
-                "expected_amino_acids": "MVLLSTLGIVFQGEGPPISSCDTRTMANCERTFIAIKPDGVQRGL",
+                "protein_start_1based": 2,
+                "expected_amino_acids": "VLLSTLGIVFQGEGPPISSCDTRTMANCERTFIAIKPDGVQRGLV",
                 "expected_stop": false,
                 "matches_expected": true,
-                "frame": 4,
+                "frame": 2,
                 "genetic_code": 1
               },
               {
                 "status": "ok",
                 "transcript_version": "ENST00000336097.7",
                 "protein_version": "ENSP00000337060.3",
-                "protein_start_1based": 1,
-                "expected_amino_acids": "MVLLSTLGIVFQGEGPPISSCDTRTMANCERTFIAIKPDGVQRGL",
+                "protein_start_1based": 2,
+                "expected_amino_acids": "VLLSTLGIVFQGEGPPISSCDTRTMANCERTFIAIKPDGVQRGLV",
                 "expected_stop": false,
                 "matches_expected": true,
-                "frame": 4,
+                "frame": 2,
                 "genetic_code": 1
               },
               {
                 "status": "ok",
                 "transcript_version": "ENST00000480143.5",
                 "protein_version": "ENSP00000429318.1",
-                "protein_start_1based": 1,
-                "expected_amino_acids": "MVLLSTLGIVFQGEGPPISSCDTRTMANCERTFIAIKPDGVQRGL",
+                "protein_start_1based": 2,
+                "expected_amino_acids": "VLLSTLGIVFQGEGPPISSCDTRTMANCERTFIAIKPDGVQRGLV",
                 "expected_stop": false,
                 "matches_expected": true,
-                "frame": 4,
+                "frame": 2,
                 "genetic_code": 1
               }
             ],
@@ -15808,10 +15763,10 @@
         "stages": {
           "stage": "independent_protein_validation",
           "translations_with_mutation": 112,
-          "reference_matching_rejected": 21,
+          "reference_matching_rejected": 22,
           "reference_context_count": 1,
           "translation_count": 112,
-          "rna_candidate_count": 133
+          "rna_candidate_count": 134
         },
         "passes_all_filters": true,
         "filter_values": {
@@ -15834,11 +15789,11 @@
         },
         "proteins": [
           {
-            "amino_acids": "MVLLSTLGIVFQGEGPPISSCDTRTMANCERTFIAIKPDGVQRGL",
+            "amino_acids": "VLLSTLGIVFQGEGPPISSCDTRTMANCERTFIAIKPDGVQRGLV",
             "length": 45,
             "mutation_interval": [
-              23,
-              24
+              22,
+              23
             ],
             "contains_mutation": true,
             "frameshift": false,
@@ -15897,44 +15852,44 @@
                 "status": "ok",
                 "transcript_version": "ENST00000013034.3",
                 "protein_version": "ENSP00000013034.3",
-                "protein_start_1based": 1,
-                "expected_amino_acids": "MVLLSTLGIVFQGEGPPISSCDTRTMANCERTFIAIKPDGVQRGL",
+                "protein_start_1based": 2,
+                "expected_amino_acids": "VLLSTLGIVFQGEGPPISSCDTRTMANCERTFIAIKPDGVQRGLV",
                 "expected_stop": false,
                 "matches_expected": true,
-                "frame": 4,
+                "frame": 2,
                 "genetic_code": 1
               },
               {
                 "status": "ok",
                 "transcript_version": "ENST00000555572.1",
                 "protein_version": "ENSP00000451932.1",
-                "protein_start_1based": 1,
-                "expected_amino_acids": "MVLLSTLGIVFQGEGPPISSCDTRTMANCERTFIAIKPDGVQRGL",
+                "protein_start_1based": 2,
+                "expected_amino_acids": "VLLSTLGIVFQGEGPPISSCDTRTMANCERTFIAIKPDGVQRGLV",
                 "expected_stop": false,
                 "matches_expected": true,
-                "frame": 4,
+                "frame": 2,
                 "genetic_code": 1
               },
               {
                 "status": "ok",
                 "transcript_version": "ENST00000336097.7",
                 "protein_version": "ENSP00000337060.3",
-                "protein_start_1based": 1,
-                "expected_amino_acids": "MVLLSTLGIVFQGEGPPISSCDTRTMANCERTFIAIKPDGVQRGL",
+                "protein_start_1based": 2,
+                "expected_amino_acids": "VLLSTLGIVFQGEGPPISSCDTRTMANCERTFIAIKPDGVQRGLV",
                 "expected_stop": false,
                 "matches_expected": true,
-                "frame": 4,
+                "frame": 2,
                 "genetic_code": 1
               },
               {
                 "status": "ok",
                 "transcript_version": "ENST00000480143.5",
                 "protein_version": "ENSP00000429318.1",
-                "protein_start_1based": 1,
-                "expected_amino_acids": "MVLLSTLGIVFQGEGPPISSCDTRTMANCERTFIAIKPDGVQRGL",
+                "protein_start_1based": 2,
+                "expected_amino_acids": "VLLSTLGIVFQGEGPPISSCDTRTMANCERTFIAIKPDGVQRGLV",
                 "expected_stop": false,
                 "matches_expected": true,
-                "frame": 4,
+                "frame": 2,
                 "genetic_code": 1
               }
             ],
@@ -21621,10 +21576,10 @@
         },
         "stages": {
           "stage": "independent_protein_validation",
-          "translations_with_mutation": 61,
+          "translations_with_mutation": 72,
           "reference_context_count": 1,
-          "translation_count": 61,
-          "rna_candidate_count": 61
+          "translation_count": 72,
+          "rna_candidate_count": 72
         },
         "passes_all_filters": true,
         "filter_values": {
@@ -21647,8 +21602,8 @@
         },
         "proteins": [
           {
-            "amino_acids": "RKDKHIEELQQALIVKQNEELDRQKRIGNTRKMIEDLQNELKTTEN",
-            "length": 46,
+            "amino_acids": "RKDKHIEELQQALIVKQNEELDRQKRIGNTRKMIEDLQNELKTTENCEN",
+            "length": 49,
             "mutation_interval": [
               24,
               25
@@ -21656,13 +21611,14 @@
             "contains_mutation": true,
             "frameshift": false,
             "ends_with_stop_codon": false,
-            "supporting_reads": 35,
-            "supporting_template_names": 35,
+            "supporting_reads": 37,
+            "supporting_template_names": 37,
             "supporting_read_names": [
               "009ff7d1-f948-40f9-9988-9679bd8e1c1f_0",
               "02f3f1ff-758d-466c-8f92-88fb22cd809b_0",
               "050f7df8-8101-467d-9c30-efa8c65e3b59_0",
               "06f2468e-2124-4fe3-91ed-9471c0280c8d_0",
+              "07dc69c0-1724-4d6a-86a2-d32de80bb97e_0",
               "0ea36c5e-09aa-4fa6-83c8-f253fe1d1c60_0",
               "123945dc-5f34-41ae-aaa6-82f68f1bb739_0",
               "1705203e-70c1-41b4-a9f0-f1e1091b5490_0",
@@ -21686,29 +21642,42 @@
               "5382fa76-510f-4a70-8ec6-e071e5471ea8_0",
               "568040ba-672c-4af8-944a-99b5a932ae40_0",
               "596a5ffb-e4c2-4b9e-95ed-ffc2882e5a08_0",
+              "60a6c4ae-882c-4056-bbfc-8bd973860b36_0",
               "7f115490-5fcd-4df0-9537-db5c1004697c_0",
+              "847ac31e-daf7-444f-900f-d24493a0bc1c_0",
               "84a5007e-3909-48da-a994-d7b9846e4aef_0",
               "8595a150-66e4-4987-8cee-08d72830c075_0",
               "b00861a7-e601-49a1-9493-61a95a587621_0",
-              "b32e182a-21b6-4533-bea3-0f9a91641b36_0",
               "dbab730a-4b14-4b74-a420-272fe24d8781_0",
               "e4132a3c-90d2-4331-95fa-3388bb3c6abf_0",
               "edc8297b-771c-42b5-80fd-2163a95b5b0a_0"
             ],
             "retained_cdna_min_coverages": [
-              28
+              28,
+              29
             ],
-            "mutation_containing_peptide_windows": 22,
+            "mutation_containing_peptide_windows": 25,
             "checks": [
               {
                 "status": "ok",
                 "transcript_version": "ENST00000361138.6",
                 "protein_version": "ENSP00000354957.5",
                 "protein_start_1based": 347,
-                "expected_amino_acids": "RKDKHIEELQQALIVKQNEELDRQKRIGNTRKMIEDLQNELKTTEN",
+                "expected_amino_acids": "RKDKHIEELQQALIVKQNEELDRQKRIGNTRKMIEDLQNELKTTENCEN",
                 "expected_stop": false,
                 "matches_expected": true,
                 "frame": 1,
+                "genetic_code": 1
+              },
+              {
+                "status": "ok",
+                "transcript_version": "ENST00000361138.6",
+                "protein_version": "ENSP00000354957.5",
+                "protein_start_1based": 347,
+                "expected_amino_acids": "RKDKHIEELQQALIVKQNEELDRQKRIGNTRKMIEDLQNELKTTENCEN",
+                "expected_stop": false,
+                "matches_expected": true,
+                "frame": 0,
                 "genetic_code": 1
               }
             ],
@@ -21782,10 +21751,10 @@
         },
         "stages": {
           "stage": "independent_protein_validation",
-          "translations_with_mutation": 61,
+          "translations_with_mutation": 72,
           "reference_context_count": 1,
-          "translation_count": 61,
-          "rna_candidate_count": 61
+          "translation_count": 72,
+          "rna_candidate_count": 72
         },
         "passes_all_filters": true,
         "filter_values": {
@@ -21808,8 +21777,8 @@
         },
         "proteins": [
           {
-            "amino_acids": "RKDKHIEELQQALIVKQNEELDRQKRIGNTRKMIEDLQNELKTTEN",
-            "length": 46,
+            "amino_acids": "RKDKHIEELQQALIVKQNEELDRQKRIGNTRKMIEDLQNELKTTENCEN",
+            "length": 49,
             "mutation_interval": [
               24,
               25
@@ -21817,13 +21786,14 @@
             "contains_mutation": true,
             "frameshift": false,
             "ends_with_stop_codon": false,
-            "supporting_reads": 34,
-            "supporting_template_names": 34,
+            "supporting_reads": 36,
+            "supporting_template_names": 36,
             "supporting_read_names": [
               "009ff7d1-f948-40f9-9988-9679bd8e1c1f_0",
               "02f3f1ff-758d-466c-8f92-88fb22cd809b_0",
               "050f7df8-8101-467d-9c30-efa8c65e3b59_0",
               "06f2468e-2124-4fe3-91ed-9471c0280c8d_0",
+              "07dc69c0-1724-4d6a-86a2-d32de80bb97e_0",
               "0ea36c5e-09aa-4fa6-83c8-f253fe1d1c60_0",
               "123945dc-5f34-41ae-aaa6-82f68f1bb739_0",
               "1705203e-70c1-41b4-a9f0-f1e1091b5490_0",
@@ -21847,28 +21817,41 @@
               "5382fa76-510f-4a70-8ec6-e071e5471ea8_0",
               "568040ba-672c-4af8-944a-99b5a932ae40_0",
               "596a5ffb-e4c2-4b9e-95ed-ffc2882e5a08_0",
+              "60a6c4ae-882c-4056-bbfc-8bd973860b36_0",
               "7f115490-5fcd-4df0-9537-db5c1004697c_0",
+              "847ac31e-daf7-444f-900f-d24493a0bc1c_0",
               "84a5007e-3909-48da-a994-d7b9846e4aef_0",
               "8595a150-66e4-4987-8cee-08d72830c075_0",
-              "b32e182a-21b6-4533-bea3-0f9a91641b36_0",
               "dbab730a-4b14-4b74-a420-272fe24d8781_0",
               "e4132a3c-90d2-4331-95fa-3388bb3c6abf_0",
               "edc8297b-771c-42b5-80fd-2163a95b5b0a_0"
             ],
             "retained_cdna_min_coverages": [
-              27
+              27,
+              28
             ],
-            "mutation_containing_peptide_windows": 22,
+            "mutation_containing_peptide_windows": 25,
             "checks": [
               {
                 "status": "ok",
                 "transcript_version": "ENST00000361138.6",
                 "protein_version": "ENSP00000354957.5",
                 "protein_start_1based": 347,
-                "expected_amino_acids": "RKDKHIEELQQALIVKQNEELDRQKRIGNTRKMIEDLQNELKTTEN",
+                "expected_amino_acids": "RKDKHIEELQQALIVKQNEELDRQKRIGNTRKMIEDLQNELKTTENCEN",
                 "expected_stop": false,
                 "matches_expected": true,
                 "frame": 1,
+                "genetic_code": 1
+              },
+              {
+                "status": "ok",
+                "transcript_version": "ENST00000361138.6",
+                "protein_version": "ENSP00000354957.5",
+                "protein_start_1based": 347,
+                "expected_amino_acids": "RKDKHIEELQQALIVKQNEELDRQKRIGNTRKMIEDLQNELKTTENCEN",
+                "expected_stop": false,
+                "matches_expected": true,
+                "frame": 0,
                 "genetic_code": 1
               }
             ],
@@ -27050,11 +27033,11 @@
         },
         "stages": {
           "stage": "independent_protein_validation",
-          "reference_matching_rejected": 28,
-          "translations_with_mutation": 58,
+          "reference_matching_rejected": 22,
+          "translations_with_mutation": 68,
           "reference_context_count": 2,
-          "translation_count": 58,
-          "rna_candidate_count": 43
+          "translation_count": 68,
+          "rna_candidate_count": 45
         },
         "passes_all_filters": true,
         "filter_values": {
@@ -27077,11 +27060,11 @@
         },
         "proteins": [
           {
-            "amino_acids": "RPAQRALYRDVMRETYGHLNALGIGGNKPALISWVEEEAELWGP",
-            "length": 44,
+            "amino_acids": "EWGCLRPAQRALYRDVMRETYGHLNALGIGGNKPALISWVEEEAELWGP",
+            "length": 49,
             "mutation_interval": [
-              19,
-              20
+              24,
+              25
             ],
             "contains_mutation": true,
             "frameshift": false,
@@ -27108,12 +27091,12 @@
               "9bfad76a-ca75-4b18-938d-91044bcd0edd_0",
               "9e83e65c-2570-4e5e-b53d-485d7e20eaea_0",
               "9eae9faa-954a-4da5-89c6-1cd815be7cce_0",
+              "b5004bf9-8ace-4158-96e2-33f345d145ea_0",
               "bbcbf73a-d168-470b-ade8-56e2b0f6e747_0",
               "c5fa85ca-e63d-430d-adbe-b87902329f70_0",
               "cf3a016b-5ab5-4904-be20-f932af592076_0",
               "d29c82a7-4730-4564-9778-ee94bec1bcf3_0",
               "d5c55ff5-f941-4eea-b96c-e7582818c6bc_0",
-              "d8c16c5c-312c-4384-a44b-f2961a3a9832_0",
               "d9707b77-25b7-46c9-9af9-b3ade3a97947_0",
               "df083f4b-7a24-4834-87a8-7ac203af7a88_0",
               "dfeec9ea-432c-4c14-820f-b62aaf88de7e_0",
@@ -27121,16 +27104,16 @@
               "e6d970a8-4274-46f5-a833-698a689f98ba_0"
             ],
             "retained_cdna_min_coverages": [
-              27
+              25
             ],
-            "mutation_containing_peptide_windows": 20,
+            "mutation_containing_peptide_windows": 25,
             "checks": [
               {
                 "status": "ok",
                 "transcript_version": "ENST00000252797.6",
                 "protein_version": "ENSP00000252797.2",
-                "protein_start_1based": 44,
-                "expected_amino_acids": "RPAQRALYRDVMRETYGHLNALGIGGNKPALISWVEEEAELWGP",
+                "protein_start_1based": 39,
+                "expected_amino_acids": "EWGCLRPAQRALYRDVMRETYGHLNALGIGGNKPALISWVEEEAELWGP",
                 "expected_stop": false,
                 "matches_expected": true,
                 "frame": 1,
@@ -27140,8 +27123,8 @@
                 "status": "ok",
                 "transcript_version": "ENST00000395091.2",
                 "protein_version": "ENSP00000378526.2",
-                "protein_start_1based": 44,
-                "expected_amino_acids": "RPAQRALYRDVMRETYGHLNALGIGGNKPALISWVEEEAELWGP",
+                "protein_start_1based": 39,
+                "expected_amino_acids": "EWGCLRPAQRALYRDVMRETYGHLNALGIGGNKPALISWVEEEAELWGP",
                 "expected_stop": false,
                 "matches_expected": true,
                 "frame": 1,
@@ -27218,11 +27201,11 @@
         },
         "stages": {
           "stage": "independent_protein_validation",
-          "reference_matching_rejected": 28,
-          "translations_with_mutation": 58,
+          "reference_matching_rejected": 22,
+          "translations_with_mutation": 68,
           "reference_context_count": 2,
-          "translation_count": 58,
-          "rna_candidate_count": 43
+          "translation_count": 68,
+          "rna_candidate_count": 45
         },
         "passes_all_filters": true,
         "filter_values": {
@@ -27245,11 +27228,11 @@
         },
         "proteins": [
           {
-            "amino_acids": "RPAQRALYRDVMRETYGHLNALGIGGNKPALISWVEEEAELWGP",
-            "length": 44,
+            "amino_acids": "EWGCLRPAQRALYRDVMRETYGHLNALGIGGNKPALISWVEEEAELWGP",
+            "length": 49,
             "mutation_interval": [
-              19,
-              20
+              24,
+              25
             ],
             "contains_mutation": true,
             "frameshift": false,
@@ -27276,12 +27259,12 @@
               "9bfad76a-ca75-4b18-938d-91044bcd0edd_0",
               "9e83e65c-2570-4e5e-b53d-485d7e20eaea_0",
               "9eae9faa-954a-4da5-89c6-1cd815be7cce_0",
+              "b5004bf9-8ace-4158-96e2-33f345d145ea_0",
               "bbcbf73a-d168-470b-ade8-56e2b0f6e747_0",
               "c5fa85ca-e63d-430d-adbe-b87902329f70_0",
               "cf3a016b-5ab5-4904-be20-f932af592076_0",
               "d29c82a7-4730-4564-9778-ee94bec1bcf3_0",
               "d5c55ff5-f941-4eea-b96c-e7582818c6bc_0",
-              "d8c16c5c-312c-4384-a44b-f2961a3a9832_0",
               "d9707b77-25b7-46c9-9af9-b3ade3a97947_0",
               "df083f4b-7a24-4834-87a8-7ac203af7a88_0",
               "dfeec9ea-432c-4c14-820f-b62aaf88de7e_0",
@@ -27289,16 +27272,16 @@
               "e6d970a8-4274-46f5-a833-698a689f98ba_0"
             ],
             "retained_cdna_min_coverages": [
-              27
+              25
             ],
-            "mutation_containing_peptide_windows": 20,
+            "mutation_containing_peptide_windows": 25,
             "checks": [
               {
                 "status": "ok",
                 "transcript_version": "ENST00000252797.6",
                 "protein_version": "ENSP00000252797.2",
-                "protein_start_1based": 44,
-                "expected_amino_acids": "RPAQRALYRDVMRETYGHLNALGIGGNKPALISWVEEEAELWGP",
+                "protein_start_1based": 39,
+                "expected_amino_acids": "EWGCLRPAQRALYRDVMRETYGHLNALGIGGNKPALISWVEEEAELWGP",
                 "expected_stop": false,
                 "matches_expected": true,
                 "frame": 1,
@@ -27308,8 +27291,8 @@
                 "status": "ok",
                 "transcript_version": "ENST00000395091.2",
                 "protein_version": "ENSP00000378526.2",
-                "protein_start_1based": 44,
-                "expected_amino_acids": "RPAQRALYRDVMRETYGHLNALGIGGNKPALISWVEEEAELWGP",
+                "protein_start_1based": 39,
+                "expected_amino_acids": "EWGCLRPAQRALYRDVMRETYGHLNALGIGGNKPALISWVEEEAELWGP",
                 "expected_stop": false,
                 "matches_expected": true,
                 "frame": 1,
