@@ -1045,7 +1045,7 @@ def test_cli_writes_the_api_result(tmp_path):
         min_mapping_quality=1, use_duplicate_reads=False, use_secondary_alignments=True,
         use_soft_clipped_bases=False, use_reads_without_base_qualities=True, merge_overlapping_fragments=True,
         infer_read_ends=False, trim_adapters=False, trim_poly_a=False, read_end_profile_sha256=None,
-        custom_read_filter=False)
+        custom_read_filter=False, soft_clip_policy="screened")
     assert all(set(p["end_reasons"]) == {"5prime", "3prime"} and all(p["end_reasons"].values())
                for p in result["paths"])
     from isovar import export_sv_rna_orfs

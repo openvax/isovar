@@ -1,0 +1,448 @@
+"""Regression tests for smart soft-clip screening & complex-variant clip rescue (#827)."""
+
+from types import SimpleNamespace
+
+import pysam
+import pytest
+
+from isovar import ReadCollector, SOFT_CLIP_POLICIES, screen_terminal_soft_clip
+from isovar.cli.isovar_main import make_parser
+from isovar.cli.rna_args import read_collector_from_args
+from isovar.soft_clip_screening import (
+    VariantClipTarget,
+    resolve_soft_clipped_variant_interval,
+)
+
+
+def _write_indexed_bam(path, reads, contig="chr1", length=5000):
+    header = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": contig, "LN": length}]}
+    records = []
+    for spec in reads:
+        seg = pysam.AlignedSegment()
+        seg.query_name = spec["name"]
+        seg.flag = spec.get("flag", 0)
+        seg.reference_id = 0
+        seg.reference_start = spec["ref_start"]
+        seg.mapping_quality = spec.get("mapq", 60)
+        seg.cigarstring = spec["cigar"]
+        seg.query_sequence = spec["seq"]
+        quals = spec.get("quals")
+        if quals is not None:
+            seg.query_qualities = pysam.qualitystring_to_array("".join(chr(q + 33) for q in quals))
+        else:
+            seg.query_qualities = pysam.qualitystring_to_array("I" * len(spec["seq"]))
+        for tag, val in spec.get("tags", {}).items():
+            seg.set_tag(tag, val)
+        records.append(seg)
+    records.sort(key=lambda r: (r.reference_start, r.query_name))
+    with pysam.AlignmentFile(path, "wb", header=header) as out:
+        for rec in records:
+            out.write(rec)
+    pysam.index(str(path))
+    return path
+
+
+def _fake_variant(contig, start_1based, ref, alt, *, upstream="", downstream="", strand="+"):
+    """Minimal literal Variant-like object with a spliced transcript for unit testing."""
+    # For an insertion (ref==""), start_1based is the 1-based anchor base BEFORE the
+    # insertion (so upstream ends AT start_1based: [start_1based - len(upstream) + 1, start_1based]).
+    # For a substitution/deletion (ref!=""), start_1based is the first affected base
+    # (so upstream ends at start_1based - 1: [start_1based - len(upstream), start_1based - 1]).
+    if ref:
+        exon_start = start_1based - len(upstream)
+        exon_end = start_1based + len(ref) - 1 + len(downstream)
+    else:
+        exon_start = start_1based - len(upstream) + 1
+        exon_end = start_1based + len(downstream)
+    cdna_plus = upstream + ref + downstream
+    from isovar.dna import reverse_complement_dna
+
+    cdna = cdna_plus if strand == "+" else reverse_complement_dna(cdna_plus)
+    exon = SimpleNamespace(start=exon_start, end=exon_end, strand=strand)
+
+    class _Tx:
+        def __init__(self):
+            self.id = "ENST000001"
+            self.name = "GENE1-201"
+            self.contig = contig
+            self.strand = strand
+            self.exons = [exon]
+            self.sequence = cdna
+            self.start = exon_start
+            self.end = exon_end
+
+        def spliced_offset(self, genomic_pos):
+            if not (exon_start <= genomic_pos <= exon_end):
+                raise ValueError("outside exon")
+            if strand == "+":
+                return genomic_pos - exon_start
+            return exon_end - genomic_pos
+
+    tx = _Tx()
+    return SimpleNamespace(
+        contig=contig,
+        original_contig=contig,
+        start=start_1based,
+        original_start=start_1based,
+        end=start_1based + max(len(ref) - 1, 0),
+        ref=ref,
+        original_ref=ref,
+        alt=alt,
+        original_alt=alt,
+        genome=SimpleNamespace(reference_name="GRCh38"),
+        transcripts=[tx] if (upstream or downstream) else [],
+        is_snv=(len(ref) == 1 and len(alt) == 1),
+        is_insertion=(len(ref) == 0 and len(alt) > 0),
+        short_description=f"{contig}:{start_1based} {ref}>{alt}",
+    )
+
+
+def test_screen_terminal_soft_clip_strips_adapters_poly_a_and_low_q_but_keeps_biological():
+    truseq_r1 = "AGATCGGAAGAGCACACGTCTGAACTCCAGTCA"
+    tso_5p = "AAGCAGTGGTATCAACGCAGAGTACATGGG"
+    bio = "CGTACGTTAGCGTG"
+
+    # 1. Pure TruSeq R1 adapter on right clip -> completely stripped
+    seq = "ACGTACGTACGT" + truseq_r1
+    assert screen_terminal_soft_clip(seq, [35] * len(seq), 12, len(seq), side="right") == (12, 12)
+
+    # 2. Partial TruSeq adapter with 1 sequencing error on right clip -> stripped
+    noisy_adapter = "AGATCGGACGAGCACACG"
+    seq2 = "ACGTACGTACGT" + noisy_adapter
+    assert screen_terminal_soft_clip(seq2, [35] * len(seq2), 12, len(seq2), side="right") == (12, 12)
+
+    # 3. Biological clip followed by TruSeq adapter -> preserves ONLY biological sequence
+    seq3 = "ACGTACGTACGT" + bio + truseq_r1[:15]
+    lo, hi = screen_terminal_soft_clip(seq3, [35] * len(seq3), 12, len(seq3), side="right")
+    assert seq3[lo:hi] == bio
+
+    # 4. 10x/SMARTer TSO 5' primer on left clip -> stripped, preserving biological suffix
+    seq4 = tso_5p + bio + "ACGTACGTACGT"
+    lo, hi = screen_terminal_soft_clip(seq4, [35] * len(seq4), 0, len(tso_5p) + len(bio), side="left")
+    assert seq4[lo:hi] == bio
+
+    # 5. Poly-A tail before 3' adapter -> both stripped
+    seq5 = "ACGTACGTACGT" + bio + "AAAAAAAAAAAA" + truseq_r1[:14]
+    lo, hi = screen_terminal_soft_clip(seq5, [35] * len(seq5), 12, len(seq5), side="right")
+    assert seq5[lo:hi] == bio
+
+    # 6. Low-quality decay tail (Q < 10) -> stripped, high-Q core kept
+    seq6 = "ACGTACGTACGT" + bio + "GCTAGCTA"
+    quals6 = [35] * (12 + len(bio)) + [2] * 8
+    lo, hi = screen_terminal_soft_clip(seq6, quals6, 12, len(seq6), side="right")
+    assert seq6[lo:hi] == bio
+
+
+def test_one_sided_soft_clip_rescues_large_insertion_and_complex_delins(tmp_path):
+    # Reference flank around 1-based pos 1000 (0-based 999)
+    left_ref = "GCTAGCATGCTAGCATGCTAGCATGCTAGC"  # 30 bp covering 0-based [970, 1000)
+    right_ref = "TGACTGACTGACTGACTGACTGACTGACTG"  # 30 bp covering 0-based [1000, 1030)
+    large_ins = "CCGGAATTCCGGTTAACCGGAATT"  # 24 bp insertion at 0-based 1000 (1-based after 1000)
+
+    # Variant: insertion of 24 bp right after 1-based pos 1000 (base0_start=base0_end=1000)
+    variant = _fake_variant(
+        "chr1", 1000, "", large_ins, upstream=left_ref, downstream=right_ref
+    )
+
+    bam_path = _write_indexed_bam(
+        tmp_path / "large_ins.bam",
+        [
+            # Read 1: aligned on left [970, 1000), right soft-clipped into the 24-bp insertion + 12 bp downstream ref
+            {
+                "name": "r_right_clip",
+                "ref_start": 970,
+                "cigar": f"30M{len(large_ins) + 12}S",
+                "seq": left_ref + large_ins + right_ref[:12],
+            },
+            # Read 2: left soft-clipped across 12 bp upstream ref + 24-bp insertion, aligned on right [1000, 1030)
+            {
+                "name": "r_left_clip",
+                "ref_start": 1000,
+                "cigar": f"{12 + len(large_ins)}S30M",
+                "seq": left_ref[-12:] + large_ins + right_ref,
+            },
+            # Read 3: aligned on left [970, 1000) with a TruSeq adapter right clip -> MUST NOT be rescued
+            {
+                "name": "r_adapter_clip",
+                "ref_start": 970,
+                "cigar": "30M25S",
+                "seq": left_ref + "AGATCGGAAGAGCACACGTCTGAAC",
+            },
+            # Read 4: reference read spanning [970, 1030)
+            {
+                "name": "r_ref",
+                "ref_start": 970,
+                "cigar": "60M",
+                "seq": left_ref + right_ref,
+            },
+        ],
+    )
+
+    with pysam.AlignmentFile(bam_path, "rb") as bam:
+        # Default screened policy rescues BOTH one-sided clipped alt reads and rejects the adapter clip
+        ev_screened = ReadCollector().read_evidence_for_variant(variant, bam)
+        assert {r.name for r in ev_screened.alt_reads} == {"r_right_clip", "r_left_clip"}
+        assert {r.name for r in ev_screened.ref_reads} == {"r_ref"}
+        assert all(r.allele == large_ins for r in ev_screened.alt_reads)
+
+        # Strict drop policy misses both one-sided clipped alt reads
+        ev_drop = ReadCollector(soft_clip_policy="drop").read_evidence_for_variant(variant, bam)
+        assert ev_drop.alt_reads == []
+        assert {r.name for r in ev_drop.ref_reads} == {"r_ref"}
+
+
+def test_one_sided_soft_clip_rescues_large_deletion_only_when_downstream_ref_matches(tmp_path):
+    left_ref = "GCTAGCATGCTAGCATGCTAGCATGCTAGC"  # [970, 1000)
+    deleted_ref = "ATGCATGCATGCATGCATGC"  # 20 bp deleted [1000, 1020)
+    right_ref = "TGACTGACTGACTGACTGACTGACTGACTG"  # [1020, 1050)
+
+    variant = _fake_variant(
+        "chr1", 1001, deleted_ref, "", upstream=left_ref, downstream=right_ref
+    )
+
+    bam_path = _write_indexed_bam(
+        tmp_path / "large_del.bam",
+        [
+            # True deletion read: aligned [970, 1000), right clip matches downstream ref [1020, 1035)
+            {
+                "name": "r_true_del",
+                "ref_start": 970,
+                "cigar": "30M15S",
+                "seq": left_ref + right_ref[:15],
+            },
+            # False unrelated clip at same position: MUST NOT match deletion
+            {
+                "name": "r_bogus_clip",
+                "ref_start": 970,
+                "cigar": "30M15S",
+                "seq": left_ref + "CCCCCCCCCCCCCCC",
+            },
+            # Reference read spanning the locus
+            {
+                "name": "r_ref",
+                "ref_start": 970,
+                "cigar": "80M",
+                "seq": left_ref + deleted_ref + right_ref,
+            },
+        ],
+    )
+
+    with pysam.AlignmentFile(bam_path, "rb") as bam:
+        ev = ReadCollector().read_evidence_for_variant(variant, bam)
+        assert [r.name for r in ev.alt_reads] == ["r_true_del"]
+        assert ev.alt_reads[0].allele == ""
+        assert ev.alt_reads[0].suffix == right_ref[:15]
+        assert [r.name for r in ev.ref_reads] == ["r_ref"]
+
+
+def test_anchor_locked_consensus_and_sa_split_clips_vs_singletons_and_adapters(tmp_path):
+    # SNV at 1-based 1011 (0-based 1010): A -> G inside a 30-bp aligned exon [1000, 1030)
+    exon = "ACGTACGTAC" + "G" + "TGCATGCATGCATGCATGC"  # 30 bp with alt 'G' at offset 10
+    bio_clip = "CGTTAACGGTTAACGGTT"  # 18 bp biological cryptic-splice/complex flank
+    truseq = "AGATCGGAAGAGCACACGTCTGAACTCC"  # 28 bp TruSeq adapter
+    singleton_junk = "TGCGATCGATCGATCGAT"
+    sa_clip = "CTAGCTAGCTAGCTAACG"
+
+    variant = _fake_variant("chr1", 1011, "A", "G")
+
+    bam_path = _write_indexed_bam(
+        tmp_path / "consensus_clips.bam",
+        [
+            # Two independent fragments with identical biological clip at anchor 1030 -> RETAINED
+            {"name": "frag1", "ref_start": 1000, "cigar": f"30M{len(bio_clip)}S", "seq": exon + bio_clip},
+            {"name": "frag2", "ref_start": 1000, "cigar": f"30M{len(bio_clip)}S", "seq": exon + bio_clip},
+            # Two independent fragments with identical TruSeq adapter clip at anchor 1030 -> STRIPPED!
+            {"name": "adap1", "ref_start": 1000, "cigar": f"30M{len(truseq)}S", "seq": exon + truseq},
+            {"name": "adap2", "ref_start": 1000, "cigar": f"30M{len(truseq)}S", "seq": exon + truseq},
+            # Single fragment with unique random clip -> DROPPED by consensus!
+            {"name": "sing1", "ref_start": 1000, "cigar": f"30M{len(singleton_junk)}S", "seq": exon + singleton_junk},
+            # Two independent fragments with identical SA chimeric split tag -> RETAINED
+            {
+                "name": "split1",
+                "ref_start": 1000,
+                "cigar": f"30M{len(sa_clip)}S",
+                "seq": exon + sa_clip,
+                "tags": {"SA": "chr2,5000,+,30S18M,60,0;"},
+            },
+            {
+                "name": "split2",
+                "ref_start": 1000,
+                "cigar": f"30M{len(sa_clip)}S",
+                "seq": exon + sa_clip,
+                "tags": {"SA": "chr2,5000,+,30S18M,60,0;"},
+            },
+            # Singleton SA template-switching / rRNA chimera artifact -> DROPPED
+            {
+                "name": "sa_singleton",
+                "ref_start": 1000,
+                "cigar": "30M18S",
+                "seq": exon + "GCTAGCTAGCTAGCATGC",
+                "tags": {"SA": "chrM,1709,+,24S18M,35,0;"},
+            },
+        ],
+    )
+
+    with pysam.AlignmentFile(bam_path, "rb") as bam:
+        reads = {r.name: r for r in ReadCollector().allele_reads_overlapping_variant(variant, bam)}
+        assert reads["frag1"].suffix.endswith(bio_clip)
+        assert reads["frag2"].suffix.endswith(bio_clip)
+        assert not reads["adap1"].suffix.endswith(truseq)
+        assert len(reads["adap1"].suffix) == 19  # only aligned suffix [11:30]
+        assert len(reads["adap2"].suffix) == 19
+        assert len(reads["sing1"].suffix) == 19  # singleton dropped
+        assert reads["split1"].suffix.endswith(sa_clip)  # multi-fragment SA split retained
+        assert reads["split2"].suffix.endswith(sa_clip)
+        assert len(reads["sa_singleton"].suffix) == 19  # singleton SA artifact dropped
+
+
+def test_soft_clip_policy_api_and_cli_options():
+    assert SOFT_CLIP_POLICIES == ("screened", "drop", "keep")
+    rc_default = ReadCollector()
+    assert rc_default.soft_clip_policy == "screened"
+    assert rc_default.use_soft_clipped_bases is False
+    assert rc_default.collection_parameters()["soft_clip_policy"] == "screened"
+
+    rc_drop = ReadCollector(use_soft_clipped_bases=False)
+    assert rc_drop.soft_clip_policy == "drop"
+    assert rc_drop.use_soft_clipped_bases is False
+    assert "soft_clip_policy" not in rc_drop.collection_parameters()
+
+    rc_keep = ReadCollector(use_soft_clipped_bases=True)
+    assert rc_keep.soft_clip_policy == "keep"
+    assert rc_keep.use_soft_clipped_bases is True
+    assert rc_keep.collection_parameters()["soft_clip_policy"] == "keep"
+
+    with pytest.raises(ValueError, match="Cannot combine"):
+        ReadCollector(use_soft_clipped_bases=True, soft_clip_policy="drop")
+    with pytest.raises(ValueError, match="Cannot combine"):
+        ReadCollector(use_soft_clipped_bases=False, soft_clip_policy="keep")
+    with pytest.raises(ValueError, match="Unsupported soft_clip_policy"):
+        ReadCollector(soft_clip_policy="invalid")
+
+    parser = make_parser()
+    rc_cli_default = read_collector_from_args(parser.parse_args(["--bam", "x.bam"]))
+    assert rc_cli_default.soft_clip_policy == "screened"
+    assert rc_cli_default.use_soft_clipped_bases is False
+
+    rc_cli_drop = read_collector_from_args(parser.parse_args(["--bam", "x.bam", "--soft-clip-policy", "drop"]))
+    assert rc_cli_drop.soft_clip_policy == "drop"
+
+    rc_cli_keep = read_collector_from_args(parser.parse_args(["--bam", "x.bam", "--use-soft-clipped-bases"]))
+    assert rc_cli_keep.soft_clip_policy == "keep"
+    assert rc_cli_keep.use_soft_clipped_bases is True
+
+
+def test_resolve_soft_clipped_variant_interval_handles_micro_overalignment():
+    # Complex delins: 10 bp ref -> 12 bp alt whose first 2 bp match ref and get aligned as M before 10S clip
+    target = VariantClipTarget(
+        base0_start_inclusive=100,
+        base0_end_exclusive=110,
+        trimmed_alt="ATCGTTAACCGG",
+        upstream_refs=("GCTAGCATGCTAGC",),
+        downstream_refs=("TGACTGACTGACTG",),
+    )
+    seq = "GCTAGCATGCTAGC" + "ATCGTTAACCGG" + "TGACTG"
+    # Aligner aligned 14 bp upstream + 2 bp of alt onto ref [86, 102), then soft-clipped the remaining 16 bp
+    rescue = resolve_soft_clipped_variant_interval(
+        sequence=seq,
+        base_qualities=[35] * len(seq),
+        reference_blocks=((0, 16, 86, 102),),
+        query_alignment_start=0,
+        query_alignment_end=16,
+        view_start=0,
+        view_end=len(seq),
+        target=target,
+    )
+    assert rescue is not None
+    assert seq[rescue.read_start : rescue.read_end] == "ATCGTTAACCGG"
+    assert rescue.retained_end == len(seq)
+
+
+def test_minus_strand_large_deletion_one_sided_clip_rescue(tmp_path):
+    left_ref = "GCTAGCATGCTAGCATGCTAGCATGCTAGC"  # 0-based [970, 1000)
+    deleted_ref = "ATGCATGCATGCATGCATGC"  # 20 bp deleted [1000, 1020)
+    right_ref = "TGACTGACTGACTGACTGACTGACTGACTG"  # 0-based [1020, 1050)
+
+    variant = _fake_variant(
+        "chr1", 1001, deleted_ref, "", upstream=left_ref, downstream=right_ref, strand="-"
+    )
+    bam_path = _write_indexed_bam(
+        tmp_path / "minus_del.bam",
+        [
+            {"name": "r_right", "ref_start": 970, "cigar": "30M15S", "seq": left_ref + right_ref[:15]},
+            {"name": "r_left", "ref_start": 1020, "cigar": "15S30M", "seq": left_ref[-15:] + right_ref},
+        ],
+    )
+    with pysam.AlignmentFile(bam_path, "rb") as bam:
+        ev = ReadCollector().read_evidence_for_variant(variant, bam)
+        assert {r.name for r in ev.alt_reads} == {"r_right", "r_left"}
+
+
+def test_microhomology_overalignment_with_discordant_clip_not_rescued():
+    # Regression for real osteosarc H1-2 15-bp deletion with 7-bp microhomology:
+    # read aligns across the 7-bp repeat and then soft-clips discordant bases ("AGACA").
+    # Because 0 bases inside the actual soft clip match downstream ref, it must NOT be rescued.
+    left_ref = "TCTTGGGCGCCGCCTTCTTAGGCTTGACAA"
+    right_ref = "CCTTGGGCTTCACAGCCTTAGCAGCACTTT"
+    target = VariantClipTarget(
+        base0_start_inclusive=100,
+        base0_end_exclusive=115,
+        trimmed_alt="",
+        upstream_refs=(left_ref,),
+        downstream_refs=(right_ref,),
+    )
+    seq_right = left_ref + "CCTTGGG" + "AGACA"
+    assert (
+        resolve_soft_clipped_variant_interval(
+            sequence=seq_right,
+            base_qualities=[35] * len(seq_right),
+            reference_blocks=((0, len(left_ref) + 7, 100 - len(left_ref), 107),),
+            query_alignment_start=0,
+            query_alignment_end=len(left_ref) + 7,
+            view_start=0,
+            view_end=len(seq_right),
+            target=target,
+        )
+        is None
+    )
+
+    seq_left = "GAACT" + "CTTAGGCTTGACAA" + right_ref
+    assert (
+        resolve_soft_clipped_variant_interval(
+            sequence=seq_left,
+            base_qualities=[35] * len(seq_left),
+            reference_blocks=((5, len(seq_left), 101, 101 + len(seq_left) - 5),),
+            query_alignment_start=5,
+            query_alignment_end=len(seq_left),
+            view_start=0,
+            view_end=len(seq_left),
+            target=target,
+        )
+        is None
+    )
+
+
+def test_consensus_soft_clip_preserves_paired_mate_merging(tmp_path):
+    # Paired fragment whose mate 1 clips at a multi-fragment consensus boundary
+    # while mate 2 aligns across that boundary must still merge into one fragment.
+    exon_left = "ACGTACGTAC" + "G" + "TGCATGCATGCATGCATGC"  # 30 bp [1000, 1030)
+    exon_right = "CGTTAACGGTTAACGGTTACGTACGTACGT"  # 30 bp [1030, 1060)
+    variant = _fake_variant("chr1", 1011, "A", "G")
+
+    bam_path = _write_indexed_bam(
+        tmp_path / "paired_clip_merge.bam",
+        [
+            {"name": "pair1", "flag": 99, "ref_start": 1000, "cigar": "30M10S", "seq": exon_left + exon_right[:10]},
+            {"name": "pair1", "flag": 147, "ref_start": 1005, "cigar": "55M", "seq": exon_left[5:] + exon_right},
+            {"name": "other1", "flag": 0, "ref_start": 1000, "cigar": "30M12S", "seq": exon_left + exon_right[:12]},
+            {"name": "other2", "flag": 0, "ref_start": 1000, "cigar": "30M12S", "seq": exon_left + exon_right[:12]},
+        ],
+    )
+    with pysam.AlignmentFile(bam_path, "rb") as bam:
+        reads = ReadCollector().allele_reads_overlapping_variant(variant, bam)
+        names = [r.name for r in reads]
+        assert names.count("pair1") == 1  # mates merged cleanly into one fragment
+        by_name = {r.name: r for r in reads}
+        assert by_name["pair1"].suffix.endswith(exon_right)
+        assert by_name["other1"].suffix.endswith(exon_right[:12])
+        assert by_name["other2"].suffix.endswith(exon_right[:12])

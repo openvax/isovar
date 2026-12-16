@@ -117,9 +117,17 @@ VARIANT_SEQUENCE_ASSEMBLY = True
 # actually exist.
 MIN_VARIANT_SEQUENCE_ASSEMBLY_OVERLAP_SIZE = 30
 
-# include sequences from reads if they were clipped
-# by the aligner
+# include raw unscreened sequences from reads if they were clipped by the aligner
 USE_SOFT_CLIPPED_BASES = False
+
+# default soft-clip policy for ReadCollector:
+# - "screened": strip technical clips (adapters/primers, poly-A/T, low-Q decay,
+#   singletons) while rescuing biological clips (complex variants, annotated
+#   splices, and anchor-locked multi-fragment consensus)
+# - "drop": drop all unscreened clips (retaining annotated splice rescue when enabled)
+# - "keep": retain all terminal soft-clipped bases (equivalent to use_soft_clipped_bases=True)
+SOFT_CLIP_POLICIES = ("screened", "drop", "keep")
+SOFT_CLIP_POLICY = "screened"
 
 # when USE_SOFT_CLIPPED_BASES is False, rescue terminal soft-clipped bases
 # whose alignment terminates at an annotated exon splice boundary and whose

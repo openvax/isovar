@@ -1,0 +1,720 @@
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Distinguish technical soft clips from biological/mutational soft clips (#827).
+
+Technical terminal soft clips (library adapters/primers, poly-A/T tails,
+low-quality read-end decay, and singleton discordant junk) are stripped, while
+biological soft clips are rescued:
+
+1. One-sided complex-variant / large-indel clips whose screened sequence
+   matches the nominated ``ALT`` allele (plus flanking spliced reference when
+   needed or available).
+2. Anchor-locked multi-fragment consensus clips where >=2 independent fragments
+   clip at the exact same genomic coordinate and agree on the clipped sequence
+   (including multi-fragment split/chimeric junctions).
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass
+from functools import lru_cache
+from typing import Any, Sequence
+
+from .adapter_profile_inference import BUILTIN_ADAPTER_CATALOGUE
+from .default_parameters import SOFT_CLIP_POLICIES as SOFT_CLIP_POLICIES
+from .dna import reverse_complement_dna
+from .variant_helpers import (
+    NoExonicReferenceBases,
+    interbase_range_affected_by_variant_on_transcript,
+    trim_variant,
+)
+
+MIN_CLIP_ANCHOR_BASES = 6
+MIN_CLIP_RESCUE_BASES = 3
+MIN_CLIP_CONSENSUS_BASES = 6
+MIN_CLIP_CONSENSUS_FRAGMENTS = 2
+MIN_CLIP_BASE_QUALITY = 10
+MIN_POLY_A_CLIP_LENGTH = 8
+MAX_HOMOPOLYMER_FRACTION = 0.85
+MIN_ADAPTER_EXACT_EDGE = 8
+MIN_ADAPTER_FUZZY_OVERLAP = 10
+MAX_ADAPTER_ERROR_RATE = 0.15
+_FLANK_REF_WINDOW = 60
+
+
+@lru_cache(maxsize=1)
+def _builtin_adapter_sequences() -> tuple[str, ...]:
+    """Unique forward + reverse-complement adapter/primer sequences from the built-in catalogue."""
+    seen: dict[str, None] = {}
+    for adapter in BUILTIN_ADAPTER_CATALOGUE:
+        seq = adapter.sequence.upper()
+        seen.setdefault(seq, None)
+        seen.setdefault(reverse_complement_dna(seq), None)
+    return tuple(seen)
+
+
+def _normalize_adapter_sequences(extra_adapters: Sequence[str] = ()) -> tuple[str, ...]:
+    base = _builtin_adapter_sequences()
+    if not extra_adapters:
+        return base
+    seen: dict[str, None] = {seq: None for seq in base}
+    for raw in extra_adapters:
+        seq = raw.upper()
+        if seq:
+            seen.setdefault(seq, None)
+            seen.setdefault(reverse_complement_dna(seq), None)
+    return tuple(seen)
+
+
+def _is_low_complexity_homopolymer(seq: str) -> bool:
+    if not seq:
+        return True
+    if len(seq) >= MIN_POLY_A_CLIP_LENGTH:
+        max_count = max(seq.count(base) for base in ("A", "C", "G", "T"))
+        if max_count / len(seq) >= MAX_HOMOPOLYMER_FRACTION:
+            return True
+    return False
+
+
+def _trim_poly_at_tail(clip: str, *, side: str) -> tuple[int, int]:
+    """Trim a terminal poly-A or poly-T homopolymer tail from the outer edge of ``clip``.
+
+    Returns ``(lo, hi)`` relative to ``clip``.
+    """
+    n = len(clip)
+    if n < MIN_POLY_A_CLIP_LENGTH:
+        return 0, n
+    if side == "right":
+        # Check whether the outer tail is poly-A or poly-T, walking inward to
+        # find the longest poly-A/T suffix with >= 85% purity.
+        best_cut = n
+        for base in ("A", "T"):
+            count = 0
+            best_for_base = n
+            for i in range(n - 1, -1, -1):
+                if clip[i] == base:
+                    count += 1
+                tail_len = n - i
+                if tail_len >= MIN_POLY_A_CLIP_LENGTH and count / tail_len >= MAX_HOMOPOLYMER_FRACTION:
+                    best_for_base = i
+            if best_for_base < best_cut:
+                # Trim back past any leading non-base residue inside the best
+                # window so the cut lands cleanly on the start of the poly-A/T run.
+                cut = best_for_base
+                while cut < n and clip[cut] != base:
+                    cut += 1
+                best_cut = min(best_cut, cut)
+        return 0, best_cut
+    # side == "left"
+    best_cut = 0
+    for base in ("A", "T"):
+        count = 0
+        best_for_base = 0
+        for i in range(n):
+            if clip[i] == base:
+                count += 1
+            head_len = i + 1
+            if head_len >= MIN_POLY_A_CLIP_LENGTH and count / head_len >= MAX_HOMOPOLYMER_FRACTION:
+                best_for_base = head_len
+        if best_for_base > best_cut:
+            cut = best_for_base
+            while cut > 0 and clip[cut - 1] != base:
+                cut -= 1
+            best_cut = max(best_cut, cut)
+    return best_cut, n
+
+
+def _trim_adapter_from_clip(
+    clip: str,
+    *,
+    side: str,
+    adapters: tuple[str, ...],
+) -> tuple[int, int]:
+    """Strip any known adapter/primer match reaching the outer edge of ``clip``.
+
+    Biological sequence between the genomic alignment anchor and the adapter is
+    preserved; only the adapter and anything beyond it toward the read end are
+    removed.
+    """
+    n = len(clip)
+    if n < MIN_ADAPTER_EXACT_EDGE:
+        return 0, n
+
+    if side == "right":
+        cut = n
+        # 1. Exact prefix of an adapter at/before the right edge (>= 8 bp)
+        #    covering from match_pos to the right end (or full adapter inside clip).
+        for adapter in adapters:
+            seed = adapter[:MIN_ADAPTER_EXACT_EDGE]
+            pos = clip.find(seed)
+            while pos != -1 and pos < cut:
+                rem = n - pos
+                # Either full adapter matches at pos, or clip[pos:] matches adapter[:rem]
+                # with <= 15% mismatch (or exact if < MIN_ADAPTER_FUZZY_OVERLAP).
+                cmp_len = min(rem, len(adapter))
+                mismatches = sum(
+                    1 for a, b in zip(clip[pos : pos + cmp_len], adapter[:cmp_len]) if a != b
+                )
+                max_err = 0 if cmp_len < MIN_ADAPTER_FUZZY_OVERLAP else int(cmp_len * MAX_ADAPTER_ERROR_RATE)
+                if mismatches <= max_err:
+                    cut = pos
+                    break
+                pos = clip.find(seed, pos + 1)
+        if cut < MIN_ADAPTER_FUZZY_OVERLAP:
+            return 0, cut
+        # 2. Error-tolerant partial/full adapter match on the surviving clip using edlib
+        sub = clip[:cut]
+        try:
+            import edlib  # ty: ignore[import-not-found]
+        except ImportError:
+            return 0, cut
+        for adapter in adapters:
+            # Check full adapter infix inside sub
+            if len(sub) >= len(adapter):
+                budget = int(len(adapter) * MAX_ADAPTER_ERROR_RATE)
+                res = edlib.align(adapter, sub, mode="HW", task="locations", k=budget)
+                if res["editDistance"] >= 0 and res["locations"]:
+                    start_pos = min(loc[0] for loc in res["locations"])
+                    if start_pos < cut:
+                        cut = start_pos
+                        sub = clip[:cut]
+                        if cut < MIN_ADAPTER_FUZZY_OVERLAP:
+                            return 0, cut
+            # Check partial adapter prefix anchored at the right edge of sub
+            max_ov = min(len(sub), len(adapter))
+            for ov in range(max_ov, MIN_ADAPTER_FUZZY_OVERLAP - 1, -1):
+                budget = int(ov * MAX_ADAPTER_ERROR_RATE)
+                res = edlib.align(adapter[:ov], sub[len(sub) - ov :], mode="NW", task="distance", k=budget)
+                if res["editDistance"] >= 0:
+                    cut = len(sub) - ov
+                    sub = clip[:cut]
+                    break
+            if cut < MIN_ADAPTER_FUZZY_OVERLAP:
+                return 0, cut
+        return 0, cut
+
+    # side == "left": symmetric
+    cut = 0
+    for adapter in adapters:
+        seed = adapter[-MIN_ADAPTER_EXACT_EDGE:]
+        pos = clip.rfind(seed)
+        while pos != -1 and pos + MIN_ADAPTER_EXACT_EDGE > cut:
+            end_pos = pos + MIN_ADAPTER_EXACT_EDGE
+            cmp_len = min(end_pos, len(adapter))
+            start_pos = end_pos - cmp_len
+            mismatches = sum(
+                1 for a, b in zip(clip[start_pos:end_pos], adapter[len(adapter) - cmp_len :]) if a != b
+            )
+            max_err = 0 if cmp_len < MIN_ADAPTER_FUZZY_OVERLAP else int(cmp_len * MAX_ADAPTER_ERROR_RATE)
+            if mismatches <= max_err:
+                cut = end_pos
+                break
+            pos = clip.rfind(seed, 0, pos)
+    if n - cut < MIN_ADAPTER_FUZZY_OVERLAP:
+        return cut, n
+    sub = clip[cut:]
+    try:
+        import edlib  # ty: ignore[import-not-found]
+    except ImportError:
+        return cut, n
+    for adapter in adapters:
+        if len(sub) >= len(adapter):
+            budget = int(len(adapter) * MAX_ADAPTER_ERROR_RATE)
+            res = edlib.align(adapter, sub, mode="HW", task="locations", k=budget)
+            if res["editDistance"] >= 0 and res["locations"]:
+                end_pos = max(loc[1] + 1 for loc in res["locations"])
+                cut += end_pos
+                sub = clip[cut:]
+                if len(sub) < MIN_ADAPTER_FUZZY_OVERLAP:
+                    return cut, n
+        max_ov = min(len(sub), len(adapter))
+        for ov in range(max_ov, MIN_ADAPTER_FUZZY_OVERLAP - 1, -1):
+            budget = int(ov * MAX_ADAPTER_ERROR_RATE)
+            res = edlib.align(adapter[len(adapter) - ov :], sub[:ov], mode="NW", task="distance", k=budget)
+            if res["editDistance"] >= 0:
+                cut += ov
+                sub = clip[cut:]
+                break
+        if len(sub) < MIN_ADAPTER_FUZZY_OVERLAP:
+            return cut, n
+    return cut, n
+
+
+def screen_terminal_soft_clip(
+    sequence: str,
+    base_qualities: Sequence[int | None] | None,
+    clip_start: int,
+    clip_end: int,
+    *,
+    side: str,
+    extra_adapters: Sequence[str] = (),
+    min_base_quality: int = MIN_CLIP_BASE_QUALITY,
+) -> tuple[int, int]:
+    """Screen a single terminal soft clip, stripping technical artifacts.
+
+    Removes outer low-quality decay (``Q < min_base_quality``) and ``N`` bases,
+    terminal poly-A/T tails, known kit adapters/primers, and low-complexity
+    homopolymer clips. Preserves biological sequence adjacent to the genomic
+    alignment anchor.
+
+    Returns ``(screened_start, screened_end)`` in original query coordinates.
+    An empty interval ``(anchor, anchor)`` means the entire clip was technical.
+    """
+    if side not in ("left", "right"):
+        raise ValueError(f"Expected side 'left' or 'right', got {side!r}")
+    anchor = clip_end if side == "left" else clip_start
+    if clip_end <= clip_start:
+        return anchor, anchor
+
+    lo, hi = clip_start, clip_end
+    # 1. Strip outer low-Q decay and N bases inward from the read end.
+    if side == "right":
+        while hi > lo:
+            base = sequence[hi - 1]
+            q = None if base_qualities is None else base_qualities[hi - 1]
+            if base == "N" or base == "n" or (q is not None and q < min_base_quality):
+                hi -= 1
+            else:
+                break
+    else:
+        while lo < hi:
+            base = sequence[lo]
+            q = None if base_qualities is None else base_qualities[lo]
+            if base == "N" or base == "n" or (q is not None and q < min_base_quality):
+                lo += 1
+            else:
+                break
+
+    if hi <= lo:
+        return anchor, anchor
+
+    # 2. Strip outer poly-A / poly-T tail.
+    clip_seq = sequence[lo:hi].upper()
+    p_lo, p_hi = _trim_poly_at_tail(clip_seq, side=side)
+    lo += p_lo
+    hi = lo + (p_hi - p_lo)
+    if hi <= lo:
+        return anchor, anchor
+
+    # 3. Strip known library adapters/primers from the outer edge.
+    adapters = _normalize_adapter_sequences(extra_adapters)
+    clip_seq = sequence[lo:hi].upper()
+    a_lo, a_hi = _trim_adapter_from_clip(clip_seq, side=side, adapters=adapters)
+    lo += a_lo
+    hi = lo + (a_hi - a_lo)
+    if hi <= lo:
+        return anchor, anchor
+
+    # 4. Re-check poly-A/T (e.g., poly-A sitting right before a 3' adapter!).
+    clip_seq = sequence[lo:hi].upper()
+    p_lo, p_hi = _trim_poly_at_tail(clip_seq, side=side)
+    lo += p_lo
+    hi = lo + (p_hi - p_lo)
+    if hi <= lo:
+        return anchor, anchor
+
+    # 5. Reject if any remaining N sits adjacent to the anchor or remaining clip is homopolymer.
+    clip_seq = sequence[lo:hi].upper()
+    if "N" in clip_seq or _is_low_complexity_homopolymer(clip_seq):
+        return anchor, anchor
+
+    return lo, hi
+
+
+@dataclass(frozen=True)
+class VariantClipTarget:
+    """Genomic/spliced context for one-sided soft-clip complex-variant rescue."""
+
+    base0_start_inclusive: int
+    base0_end_exclusive: int
+    trimmed_alt: str
+    upstream_refs: tuple[str, ...]
+    downstream_refs: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class SoftClipVariantRescue:
+    """Recovered allele query interval and screened clip bounds from a one-sided soft clip."""
+
+    read_start: int
+    read_end: int
+    retained_start: int
+    retained_end: int
+    side: str
+
+
+def variant_clip_target_for_variant(variant: Any) -> VariantClipTarget | None:
+    """Build one-sided soft-clip rescue context for ``variant`` (zero FASTA I/O)."""
+    try:
+        trimmed_base1_start, trimmed_ref, trimmed_alt = trim_variant(variant)
+    except Exception:
+        return None
+    if trimmed_alt is None:
+        return None
+    alt_str = str(trimmed_alt).upper()
+    ref_str = str(trimmed_ref or "").upper()
+    if len(ref_str) == 0:
+        base0_start = trimmed_base1_start
+        base0_end = trimmed_base1_start
+    else:
+        base0_start = trimmed_base1_start - 1
+        base0_end = base0_start + len(ref_str)
+
+    upstream: list[str] = []
+    downstream: list[str] = []
+    seen_up: set[str] = set()
+    seen_down: set[str] = set()
+    try:
+        transcripts = getattr(variant, "transcripts", ()) or ()
+    except Exception:
+        transcripts = ()
+    for transcript in transcripts:
+        try:
+            seq = getattr(transcript, "sequence", None)
+            if not seq:
+                continue
+            cdna_start, cdna_end = interbase_range_affected_by_variant_on_transcript(
+                variant, transcript
+            )
+        except (NoExonicReferenceBases, ValueError, KeyError, AttributeError):
+            continue
+        strand = getattr(transcript, "strand", "+")
+        if strand == "+":
+            up = seq[max(0, cdna_start - _FLANK_REF_WINDOW) : cdna_start].upper()
+            down = seq[cdna_end : cdna_end + _FLANK_REF_WINDOW].upper()
+        else:
+            up = reverse_complement_dna(seq[cdna_end : cdna_end + _FLANK_REF_WINDOW].upper())
+            down = reverse_complement_dna(seq[max(0, cdna_start - _FLANK_REF_WINDOW) : cdna_start].upper())
+        if up and up not in seen_up:
+            seen_up.add(up)
+            upstream.append(up)
+        if down and down not in seen_down:
+            seen_down.add(down)
+            downstream.append(down)
+
+    return VariantClipTarget(
+        base0_start_inclusive=base0_start,
+        base0_end_exclusive=base0_end,
+        trimmed_alt=alt_str,
+        upstream_refs=tuple(upstream),
+        downstream_refs=tuple(downstream),
+    )
+
+
+def _longest_downstream_match(tail: str, downstream_refs: tuple[str, ...]) -> int:
+    """Return length of longest exact prefix match against any downstream reference."""
+    if not tail or not downstream_refs:
+        return 0
+    best = 0
+    for ref in downstream_refs:
+        limit = min(len(tail), len(ref))
+        matched = 0
+        while matched < limit and tail[matched] == ref[matched]:
+            matched += 1
+        if matched > best:
+            best = matched
+    return best
+
+
+def _longest_upstream_match(head: str, upstream_refs: tuple[str, ...]) -> int:
+    """Return length of longest exact suffix match against any upstream reference."""
+    if not head or not upstream_refs:
+        return 0
+    best = 0
+    for ref in upstream_refs:
+        limit = min(len(head), len(ref))
+        matched = 0
+        while matched < limit and head[len(head) - 1 - matched] == ref[len(ref) - 1 - matched]:
+            matched += 1
+        if matched > best:
+            best = matched
+    return best
+
+
+def resolve_soft_clipped_variant_interval(
+    *,
+    sequence: str,
+    base_qualities: Sequence[int | None] | None,
+    reference_blocks: Sequence[tuple[int, int, int, int]],
+    query_alignment_start: int,
+    query_alignment_end: int,
+    view_start: int,
+    view_end: int,
+    target: VariantClipTarget,
+    extra_adapters: Sequence[str] = (),
+    min_base_quality: int = MIN_CLIP_BASE_QUALITY,
+) -> SoftClipVariantRescue | None:
+    """Rescue a one-sided soft-clipped read whose screened clip matches ``target.trimmed_alt``.
+
+    Handles reads where an aligner soft-clipped right at a large insertion,
+    large deletion, or complex delins/MNV instead of opening a CIGAR ``I``/``D``.
+    Requires the verified allele + flanking reference match to extend into the
+    actual soft-clipped bases (at least ``MIN_CLIP_RESCUE_BASES`` bp) so
+    already-aligned microhomology followed by discordant clip bases is never
+    misclassified as variant support.
+    """
+    alt = target.trimmed_alt
+    alt_len = len(alt)
+    aligned_bases = sum(q_end - q_start for q_start, q_end, _, _ in reference_blocks)
+    if aligned_bases < MIN_CLIP_ANCHOR_BASES:
+        return None
+
+    def _query_pos(ref_pos: int) -> int | None:
+        for q_s, _q_e, r_s, r_e in reference_blocks:
+            if r_s <= ref_pos < r_e:
+                return q_s + (ref_pos - r_s)
+            if ref_pos < r_s:
+                return None
+        return None
+
+    # 1. Right soft clip entering the variant from an aligned left anchor.
+    right_clip_end = min(view_end, len(sequence))
+    if query_alignment_end < right_clip_end:
+        q_left = _query_pos(target.base0_start_inclusive - 1)
+        if q_left is not None and (q_left + 1 - query_alignment_start) >= MIN_CLIP_ANCHOR_BASES:
+            s_lo, s_hi = screen_terminal_soft_clip(
+                sequence,
+                base_qualities,
+                query_alignment_end,
+                right_clip_end,
+                side="right",
+                extra_adapters=extra_adapters,
+                min_base_quality=min_base_quality,
+            )
+            if s_hi > s_lo:
+                q_var_start = q_left + 1
+                q_var_end = q_var_start + alt_len
+                if q_var_end <= s_hi and sequence[q_var_start:q_var_end].upper() == alt:
+                    tail = sequence[q_var_end:s_hi].upper()
+                    if alt_len < MIN_CLIP_ANCHOR_BASES:
+                        needed = max(MIN_CLIP_ANCHOR_BASES - alt_len, MIN_CLIP_RESCUE_BASES)
+                        tail_match = _longest_downstream_match(tail, target.downstream_refs)
+                        verified_end = q_var_end + tail_match
+                        if (
+                            tail_match >= needed
+                            and (verified_end - query_alignment_end) >= MIN_CLIP_RESCUE_BASES
+                            and (verified_end == s_hi or tail_match >= max(12, needed))
+                        ):
+                            return SoftClipVariantRescue(
+                                read_start=q_var_start,
+                                read_end=q_var_end,
+                                retained_start=max(view_start, query_alignment_start),
+                                retained_end=verified_end,
+                                side="right",
+                            )
+                    else:
+                        if not tail or not target.downstream_refs:
+                            verified_end = s_hi if not target.downstream_refs else q_var_end
+                            if (verified_end - query_alignment_end) >= MIN_CLIP_RESCUE_BASES:
+                                return SoftClipVariantRescue(
+                                    read_start=q_var_start,
+                                    read_end=q_var_end,
+                                    retained_start=max(view_start, query_alignment_start),
+                                    retained_end=verified_end,
+                                    side="right",
+                                )
+                        else:
+                            check_len = min(len(tail), MIN_CLIP_ANCHOR_BASES)
+                            tail_match = _longest_downstream_match(tail, target.downstream_refs)
+                            verified_end = q_var_end + tail_match
+                            if (
+                                tail_match >= check_len
+                                and (verified_end - query_alignment_end) >= MIN_CLIP_RESCUE_BASES
+                                and (verified_end == s_hi or tail_match >= MIN_CLIP_ANCHOR_BASES)
+                            ):
+                                return SoftClipVariantRescue(
+                                    read_start=q_var_start,
+                                    read_end=q_var_end,
+                                    retained_start=max(view_start, query_alignment_start),
+                                    retained_end=verified_end,
+                                    side="right",
+                                )
+
+    # 2. Left soft clip entering the variant from an aligned right anchor.
+    left_clip_start = max(view_start, 0)
+    if query_alignment_start > left_clip_start:
+        q_right = _query_pos(target.base0_end_exclusive)
+        if q_right is not None and (query_alignment_end - q_right) >= MIN_CLIP_ANCHOR_BASES:
+            s_lo, s_hi = screen_terminal_soft_clip(
+                sequence,
+                base_qualities,
+                left_clip_start,
+                query_alignment_start,
+                side="left",
+                extra_adapters=extra_adapters,
+                min_base_quality=min_base_quality,
+            )
+            if s_hi > s_lo:
+                q_var_end = q_right
+                q_var_start = q_var_end - alt_len
+                if q_var_start >= s_lo and sequence[q_var_start:q_var_end].upper() == alt:
+                    head = sequence[s_lo:q_var_start].upper()
+                    if alt_len < MIN_CLIP_ANCHOR_BASES:
+                        needed = max(MIN_CLIP_ANCHOR_BASES - alt_len, MIN_CLIP_RESCUE_BASES)
+                        head_match = _longest_upstream_match(head, target.upstream_refs)
+                        verified_start = q_var_start - head_match
+                        if (
+                            head_match >= needed
+                            and (query_alignment_start - verified_start) >= MIN_CLIP_RESCUE_BASES
+                            and (verified_start == s_lo or head_match >= max(12, needed))
+                        ):
+                            return SoftClipVariantRescue(
+                                read_start=q_var_start,
+                                read_end=q_var_end,
+                                retained_start=verified_start,
+                                retained_end=min(view_end, query_alignment_end),
+                                side="left",
+                            )
+                    else:
+                        if not head or not target.upstream_refs:
+                            verified_start = s_lo if not target.upstream_refs else q_var_start
+                            if (query_alignment_start - verified_start) >= MIN_CLIP_RESCUE_BASES:
+                                return SoftClipVariantRescue(
+                                    read_start=q_var_start,
+                                    read_end=q_var_end,
+                                    retained_start=verified_start,
+                                    retained_end=min(view_end, query_alignment_end),
+                                    side="left",
+                                )
+                        else:
+                            check_len = min(len(head), MIN_CLIP_ANCHOR_BASES)
+                            head_match = _longest_upstream_match(head, target.upstream_refs)
+                            verified_start = q_var_start - head_match
+                            if (
+                                head_match >= check_len
+                                and (query_alignment_start - verified_start) >= MIN_CLIP_RESCUE_BASES
+                                and (verified_start == s_lo or head_match >= MIN_CLIP_ANCHOR_BASES)
+                            ):
+                                return SoftClipVariantRescue(
+                                    read_start=q_var_start,
+                                    read_end=q_var_end,
+                                    retained_start=verified_start,
+                                    retained_end=min(view_end, query_alignment_end),
+                                    side="left",
+                                )
+
+    return None
+
+
+@dataclass(frozen=True)
+class PendingSoftClip:
+    """Candidate screened terminal soft clip awaiting locus-level consensus check."""
+
+    source_alignment: Any
+    side: str
+    anchor_ref_pos: int
+    fragment_key: Any
+    clip_sequence: str
+    clip_qualities: tuple[int | None, ...]
+    has_sa_tag: bool = False
+
+
+def select_consensus_soft_clips(
+    pending_clips: Sequence[PendingSoftClip],
+    *,
+    min_fragments: int = MIN_CLIP_CONSENSUS_FRAGMENTS,
+    min_bases: int = MIN_CLIP_CONSENSUS_BASES,
+) -> dict[tuple[Any, str], tuple[int, str, tuple[int | None, ...]]]:
+    """Select biologically supported terminal soft clips across a locus.
+
+    Retains a pending screened clip when at least ``min_fragments`` distinct
+    fragments clip at the exact same ``(side, anchor_ref_pos)`` and share an
+    exact ``min_bases`` seed immediately adjacent to the anchor (extending up
+    to the longest common prefix/suffix supported by ``>= min_fragments``
+    distinct fragments). Singleton clips — including singleton ``SA:`` chimeric
+    template-switching artifacts — are rejected.
+
+    Returns a mapping ``(source_alignment, side) -> (anchor_ref_pos, retained_seq, retained_quals)``.
+    """
+    if not pending_clips:
+        return {}
+
+    selected: dict[tuple[Any, str], tuple[int, str, tuple[int | None, ...]]] = {}
+    by_anchor_seed: dict[tuple[str, int, str], list[PendingSoftClip]] = defaultdict(list)
+
+    for item in pending_clips:
+        seq = item.clip_sequence
+        if len(seq) < min_bases:
+            continue
+        seed = seq[:min_bases].upper() if item.side == "right" else seq[-min_bases:].upper()
+        by_anchor_seed[(item.side, item.anchor_ref_pos, seed)].append(item)
+
+    for (side, anchor_ref_pos, _seed), group in by_anchor_seed.items():
+        distinct_frags = {item.fragment_key for item in group}
+        if len(distinct_frags) < min_fragments:
+            continue
+        # Extend position by position away from the anchor while >= min_fragments
+        # distinct fragments agree on the exact base.
+        max_len = max(len(item.clip_sequence) for item in group)
+        consensus_chars: list[str] = []
+        if side == "right":
+            for offset in range(max_len):
+                base_frags: dict[str, set[Any]] = defaultdict(set)
+                for item in group:
+                    if offset < len(item.clip_sequence):
+                        base_frags[item.clip_sequence[offset].upper()].add(item.fragment_key)
+                best_base, best_set = max(
+                    base_frags.items(), key=lambda kv: (len(kv[1]), kv[0]), default=("", set())
+                )
+                if len(best_set) < min_fragments:
+                    break
+                consensus_chars.append(best_base)
+            consensus_seq = "".join(consensus_chars)
+            if len(consensus_seq) < min_bases:
+                continue
+            for item in group:
+                # Retain the maximal prefix of this read's clip that agrees with consensus_seq
+                match_len = 0
+                limit = min(len(item.clip_sequence), len(consensus_seq))
+                while match_len < limit and item.clip_sequence[match_len].upper() == consensus_seq[match_len]:
+                    match_len += 1
+                if match_len >= min_bases:
+                    selected[(item.source_alignment, side)] = (
+                        anchor_ref_pos,
+                        item.clip_sequence[:match_len],
+                        item.clip_qualities[:match_len],
+                    )
+        else:
+            for offset in range(1, max_len + 1):
+                base_frags = defaultdict(set)
+                for item in group:
+                    if offset <= len(item.clip_sequence):
+                        base_frags[item.clip_sequence[-offset].upper()].add(item.fragment_key)
+                best_base, best_set = max(
+                    base_frags.items(), key=lambda kv: (len(kv[1]), kv[0]), default=("", set())
+                )
+                if len(best_set) < min_fragments:
+                    break
+                consensus_chars.append(best_base)
+            consensus_seq = "".join(reversed(consensus_chars))
+            if len(consensus_seq) < min_bases:
+                continue
+            for item in group:
+                match_len = 0
+                limit = min(len(item.clip_sequence), len(consensus_seq))
+                while (
+                    match_len < limit
+                    and item.clip_sequence[len(item.clip_sequence) - 1 - match_len].upper()
+                    == consensus_seq[len(consensus_seq) - 1 - match_len]
+                ):
+                    match_len += 1
+                if match_len >= min_bases:
+                    start_i = len(item.clip_sequence) - match_len
+                    selected[(item.source_alignment, side)] = (
+                        anchor_ref_pos,
+                        item.clip_sequence[start_i:],
+                        item.clip_qualities[start_i:],
+                    )
+
+    return selected
