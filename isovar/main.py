@@ -446,15 +446,21 @@ def run_isovar(
         variants = load_vcf(os.fspath(variants), parse_structural_variants=True)
 
     sv_record_ids = {}
+    sv_record_info = {}
     for source_entries in (getattr(variants, "source_to_metadata_dict", None) or {}).values():
         if not isinstance(source_entries, dict):
             continue
         for variant, meta in source_entries.items():
-            if variant in sv_record_ids or not isinstance(meta, dict):
+            if not isinstance(meta, dict):
                 continue
-            raw_id = meta.get("id")
-            if isinstance(raw_id, str) and raw_id and raw_id != ".":
-                sv_record_ids[variant] = raw_id
+            if variant not in sv_record_ids:
+                raw_id = meta.get("id")
+                if isinstance(raw_id, str) and raw_id and raw_id != ".":
+                    sv_record_ids[variant] = raw_id
+            if variant not in sv_record_info:
+                raw_info = meta.get("info")
+                if isinstance(raw_info, dict) and raw_info:
+                    sv_record_info[variant] = dict(raw_info)
 
     all_variants = tuple(variants)
     small_variants = tuple(v for v in all_variants if not getattr(v, "is_structural", False))
@@ -646,7 +652,11 @@ def run_isovar(
                 ]
         if partitioned_sv_variants or sv_variants is not None:
             from varcode.structural_variant import StructuralVariant
-            from .sv_integration import extract_vcf_record_ids, run_sv_variants
+            from .sv_integration import (
+                extract_vcf_record_ids,
+                extract_vcf_record_info,
+                run_sv_variants,
+            )
             from .sv_sources import SVSourceRecord
 
             if isinstance(alignment_file, PooledAlignmentFiles):
@@ -658,6 +668,7 @@ def run_isovar(
             combined_sv_inputs = list(partitioned_sv_variants)
             if sv_variants is not None:
                 sv_record_ids.update(extract_vcf_record_ids(sv_variants))
+                sv_record_info.update(extract_vcf_record_info(sv_variants))
                 if isinstance(sv_variants, (str, os.PathLike, SVSourceRecord, StructuralVariant)):
                     combined_sv_inputs.append(sv_variants)
                 else:
@@ -676,6 +687,7 @@ def run_isovar(
                 source=rna_source_name,
                 sv_options=sv_options,
                 record_ids=sv_record_ids or None,
+                record_info=sv_record_info or None,
             )
             if resolved_sample_id is not None or resolved_library_ids is not None:
                 sv_results = [

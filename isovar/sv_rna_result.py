@@ -8,7 +8,14 @@ from hashlib import sha256
 
 from .dna import reverse_complement_dna
 from .fusion import FusionBlock
-from .rna_path_geometry import PathSpans, next_position, path_breaks, position_runs, reverse_position
+from .rna_path_geometry import (
+    PathSpans,
+    next_position,
+    path_breaks,
+    path_insertion_breaks,
+    position_runs,
+    reverse_position,
+)
 from .sv_rna_event import MIN_RETAINED_INTRON_OVERHANG, is_forward_splice
 from .sv_rna_relations import LINKAGE_STATUSES
 
@@ -81,9 +88,17 @@ def build_sv_path_result(sequence, positions, voters, store, event, annotated, a
     junction_cache = {} if junction_cache is None else junction_cache
     span = PathSpans(sequence, positions)
     rows = []
-    for i, j in path_breaks(positions):
+    breaks = [(i, j, None) for i, j in path_breaks(positions)]
+    if event.is_insertion:
+        ins_breaks = [(i, j, "I") for i, j in path_insertion_breaks(positions)]
+        if ins_breaks:
+            breaks.extend(ins_breaks)
+            breaks.sort()
+    for i, j, break_kind in breaks:
         left, right = positions[i], positions[j]
-        relation, assignment = event.relation(left, right, j - i - 1)
+        relation, assignment = event.relation(left, right, j - i - 1, kind=break_kind)
+        if break_kind == "I" and relation is None:
+            continue
         is_annotated = j == i + 1 and (left, right) in annotated
         if relation is None and is_annotated:
             continue  # Ordinary annotated splicing.

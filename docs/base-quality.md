@@ -154,3 +154,108 @@ Key guarantees of `QualityFilter`:
   interchangeably calibrated probabilities. Automatic calibration against
   validated controls remains tracked separately in
   [#411](https://github.com/openvax/isovar/issues/411).
+
+## Flank quality trimming and cross-platform tail effects
+
+During cDNA assembly, `ProteinSequenceCreator` applies outward flank quality
+trimming (`min_flank_base_quality=10` by default, `trim_low_quality_flanks()`
+in `isovar/allele_read_helpers.py`) before consensus assembly. Walking outward
+from the variant locus and stopping before the first flanking base with Phred
+score below `min_flank_base_quality` prevents Illumina Q2–Q9 read-end decay and
+ONT cDNA error bursts from fracturing consensus support
+([#825](https://github.com/openvax/isovar/pull/825)). The variant allele itself
+is never trimmed, and reads without reported `quality_scores` are returned
+unchanged.
+
+Two long-read tail effects required explicit safeguards
+([#834](https://github.com/openvax/isovar/issues/834)) so default Q10 trimming
+keeps its gains on Illumina and ONT cDNA without truncating native ONT
+direct-RNA or homopolymer-adjacent coding windows:
+
+### 1. Native ONT direct-RNA interior pore-context oscillations
+
+Unlike Illumina terminal decay, native ONT direct-RNA reads (for example,
+HCC1395 `SRR23456709`) contain frequent isolated Q5–Q9 pore-context dips every
+10–25 bases across valid coding sequence, immediately recovering back above Q10.
+Stopping at the first Q<10 base amputates the usable flank to 10–21 bases
+(shorter than a single 8–9 aa peptide) and manufactures high-count short stumps
+that win `balanced` selection over full-length consensus windows.
+
+Several simpler heuristics were evaluated across Illumina, ONT Kit14 cDNA,
+SEQC2 ONT cDNA, and native ONT direct-RNA benchmarks and rejected because they
+broke other platforms:
+
+- **Sliding-window or consecutive-run trimming:** requiring 2–5 consecutive
+  low-Q bases or a low window mean failed to remove isolated Q2–Q7 errors in
+  Q35 Illumina reads (`EPHB4`), collapsed `NTF3` (49 to 20 aa), and still
+  truncated direct-RNA `OSTC` (5–16 aa).
+- **Consensus-corroborated base retention:** preserving low-Q bases matched by
+  a high-Q majority still left noisy reads trimmed into short 10–16 aa stumps
+  (40–71 fragments) that outcompeted 20–25 aa full-length sequences under the
+  0.85 support-retention budget.
+- **Fixed median-Q cutoff:** disabling trimming below a fixed locus median Q
+  would misclassify 4-bin NovaSeq Illumina runs (whose Q25 plateau sits close
+  to ONT cDNA) and ties behavior to uncalibrated Phred scales.
+
+Instead, `trim_low_quality_flanks()` counts distinct interior low-Q runs within
+±75 bases of the variant that recover outward back to at least
+`min_flank_base_quality`. Monotonic read-end decay never recovers outward and
+contributes zero interior dips. When at least half of quality-bearing reads at
+a locus have 7 or more interior dips (roughly one pore-context dip every ~21
+bases across the coding window), outward single-base trimming is skipped for
+that locus:
+
+| Dataset and chemistry | Median interior dips (±75 bp) | Reads with ≥7 dips | Trimming behavior |
+| --- | --- | --- | --- |
+| Illumina (`COLO829 NAXD`, `EPHB4`) | 0 | 0–1% | Trims normally |
+| Sid ONT Kit14 cDNA (44 osteosarc loci, `NTF3`) | 0–2 | 0% | Trims normally |
+| SEQC2 ONT cDNA (`HCC1395 PRDX5`, `SRR23456710`) | 6 | 46% | Trims normally (33 → 36 aa) |
+| Native ONT direct-RNA (`SRR23456709` `OSTC`, `PRDX5`, `C8orf76`) | 8–13 | 67–100% | Skips single-base trim (recovers 25 aa, 20 aa, 25 aa) |
+
+### 2. Dangling post-indel homopolymer tails poisoning reference alignment
+
+On ONT cDNA, low-Q bases frequently follow a 1–2 base homopolymer CIGAR indel
+(for example, Sid ONT `H1_2-chr6-26055824`, where 0/48 reads are oscillating).
+Slicing strictly at the low-Q base can leave a 1–12 base post-indel block whose
+nucleotide characters match clean consensus reads while disagreeing in genomic
+`reference_blocks`. When those reads merge into the same candidate sequence,
+`aligned_reference_prefix()` detects conflicting genomic placements and returns
+`None`, collapsing the surviving window (for example, `H1_2` 36 → 24 aa, `BTD`
+49 → 37 aa, `SMC5` 49 → 46 aa, `ZNF764` 49 → 44 aa).
+
+Whenever a flank is trimmed at a low-Q base, `_trim_back_dangling_indel()`
+pulls the trimmed edge back past any trailing short non-intron CIGAR indel
+block (block length at most 12 bases and reference gap below 20 bases).
+Annotated exon–exon splice junctions (reference gap at least 20 bases) are
+never pulled back.
+
+### Remaining edge cases and future considerations
+
+The two safeguards above cover current Illumina, PacBio, ONT cDNA, and RNA002
+direct-RNA datasets, while leaving several edge cases worth monitoring as
+chemistries evolve:
+
+- **Higher-Q direct-RNA chemistries with isolated modified-base dips:** newer
+  direct-RNA models (such as Dorado RNA004 SUP) raise baseline quality above
+  Q15–Q20 while still producing sharp Q5–Q9 dips at specific modified
+  ribonucleotides (for example, m6A or pseudouridine). Because a single
+  modified motif causes fewer than 7 dips per ±75 bp window, it could still
+  trigger outward trimming at that exact genomic offset. A future refinement
+  could detect locus-systematic, same-coordinate low-Q columns whose base calls
+  unanimously agree across reads rather than varying randomly.
+- **Very low-depth or short-flank direct-RNA loci:** loci with only 1–2 reads,
+  or reads ending within 30–40 bases of the variant, have a smaller window in
+  which to accumulate 7 interior dips; normalizing dip density by observed
+  window length may be needed if short-clipped direct-RNA reads become common.
+- **Mixed-chemistry pooled libraries:** when Illumina and ONT direct-RNA reads
+  are pooled into a single locus via `SampleGroup`, the 50% oscillation gate
+  evaluates the pooled read set together; evaluating oscillation per read group
+  or library would keep each chemistry's trimming behavior independent.
+- **Soft-clip rescued complex-variant flanks:** under `soft_clip_policy="screened"`,
+  rescued soft-clipped indel tails retain their reported base qualities, so
+  terminal low-Q bases inside rescued clips still interact with
+  `min_flank_base_quality` if a caller lowers clip-end quality around long
+  insertions.
+- **Alternative calibration policies:** callers running strictly native
+  direct-RNA cohorts who want deterministic, zero-heuristic behavior can always
+  pass `ProteinSequenceCreator(min_flank_base_quality=0)` explicitly.

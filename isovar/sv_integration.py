@@ -15,24 +15,27 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Set
-from dataclasses import dataclass
+from collections.abc import Mapping, Set
+from dataclasses import dataclass, replace
 import os
 from pathlib import Path
 from typing import Any
 
-from varcode import ContigResolver
+from varcode import ContigResolver, Variant
 from varcode.reference import infer_genome
 from varcode.structural_variant import StructuralVariant
+from varcode.sv_allele_parser import parse_symbolic_alt
 
 from .allele_read import AlleleRead
 from .common import normalize_base0_range_indices
+from .contig_resolution import resolve_reference_contig
 from .default_parameters import (
     SV_BREAKPOINT_WINDOW,
     SV_MAX_PATHS,
     SV_MAX_QUERIES,
     SV_MAX_RECORDS,
 )
+from .effect_prediction import top_varcode_effect
 from .file_identity import file_sha256
 from .filtering import apply_filters
 from .fusion import FusionBreakpoint, FusionReference
@@ -45,8 +48,8 @@ from .read_evidence import ReadEvidence
 from .sv_rna import reconstruct_sv_rna
 from .sv_rna_orf_export import export_sv_rna_orfs
 from .sv_rna_relations import EVENT_LINKED_RELATIONS, RETAINED_INTRON_RELATIONS
-from .sv_source_preparation import prepare_sv_source_record
-from .sv_sources import SVSourceRecord, read_sv_source
+from .sv_source_preparation import prepare_sv_source_record, resolve_sv_adjacencies
+from .sv_sources import SVSourceRecord, _info as _parse_vcf_info_column, read_sv_source
 from .translation_key import TranslationKey
 from .value_object import ValueObject
 
@@ -151,15 +154,8 @@ def _resolve_genome(genome=None, reference_name=None):
     return None
 
 
-def _has_resolved_sv_adjacencies(variant) -> bool:
-    junctions = getattr(variant, "junctions", None)
-    if not junctions:
-        return False
-    return all(
-        getattr(end, "keeps", None) in ("left", "right")
-        for pair in junctions
-        for end in pair
-    )
+def _has_resolved_sv_adjacencies(variant, *, vcf_info=None) -> bool:
+    return resolve_sv_adjacencies(variant, vcf_info=vcf_info).is_actionable
 
 
 def extract_vcf_record_ids(variants) -> dict[Any, str]:
@@ -178,6 +174,56 @@ def extract_vcf_record_ids(variants) -> dict[Any, str]:
             if isinstance(raw_id, str) and raw_id and raw_id != ".":
                 ids[variant] = raw_id
     return ids
+
+
+def extract_vcf_record_info(variants) -> dict[Any, dict[str, Any]]:
+    """Extract raw VCF INFO dicts from a ``VariantCollection`` if available."""
+    source_meta = getattr(variants, "source_to_metadata_dict", None)
+    if not isinstance(source_meta, dict):
+        return {}
+    infos: dict[Any, dict[str, Any]] = {}
+    for entries in source_meta.values():
+        if not isinstance(entries, dict):
+            continue
+        for variant, meta in entries.items():
+            if variant in infos or not isinstance(meta, dict):
+                continue
+            raw_info = meta.get("info")
+            if isinstance(raw_info, Mapping) and raw_info:
+                infos[variant] = dict(raw_info)
+    return infos
+
+
+def _recover_standard_unresolved_record(
+    rec: SVSourceRecord,
+    *,
+    reference_name: str,
+) -> tuple[SVSourceRecord, dict[str, Any]] | None:
+    """Recover actionable SVs (INS, TRA/CHR2, CNV, single BND) from strict ``read_sv_source`` rows."""
+    if rec.state != "unresolved" or rec.variant is not None:
+        return None
+    columns = rec.original_row.split("\t")
+    if len(columns) < 8:
+        return None
+    try:
+        raw_info = _parse_vcf_info_column(columns[7])
+        alt = rec.interpreted_alt or columns[4]
+        parsed = parse_symbolic_alt(
+            columns[0],
+            int(columns[1]),
+            columns[3],
+            alt,
+            raw_info,
+            genome=reference_name,
+            normalize_contig_names=False,
+            convert_ucsc_contig_names=False,
+        )
+    except (TypeError, ValueError):
+        return None
+    if parsed is None or not resolve_sv_adjacencies(parsed, vcf_info=raw_info).is_actionable:
+        return None
+    recovered = replace(rec, variant=parsed)
+    return recovered, dict(raw_info)
 
 
 def _wrap_structural_variant(variant, index, *, record_id=None):
@@ -206,38 +252,17 @@ def _wrap_structural_variant(variant, index, *, record_id=None):
     )
 
 
-def load_sv_source_records(
+def _load_sv_source_records_with_info(
     sv_variants,
     *,
     genome=None,
     reference_name=None,
     sv_source_profile="standard",
     record_ids=None,
+    record_info=None,
 ):
-    """Normalize SV inputs (VCF paths, ``SVSourceRecord`` or ``StructuralVariant``) into resolved records.
-
-    Parameters
-    ----------
-    sv_variants : str, Path, SVSourceRecord, StructuralVariant, iterable, or None
-        One SV VCF path, an iterable of VCF paths, or an iterable of
-        ``SVSourceRecord`` / ``varcode.StructuralVariant`` objects.
-    genome : pyensembl.Genome or str or None
-        Genome context used to infer ``reference_name`` when loading VCFs.
-    reference_name : str or None
-        Explicit reference assembly name (e.g. ``"GRCh38"``). Required when
-        loading an SV VCF without a ``genome``.
-    sv_source_profile : str
-        Source profile passed to :func:`isovar.read_sv_source` (default ``"standard"``).
-    record_ids : Mapping[StructuralVariant, str] or None
-        Optional mapping from ``StructuralVariant`` to its original VCF record ID.
-
-    Returns
-    -------
-    tuple[tuple[SVSourceRecord, ...], pyensembl.Genome | None]
-        Resolved ``SVSourceRecord`` objects and resolved ``genome``.
-    """
     if sv_variants is None:
-        return (), _resolve_genome(genome, reference_name)
+        return (), _resolve_genome(genome, reference_name), {}
 
     resolved_genome = _resolve_genome(genome, reference_name)
     ref_name = (
@@ -248,6 +273,9 @@ def load_sv_source_records(
     merged_record_ids = extract_vcf_record_ids(sv_variants)
     if record_ids:
         merged_record_ids.update(record_ids)
+    merged_record_info = extract_vcf_record_info(sv_variants)
+    if record_info:
+        merged_record_info.update(record_info)
 
     if isinstance(sv_variants, (str, os.PathLike, SVSourceRecord, StructuralVariant)):
         items = [sv_variants]
@@ -255,6 +283,7 @@ def load_sv_source_records(
         items = list(sv_variants)
 
     records: list[SVSourceRecord] = []
+    per_record_info: dict[SVSourceRecord, dict[str, Any]] = {}
     for idx, item in enumerate(items, 1):
         if isinstance(item, (str, os.PathLike)):
             path = Path(item)
@@ -273,6 +302,15 @@ def load_sv_source_records(
             unresolved = 0
             for rec in loaded:
                 if rec.variant is None:
+                    if sv_source_profile == "standard":
+                        recovered = _recover_standard_unresolved_record(
+                            rec, reference_name=ref_name
+                        )
+                        if recovered is not None:
+                            rec_obj, raw_info = recovered
+                            records.append(rec_obj)
+                            per_record_info[rec_obj] = raw_info
+                            continue
                     unresolved += 1
                     continue
                 records.append(rec)
@@ -292,7 +330,8 @@ def load_sv_source_records(
                 resolved_genome = _resolve_genome(None, ref_name)
             records.append(item)
         elif getattr(item, "is_structural", False):
-            if not _has_resolved_sv_adjacencies(item):
+            item_info = merged_record_info.get(item)
+            if not _has_resolved_sv_adjacencies(item, vcf_info=item_info):
                 logger.warning(
                     "Skipping unresolved structural variant %s (%s)",
                     getattr(item, "short_description", item),
@@ -305,13 +344,14 @@ def load_sv_source_records(
             elif resolved_genome is None and getattr(item, "reference_name", None):
                 ref_name = ref_name or item.reference_name
                 resolved_genome = _resolve_genome(None, ref_name)
-            records.append(
-                _wrap_structural_variant(
-                    item,
-                    idx,
-                    record_id=merged_record_ids.get(item),
-                )
+            wrapped = _wrap_structural_variant(
+                item,
+                idx,
+                record_id=merged_record_ids.get(item),
             )
+            records.append(wrapped)
+            if item_info:
+                per_record_info[wrapped] = item_info
         else:
             raise ValueError(
                 "sv_variants entries must be structural variants, SVSourceRecord, or VCF paths; "
@@ -320,7 +360,51 @@ def load_sv_source_records(
 
     if resolved_genome is None and ref_name is not None:
         resolved_genome = _resolve_genome(None, ref_name)
-    return tuple(records), resolved_genome
+    return tuple(records), resolved_genome, per_record_info
+
+
+def load_sv_source_records(
+    sv_variants,
+    *,
+    genome=None,
+    reference_name=None,
+    sv_source_profile="standard",
+    record_ids=None,
+    record_info=None,
+):
+    """Normalize SV inputs (VCF paths, ``SVSourceRecord`` or ``StructuralVariant``) into resolved records.
+
+    Parameters
+    ----------
+    sv_variants : str, Path, SVSourceRecord, StructuralVariant, iterable, or None
+        One SV VCF path, an iterable of VCF paths, or an iterable of
+        ``SVSourceRecord`` / ``varcode.StructuralVariant`` objects.
+    genome : pyensembl.Genome or str or None
+        Genome context used to infer ``reference_name`` when loading VCFs.
+    reference_name : str or None
+        Explicit reference assembly name (e.g. ``"GRCh38"``). Required when
+        loading an SV VCF without a ``genome``.
+    sv_source_profile : str
+        Source profile passed to :func:`isovar.read_sv_source` (default ``"standard"``).
+    record_ids : Mapping[StructuralVariant, str] or None
+        Optional mapping from ``StructuralVariant`` to its original VCF record ID.
+    record_info : Mapping[StructuralVariant, Mapping[str, Any]] or None
+        Optional mapping from ``StructuralVariant`` to its original VCF INFO dict.
+
+    Returns
+    -------
+    tuple[tuple[SVSourceRecord, ...], pyensembl.Genome | None]
+        Resolved ``SVSourceRecord`` objects and resolved ``genome``.
+    """
+    records, resolved_genome, _ = _load_sv_source_records_with_info(
+        sv_variants,
+        genome=genome,
+        reference_name=reference_name,
+        sv_source_profile=sv_source_profile,
+        record_ids=record_ids,
+        record_info=record_info,
+    )
+    return records, resolved_genome
 
 
 def _adapt_contig(contig: str, bam_refs: Set[str], has_chr: bool) -> str:
@@ -404,7 +488,57 @@ def _sv_variant_for_result(record: SVSourceRecord, genome, resolver: ContigResol
         return record.variant
 
 
-def _top_sv_effect(variant, transcript_id_whitelist=None):
+def _sv_read_collector_for_sv_rna(read_collector):
+    """Enable breakpoint-screened soft-clips for SV-RNA under default ``soft_clip_policy='screened'``.
+
+    Explicit ``soft_clip_policy='drop'`` / ``use_soft_clipped_bases=False`` is
+    always honored. Under ``'screened'``, ``OrientedAdjacency.clips`` restricts
+    clip seeding strictly to reads whose placed alignment ends at exact distance
+    zero from the nominated breakpoint.
+    """
+    if (
+        isinstance(read_collector, ReadCollector)
+        and getattr(read_collector, "soft_clip_policy", None) == "screened"
+    ):
+        return ReadCollector(
+            use_secondary_alignments=read_collector.use_secondary_alignments,
+            use_duplicate_reads=read_collector.use_duplicate_reads,
+            min_mapping_quality=read_collector.min_mapping_quality,
+            soft_clip_policy="keep",
+            merge_overlapping_fragments=read_collector.merge_overlapping_fragments,
+            use_reads_without_base_qualities=read_collector.use_reads_without_base_qualities,
+            infer_read_ends=read_collector.infer_read_ends,
+            read_end_profile=read_collector.read_end_profile,
+            trim_adapters=read_collector.trim_adapters,
+            trim_poly_a=read_collector.trim_poly_a,
+            read_filter=read_collector.read_filter,
+            match_mitochondrion_by_length=read_collector.match_mitochondrion_by_length,
+            rescue_annotated_splice_clips=read_collector.rescue_annotated_splice_clips,
+        )
+    return read_collector
+
+
+def _build_literal_insertion_variant(variant, inserted_sequence: str, genome, resolver: ContigResolver):
+    """Construct an equivalent literal ``varcode.Variant`` for a sequence-resolved ``<INS>``."""
+    resolution = resolve_reference_contig(resolver, variant.contig)
+    if resolution.resolved_name is None:
+        return None
+    try:
+        return Variant(
+            contig=resolution.resolved_name,
+            start=int(variant.start),
+            ref="",
+            alt=inserted_sequence,
+            genome=genome,
+            normalize_contig_names=False,
+            convert_ucsc_contig_names=False,
+        )
+    except Exception:
+        return None
+
+
+def _top_sv_effect(variant, transcript_id_whitelist=None, *, literal_fallback=None):
+    effect = None
     try:
         effects = variant.effects()
         if transcript_id_whitelist is not None:
@@ -413,11 +547,23 @@ def _top_sv_effect(variant, transcript_id_whitelist=None):
             )
             if len(filtered) > 0:
                 effects = filtered
-        if len(effects) == 0:
-            return None
-        return effects.top_priority_effect()
+        if len(effects) > 0:
+            effect = effects.top_priority_effect()
     except Exception:
-        return None
+        effect = None
+    if literal_fallback is not None and (
+        effect is None or getattr(effect, "mutant_protein_sequence", None) is None
+    ):
+        try:
+            literal_effect = top_varcode_effect(
+                variant=literal_fallback,
+                transcript_id_whitelist=transcript_id_whitelist,
+            )
+            if literal_effect is not None:
+                return literal_effect
+        except Exception:
+            pass
+    return effect
 
 
 def reconstruct_sv_protein_sequences(
@@ -440,6 +586,7 @@ def reconstruct_sv_protein_sequences(
     include_retained_introns=True,
     exon_anchored_clips=False,
     include_exploratory_orfs=False,
+    vcf_info=None,
 ):
     """Run ``reconstruct_sv_rna`` for one SV nomination and assemble ``ProteinSequence`` objects.
 
@@ -450,6 +597,66 @@ def reconstruct_sv_protein_sequences(
         ``ProteinSequence`` list, and full ``sv_rna_result`` summary dict.
     """
     annotation = _annotation_label(genome)
+    geometry = resolve_sv_adjacencies(record.variant, vcf_info=vcf_info)
+    variant = _sv_variant_for_result(record, genome, resolver)
+
+    literal_read_evidence = None
+    if geometry.literal_insertion_sequence is not None:
+        literal_variant = _build_literal_insertion_variant(
+            record.variant, geometry.literal_insertion_sequence, genome, resolver
+        )
+        if literal_variant is not None:
+            try:
+                literal_read_evidence = read_collector.read_evidence_for_variant(
+                    variant=literal_variant,
+                    alignment_file=alignment_file,
+                )
+                assessment = protein_sequence_creator.assess_variant_reads(
+                    literal_variant,
+                    literal_read_evidence.alt_reads,
+                    transcript_id_whitelist,
+                )
+                literal_proteins = list(
+                    protein_sequence_creator.protein_sequences_from_assessment(assessment)
+                )
+            except Exception as error:
+                logger.debug(
+                    "Literal insertion reconstruction for %s fell back to SV-RNA: %s",
+                    record.record_id,
+                    error,
+                )
+                literal_proteins = []
+            if literal_proteins:
+                gene_names = sorted(
+                    {g for p in literal_proteins for g in getattr(p, "gene_names", ()) if g}
+                )
+                if not gene_names:
+                    try:
+                        gene_names = sorted(
+                            {
+                                g.name
+                                for g in genome.genes_at_locus(
+                                    literal_variant.contig,
+                                    max(1, literal_variant.start - 1),
+                                    literal_variant.start + 1,
+                                )
+                                if g.name
+                            }
+                        )
+                    except Exception:
+                        gene_names = []
+                sv_rna_summary = dict(
+                    event_id=record.record_id,
+                    sv_type=getattr(variant, "sv_type", None),
+                    resolution_mode="literal_alt_assembly",
+                    inserted_sequence=geometry.literal_insertion_sequence,
+                    gene_names=gene_names,
+                    limitations=list(geometry.limitations),
+                    views=[],
+                    exploratory_orfs=None,
+                )
+                return variant, literal_read_evidence, literal_proteins, sv_rna_summary
+
     prepared = prepare_sv_source_record(
         record,
         genome,
@@ -457,14 +664,15 @@ def reconstruct_sv_protein_sequences(
         annotation=annotation,
         annotation_flank=annotation_flank,
         region_flank=region_flank,
+        geometry=geometry,
     )
-    variant = _sv_variant_for_result(record, genome, resolver)
 
     bam_refs: set[str] = {str(ref) for ref in (getattr(alignment_file, "references", ()) or ())}
     has_chr = any(ref.startswith("chr") for ref in bam_refs)
 
+    sv_read_collector = _sv_read_collector_for_sv_rna(read_collector)
     # Ensure SV read collector tolerates clipped/long-read alignments cleanly while honoring caller config.
-    use_exon_clips = bool(exon_anchored_clips and getattr(read_collector, "use_soft_clipped_bases", False))
+    use_exon_clips = bool(exon_anchored_clips and getattr(sv_read_collector, "use_soft_clipped_bases", False))
 
     view_results = []
     exploratory_exports = []
@@ -472,13 +680,23 @@ def reconstruct_sv_protein_sequences(
     all_event_reads: OrderedDict[tuple, AlleleRead] = OrderedDict()
 
     for view in prepared.views:
-        donor_c = _adapt_contig(view.donor.contig, bam_refs, has_chr)
-        acc_c = _adapt_contig(view.acceptor.contig, bam_refs, has_chr)
-        if bam_refs and (donor_c not in bam_refs or acc_c not in bam_refs):
+        if view.donor is not None:
+            donor_c = _adapt_contig(view.donor.contig, bam_refs, has_chr)
+            if bam_refs and donor_c not in bam_refs:
+                continue
+            donor = FusionBreakpoint(donor_c, view.donor.position, view.donor.strand)
+        else:
+            donor = None
+        if view.acceptor is not None:
+            acc_c = _adapt_contig(view.acceptor.contig, bam_refs, has_chr)
+            if bam_refs and acc_c not in bam_refs:
+                continue
+            acceptor = FusionBreakpoint(acc_c, view.acceptor.position, view.acceptor.strand)
+        else:
+            acceptor = None
+        if donor is None and acceptor is None:
             continue
 
-        donor = FusionBreakpoint(donor_c, view.donor.position, view.donor.strand)
-        acceptor = FusionBreakpoint(acc_c, view.acceptor.position, view.acceptor.strand)
         regions = [
             (_adapt_contig(c, bam_refs, has_chr), s, e)
             for c, s, e in view.regions
@@ -512,7 +730,7 @@ def reconstruct_sv_protein_sequences(
             sample_id=sample_id,
             source=source,
             event_provenance={"record_id": record.record_id, "view_id": view.view_id},
-            read_collector=read_collector,
+            read_collector=sv_read_collector,
             max_records=max_records,
             max_queries=max_queries,
             max_paths=max_paths,
@@ -648,14 +866,17 @@ def reconstruct_sv_protein_sequences(
     if max_prots and max_prots > 0:
         protein_sequences = protein_sequences[:max_prots]
 
-    read_evidence = ReadEvidence(
-        trimmed_base1_start=getattr(variant, "start", 0),
-        trimmed_ref=getattr(variant, "ref", "") or "",
-        trimmed_alt=getattr(variant, "alt", "") or "",
-        ref_reads=(),
-        alt_reads=tuple(all_event_reads.values()),
-        other_reads=(),
-    )
+    if not all_event_reads and not protein_sequences and literal_read_evidence is not None:
+        read_evidence = literal_read_evidence
+    else:
+        read_evidence = ReadEvidence(
+            trimmed_base1_start=getattr(variant, "start", 0),
+            trimmed_ref=getattr(variant, "ref", "") or "",
+            trimmed_alt=getattr(variant, "alt", "") or "",
+            ref_reads=(),
+            alt_reads=tuple(all_event_reads.values()),
+            other_reads=(),
+        )
     sv_rna_summary = dict(
         event_id=record.record_id,
         sv_type=getattr(variant, "sv_type", None),
@@ -683,14 +904,16 @@ def run_sv_variants(
     source="rna",
     sv_options=None,
     record_ids=None,
+    record_info=None,
 ):
     """Reconstruct RNA-backed SV translations and return unified ``IsovarResult`` objects."""
-    records, resolved_genome = load_sv_source_records(
+    records, resolved_genome, per_record_info = _load_sv_source_records_with_info(
         sv_variants,
         genome=genome,
         reference_name=reference_name,
         sv_source_profile=sv_source_profile,
         record_ids=record_ids,
+        record_info=record_info,
     )
     if not records:
         return []
@@ -710,6 +933,7 @@ def run_sv_variants(
     opts = dict(sv_options or {})
     results: list[IsovarResult] = []
     for record in records:
+        rec_info = per_record_info.get(record)
         variant, read_evidence, protein_sequences, sv_rna_summary = reconstruct_sv_protein_sequences(
             record,
             alignment_file,
@@ -720,10 +944,20 @@ def run_sv_variants(
             transcript_id_whitelist=transcript_id_whitelist,
             sample_id=sample_id,
             source=source,
+            vcf_info=rec_info,
             **opts,
         )
+        literal_fallback = None
+        if sv_rna_summary.get("resolution_mode") == "literal_alt_assembly":
+            inserted_seq = sv_rna_summary.get("inserted_sequence")
+            if isinstance(inserted_seq, str) and inserted_seq:
+                literal_fallback = _build_literal_insertion_variant(
+                    record.variant, inserted_seq, resolved_genome, resolver
+                )
         predicted_effect = _top_sv_effect(
-            variant, transcript_id_whitelist=transcript_id_whitelist
+            variant,
+            transcript_id_whitelist=transcript_id_whitelist,
+            literal_fallback=literal_fallback,
         )
         isovar_result = IsovarResult(
             variant=variant,
@@ -756,14 +990,16 @@ def sv_protein_sequences_generator(
     source="rna",
     sv_options=None,
     record_ids=None,
+    record_info=None,
 ):
     """Yield ``(StructuralVariant, list[ProteinSequence])`` pairs for ``protein-sequences``."""
-    records, resolved_genome = load_sv_source_records(
+    records, resolved_genome, per_record_info = _load_sv_source_records_with_info(
         sv_variants,
         genome=genome,
         reference_name=reference_name,
         sv_source_profile=sv_source_profile,
         record_ids=record_ids,
+        record_info=record_info,
     )
     if not records:
         return
@@ -792,6 +1028,7 @@ def sv_protein_sequences_generator(
             transcript_id_whitelist=transcript_id_whitelist,
             sample_id=sample_id,
             source=source,
+            vcf_info=per_record_info.get(record),
             **opts,
         )
         yield variant, protein_sequences

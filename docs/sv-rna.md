@@ -668,3 +668,51 @@ input-scoped segments, fragments and labels, not independent molecules.
 
 Support-pass completion refers to the supplied alignment file. It cannot recover
 original reads omitted during upstream acquisition, filtering or processing.
+
+## Unified structural-variant reconstruction in `run_isovar` and CLI
+
+Passing a VCF containing structural variants directly to `run_isovar()`,
+`isovar run --vcf`, or `isovar protein-sequences --vcf` automatically
+partitions `StructuralVariant` records into SV-RNA reconstruction alongside
+small variants (preserving VCF record IDs and INFO metadata).
+
+Strict audit validation (`isovar sv-source` / `read_sv_source()`) retains its
+exact pinned `resolved_adjacency` / `unresolved` / `invalid` provenance rules
+([#575](https://github.com/openvax/isovar/issues/575)). Inside unified
+reconstruction (`run_sv_variants()` / `resolve_sv_adjacencies()`), Isovar
+resolves a broader set of caller representations without fabricating unobserved
+DNA coordinates or sequence:
+
+| SV class / VCF representation | Callers | Reconstruction path |
+| --- | --- | --- |
+| `<DEL>`, `<DUP>`, `<DUP:TANDEM>`, `<INV>`, paired `BND` (`T[2:2001[`) | Manta, Delly, Sniffles2, PBSV, GRIDSS, Severus | Oriented breakend junctions via `reconstruct_sv_rna()` |
+| Sequence-resolved literal indels (`REF=A`, `ALT=ACGT...`) | Sniffles2, PBSV, Manta, Mutect2 | Small-variant pipeline with `soft_clip_policy="screened"` rescue |
+| Symbolic `<INS>` with `INFO/INSSEQ` or `INFO/SVINSSEQ` (`alt_assembly`) | Manta, Sniffles2, PBSV, CuteSV, DRAGEN | Literal insertion reconstruction (including screened soft-clip rescue), with SV-RNA insertion-site fallback for intronic/long events |
+| Sequence-unresolved `<INS>` / `<INS:ME:*>` (no `INSSEQ`/`SVINSSEQ`) | Manta, Sniffles2, SURVIVOR, MELT | RNA-driven insertion-site discovery via CIGAR `I` spans, breakpoint soft clips, and retained introns (`unresolved_insertion_sequence_rna_discovery`) |
+| Symbolic `<TRA>` / `<BND>` with `CHR2` + `POS2`/`END` | Delly (`CT`), Sniffles2/LUMPY (`STRANDS`), CuteSV | Oriented junction from `CT` (`3to5`/`5to3`/`3to3`/`5to5`) or `STRANDS` (`+-`/`-+`/`++`/`--`); evaluates all 4 kept-side orientations when unoriented (`unoriented_breakend_all_orientations_evaluated`) |
+| Single breakends (`T.`, `.T`, `ACGT.`, `.ACGT`) | GRIDSS, Severus, SvABA | Single-ended `reconstruct_sv_rna()` recovering breakpoint soft clips, chimeric `SA:` split-read partners discovered from RNA, and retained introns (`single_breakend_partner_unplaced`) |
+| `<CN0>`, `<CN1>`, `<CN3>`+, untyped `<CNV>` (`END > POS`) | GATK gCNV, DRAGEN CNV, CNVkit, Control-FREEC | Deletion junction for `<CN0>`/`<CN1>`, tandem-duplication hypothesis for `<CN3>`+, both hypotheses for untyped `<CNV>`; copy-neutral `<CN2>` is skipped with a warning |
+
+Under the default `ReadCollector()` (`soft_clip_policy="screened"`),
+`run_sv_variants()` enables breakpoint-screened soft clips for SV-RNA views
+(strictly gated at exact breakpoint distance zero by `OrientedAdjacency.clips()`),
+while always honoring explicit `use_soft_clipped_bases=False` /
+`soft_clip_policy="drop"`.
+
+### Remaining SV limitations and upstream work
+
+- **Multi-breakpoint chromothripsis / chained rearrangements:** each SV record
+  is currently evaluated independently; chained multi-junction transcripts that
+  skip an intervening short segment require either paired breakends or shared
+  `SA:` RNA paths spanning the combined locus.
+- **Dispersed (non-tandem) copy-number gains:** `<CN3>`+ and untyped `<CNV>`
+  evaluate a tandem-duplication junction hypothesis; a dispersed insertion into
+  a distant chromosome will not match that junction and therefore produces no
+  spurious chimeric protein unless called as a breakend or insertion.
+- **Opaque `<BND>` records without mate or local side:** a bare `<BND>` with no
+  `CHR2`/`POS2`/`END` and no single-breakend ALT (`T.`/`.T`) has neither an
+  adjacency nor a retained side and is skipped with a warning.
+- **Upstream `varcode` orientation and `INS` classification:** decoding `CT`
+  and `STRANDS` directly in `StructuralVariant.junctions` and classifying
+  coding effects on sequence-resolved `INS` (`alt_assembly`) are tracked
+  upstream in [openvax/varcode#879](https://github.com/openvax/varcode/issues/879).

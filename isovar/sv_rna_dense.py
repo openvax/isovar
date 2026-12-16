@@ -47,6 +47,8 @@ def _search_regions(bam, options):
     lengths = dict(zip(bam.references, bam.lengths))
     regions = list(options['regions']) + [(r.contig, a, b) for r in options['references'] for a, b in r.exons]
     for breakpoint in (options['donor'], options['acceptor']):
+        if breakpoint is None:
+            continue
         if breakpoint.contig not in lengths:
             raise ValueError('Breakpoint contig %r is absent from the alignments' % breakpoint.contig)
         regions.append((breakpoint.contig, max(0, breakpoint.position - options['breakpoint_window']),
@@ -73,7 +75,7 @@ def _priority(records, collector, event, annotated, exonic=None):
     """Placed joins, breakpoint/exon clips, other joins, then context."""
     clip = exon_clip = False
     possible_clip = collector.use_soft_clipped_bases and any(
-        has_breakpoint_clip(read, [(b.contig, b.position) for b in (event.donor, event.acceptor)])
+        has_breakpoint_clip(read, [(b.contig, b.position) for b in (event.donor, event.acceptor) if b is not None])
         for read in records)
     possible_exon_clip = exonic is not None and any(
         has_exon_clip(read, exonic, SEQUENCE_BRIDGE_BASES) for read in records)
@@ -233,7 +235,7 @@ def _may_support(template, joins, collector, event, exonic=None):
             return True
         identities.add(identity)
         if collector.use_soft_clipped_bases and has_breakpoint_clip(
-                read, [(b.contig, b.position) for b in (event.donor, event.acceptor)]):
+                read, [(b.contig, b.position) for b in (event.donor, event.acceptor) if b is not None]):
             return True
         if exonic is not None and has_exon_clip(read, exonic, SEQUENCE_BRIDGE_BASES):
             return True
