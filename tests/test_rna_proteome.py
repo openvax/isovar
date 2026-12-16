@@ -9,7 +9,13 @@ import json
 from orfdata import Proteome, ReferenceContext
 import pytest
 
-from isovar import export_sv_rna_orfs, from_rna_result, reconstruct_fusion, to_proteome
+from isovar import (
+    candidates_from_result,
+    export_sv_rna_orfs,
+    from_rna_result,
+    reconstruct_fusion,
+    to_proteome,
+)
 from isovar.cli import commands
 from tests.test_fusion import example
 from tests.test_proteome_adapter import exported, records_of, REFERENCE
@@ -34,35 +40,37 @@ def test_sv_native_and_offline_keep_all_placements_and_zero_support(tmp_path):
     assert native.identity == offline.identity and result == before
     compact = from_rna_result(export, reference=SV_REFERENCE)
     assert [p.accession for p in native] == [p.accession for p in compact]
-    protein, = native
-    assert protein.sequence == 'MKMK'
-    assert protein.producer.origin == 'sv_orf'
-    assert protein.producer.start_complete is None and protein.producer.stop_complete is True
-    assert not protein.evidence and protein.producer.tool_version is None
-    placements = records_of(native, 'occurrence')
-    assert {p.payload['path_id']: p.payload['rna_support']['fragments'] for p in placements} == {
+    assert native.identity == candidates_from_result(result).to_proteome(reference=SV_REFERENCE).identity
+    assert len(native) == 2
+    assert {p.sequence for p in native} == {'MKMK'}
+    assert all(p.producer.origin == 'sv_orf' for p in native)
+    assert all(p.producer.start_complete is None and p.producer.stop_complete is True for p in native)
+    assert all(not p.evidence and p.producer.tool_version is None for p in native)
+    hypotheses = records_of(native, 'hypothesis')
+    assert {h.payload['origin']['path_id']: h.payload['rna_support']['fragments'] for h in hypotheses} == {
         'path1': 1, 'unsupported': 0}
-    hypothesis, = records_of(native, 'hypothesis')
-    assert hypothesis.status == 'exploratory'
-    assert hypothesis.payload['translation_observed'] is False
-    assert hypothesis.payload['initiation_observed'] is False
     linked = {link.target for link in native.links if link.relation == 'supports_rna_sequence'}
-    assert {p.key for p in placements} <= linked
+    assert {h.key for h in hypotheses} <= linked
     path = tmp_path / 'rna.proteome.json.gz'
     native.save(path)
     assert Proteome.load(path).identity == native.identity
 
 
 def test_old_sv_export_keeps_unknown_placement_support_unlinked():
-    export = export_sv_rna_orfs(reconstruction())
+    result = reconstruction()
+    other = deepcopy(result['paths'][0])
+    other['path_id'] = 'second'
+    result['paths'].append(other)
+    export = export_sv_rna_orfs(result)
     for occurrence in export['candidates'][0]['occurrences']:
         del occurrence['rna_support']
     proteome = from_rna_result(export, reference=SV_REFERENCE)
-    occurrence, = records_of(proteome, 'occurrence')
-    assert 'rna_support' not in occurrence.payload
-    assert not any(link.target == occurrence.key and link.relation == 'supports_rna_sequence'
+    hypotheses = records_of(proteome, 'hypothesis')
+    assert len(hypotheses) == 2
+    assert all(h.payload['rna_support']['evidence_set_id'] is None for h in hypotheses)
+    assert not any(link.target in {h.key for h in hypotheses} and link.relation == 'supports_rna_sequence'
                    for link in proteome.links)
-    assert len(proteome) == 1
+    assert len(proteome) == 2
 
 
 def test_zero_candidate_limited_sv_result_retains_the_event():
@@ -71,9 +79,11 @@ def test_zero_candidate_limited_sv_result_retains_the_event():
     result['limitations'] = ['max_paths']
     proteome = from_rna_result(result, reference=SV_REFERENCE)
     assert not len(proteome)
-    event = next(r for r in records_of(proteome, 'event') if r.schema_version == 'sv_rna_orfs.v4')
+    event, = records_of(proteome, 'event')
+    assert event.schema_version == 'rna_candidates'
     assert event.status == 'limited' and event.complete is None
     assert event.payload['limitations'] == ('max_paths',)
+    assert records_of(proteome, 'unresolved')
 
 
 def test_sv_source_alternatives_and_equal_sequences_do_not_collapse():
@@ -100,7 +110,9 @@ def test_fusion_partial_and_unresolved_outcomes_keep_their_provenance(tmp_path):
     assert protein.producer.stop_complete is True
     assert protein.producer.origin == 'fusion' and not protein.evidence
     assert set(protein.producer.transcript_ids) == {'donor.1', 'acceptor.1'}
-    assert records_of(proteome, 'evidence')[0].to_dict()['payload'] == json.loads(json.dumps(result['evidence']))
+    assert proteome.identity == candidates_from_result(result).to_proteome(reference=FUSION_REFERENCE).identity
+    hypothesis, = records_of(proteome, 'hypothesis')
+    assert hypothesis.payload['coding_support']['total_fusion_support'] == result['evidence']['support']
     assert result == before
     path = tmp_path / 'fusion.json.gz'
     proteome.save(path)
@@ -108,9 +120,8 @@ def test_fusion_partial_and_unresolved_outcomes_keep_their_provenance(tmp_path):
     unresolved = reconstruct_fusion(fusion, (), reads)
     empty = from_rna_result(unresolved, reference=FUSION_REFERENCE)
     assert not len(empty)
-    assert records_of(empty, 'event')[0].status == 'unresolved'
-    assert records_of(empty, 'path')[0].payload['sequence'] == fusion.sequence
-    assert records_of(empty, 'evidence')
+    assert records_of(empty, 'event')[0].status == 'zero_product'
+    assert records_of(empty, 'unresolved')[0].payload['status'] == 'unresolved'
 
 
 def test_variant_orf_native_snapshot_keeps_models_support_and_counterfactual(noncoding_rna, tmp_path):
@@ -123,10 +134,10 @@ def test_variant_orf_native_snapshot_keeps_models_support_and_counterfactual(non
     assert [p.sequence for p in proteome] == [r['protein_sequence'] for r in result['protein_candidates']]
     assert all(p.producer.origin == 'nc_orf' and not p.evidence for p in proteome)
     rows = records_of(proteome, 'hypothesis')
-    assert {r.payload['candidate_id']: r.to_dict()['payload'] for r in rows} == {
-        r['candidate_id']: r for r in result['protein_candidates']}
-    assert all(not r.payload['initiation_observed'] and not r.payload['translation_observed'] for r in rows)
-    assert records_of(proteome, 'model')[0].to_dict()['payload'] == json.loads(json.dumps(result['models'][0]))
+    assert {r.payload['candidate_id'] for r in rows} == {
+        r['candidate_id'] for r in result['protein_candidates']}
+    assert all(r.payload['counterfactual_protein'] is not None for r in rows)
+    assert proteome.identity == candidates_from_result(result).to_proteome(reference=model.context).identity
     assert from_rna_result(json.loads(json.dumps(result)), reference=model.context).identity == proteome.identity
     assert len(records_of(proteome, 'evidence')) == len(result['evidence_sets'])
     assert result == before
@@ -143,8 +154,7 @@ def test_unresolved_ncorf_retains_rna_and_model_outcomes(noncoding_rna):
     result = assess(variant, evidence, [model])
     proteome = from_rna_result(result, reference=model.context)
     assert not len(proteome)
-    assert records_of(proteome, 'model')[0].payload['reason'] == 'reference_start_affected'
-    assert records_of(proteome, 'rna_candidate')
+    assert records_of(proteome, 'unresolved')[0].payload['reason'] == 'reference_start_affected'
 
 
 def test_dispatch_rejects_unknown_schema_build_and_corrupt_translation():
@@ -170,10 +180,13 @@ def test_native_sv_keeps_annotated_frame_products_and_original_paths(tmp_path):
     assert expected
     assert [p.sequence for p in proteome if p.producer.origin == 'sv_translation'] == expected
     assert any(p.producer.origin == 'sv_orf' for p in proteome)
-    records = {r.payload['path_id']: r.to_dict()['payload'] for r in records_of(proteome, 'path')}
-    for path in result['paths']:
-        assert records[path['path_id']] == json.loads(json.dumps({k: v for k, v in path.items() if k != 'translations'}))
-    assert any(link.relation == 'has_exploratory_orf_export' for link in proteome.links)
+    assert proteome.identity == candidates_from_result(result).to_proteome(reference=reference).identity
+    recorded_paths = {
+        h.payload['origin']['path_id']
+        for h in records_of(proteome, 'hypothesis')
+        if h.payload['origin'].get('sv_mode') == 'annotated_frame'
+    }
+    assert recorded_paths == {p['path_id'] for p in result['paths'] if p['translations']}
     assert from_rna_result(json.loads(json.dumps(result)), reference=reference).identity == proteome.identity
 
 
@@ -255,8 +268,9 @@ def test_native_sv_unknown_cell_labels_remain_unknown_and_conflicts_fail():
     result['cell_umi_evidence']['reads'] = [row]
     proteome = from_rna_result(result, reference=SV_REFERENCE)
     hypothesis, = records_of(proteome, 'hypothesis')
-    assert hypothesis.payload['rna_support']['unknown_library_reads'] == 1
-    assert hypothesis.payload['rna_support']['umis_complete'] is False
+    union = hypothesis.payload['coding_support']['candidate_union_support']
+    assert union['unknown_library_reads'] == 1
+    assert union['umis_complete'] is False
     row['scope'] = {'sample_id': 'other', 'source': 'source'}
     with pytest.raises(ValueError, match='cell/UMI evidence scope'):
         from_rna_result(result, reference=SV_REFERENCE)
@@ -361,17 +375,18 @@ def test_antigen_isoforms_adapt_to_proteome_and_merge_in_cli(tmp_path):
     assert all(p.producer.origin == 'antigen_isoform' for p in proteome)
     assert all(p.producer.gene_names == ('CTA',) for p in proteome)
     assert all(p.producer.gene_ids == ('G',) for p in proteome)
-    assert records_of(proteome, 'isoform')
+    assert records_of(proteome, 'hypothesis')
+    assert proteome.identity == candidates_from_result(result).to_proteome(reference=iso_ref).identity
     assert to_proteome(result, reference=iso_ref).identity == proteome.identity
     assert from_rna_result(json.loads(json.dumps(result)), reference=iso_ref).identity == proteome.identity
 
-    # Partial-only reads preserve partial_sequence records and partial coding products
+    # Partial-only reads preserve partial coding products and partial-sequence origin
     partial_reads = aligned('partial1', targets[0].reference.sequence[:120], paths[0][:120])
     partial_dir = tmp_path / 'partial'
     partial_dir.mkdir()
     partial_result = isoform_reconstruct(partial_dir, partial_reads, targets)
     partial_proteome = from_rna_result(partial_result, reference=iso_ref)
-    assert records_of(partial_proteome, 'partial_sequence')
+    assert any(h.payload['origin']['is_partial_sequence'] for h in records_of(partial_proteome, 'hypothesis'))
     assert any(p.producer.stop_complete is False for p in partial_proteome)
 
     # Merge antigen_isoform + fusion via to_proteome([...]) and CLI
