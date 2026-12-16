@@ -63,6 +63,11 @@ VARIANT_SEQUENCE_LENGTH = 90
 # variant coding sequence
 MIN_VARIANT_SEQUENCE_COVERAGE = 2
 
+# minimum Phred base quality required to extend read flanks outward from the
+# variant locus during cDNA assembly (mirrors N-base trimming so Q2-Q9 read-end
+# sequencing decay does not fracture consensus support; 0 disables trimming)
+MIN_FLANK_BASE_QUALITY = 10
+
 # Supplied fusion transcripts are an additive, direct-junction evidence path.
 FUSION_PEPTIDE_LENGTHS = (8, 9, 10, 11)
 MIN_FUSION_FRAGMENTS = 2
@@ -115,6 +120,11 @@ MIN_VARIANT_SEQUENCE_ASSEMBLY_OVERLAP_SIZE = 30
 # include sequences from reads if they were clipped
 # by the aligner
 USE_SOFT_CLIPPED_BASES = False
+
+# when USE_SOFT_CLIPPED_BASES is False, rescue terminal soft-clipped bases
+# whose alignment terminates at an annotated exon splice boundary and whose
+# sequence matches the adjacent annotated exon across the splice junction
+RESCUE_ANNOTATED_SPLICE_CLIPS = True
 
 # Missing QUAL is unknown confidence, not evidence that the sequence is bad.
 USE_READS_WITHOUT_BASE_QUALITIES = True

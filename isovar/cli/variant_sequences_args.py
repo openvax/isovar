@@ -14,6 +14,7 @@
 """CLI argument helpers for variant cDNA sequence assembly and filtering."""
 
 from ..default_parameters import (
+    MIN_FLANK_BASE_QUALITY,
     MIN_VARIANT_SEQUENCE_COVERAGE,
     VARIANT_SEQUENCE_ASSEMBLY,
 )
@@ -33,6 +34,13 @@ def add_variant_sequence_args(
         default=MIN_VARIANT_SEQUENCE_COVERAGE,
         help="Minimum RNA read objects covering every retained cDNA base (default %(default)s). "
              "An absolute floor, independent of the protein read-name support fraction.")
+
+    rna_sequence_group.add_argument(
+        "--min-flank-base-quality",
+        type=non_negative_int,
+        default=MIN_FLANK_BASE_QUALITY,
+        help="Minimum Phred base quality required to extend read flanks outward from the "
+             "variant during cDNA assembly (default %(default)s; 0 disables quality trimming).")
 
     rna_sequence_group.add_argument(
         "--disable-variant-sequence-assembly",

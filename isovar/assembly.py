@@ -472,9 +472,11 @@ def iterative_overlap_assembly(
     min_overlap_size : int
 
     max_assembly_sequences : int or None
-        If the number of input sequences exceeds this threshold after
-        substring collapse, skip the O(n^2)-per-round greedy merge and
-        return sequences sorted by read support. Set to None to disable.
+        Maximum number of collapsed input sequences passed to the O(n^2)-per-round
+        greedy merge. When exceeded, the top ``max_assembly_sequences`` sequences
+        by decreasing read support are assembled and remaining lower-support
+        sequences are retained unmerged. Set to 0 to skip greedy merging, or
+        None to disable the cap.
 
     preserve_candidate_sequences : bool
         Return the input and intermediate sequences as well as final assembled
@@ -499,11 +501,35 @@ def iterative_overlap_assembly(
 
     if (max_assembly_sequences is not None
             and n_after_collapse > max_assembly_sequences):
-        logger.warning(
-            "Too many variant sequences (%d > %d) for greedy assembly; "
-            "skipping merge and returning sequences sorted by read support",
-            n_after_collapse,
-            max_assembly_sequences)
+        if max_assembly_sequences <= 0:
+            logger.warning(
+                "Too many variant sequences (%d > %d) for greedy assembly; "
+                "skipping merge and returning sequences sorted by read support",
+                n_after_collapse,
+                max_assembly_sequences)
+        else:
+            logger.warning(
+                "Too many variant sequences (%d > %d) for greedy assembly; "
+                "merging top %d sequences by read support and retaining %d unmerged",
+                n_after_collapse,
+                max_assembly_sequences,
+                max_assembly_sequences,
+                n_after_collapse - max_assembly_sequences)
+            ranked = sorted(
+                variant_sequences,
+                key=lambda seq: (
+                    -len(observation_groups(seq.reads)),
+                    seq.prefix,
+                    seq.alt,
+                    seq.suffix,
+                ))
+            top_sequences = ranked[:max_assembly_sequences]
+            overflow_sequences = ranked[max_assembly_sequences:]
+            merged_top = greedy_merge(
+                top_sequences,
+                min_overlap_size,
+                preserve_intermediate_candidates=preserve_candidate_sequences)
+            variant_sequences = merged_top + overflow_sequences
     else:
         variant_sequences = greedy_merge(
             variant_sequences,

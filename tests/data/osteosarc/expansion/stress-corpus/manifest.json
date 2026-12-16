@@ -23082,105 +23082,104 @@
       "bam": "NTF3-chr12-5494381-compound-7010dd389c50467d.bam",
       "case_id": "NTF3-chr12-5494381-compound-7010dd389c50467d.bam",
       "defaults": {
-        "all_ranked_match_expected": true,
+        "status": "ok",
+        "outcome": "expected_top_protein",
         "counts": {
-          "all_template_names": 8,
-          "read_objects": {
-            "alt": 4,
-            "other": 0,
-            "ref": 4
-          },
           "reads": {
+            "ref": 4,
             "alt": 4,
-            "other": 0,
-            "ref": 4
+            "other": 0
+          },
+          "read_objects": {
+            "ref": 4,
+            "alt": 4,
+            "other": 0
           },
           "template_names": {
+            "ref": 4,
             "alt": 4,
-            "other": 0,
-            "ref": 4
-          }
+            "other": 0
+          },
+          "all_template_names": 8
         },
-        "filter_values": {
-          "has_mutant_protein_sequence_from_rna": true,
-          "has_protein_changing_predicted_effect": true,
-          "max_fraction_other_fragments": true,
-          "max_fraction_other_reads": true,
-          "max_fraction_ref_fragments": true,
-          "max_fraction_ref_reads": true,
-          "max_num_other_fragments": true,
-          "max_num_other_reads": true,
-          "max_num_ref_fragments": true,
-          "max_num_ref_reads": true,
-          "min_fraction_alt_fragments": true,
-          "min_fraction_alt_reads": true,
-          "min_num_alt_fragments": true,
-          "min_num_alt_reads": true,
-          "min_ratio_alt_to_other_fragments": true,
-          "protein_sequence_contains_mutation": true
+        "stages": {
+          "stage": "independent_protein_validation",
+          "translations_with_mutation": 15,
+          "reference_context_count": 1,
+          "translation_count": 15,
+          "rna_candidate_count": 15
         },
-        "outcome": "expected_top_protein",
         "passes_all_filters": true,
+        "filter_values": {
+          "has_protein_changing_predicted_effect": true,
+          "has_mutant_protein_sequence_from_rna": true,
+          "protein_sequence_contains_mutation": true,
+          "min_num_alt_reads": true,
+          "min_num_alt_fragments": true,
+          "min_fraction_alt_reads": true,
+          "min_fraction_alt_fragments": true,
+          "max_num_ref_reads": true,
+          "max_num_ref_fragments": true,
+          "max_fraction_ref_reads": true,
+          "max_fraction_ref_fragments": true,
+          "max_num_other_reads": true,
+          "max_num_other_fragments": true,
+          "max_fraction_other_reads": true,
+          "max_fraction_other_fragments": true,
+          "min_ratio_alt_to_other_fragments": true
+        },
         "proteins": [
           {
-            "amino_acids": "KLSKQMVDVSENYQSTLPKA",
-            "checks": [
-              {
-                "expected_amino_acids": "KLSKQMVDVSENYQSTLPKA",
-                "expected_stop": false,
-                "frame": 2,
-                "genetic_code": 1,
-                "matches_expected": true,
-                "protein_start_1based": 47,
-                "protein_version": "ENSP00000328738.6",
-                "status": "ok",
-                "transcript_version": "ENST00000331010.7"
-              },
-              {
-                "expected_amino_acids": "KLSKQMVDVSENYQSTLPKA",
-                "expected_stop": false,
-                "frame": 2,
-                "genetic_code": 1,
-                "matches_expected": true,
-                "protein_start_1based": 60,
-                "protein_version": "ENSP00000397297.2",
-                "status": "ok",
-                "transcript_version": "ENST00000423158.3"
-              }
+            "amino_acids": "NKLSKQMVDVSENYQSTLPKAEAPREPERGGPAKS",
+            "length": 35,
+            "mutation_interval": [
+              10,
+              11
             ],
             "contains_mutation": true,
-            "ends_with_stop_codon": false,
             "frameshift": false,
-            "length": 20,
-            "matches_expected": true,
-            "mutation_containing_peptide_windows": 0,
-            "mutation_interval": [
-              9,
-              10
-            ],
-            "retained_cdna_min_coverages": [
-              4
-            ],
+            "ends_with_stop_codon": false,
+            "supporting_reads": 4,
+            "supporting_template_names": 4,
             "supporting_read_names": [
               "021bdc5d-a459-436f-826c-33365f5733c0_0",
               "5237975d-b3b3-41a1-ae0d-c9a8522d05ab_1",
               "5302dd3e-bac5-4051-b063-e5ffd4b8ba0e_0",
               "f2d98cc5-7709-4ae4-bf90-cf2b15a20715_0"
             ],
-            "supporting_reads": 4,
-            "supporting_template_names": 4,
-            "validation_status": "ok"
+            "retained_cdna_min_coverages": [
+              4
+            ],
+            "mutation_containing_peptide_windows": 11,
+            "checks": [
+              {
+                "status": "ok",
+                "transcript_version": "ENST00000331010.7",
+                "protein_version": "ENSP00000328738.6",
+                "protein_start_1based": 46,
+                "expected_amino_acids": "NKLSKQMVDVSENYQSTLPKAEAPREPERGGPAKS",
+                "expected_stop": false,
+                "matches_expected": true,
+                "frame": 0,
+                "genetic_code": 1
+              },
+              {
+                "status": "ok",
+                "transcript_version": "ENST00000423158.3",
+                "protein_version": "ENSP00000397297.2",
+                "protein_start_1based": 59,
+                "expected_amino_acids": "NKLSKQMVDVSENYQSTLPKAEAPREPERGGPAKS",
+                "expected_stop": false,
+                "matches_expected": true,
+                "frame": 0,
+                "genetic_code": 1
+              }
+            ],
+            "validation_status": "ok",
+            "matches_expected": true
           }
         ],
-        "stages": {
-          "reference_context_count": 1,
-          "rna_candidate_count": 11,
-          "stage": "independent_protein_validation",
-          "translation_count": 11,
-          "translations_with_mutation": 8,
-          "translations_without_mutation": 3
-        },
-        "status": "ok"
+        "all_ranked_match_expected": true
       },
       "files": {
         "NTF3-chr12-5494381-compound-7010dd389c50467d.bam": "5f6c6575e95c3e11c45a39c84e205ea945cb7cab1cdf2f64e87569d373c6d9d6",

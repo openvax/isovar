@@ -41,10 +41,9 @@ def test_sequence_counts_snv():
     variant_sequences = variant_sequence_creator.reads_to_variant_sequences(
         variant=variant,
         reads=variant_reads)
-    # Fourteen compatible read-spanned candidates have >=2x shared coverage.
-    # Previously only the longest exact-read group survived: the shorter
-    # candidates lost the other reads which also supported their bases.
-    assert len(variant_sequences) == 14
+    # Fifteen compatible read-spanned candidates have >=2x shared coverage
+    # (with low-Q read-tail trimming keeping all 20 alt reads compatible).
+    assert len(variant_sequences) == 15
     longest = max(variant_sequences, key=len)
     assert len(longest.prefix) == 30
     assert len(longest.suffix) == 30
@@ -53,7 +52,7 @@ def test_sequence_counts_snv():
         assert variant_sequence.alt == alt
         assert longest.contains(variant_sequence)
         assert variant_sequence.min_coverage() >= 2
-        assert len(variant_sequence.reads) == 19
+        assert len(variant_sequence.reads) == 20
         assert variant_sequence.prefix + variant_sequence.alt + variant_sequence.suffix == variant_sequence.sequence
 
 

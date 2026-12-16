@@ -20,16 +20,16 @@ def test_colo829_naxd_original_rna_mutant_protein():
     assert (variant.ref, variant.alt) == ("C", "T")
     with pysam.AlignmentFile(str(DATA / "colo829_srr8615617.bam"), "rb") as alignment:
         evidence = ReadCollector().read_evidence_for_variant(variant, alignment)
-    assert (len(evidence.ref_reads), len(evidence.alt_reads), len(evidence.other_reads)) == (104, 81, 0)
+    assert (len(evidence.ref_reads), len(evidence.alt_reads), len(evidence.other_reads)) == (105, 81, 0)
     assert sum(read.source_read_count for read in evidence.alt_reads) == 94
 
     proteins = ProteinSequenceCreator().sorted_protein_sequences_for_variant(variant, evidence)
     assert len(proteins) == 1
     protein = proteins[0]
-    assert protein.amino_acids == "LWLVAQQPALIHGYRKAVLTSNHVEFSRLYDAV"
-    assert (protein.mutation_start_idx, protein.mutation_end_idx) == (20, 21)
-    assert protein.amino_acids[20:21] == "S"
-    assert protein.num_supporting_fragments == 59
+    assert protein.amino_acids == "DADGLWLVAQQPALIHGYRKAVLTSNHVEFSRLYDAVLRGPMDSDDSHG"
+    assert (protein.mutation_start_idx, protein.mutation_end_idx) == (24, 25)
+    assert protein.amino_acids[24:25] == "S"
+    assert protein.num_supporting_fragments == 66
 
 
 def test_hcc1395_prdx5_direct_rna_support_without_default_translation():
@@ -57,7 +57,7 @@ def test_hcc1395_prdx5_cdna_mutant_protein():
     proteins = ProteinSequenceCreator().sorted_protein_sequences_for_variant(variant, evidence)
     assert len(proteins) == 1
     protein = proteins[0]
-    assert protein.amino_acids == "GKVRLLADPTGALGKETDLLLDDSL"
-    assert (protein.mutation_start_idx, protein.mutation_end_idx) == (12, 13)
-    assert protein.amino_acids[12:13] == "L"
-    assert protein.num_supporting_fragments == 6
+    assert protein.amino_acids == "GRAHKAEGKVRLLADPTGALGKETDLLLDDSLV"
+    assert (protein.mutation_start_idx, protein.mutation_end_idx) == (19, 20)
+    assert protein.amino_acids[19:20] == "L"
+    assert protein.num_supporting_fragments == 15

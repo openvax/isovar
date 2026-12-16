@@ -16,6 +16,7 @@ cDNA into protein sequences.
 """
 
 from ..default_parameters import (
+    MIN_FLANK_BASE_QUALITY,
     MIN_TRANSCRIPT_PREFIX_LENGTH,
     MAX_REFERENCE_TRANSCRIPT_MISMATCHES,
     COUNT_MISMATCHES_AFTER_VARIANT,
@@ -102,7 +103,8 @@ def protein_sequence_creator_kwargs_from_args(args):
         protein_sequence_preference=getattr(args, "protein_sequence_preference", PROTEIN_SEQUENCE_PREFERENCE),
         protein_context_peptide_length=peptide_length,
         min_protein_sequence_support_fraction=getattr(
-            args, "min_protein_sequence_support_fraction", MIN_PROTEIN_SEQUENCE_SUPPORT_FRACTION))
+            args, "min_protein_sequence_support_fraction", MIN_PROTEIN_SEQUENCE_SUPPORT_FRACTION),
+        min_flank_base_quality=getattr(args, "min_flank_base_quality", MIN_FLANK_BASE_QUALITY))
 
 
 def make_translation_arg_parser(**kwargs):
