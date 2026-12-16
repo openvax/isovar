@@ -138,6 +138,17 @@ def test_sv_family_native_and_compact_export(tmp_path):
     sv_ref = ReferenceContext(9606, "human", "synthetic", "test", "1")
     assert len(compact_set.to_proteome(reference=sv_ref)) == 1
 
+    # Regression test for #820: null occurrence or candidate rna_support raises ValueError
+    null_occ = deepcopy(compact)
+    null_occ["candidates"][0]["occurrences"][0]["rna_support"] = None
+    with pytest.raises(ValueError, match="rna_support must be a JSON object"):
+        candidates_from_result(null_occ)
+
+    null_union = deepcopy(compact)
+    null_union["candidates"][0]["rna_support"] = None
+    with pytest.raises(ValueError, match="rna_support must be a JSON object"):
+        candidates_from_result(null_union)
+
 
 def test_fusion_family_translated_and_unresolved():
     fusion, refs, reads = fusion_example(partial=1)
