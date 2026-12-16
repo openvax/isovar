@@ -20,8 +20,6 @@ Conventions (#655, #658, #663):
   commands that refuse to overwrite by default.
 - ``-q`` / ``--quiet`` suppresses INFO progress messages on stderr alongside
   ``--log-level``.
-- Legacy flag spellings are registered as hidden aliases (``argparse.SUPPRESS``)
-  so existing scripts continue to work without cluttering ``--help``.
 """
 
 import argparse
@@ -52,14 +50,6 @@ class _QuietAction(argparse.Action):
         current = getattr(namespace, "log_level", "INFO")
         if current in ("DEBUG", "INFO"):
             setattr(namespace, "log_level", "WARNING")
-
-
-def add_hidden_alias(parser, *flags, dest, type=str, action="store", default=argparse.SUPPRESS):
-    """Register deprecated/legacy flag aliases hidden from ``--help``."""
-    kwargs = {"dest": dest, "action": action, "default": default, "help": argparse.SUPPRESS}
-    if action in ("store", "append"):
-        kwargs["type"] = type
-    return parser.add_argument(*flags, **kwargs)
 
 
 def table_separator_for_path(path):
@@ -120,7 +110,6 @@ def add_output_file_arg(
     description=None,
     dest="output",
     short="-o",
-    aliases=(),
     group=None,
 ):
     """Add canonical ``-o``/``--output FILE`` (always a single output file).
@@ -146,8 +135,6 @@ def add_output_file_arg(
     short : str or None, optional
         Short flag (default ``"-o"``). Pass ``None`` only when ``-o`` is
         already taken on the parser.
-    aliases : sequence of str, optional
-        Legacy long flag spellings registered as hidden aliases.
     group : argparse._ArgumentGroup, optional
         Optional argument group to add the option to instead of ``parser``.
     """
@@ -160,7 +147,7 @@ def add_output_file_arg(
             else base
         )
     flags = [short, "--output"] if short else ["--output"]
-    action = target.add_argument(
+    return target.add_argument(
         *flags,
         dest=dest,
         default=default,
@@ -169,9 +156,6 @@ def add_output_file_arg(
         metavar=metavar,
         help=help,
     )
-    for alias in aliases:
-        add_hidden_alias(target, alias, dest=dest, type=type)
-    return action
 
 
 def add_output_dir_arg(
@@ -183,12 +167,11 @@ def add_output_dir_arg(
     metavar="DIR",
     help="Output directory",
     dest="output_dir",
-    aliases=(),
     group=None,
 ):
     """Add canonical ``--output-dir DIR`` (always an output directory)."""
     target = group if group is not None else parser
-    action = target.add_argument(
+    return target.add_argument(
         "--output-dir",
         dest=dest,
         default=default,
@@ -197,9 +180,6 @@ def add_output_dir_arg(
         metavar=metavar,
         help=help,
     )
-    for alias in aliases:
-        add_hidden_alias(target, alias, dest=dest, type=type)
-    return action
 
 
 def add_force_arg(

@@ -220,7 +220,7 @@ Noisy long reads can therefore remain unassigned or yield additional hypotheses.
 Overlap assembly is not end-to-end phasing, and reaching annotated ends does not
 prove a physical RNA molecule's transcription start or polyadenylation site.
 
-[`isovar viral`](viral-sequences.md) recovers observed viral nucleotide paths
+[`isovar viral-rna`](viral-sequences.md) recovers observed viral nucleotide paths
 from GDC alignments without a GTF. GENCODE does not annotate those viral
 transcripts; annotated transcript/protein interpretation needs versioned,
 sequence-matched models. A composite GTF can use `--annotation-name` and its own

@@ -8,7 +8,7 @@ reading frames and candidate proteins, together with the evidence behind them.
 
 Use it when you have an SV call but not a fusion transcript. If you already have
 a sequence-resolved fusion transcript from another tool, validate it with
-[`isovar fusion`](fusion.md) instead. Both commands produce the same
+[`isovar fusion-rna`](fusion.md) instead. Both commands produce the same
 [RNA path format](#the-rna-path-format), so downstream code can read either.
 
 For inventories, [prepare and reuse the original library index](rna-library-index.md)
@@ -114,7 +114,7 @@ measured. Read-through and unrearranged transcripts require comparison, as in
 The HCC1395 EIF3K–CYP39A1 example
 replays original Illumina and ONT RNA reads around a published fusion. The
 source-derived `sv-rna` test recovers a local junction-spanning partial protein;
-the sequence-resolved `isovar fusion` replay uses an exact original-read overlap
+the sequence-resolved `isovar fusion-rna` replay uses an exact original-read overlap
 chain to produce a 531-amino-acid coding candidate. Its full coding path is
 supported base by base, while protein expression remains unmeasured. The
 [small pinned fixture](https://github.com/openvax/isovar/blob/master/tests/data/hcc1395_eif3k_cyp39a1/README.md) runs
@@ -199,7 +199,7 @@ different units. None of them is a count of independent RNA molecules.
 
 ## The RNA path format
 
-`isovar sv-rna` (schema `isovar.sv_rna_candidates.v5`) and `isovar fusion`
+`isovar sv-rna` (schema `isovar.sv_rna_candidates.v5`) and `isovar fusion-rna`
 (schema `isovar.fusion_rna.v3`) share these fields. Every interval is 0-based
 and half-open (`[start, end)`) in path coordinates.
 
@@ -577,12 +577,12 @@ Start with this command; grouping is automatic. `--max-records` limits the
 candidate search. For a dense input with many distinct alleles or placements,
 `--max-evidence-groups N` additionally keeps the highest-priority N exact groups
 for discovery. Both limits are optional and independent; the entire original
-input is still scanned for support of retained paths. `--sv-scratch-dir` chooses
+input is still scanned for support of retained paths. `--scratch-dir` chooses
 where temporary files are stored; set it when another disk has more space.
 
 The temporary SQLite spool and discovery BAM require scratch space proportional
 to the whole input, and are removed on success or failure. Without
-`--sv-scratch-dir`, the system temporary directory is used. Only the bounded
+`--scratch-dir`, the system temporary directory is used. Only the bounded
 discovery records and retained candidate witnesses are held in memory;
 witness-heavy results and their JSON can still be large. Use an original
 regional BAM to avoid unnecessarily scanning a whole-genome alignment file.

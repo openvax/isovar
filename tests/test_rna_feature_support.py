@@ -248,7 +248,7 @@ def test_rna_features_cli_keeps_library_identity_and_unknown_denominator(tmp_pat
         features=[asdict(RNAFeature("local", "path", ((40, 60),), "coding_interval"))])])))
     output = tmp_path / "support.json"
     args = ["rna-features", "--bam", str(bam), "--features", str(request), "--sample-id", "S",
-            "--source-id", "L", "--output", str(output)]
+            "--source", "L", "--output", str(output)]
     run(args)
     record, = json.loads(output.read_text())["measurements"]
     assert record["evidence_scope"] == ["S", "L"]

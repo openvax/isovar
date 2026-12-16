@@ -103,7 +103,7 @@ display of additional source metadata and partial boundaries in the header;
 those values are already preserved in the snapshot.
 
 `from_protein_hypotheses` covers the small-variant v2 export. The shared
-[`from_rna_result` API and `isovar proteome` CLI](rna-proteome.md) also accept
+[`from_rna_result` API and `isovar rna-proteome` CLI](rna-proteome.md) also accept
 SV ORF, supplied-fusion and variant-associated ncORF results. A contradictory
 reference build or RNA evidence sample/library is rejected. Linked support
 counts must agree with the referenced evidence set; changing only the export's

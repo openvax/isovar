@@ -22,7 +22,6 @@ def make_parser(prog="isovar rna-origin"):
         parser,
         required=True,
         dest="source_id",
-        aliases=("--source-id",),
         help="Stable original RNA library identity",
     )
     add_output_file_arg(parser, required=True, help="New JSON output file with heuristic origin evidence")

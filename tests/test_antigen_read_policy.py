@@ -116,7 +116,7 @@ def test_cli_uses_effective_policy_and_reuses_index(tmp_path, family):
     options = ['--bam', str(bam), '--genome-fasta', str(fasta), '--sample-id', 'sample',
                '--alignment-reference', 'custom', '--reference-cache', str(tmp_path / 'reference-cache'),
                '--library-cache', str(tmp_path / 'indexes'), '--min-mapping-quality', '61']
-    command = ['viral', '--contig', 'chr1'] if family == 'viral' else [
+    command = ['viral-rna', '--contig', 'chr1'] if family == 'viral' else [
         'isoforms', 'reconstruct', '--gene', 'CTA', '--gtf', str(gtf), '--annotation-version', 'test']
     filename = 'viral.json' if family == 'viral' else 'isoforms.json'
     for name in ['first', 'second']:

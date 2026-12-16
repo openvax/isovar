@@ -117,7 +117,7 @@ def test_ncorf_family_from_variant_rna_orfs(noncoding_rna):
     assert all(p.producer.origin == "nc_orf" for p in proteome)
 
 
-def test_sv_family_native_and_compact_export(tmp_path):
+def test_sv_family_native_and_retired_v4_rejection(tmp_path):
     scenario = SVScenario()
     native_result = scenario.run(write_bam(tmp_path / "sv.bam", scenario.reads()))
     cset = candidates_from_result(native_result)
@@ -127,27 +127,17 @@ def test_sv_family_native_and_compact_export(tmp_path):
     assert any(c.target_intervals for c in cset)
     assert RNACandidateSet.from_dict(json.loads(json.dumps(cset.to_dict()))).to_dict() == cset.to_dict()
 
-    # Compact v4 export also normalizes cleanly
+    # Standalone v4 SV ORF export split is retired in 2.0.0; pass sv_rna_candidates.v5 instead
     compact = export_sv_rna_orfs(sv_reconstruction())
-    compact_set = candidates_from_result(compact)
-    assert len(compact_set) == 1
-    assert compact_set[0].kind == "sv"
-    assert compact_set[0].origin["sv_mode"] == "exploratory_orf"
-    assert compact_set[0].amino_acids == "MKMK"
+    with pytest.raises(ValueError, match="Unsupported.*isovar.sv_rna_orfs.v4"):
+        candidates_from_result(compact)
 
     sv_ref = ReferenceContext(9606, "human", "synthetic", "test", "1")
-    assert len(compact_set.to_proteome(reference=sv_ref)) == 1
-
-    # Regression test for #820: null occurrence or candidate rna_support raises ValueError
-    null_occ = deepcopy(compact)
-    null_occ["candidates"][0]["occurrences"][0]["rna_support"] = None
-    with pytest.raises(ValueError, match="rna_support must be a JSON object"):
-        candidates_from_result(null_occ)
-
-    null_union = deepcopy(compact)
-    null_union["candidates"][0]["rna_support"] = None
-    with pytest.raises(ValueError, match="rna_support must be a JSON object"):
-        candidates_from_result(null_union)
+    native_exploratory = candidates_from_result(sv_reconstruction())
+    assert len(native_exploratory) == 1
+    assert native_exploratory[0].origin["sv_mode"] == "exploratory_orf"
+    assert native_exploratory[0].amino_acids == "MKMK"
+    assert len(native_exploratory.to_proteome(reference=sv_ref)) == 1
 
 
 def test_fusion_family_translated_and_unresolved():

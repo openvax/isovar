@@ -522,7 +522,7 @@ def test_cli_dense_support_and_scratch_directory(tmp_path):
     event, output = tmp_path / 'event.json', tmp_path / 'output.json'
     event.write_text(json.dumps(inputs))
     cli_run(['--input', str(event), '--bam', str(bam), '--output', str(output), '--dense-support',
-             '--sv-scratch-dir', str(tmp_path), '--max-records', '2',
+             '--scratch-dir', str(tmp_path), '--max-records', '2',
              '--max-evidence-groups', '1', '--no-assembly'])
     result = json.loads(output.read_text())
     assert candidate(result)['full_interval_support']['fragments'] == 5

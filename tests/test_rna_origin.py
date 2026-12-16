@@ -272,7 +272,7 @@ def test_cli_roundtrip_and_existing_output_protection(tmp_path, panel):
     request, output = tmp_path / "panel.json", tmp_path / "result.json"
     request.write_text(json.dumps(dict(schema="isovar.rna_origin_panel.v1", hypotheses=[h.to_dict() for h in panel])))
     args = ["rna-origin", "--bam", str(bam), "--hypotheses", str(request), "--sample-id", "S",
-            "--source-id", "L", "--output", str(output)]
+            "--source", "L", "--output", str(output)]
     run(args)
     result = json.loads(output.read_text())
     assert result["schema"] == "isovar.rna_origin.v1"

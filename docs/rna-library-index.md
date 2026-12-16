@@ -47,11 +47,11 @@ original-record eligibility.
 
 ```bash
 isovar sv-audit --manifest inventory.json --output-dir sv-results \
-  --library-cache-dir rna-indexes
+  --library-cache rna-indexes
 ```
 
 Dense audit views automatically share an index per source/reference context.
-`--library-cache-dir` retains verified indexes for later invocations. Without it,
+`--library-cache` retains verified indexes for later invocations. Without it,
 the audit uses temporary indexes shared across that invocation. Verified resume
 does not prepare indexes for already completed views. The cache location is an
 operational choice and does not change the result fingerprint or scientific

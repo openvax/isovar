@@ -300,7 +300,7 @@ def test_installed_command_shape_exports_without_any_gene_or_gtf(tmp_path, input
     _, fasta, _ = inputs
     reconstruct(tmp_path, inputs, [read(inputs, "viral", "HPV16", 100)])
     output = tmp_path / "result"
-    args = ["viral", "--bam", str(tmp_path / "rna.bam"), "--genome-fasta", str(fasta),
+    args = ["viral-rna", "--bam", str(tmp_path / "rna.bam"), "--genome-fasta", str(fasta),
             "--sample-id", "tumor", "--contig", "HPV16", "--alignment-reference", "custom",
             "--reference-cache", str(tmp_path / "cache"), "--output-dir", str(output)]
     run(args)

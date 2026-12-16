@@ -73,7 +73,7 @@ an otherwise usable observation.
   and event linkage separately, and `--predictions` compares supplied protein
   predictions with those paths. Full reconciliation with Varcode hypotheses,
   competing genomic placements and Vaxrank consumption remain open.
-- [Supplied fusion RNA](fusion.md) uses `reconstruct_fusion` / `isovar fusion`.
+- [Supplied fusion RNA](fusion.md) uses `reconstruct_fusion` / `isovar fusion-rna`.
   It validates externally supplied sequence, mappings, and read support and
   retains compatible reference/frame interpretations. It does **not** discover
   or assemble a fusion from BAM soft clips. Its result uses the same

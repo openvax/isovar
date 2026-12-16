@@ -231,6 +231,6 @@ def test_report_rejects_output_collisions_before_loading_inputs(tmp_path, capsys
     source.write_text("preserved input")
     with pytest.raises(SystemExit):
         run(["--vcf", str(source), "--bam", "unopened.bam", "--sample-id", "s",
-             "--output", str(tmp_path / "report.pdf"), "--evidence-json", str(source)])
+             "--output", str(tmp_path / "report.pdf"), "--output-json", str(source)])
     assert source.read_text() == "preserved input"
     assert "would overwrite an input file" in capsys.readouterr().err

@@ -18,17 +18,17 @@ Protein comparisons and sequence panels share the same bounded focal gap
 placement. A deletion which leaves its junction codon unchanged counts only
 the deleted residues, and the retained boundary residue stays neutral.
 
-`isovar cohort` runs the same reconstruction APIs across declared RNA sources,
+`isovar cohort-report` runs the same reconstruction APIs across declared RNA sources,
 then produces one PDF per sample. Each library, culture, timepoint and analysis
 pass keeps its own denominator. A processing copy or alternative transcript is
 never counted as independent replication. Figures and PDF support are included
 in the normal installation.
 
 ```bash
-isovar cohort --manifest cohort.json --output-dir results
-isovar cohort --manifest cohort.json --output-dir results --library-cache library-cache
-isovar cohort --manifest cohort.json --output-dir results --resume
-isovar cohort --manifest cohort.json --output-dir results --render-only
+isovar cohort-report --manifest cohort.json --output-dir results
+isovar cohort-report --manifest cohort.json --output-dir results --library-cache library-cache
+isovar cohort-report --manifest cohort.json --output-dir results --resume
+isovar cohort-report --manifest cohort.json --output-dir results --render-only
 ```
 
 Rendering unchanged saved evidence produces identical PDF bytes. The
@@ -40,11 +40,11 @@ the data.
 For larger runs, compute individual sources and render together:
 
 ```bash
-isovar cohort --manifest cohort.json --output-dir results \
+isovar cohort-report --manifest cohort.json --output-dir results \
   --source-id tumor-direct-RNA --no-render
-isovar cohort --manifest cohort.json --output-dir results \
+isovar cohort-report --manifest cohort.json --output-dir results \
   --source-id tumor-PacBio --no-render
-isovar cohort --manifest cohort.json --output-dir results --render-only
+isovar cohort-report --manifest cohort.json --output-dir results --render-only
 ```
 
 These commands can run separately, but reconstruction may require substantial

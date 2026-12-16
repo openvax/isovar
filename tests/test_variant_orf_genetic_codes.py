@@ -114,19 +114,14 @@ def test_nuclear_numt_like_annotation_uses_nuclear_code(tmp_path, strand):
         genome.close()
 
 
-def test_v1_replay_retains_undeclared_source_code(noncoding_rna):
+def test_retired_v1_schema_is_rejected(noncoding_rna):
     _, model, observe = noncoding_rna
     variant, evidence = observe()
     current = assess(variant, evidence, [model])
     historical = deepcopy(current)
     historical['schema'] = 'isovar.variant_rna_orfs.v1'
-    historical['models'][0]['reference']['translation_table'] = None
-    for row in historical['protein_candidates']:
-        row.pop('translation_table', None)
-        row.pop('translation_table_source', None)
-    snapshot = from_rna_result(historical, reference=model.context)
-    assert len(snapshot) == len(current['protein_candidates'])
-    assert historical['models'][0]['reference']['translation_table'] is None
+    with pytest.raises(ValueError, match="Unsupported.*isovar.variant_rna_orfs.v1"):
+        from_rna_result(historical, reference=model.context)
 
 
 def test_native_source_defined_codes_survive_reconstruction(native_orf):
@@ -163,6 +158,7 @@ def test_v2_table_reader_never_defaults_missing_fields():
     source = {'translation_table': None}
     with pytest.raises(ValueError, match='requires an integer'):
         variant_orf_translation_table({}, source, schema='isovar.variant_rna_orfs.v2')
-    assert variant_orf_translation_table({}, source, schema='isovar.variant_rna_orfs.v1') is None
+    with pytest.raises(ValueError, match='Unsupported native'):
+        variant_orf_translation_table({}, source, schema='isovar.variant_rna_orfs.v1')
     with pytest.raises(ValueError, match='Unsupported native'):
         variant_orf_translation_table({}, source, schema='isovar.variant_rna_orfs.v0')

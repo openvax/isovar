@@ -48,26 +48,6 @@ def producer_record(kind, native_id, payload, sample_id, source, *, schema_versi
         exporter="isovar", sample_id=sample_id, run_id=source, payload=payload, **kwargs)
 
 
-def validate_rna_evidence(evidence_id, payload, sample_id, source):
-    """Validate the recorded scope and set identity, without inventing reads.
-
-    Parameters
-    ----------
-    evidence_id : str
-        Expected content identifier of the original read set.
-    payload : mapping
-        Recorded counts, hashed read/fragment IDs and evidence scope.
-    sample_id, source : str
-        Original sample and library/analysis evidence scope.
-
-    Returns
-    -------
-    None
-        Raises ValueError for mismatched scope, identities or counts.
-    """
-    validate_rna_evidence_set(evidence_id, payload, sample_id, source)
-
-
 def rna_support_link(support, target, evidence_records):
     """Link support to its verified original evidence set.
 
@@ -162,7 +142,7 @@ def from_protein_hypotheses(export, *, reference):
     for evidence_id, payload in sorted(evidence_sets.items()):
         if not isinstance(evidence_id, str) or not isinstance(payload, Mapping):
             raise ValueError("RNA evidence sets need string IDs and JSON objects")
-        validate_rna_evidence(evidence_id, payload, sample_id, source)
+        validate_rna_evidence_set(evidence_id, payload, sample_id, source)
         record = producer_record(
             "evidence", evidence_id, payload, sample_id, source, support="rna_sequence",
             scope={"sample": sample_id, "read_set": source})

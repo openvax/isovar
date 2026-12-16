@@ -10,23 +10,19 @@ of protein expression.
 |---|---|
 | `RNACandidateSet` (or its JSON export) | Unified candidate set across all 6 target families |
 | `isovar.protein_hypotheses.v2` | Per-family small-variant hypothesis adapter |
-| `isovar.sv_rna_orfs.v4` | Every exploratory nucleotide candidate and occurrence |
 | `isovar.sv_rna_candidates.v5` | Annotated-frame translations, all retained paths and the shared exploratory ORF mapping |
 | `isovar.fusion_rna.v3` | Every supplied-path translation, including partial/ambiguous models |
-| `isovar.variant_rna_orfs.v2` (also reads v1) | Every retained model/RNA/protein candidate, including ncORFs; v2 records the effective genetic code |
+| `isovar.variant_rna_orfs.v2` | Every retained model/RNA/protein candidate, including ncORFs, with its effective genetic code |
 | `isovar.viral_sequences.v1` | Every viral RNA sequence and reference-anchored viral coding prediction with explicit host-taxon association |
 | `isovar.antigen_isoforms.v1` | Every full and partial targeted antigen isoform sequence and its coding predictions |
 
-The v5 SV route preserves annotated-frame proteins and paths without an ORF in
-addition to the compact exploratory export. Its source record links to the
-exploratory export record; these are representations of the same RNA evidence,
-not independent support. Historical v4 files cannot supply native path data or
-annotated-frame products that were never exported. Save the full v5 result to
-replay the complete native mapping offline.
+The v5 SV route preserves annotated-frame proteins, exploratory ORFs, and paths
+without an ORF together with their original observation witness sets. Save the
+full v5 result to replay the complete native mapping offline.
 
 Pass the Ensembl release the input reports in its `annotation` field (small
 variants) or `reference_name` (other schemas); a contradicting release or build
-is rejected. From the command line, `isovar proteome --input A.json
+is rejected. From the command line, `isovar rna-proteome --input A.json
 --reference-context ref.json --output out.proteome.json.gz` accepts any of the
 schemas above, repeated to combine sources. Give each input a distinct
 `--source` when it is produced, or merging fails on a repeated sample/source.
@@ -52,10 +48,10 @@ The equivalent CLI accepts JSON or gzipped JSON. Save `reference.to_dict()` to
 `reference.json`, or provide the corresponding ReferenceContext JSON fields:
 
 ```sh
-isovar proteome --input sample.orfs.json --reference-context reference.json \
-  --output sample.proteome.json.gz --fasta sample.proteins.fasta
+isovar rna-proteome --input sample.orfs.json --reference-context reference.json \
+  --output sample.proteome.json.gz --output-fasta sample.proteins.fasta
 
-isovar proteome --input library-A.orfs.json --input library-B.orfs.json \
+isovar rna-proteome --input library-A.orfs.json --input library-B.orfs.json \
   --reference-context reference.json --output combined.proteome.json.gz
 ```
 

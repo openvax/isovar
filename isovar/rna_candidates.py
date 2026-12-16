@@ -764,7 +764,7 @@ def _from_variant_rna_orfs(result: Mapping[str, Any]) -> RNACandidateSet:
 def _sv_export_candidates(
     export: Mapping[str, Any],
     *,
-    observations: Mapping[str, Any] | None = None,
+    observations: Mapping[str, Any],
 ) -> tuple[list[RNACandidate], dict[str, dict[str, Any]]]:
     if export.get("interval_convention") != "zero_based_half_open":
         raise ValueError("Unsupported Isovar interval convention")
@@ -814,14 +814,13 @@ def _sv_export_candidates(
             for ids in ("read_ids", "fragment_ids"):
                 if not set(scoped[ids]) <= set(union_support[ids]):
                     raise ValueError("SV occurrence support lies outside the candidate union")
-            if observations is not None:
-                expected = evidence_set(
-                    scoped["evidence_scope"],
-                    {tuple(observations[w["observation"]]["identity"]) for w in occ["witnesses"]},
-                )
-                for ids in ("read_ids", "fragment_ids"):
-                    if set(scoped[ids]) != set(expected[ids]):
-                        raise ValueError("SV occurrence support disagrees with original observations")
+            expected = evidence_set(
+                scoped["evidence_scope"],
+                {tuple(observations[w["observation"]]["identity"]) for w in occ["witnesses"]},
+            )
+            for ids in ("read_ids", "fragment_ids"):
+                if set(scoped[ids]) != set(expected[ids]):
+                    raise ValueError("SV occurrence support disagrees with original observations")
         if measured and len(measured) == len(occurrences):
             for ids in ("read_ids", "fragment_ids"):
                 if set(union_support[ids]) != {v for o in measured for v in o["rna_support"][ids]}:
@@ -831,17 +830,13 @@ def _sv_export_candidates(
             lo, hi = occ["query_interval"]
             if type(lo) is not int or type(hi) is not int or lo < 0 or hi - lo != len(dna):
                 raise ValueError("SV occurrence interval disagrees with its nucleotide sequence")
-            occ_support_dict: Mapping[str, Any] | None = None
-            if "rna_support" in occ:
-                occ_support_dict = occ["rna_support"]
-            elif observations is not None:
-                occ_support_dict = rna_support(
+            occ_support_dict: Mapping[str, Any] = (
+                occ["rna_support"]
+                if "rna_support" in occ
+                else rna_support(
                     {tuple(observations[w["observation"]]["identity"]) for w in occ["witnesses"]}
                 )
-            elif not occ["witnesses"]:
-                occ_support_dict = {"reads": 0, "fragments": 0}
-            elif len(occurrences) == 1:
-                occ_support_dict = union_support
+            )
 
             starts: bool | None = True if occ.get("annotated_start") else None
             completeness, partial = _completeness_flags(starts, stop)
@@ -884,29 +879,6 @@ def _sv_export_candidates(
                 )
             )
     return candidates, evidence_sets
-
-
-def _from_sv_orfs(result: Mapping[str, Any]) -> RNACandidateSet:
-    sample_id, source = validate_evidence_scope(result.get("sample_id"), result.get("source"))
-    candidates, evidence_sets = _sv_export_candidates(result)
-    unresolved: list[dict[str, Any]] = []
-    if not candidates or result.get("limitations"):
-        unresolved.append({
-            "kind": "sv",
-            "event_id": result["event_id"],
-            "status": "limited" if result.get("limitations") else "zero_product",
-            "limitations": list(result.get("limitations") or ()),
-        })
-    return RNACandidateSet(
-        candidates=tuple(candidates),
-        sample_id=sample_id,
-        source=source,
-        reference_name=result.get("reference_name"),
-        evidence_sets=evidence_sets,
-        unresolved=tuple(unresolved),
-        limitations=tuple(result.get("limitations") or ()),
-        metadata={"event_id": result["event_id"]},
-    )
 
 
 def _from_sv_native(result: Mapping[str, Any]) -> RNACandidateSet:
@@ -1016,7 +988,7 @@ def _from_sv_native(result: Mapping[str, Any]) -> RNACandidateSet:
 
     exploratory_export = export_sv_rna_orfs(result)
     exploratory_candidates, evidence_sets = _sv_export_candidates(
-        exploratory_export, observations=result.get("observations")
+        exploratory_export, observations=result.get("observations") or {}
     )
     candidates.extend(exploratory_candidates)
 
@@ -1463,10 +1435,8 @@ def is_candidate_set_dict(data: Any) -> bool:
 
 _RESULT_ADAPTERS = {
     "isovar.protein_hypotheses.v2": _from_protein_hypotheses,
-    "isovar.variant_rna_orfs.v1": _from_variant_rna_orfs,
     "isovar.variant_rna_orfs.v2": _from_variant_rna_orfs,
     "isovar.sv_rna_candidates.v5": _from_sv_native,
-    "isovar.sv_rna_orfs.v4": _from_sv_orfs,
     "isovar.fusion_rna.v3": _from_fusion,
     "isovar.viral_sequences.v1": _from_viral,
     "isovar.antigen_isoforms.v1": _from_antigen_isoforms,

@@ -56,17 +56,6 @@ COMMANDS = {
                                "Compare competing interpretations of one locus with the RNA reads"),
 }
 
-# Backward-compatible aliases for commands renamed under the #654 naming
-# convention (artifact/domain noun phrases, reserving bare verbs for top-level
-# actions like `run`, `plot`, and `calibrate-phasing`).
-COMMAND_ALIASES = {
-    "fusion": "fusion-rna",
-    "viral": "viral-rna",
-    "proteome": "rna-proteome",
-    "cohort": "cohort-report",
-}
-
-
 # Help sections, in display order. Every command appears in exactly one.
 COMMAND_GROUPS = (
     ("Pipeline", ("run",)),
@@ -115,21 +104,19 @@ def load_subcommand_parser(name):
     Parameters
     ----------
     name : str
-        Subcommand name from :data:`COMMANDS` (or a compatibility alias in
-        :data:`COMMAND_ALIASES`).
+        Subcommand name from :data:`COMMANDS`.
 
     Returns
     -------
     argparse.ArgumentParser
         The subcommand's argument parser.
     """
-    canonical = COMMAND_ALIASES.get(name, name)
-    module_name, _ = COMMANDS[canonical]
+    module_name, _ = COMMANDS[name]
     module = import_module("." + module_name, __package__)
     parser = getattr(module, "parser", None)
     if parser is not None:
-        return parser_for_program(parser, "isovar " + canonical)
-    return module.make_parser("isovar " + canonical)
+        return parser_for_program(parser, "isovar " + name)
+    return module.make_parser("isovar " + name)
 
 
 def build_parser(subcommand_parsers=None):
@@ -261,13 +248,6 @@ def run(args=None):
         return
     # Parse only the command; its existing parser owns every remaining option.
     selected = parser.parse_args(args[:1]).command
-    if selected in COMMAND_ALIASES:
-        canonical = COMMAND_ALIASES[selected]
-        sys.stderr.write(
-            "isovar: warning: 'isovar %s' is deprecated; use 'isovar %s' instead.\n"
-            % (selected, canonical)
-        )
-        selected = canonical
     if selected not in COMMANDS:
         # Not argparse's `choices`, which would print every command name on one line.
         close = get_close_matches(selected, COMMANDS, n=1)

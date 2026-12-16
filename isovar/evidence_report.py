@@ -5,11 +5,8 @@ and the public VCF/BAM command use the same denominators. Exon overlap is an
 annotation opportunity, not evidence for an expressed transcript.
 """
 
-import csv
-import gzip
 from bisect import bisect_left
 from collections import Counter, defaultdict
-from pathlib import Path
 
 import pysam
 
@@ -20,12 +17,6 @@ RNA_STATUSES = (
 )
 READ_BINS = ("0", "1", "2-4", "5-9", "10-49", "50-199", "200+")
 AA_BINS = ("no local product", "unresolved", "0", "1", "2-4", "5-9", "10-19", "20+")
-
-
-def direct_read_context_proteins(variant, alt_reads, creator):
-    """Rank bounded read contexts using the shared assessment/selection policy."""
-    assessment = creator.assess_variant_reads(variant, alt_reads, assembly_mode="read_contexts")
-    return creator.protein_sequences_from_assessment(assessment)
 
 
 def changed_reference_interval(pos, ref, alt):
@@ -261,10 +252,3 @@ def self_novelty(protein, reference_matches):
     """Return (absent, total) mutation-overlapping exact reference 9-mers."""
     kmers = mutant_ninemers(protein)
     return len(kmers - reference_matches), len(kmers)
-
-
-def read_tsv(path):
-    """Read a plain or gzip TSV into dictionaries."""
-    opener = gzip.open if str(path).endswith(".gz") else open
-    with opener(Path(path), "rt", newline="") as source:
-        return list(csv.DictReader(source, delimiter="\t"))

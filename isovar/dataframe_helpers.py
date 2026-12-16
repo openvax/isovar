@@ -15,7 +15,6 @@
 import pandas as pd
 from varcode.errors import InvalidContigError
 
-from .allele_read import AlleleRead
 from .read_identity import allele_read_mate_label, count_reads, fragment_ids
 from .common import list_to_string
 from .dataframe_builder import DataFrameBuilder
@@ -115,36 +114,6 @@ def allele_counts_dataframe(read_evidence_generator):
             "num_alt_fragments": lambda _, x: len(fragment_ids(x.alt_reads)),
             "num_other_fragments": lambda _, x: len(fragment_ids(x.other_reads))
         })
-
-
-def allele_reads_to_dataframe(variants_and_allele_reads, allele_class=None):
-    """
-    Parameters
-    ----------
-    variants_and_allele_reads : sequence
-        List or generator of pairs whose first element is a Variant and
-        whose second element is a sequence of AlleleRead objects.
-    allele_class : str, optional
-        If provided (e.g. ``"alt"``), include an ``allele_class`` column set to
-        this constant for every row.
-    """
-    extra_column_fns = {
-        "gene_names": lambda v, _: variant_gene_names(v),
-        "mate": lambda _, r: allele_read_mate_label(r),
-        "is_secondary": lambda _, r: getattr(r, "is_secondary", None),
-    }
-    if allele_class is not None:
-        extra_column_fns = {
-            "allele_class": lambda _, _r: allele_class,
-            **extra_column_fns,
-        }
-    df_builder = DataFrameBuilder(
-        AlleleRead,
-        exclude={"source_read_count", "source_alignments", "source_alignment_paths"},
-        extra_column_fns=extra_column_fns)
-    for variant, allele_reads in variants_and_allele_reads:
-        df_builder.add_many(variant, allele_reads)
-    return df_builder.to_dataframe()
 
 
 def read_evidence_to_allele_reads_dataframe(
