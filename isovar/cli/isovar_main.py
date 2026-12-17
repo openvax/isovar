@@ -23,7 +23,12 @@ from .main_args import (
     run_isovar_from_parsed_args,
 )
 from .output_args import add_output_args
-from .rna_args import enable_multi_bam_args, read_collector_from_args, sample_manifest_from_args
+from .rna_args import (
+    cram_reference_from_args,
+    enable_multi_bam_args,
+    read_collector_from_args,
+    sample_manifest_from_args,
+)
 
 
 def isovar_results_dataframe_from_args(args):
@@ -55,6 +60,8 @@ def isovar_results_dataframe_from_args(args):
         variants = variant_collection_from_args(args, allow_structural=True)
         germline_variants = germline_variants_from_args(args, variants)
         sv_kwargs = sv_kwargs_from_args(args, variants)
+        cram_ref = cram_reference_from_args(args)
+        cram_kwargs = {"reference_filename": cram_ref} if cram_ref is not None else {}
         try:
             results_by_sample = run_isovar_samples(
                 variants=variants,
@@ -65,6 +72,7 @@ def isovar_results_dataframe_from_args(args):
                 germline_variants=germline_variants,
                 decompression_threads=args.num_rna_decompression_threads,
                 num_workers=getattr(args, "num_workers", 1),
+                **cram_kwargs,
                 **phasing_parameters_from_args(args, variants),
                 **sv_kwargs,
             )
@@ -88,7 +96,11 @@ def isovar_results_dataframe_from_args(args):
             if library_cache is not None:
                 from ..rna_library import prepare_rna_library
 
-                prepared = prepare_rna_library(args.bam, library_cache, read_collector=collector)
+                cram_ref = cram_reference_from_args(args)
+                prepare_kwargs = {"read_collector": collector}
+                if cram_ref is not None:
+                    prepare_kwargs["reference_filename"] = cram_ref
+                prepared = prepare_rna_library(args.bam, library_cache, **prepare_kwargs)
                 counts = VariantLibraryCounts.from_rna_library(prepared, collector, library_cpm)
             else:
                 counts = VariantLibraryCounts.from_alignment(

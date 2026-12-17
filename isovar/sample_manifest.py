@@ -215,12 +215,15 @@ class LibraryInput:
     path: Path | None = None
     reference_name: str | None = None
     alignment_file: Any = None
+    reference_filename: Path | None = None
 
     def __post_init__(self):
         object.__setattr__(self, "sample_id", _clean_label(self.sample_id, "sample_id"))
         object.__setattr__(self, "library_id", _clean_label(self.library_id, "library_id"))
         if self.path is not None:
             object.__setattr__(self, "path", Path(self.path))
+        if self.reference_filename is not None:
+            object.__setattr__(self, "reference_filename", Path(self.reference_filename))
         if self.reference_name is not None:
             ref = str(self.reference_name).strip()
             object.__setattr__(self, "reference_name", ref or None)
@@ -284,12 +287,25 @@ class PooledAlignmentFiles:
         self.close()
 
 
-def _open_library_alignment(library: LibraryInput, *, decompression_threads: int) -> tuple[Any, bool]:
+def _open_library_alignment(
+    library: LibraryInput,
+    *,
+    decompression_threads: int,
+    reference_filename: str | os.PathLike[str] | None = None,
+) -> tuple[Any, bool]:
     """Return ``(alignment_file, owned)`` for one :class:`LibraryInput`."""
+    from .alignment_open import open_alignment_file
+
     if library.alignment_file is not None:
         return library.alignment_file, False
     assert library.path is not None
-    bam = AlignmentFile(os.fspath(library.path), threads=decompression_threads)
+    effective_ref = library.reference_filename if library.reference_filename is not None else reference_filename
+    bam = open_alignment_file(
+        os.fspath(library.path),
+        threads=decompression_threads,
+        reference_filename=effective_ref,
+        alignment_file_cls=AlignmentFile,
+    )
     if not (bam.is_bam or bam.is_cram):
         bam.close()
         raise ValueError(
@@ -382,6 +398,7 @@ class SampleGroup:
         *,
         decompression_threads: int = NUM_RNA_DECOMPRESSION_THREADS,
         always_pool: bool = False,
+        reference_filename: str | os.PathLike[str] | None = None,
     ):
         """Open this sample's alignment handle(s) with deterministic cleanup.
 
@@ -394,7 +411,9 @@ class SampleGroup:
             owned: list[Any] = []
             for lib in self.libraries:
                 handle, is_owned = _open_library_alignment(
-                    lib, decompression_threads=decompression_threads
+                    lib,
+                    decompression_threads=decompression_threads,
+                    reference_filename=reference_filename,
                 )
                 if is_owned:
                     stack.callback(handle.close)
@@ -610,6 +629,11 @@ class SampleManifest:
                     [lib.get("path") or lib.get("bam") or "" for lib in raw_libs], "library"
                 )
                 libs = []
+                sample_ref_fasta = (
+                    entry.get("reference_filename")
+                    or entry.get("cram_reference")
+                    or entry.get("genome_fasta")
+                )
                 for idx, lib in enumerate(raw_libs):
                     if not isinstance(lib, dict):
                         raise ValueError(f"Library entry in sample {sid!r} must be an object")
@@ -617,12 +641,24 @@ class SampleManifest:
                     resolved = cls._resolve_manifest_path(raw_path, base_dir, "path")
                     lib_id = lib.get("library_id") or lib.get("source_id") or default_ids[idx]
                     lib_ref = lib.get("reference") or lib.get("reference_name") or sample_ref
+                    raw_ref_fasta = (
+                        lib.get("reference_filename")
+                        or lib.get("cram_reference")
+                        or lib.get("genome_fasta")
+                        or sample_ref_fasta
+                    )
+                    resolved_ref_fasta = (
+                        cls._resolve_manifest_path(raw_ref_fasta, base_dir, "reference_filename")
+                        if raw_ref_fasta is not None and str(raw_ref_fasta).strip()
+                        else None
+                    )
                     libs.append(
                         LibraryInput(
                             sample_id=sid,
                             library_id=lib_id,
                             path=resolved,
                             reference_name=lib_ref,
+                            reference_filename=resolved_ref_fasta,
                         )
                     )
                 groups.append(
@@ -648,12 +684,23 @@ class SampleManifest:
                 resolved = cls._resolve_manifest_path(raw_path, base_dir, "path")
                 lib_id = row.get("library_id") or row.get("source_id") or default_ids[idx]
                 ref = row.get("reference") or row.get("reference_name")
+                raw_ref_fasta = (
+                    row.get("reference_filename")
+                    or row.get("cram_reference")
+                    or row.get("genome_fasta")
+                )
+                resolved_ref_fasta = (
+                    cls._resolve_manifest_path(raw_ref_fasta, base_dir, "reference_filename")
+                    if raw_ref_fasta is not None and str(raw_ref_fasta).strip()
+                    else None
+                )
                 libs.append(
                     LibraryInput(
                         sample_id=sid,
                         library_id=lib_id,
                         path=resolved,
                         reference_name=ref,
+                        reference_filename=resolved_ref_fasta,
                     )
                 )
             return cls.from_libraries(libs)
@@ -691,6 +738,12 @@ class SampleManifest:
             if "reference" in col_index
             else ("reference_name" if "reference_name" in col_index else None)
         )
+        ref_fasta_col = (
+            "reference_filename"
+            if "reference_filename" in col_index
+            else ("cram_reference" if "cram_reference" in col_index
+                  else ("genome_fasta" if "genome_fasta" in col_index else None))
+        )
 
         data_rows = rows[1:]
         if not data_rows:
@@ -712,12 +765,19 @@ class SampleManifest:
             raw_lib = row[col_index[lib_col]].strip() if lib_col is not None else ""
             lib_id = raw_lib or default_ids[idx]
             raw_ref = row[col_index[ref_col]].strip() if ref_col is not None else ""
+            raw_ref_fasta = row[col_index[ref_fasta_col]].strip() if ref_fasta_col is not None else ""
+            resolved_ref_fasta = (
+                cls._resolve_manifest_path(raw_ref_fasta, base_dir, ref_fasta_col)
+                if ref_fasta_col is not None and raw_ref_fasta
+                else None
+            )
             libs.append(
                 LibraryInput(
                     sample_id=sid,
                     library_id=lib_id,
                     path=resolved,
                     reference_name=raw_ref or None,
+                    reference_filename=resolved_ref_fasta,
                 )
             )
         return cls.from_libraries(libs)
@@ -805,6 +865,7 @@ def sample_allele_counts_to_dataframe(
     *,
     read_collector=None,
     decompression_threads: int = NUM_RNA_DECOMPRESSION_THREADS,
+    reference_filename: str | os.PathLike[str] | None = None,
 ) -> pd.DataFrame:
     """Collect allele read/fragment counts per sample in ``manifest``.
 
@@ -829,7 +890,10 @@ def sample_allele_counts_to_dataframe(
 
     frames: list[pd.DataFrame] = []
     for group in manifest.samples:
-        with group.open_alignments(decompression_threads=decompression_threads) as alignments:
+        with group.open_alignments(
+            decompression_threads=decompression_threads,
+            reference_filename=reference_filename,
+        ) as alignments:
             gen = read_collector.read_evidence_generator(
                 variants=variants,
                 alignment_file=alignments,

@@ -151,7 +151,7 @@ def _index_records(source: Path, db: sqlite3.Connection, collector: ReadCollecto
 
 @dataclass(frozen=True)
 class PreparedRnaLibrary:
-    """Paths and identity of a validated, immutable index for one original BAM."""
+    """Paths and identity of a validated, immutable index for one original BAM/CRAM."""
 
     source: Path
     directory: Path
@@ -159,6 +159,12 @@ class PreparedRnaLibrary:
     _statistics_json: str
     source_state: tuple[int, int, int, int, int]
     database_state: tuple[int, int, int, int, int]
+    indexed_source: Path | None = None
+
+    @property
+    def bam_source(self) -> Path:
+        """Seekable BAM path backing ``RnaLibraryIndex`` offset queries."""
+        return self.indexed_source if self.indexed_source is not None else self.source
 
     @property
     def identity(self) -> dict[str, Any]:
@@ -179,8 +185,15 @@ class PreparedRnaLibrary:
         return RnaLibraryIndex(self, mitochondrion_by_length=mitochondrion_by_length)
 
 
-def prepare_rna_library(source: str | Path, cache_dir: str | Path, *, read_collector: ReadCollector | None = None,
-                       read_filter_identity: str | None = None, reference_name: str | None = None) -> PreparedRnaLibrary:
+def prepare_rna_library(
+    source: str | Path,
+    cache_dir: str | Path,
+    *,
+    read_collector: ReadCollector | None = None,
+    read_filter_identity: str | None = None,
+    reference_name: str | None = None,
+    reference_filename: str | Path | None = None,
+) -> PreparedRnaLibrary:
     """Validate or atomically prepare a content-addressed original-RNA index.
 
     Parameters
@@ -209,6 +222,8 @@ def prepare_rna_library(source: str | Path, cache_dir: str | Path, *, read_colle
         in-place changes are checked during use. A changed source/policy/code
         creates a new index. Incomplete preparation is never published.
     """
+    from .alignment_open import is_cram_path, open_alignment_file
+
     source, cache_dir = Path(source).resolve(), Path(cache_dir).resolve()
     collector = ReadCollector() if read_collector is None else read_collector
     normalized_reference = canonical_reference_name(reference_name)
@@ -223,9 +238,25 @@ def prepare_rna_library(source: str | Path, cache_dir: str | Path, *, read_colle
     if not directory.exists():
         with TemporaryDirectory(prefix=".sv-library-building-", dir=cache_dir) as temporary:
             building = Path(temporary)
+            index_input = source
+            if is_cram_path(source) or reference_filename is not None:
+                with open_alignment_file(source, reference_filename=reference_filename) as probe:
+                    if probe.is_cram:
+                        materialized = building / "source.bam"
+                        with pysam.AlignmentFile(
+                            materialized,
+                            "wb",
+                            header=probe.header,
+                            format_options=[b"level=1"],  # ty: ignore[invalid-argument-type]
+                        ) as output:
+                            for read in probe.fetch(until_eof=True):
+                                output.write(read)
+                        index_input = materialized
+                    elif not probe.is_bam:
+                        raise ValueError("A reusable RNA library index requires a seekable BAM or CRAM")
             database = building / "records.sqlite"
             with closing(_connect(database)) as db:
-                statistics = _index_records(source, db, collector)
+                statistics = _index_records(index_input, db, collector)
                 db.execute("CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
                 db.executemany("INSERT INTO metadata VALUES (?, ?)",
                     [("identity", canonical_json(identity)), ("statistics", canonical_json(statistics))])
@@ -250,8 +281,12 @@ def prepare_rna_library(source: str | Path, cache_dir: str | Path, *, read_colle
         raise ValueError("RNA library receipt differs from its pinned database metadata")
     if _file_state(source) != before:
         raise ValueError("Original RNA changed while opening its RNA library index")
-    return PreparedRnaLibrary(source, directory, canonical_json(identity), canonical_json(receipt["statistics"]), before,
-                             _file_state(directory / "records.sqlite"))
+    materialized_bam = directory / "source.bam"
+    indexed_source = materialized_bam if materialized_bam.is_file() else None
+    return PreparedRnaLibrary(
+        source, directory, canonical_json(identity), canonical_json(receipt["statistics"]), before,
+        _file_state(directory / "records.sqlite"), indexed_source=indexed_source,
+    )
 
 
 class RnaLibraryIndex(Mapping[Segment, list[pysam.AlignedSegment]]):
@@ -270,7 +305,7 @@ class RnaLibraryIndex(Mapping[Segment, list[pysam.AlignedSegment]]):
         self.validate()
         self.connection = _connect(self.database, readonly=True)
         try:
-            self.reader = pysam.AlignmentFile(prepared.source, "rb")
+            self.reader = pysam.AlignmentFile(prepared.bam_source, "rb")
         except Exception:
             self.connection.close()
             raise
@@ -413,7 +448,7 @@ class RnaLibraryIndex(Mapping[Segment, list[pysam.AlignedSegment]]):
     def original_records(self) -> Iterator[tuple[int, pysam.AlignedSegment]]:
         """Scan the unchanged original library, including excluded and unmapped RNA."""
         self.validate()
-        with pysam.AlignmentFile(self.prepared.source, "rb") as reader:
+        with pysam.AlignmentFile(self.prepared.bam_source, "rb") as reader:
             while True:
                 offset = reader.tell()
                 read = next(reader, None)
@@ -457,8 +492,8 @@ def original_library_context(bam: pysam.AlignmentFile, collector: ReadCollector,
     if library_index is not None:
         if not isinstance(library_index, RnaLibraryIndex):
             raise TypeError('library_index must be an open RnaLibraryIndex context')
-        if not bam.is_bam or not bam.filename or Path(fsdecode(bam.filename)).resolve() != library_index.prepared.source:
-            raise ValueError('library_index must refer to the same original BAM')
+        if not (bam.is_bam or bam.is_cram) or not bam.filename or Path(fsdecode(bam.filename)).resolve() != library_index.prepared.source:
+            raise ValueError('library_index must refer to the same original BAM or CRAM')
         library_reference = canonical_reference_name(library_index.prepared.identity['reference_name'])
         event_reference = canonical_reference_name(reference_name)
         if library_reference != event_reference:
@@ -471,9 +506,18 @@ def original_library_context(bam: pysam.AlignmentFile, collector: ReadCollector,
         if bam.is_bam and bam.filename and Path(fsdecode(bam.filename)).is_file():
             source = Path(fsdecode(bam.filename))
         else:
+            Path(directory).mkdir(parents=True, exist_ok=True)
             source = Path(directory) / 'original.bam'
             reader = bam
-            if bam.is_sam and bam.filename and Path(fsdecode(bam.filename)).is_file():
+            if bam.is_cram and bam.filename and Path(fsdecode(bam.filename)).is_file():
+                from .alignment_open import alignment_reference_filename, open_alignment_file
+
+                reader = stack.enter_context(open_alignment_file(
+                    bam.filename,
+                    mode="rc",
+                    reference_filename=alignment_reference_filename(bam),
+                ))
+            elif bam.is_sam and bam.filename and Path(fsdecode(bam.filename)).is_file():
                 reader = stack.enter_context(pysam.AlignmentFile(bam.filename))
             elif not bam.is_sam:
                 bam.reset()
