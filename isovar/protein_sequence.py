@@ -24,7 +24,6 @@ from .transcript_edit_helpers import (
 from .translation_key import TranslationKey
 from .logging import get_logger
 from .value_object import ValueObject
-from .read_identity import count_reads, fragment_ids
 
 logger = get_logger(__name__)
 
@@ -43,6 +42,10 @@ class ProteinSequence(TranslationKey):
         "translations",
         # KnownVariants used to attribute assembled edits, or None
         "known_variants",
+        # private slots derived from translations, not part of value identity
+        "_supporting_reads_cache",
+        "_num_supporting_fragments_cache",
+        "_num_supporting_reads_cache",
     ]
 
     def __init__(
@@ -105,6 +108,9 @@ class ProteinSequence(TranslationKey):
             frameshift=frameshift,
             translations=translations,
             known_variants=known_variants)
+        self._supporting_reads_cache = None
+        self._num_supporting_fragments_cache = None
+        self._num_supporting_reads_cache = None
 
     @classmethod
     def from_translations(cls, translations, known_variants=None):
@@ -164,6 +170,35 @@ class ProteinSequence(TranslationKey):
         """
         return ProteinSequence.from_translations(self.translations, known_variants=known_variants)
 
+    def _unique_translation_read_collections(self):
+        """Return distinct ``translation.reads`` collections deduplicated by identity."""
+        collections = []
+        seen_ids = set()
+        for translation in self.translations:
+            reads = translation.reads
+            rid = id(reads)
+            if rid not in seen_ids:
+                seen_ids.add(rid)
+                collections.append(reads)
+        return collections
+
+    def _supporting_reads_frozen(self):
+        cached = getattr(self, "_supporting_reads_cache", None)
+        if cached is not None:
+            return cached
+        collections = self._unique_translation_read_collections()
+        if not collections:
+            cached = frozenset()
+        elif len(collections) == 1 and isinstance(collections[0], frozenset):
+            cached = collections[0]
+        else:
+            read_set = set()
+            for reads in collections:
+                read_set.update(reads)
+            cached = frozenset(read_set)
+        self._supporting_reads_cache = cached
+        return cached
+
     @property
     def supporting_reads(self):
         """
@@ -172,10 +207,7 @@ class ProteinSequence(TranslationKey):
 
         Returns set of AlleleRead
         """
-        read_set = set([])
-        for translation in self.translations:
-            read_set.update(translation.reads)
-        return read_set
+        return set(self._supporting_reads_frozen())
 
     @property
     def read_names_supporting_protein_sequence(self):
@@ -185,7 +217,47 @@ class ProteinSequence(TranslationKey):
 
         Returns set of str
         """
-        return {r.name for r in self.supporting_reads}
+        return {r.name for r in self._supporting_reads_frozen()}
+
+    def _ensure_support_counts(self):
+        """Compute both fragment and segment support counts in a single pass."""
+        if (
+            getattr(self, "_num_supporting_fragments_cache", None) is not None
+            and getattr(self, "_num_supporting_reads_cache", None) is not None
+        ):
+            return
+        cached_reads = getattr(self, "_supporting_reads_cache", None)
+        if cached_reads is not None:
+            collections = (cached_reads,)
+        else:
+            collections = self._unique_translation_read_collections()
+        identities = set()
+        legacy_reads = None
+        for reads in collections:
+            for read in reads:
+                try:
+                    alignments = read.source_alignments
+                except AttributeError:
+                    alignments = ()
+                if alignments:
+                    for key, _ in alignments:
+                        identities.add(key)
+                else:
+                    if legacy_reads is None:
+                        legacy_reads = set()
+                    legacy_reads.add(read)
+        if legacy_reads is None:
+            self._num_supporting_reads_cache = len(identities)
+            self._num_supporting_fragments_cache = len({key[:2] for key in identities})
+        else:
+            legacy_read_count = sum(
+                getattr(read, "source_read_count", 1) for read in legacy_reads
+            )
+            self._num_supporting_reads_cache = len(identities) + legacy_read_count
+            fids = {key[:2] for key in identities}
+            for read in legacy_reads:
+                fids.add(getattr(read, "name", read))
+            self._num_supporting_fragments_cache = len(fids)
 
     @property
     def num_supporting_fragments(self):
@@ -195,7 +267,11 @@ class ProteinSequence(TranslationKey):
 
         Returns int
         """
-        return len(fragment_ids(self.supporting_reads))
+        cached = getattr(self, "_num_supporting_fragments_cache", None)
+        if cached is not None:
+            return cached
+        self._ensure_support_counts()
+        return self._num_supporting_fragments_cache
 
     @property
     def num_supporting_reads(self):
@@ -205,7 +281,11 @@ class ProteinSequence(TranslationKey):
 
         Returns int
         """
-        return count_reads(self.supporting_reads)
+        cached = getattr(self, "_num_supporting_reads_cache", None)
+        if cached is not None:
+            return cached
+        self._ensure_support_counts()
+        return self._num_supporting_reads_cache
 
     @property
     def num_mismatches_before_variant(self):
@@ -534,3 +614,9 @@ class ProteinSequence(TranslationKey):
             frameshift=frameshift,
             translations=self.translations,
             known_variants=self.known_variants)
+
+
+# Private cache slots are derived from translations, not part of value identity.
+ProteinSequence._fields = tuple(
+    f for f in ProteinSequence._fields if not f.startswith("_")
+)

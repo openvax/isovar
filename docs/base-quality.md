@@ -167,10 +167,11 @@ ONT cDNA error bursts from fracturing consensus support
 is never trimmed, and reads without reported `quality_scores` are returned
 unchanged.
 
-Two long-read tail effects required explicit safeguards
-([#834](https://github.com/openvax/isovar/issues/834)) so default Q10 trimming
-keeps its gains on Illumina and ONT cDNA without truncating native ONT
-direct-RNA or homopolymer-adjacent coding windows:
+Four modality-agnostic safeguards
+([#834](https://github.com/openvax/isovar/issues/834) and unified terminal/column
+trimming) ensure default Q10 trimming keeps its gains on Illumina and ONT cDNA
+without truncating native ONT direct-RNA, modified-base RNA004 sites,
+homopolymer-adjacent windows, or Illumina `Q=2` B-tail loci:
 
 ### 1. Native ONT direct-RNA interior pore-context oscillations
 
@@ -207,7 +208,7 @@ that locus:
 
 | Dataset and chemistry | Median interior dips (±75 bp) | Reads with ≥7 dips | Trimming behavior |
 | --- | --- | --- | --- |
-| Illumina (`COLO829 NAXD`, `EPHB4`) | 0 | 0–1% | Trims normally |
+| Illumina (`COLO829 NAXD`, `EPHB4`, `SF3B1`) | 0 | 0–1% | Trims normally (full 49 aa) |
 | Sid ONT Kit14 cDNA (44 osteosarc loci, `NTF3`) | 0–2 | 0% | Trims normally |
 | SEQC2 ONT cDNA (`HCC1395 PRDX5`, `SRR23456710`) | 6 | 46% | Trims normally (33 → 36 aa) |
 | Native ONT direct-RNA (`SRR23456709` `OSTC`, `PRDX5`, `C8orf76`) | 8–13 | 67–100% | Skips single-base trim (recovers 25 aa, 20 aa, 25 aa) |
@@ -229,20 +230,45 @@ block (block length at most 12 bases and reference gap below 20 bases).
 Annotated exon–exon splice junctions (reference gap at least 20 bases) are
 never pulled back.
 
+### 3. Terminal low-Q B-tails covering the variant allele
+
+On Illumina HiSeq RNA-seq (for example, `COLO829 EPHB4 p.P346L` in
+`SRR8615617`), 3'-end Read Segment Quality Control Indicator (`Q=2` B-tail)
+runs can begin *upstream* of the variant and extend across both the variant
+allele and the entire 3' suffix. Returning those reads completely untrimmed
+leaves scattered `Q=2` tail errors attached: they match short 6-aa stubs
+(inflating `best_support` in `balanced` mode) while disagreeing with the
+clean 49-aa consensus, truncating `EPHB4` 3 aa short of the Biognosys MS
+peptide `LLESGGREDLTY`.
+
+`trim_low_quality_flanks()` runs Mott/BWA inward terminal quality trimming from
+both read ends (`argmax Σ(T - q)`) to distinguish reads whose focal variant
+allele sits inside a dead terminal tail from reads with an isolated low-Q
+allele flanked by high-Q sequence. For isolated low-Q alleles, flanks trim
+outward normally. For terminal-tail-consumed alleles, when clean
+variant-spanning reads exist at the locus, those dead-tail reads are excluded
+from cDNA consensus assembly (never laundered into consensus support and never
+allowed to veto full-length windows)—recovering full 49-aa `EPHB4` (`57` clean
+fragments, `LLESGGREDLTY`) and full 49-aa `SF3B1` (`387` clean fragments) while
+leaving all-low-Q loci and raw `ReadEvidence.alt_reads` counts untouched.
+
+### 4. Systematic site-specific modified-base low-Q columns
+
+Newer higher-Q direct-RNA chemistries (such as Dorado RNA004 SUP) raise
+baseline quality above Q15–Q20 while still producing isolated Q5–Q9 dips at
+specific modified ribonucleotides (m6A, pseudouridine) — fewer than 7 dips per
+±75 bp window. `_systematic_low_quality_columns()` identifies aligned genomic
+coordinates where at least 3 independent fragments cover the site, at least 50%
+show `Q < min_flank_base_quality` at that exact coordinate, and at least 90%
+agree on the same base. Outward flank trimming steps over those reproducible
+modified-base columns while continuing to trim stochastic single-read errors.
+
 ### Remaining edge cases and future considerations
 
-The two safeguards above cover current Illumina, PacBio, ONT cDNA, and RNA002
-direct-RNA datasets, while leaving several edge cases worth monitoring as
-chemistries evolve:
+The four safeguards above cover current Illumina, PacBio, ONT cDNA, and
+RNA002/RNA004 direct-RNA datasets, while leaving several edge cases worth
+monitoring as chemistries evolve:
 
-- **Higher-Q direct-RNA chemistries with isolated modified-base dips:** newer
-  direct-RNA models (such as Dorado RNA004 SUP) raise baseline quality above
-  Q15–Q20 while still producing sharp Q5–Q9 dips at specific modified
-  ribonucleotides (for example, m6A or pseudouridine). Because a single
-  modified motif causes fewer than 7 dips per ±75 bp window, it could still
-  trigger outward trimming at that exact genomic offset. A future refinement
-  could detect locus-systematic, same-coordinate low-Q columns whose base calls
-  unanimously agree across reads rather than varying randomly.
 - **Very low-depth or short-flank direct-RNA loci:** loci with only 1–2 reads,
   or reads ending within 30–40 bases of the variant, have a smaller window in
   which to accumulate 7 interior dips; normalizing dip density by observed

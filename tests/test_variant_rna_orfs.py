@@ -256,7 +256,7 @@ def test_colo829_dynll2_original_rna_separates_merged_and_single_read_spans():
     assert candidate['rna_support']['fragments'] == 34
     assert candidate['coding_support']['allele_observation_span_support']['fragments'] == 12
     assert candidate['coding_support']['single_read_span_support']['fragments'] == 6
-    assert candidate['coding_support']['minimum_fragment_depth'] == 16
+    assert candidate['coding_support']['minimum_fragment_depth'] == 15
     assert candidate['sequence_extent'] == 'partial_coding_candidate'
     assert not candidate['translation_observed']
 
@@ -271,7 +271,7 @@ def test_colo829_dynll2_original_rna_separates_merged_and_single_read_spans():
     assert drop_candidate['rna_support']['fragments'] == 35
     assert drop_candidate['coding_support']['allele_observation_span_support']['fragments'] == 13
     assert drop_candidate['coding_support']['single_read_span_support']['fragments'] == 7
-    assert drop_candidate['coding_support']['minimum_fragment_depth'] == 17
+    assert drop_candidate['coding_support']['minimum_fragment_depth'] == 16
 
 
 def test_coding_models_share_one_placement_of_each_rna_sequence(noncoding_rna, monkeypatch):
