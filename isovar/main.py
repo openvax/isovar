@@ -23,6 +23,7 @@ import pickle
 from pysam import AlignmentFile
 from varcode import GermlineContext, VariantCollection, load_vcf
 
+from .alignment_open import open_alignment_file, resolve_cram_reference
 from .default_parameters import (
     DEFAULT_FILTER_FLAGS as DEFAULT_FILTER_FLAGS,
 )
@@ -234,6 +235,7 @@ def _phase1_worker_entrypoint(payload):
     (
         indexed_variants,
         alignment_spec,
+        reference_filename,
         transcript_id_whitelist,
         read_collector,
         protein_sequence_creator,
@@ -254,9 +256,19 @@ def _phase1_worker_entrypoint(payload):
     with ExitStack() as stack:
         if isinstance(alignment_spec, SampleGroup):
             # Each worker uses 1 htslib decompression thread to avoid N*M oversubscription.
-            aln = stack.enter_context(alignment_spec.open_alignments(decompression_threads=1))
+            open_kwargs = {"decompression_threads": 1}
+            if reference_filename is not None:
+                open_kwargs["reference_filename"] = reference_filename
+            aln = stack.enter_context(alignment_spec.open_alignments(**open_kwargs))
         else:
-            aln = stack.enter_context(AlignmentFile(alignment_spec, threads=1))
+            aln = stack.enter_context(
+                open_alignment_file(
+                    alignment_spec,
+                    threads=1,
+                    reference_filename=reference_filename,
+                    alignment_file_cls=AlignmentFile,
+                )
+            )
         return _run_phase1_for_variants(
             indexed_variants,
             aln,
@@ -296,7 +308,8 @@ def run_isovar(
         sv_options=None,
         sample_id=None,
         library_ids=None,
-        num_workers=1):
+        num_workers=1,
+        reference_filename=None):
     """
     This is the main entrypoint into the Isovar library, which collects
     RNA reads supporting variants and translates their coding sequence
@@ -423,6 +436,16 @@ def run_isovar(
         ``IsovarResult`` (inferred automatically when ``alignment_file`` is a
         ``SampleGroup`` or ``PooledAlignmentFiles``).
 
+    num_workers : int
+        Number of worker processes for parallel per-variant Phase-1 read
+        collection, assembly, and translation (default 1, serial).
+
+    reference_filename : str or os.PathLike or None
+        Optional reference genome FASTA for decoding CRAM alignment inputs.
+        When omitted, CRAM paths automatically fall back to an attached
+        alignment handle's ``reference_filename``, an installed
+        ``genome.genome_fasta_path``, or htslib's built-in resolution.
+
     Returns
     -------
     list of IsovarResult
@@ -517,12 +540,27 @@ def run_isovar(
     else:
         germline_context = None
 
+    from .sample_manifest import PooledAlignmentFiles, SampleGroup
+
+    effective_reference_filename = resolve_cram_reference(
+        alignment_file if isinstance(alignment_file, (str, os.PathLike)) else None,
+        reference_filename=reference_filename,
+        genome=genome,
+        alignment_file=alignment_file if not isinstance(alignment_file, (str, os.PathLike)) else None,
+    )
+    if effective_reference_filename is None and isinstance(alignment_file, SampleGroup):
+        for lib in alignment_file.libraries:
+            if lib.path is not None:
+                candidate = resolve_cram_reference(lib.path, genome=genome)
+                if candidate is not None:
+                    effective_reference_filename = candidate
+                    break
+
     worker_alignment_spec = (
         _resolve_worker_alignment_spec(alignment_file) if num_workers > 1 else None
     )
 
     with ExitStack() as stack:
-        from .sample_manifest import PooledAlignmentFiles, SampleGroup
 
         resolved_sample_id = sample_id
         resolved_library_ids = tuple(library_ids) if library_ids is not None else None
@@ -531,8 +569,11 @@ def run_isovar(
                 resolved_sample_id = alignment_file.sample_id
             if resolved_library_ids is None:
                 resolved_library_ids = alignment_file.library_ids
+            open_kwargs = {"decompression_threads": decompression_threads}
+            if effective_reference_filename is not None:
+                open_kwargs["reference_filename"] = effective_reference_filename
             alignment_file = stack.enter_context(
-                alignment_file.open_alignments(decompression_threads=decompression_threads)
+                alignment_file.open_alignments(**open_kwargs)
             )
         elif isinstance(alignment_file, PooledAlignmentFiles):
             if resolved_sample_id is None:
@@ -540,9 +581,12 @@ def run_isovar(
             if resolved_library_ids is None:
                 resolved_library_ids = alignment_file.library_ids
         elif isinstance(alignment_file, (str, os.PathLike)):
-            alignment_file = AlignmentFile(
+            alignment_file = open_alignment_file(
                 os.fspath(alignment_file),
-                threads=decompression_threads)
+                threads=decompression_threads,
+                reference_filename=effective_reference_filename,
+                alignment_file_cls=AlignmentFile,
+            )
             if hasattr(alignment_file, "__enter__") and hasattr(alignment_file, "__exit__"):
                 alignment_file = stack.enter_context(alignment_file)
             elif hasattr(alignment_file, "close"):
@@ -572,6 +616,7 @@ def run_isovar(
                     (
                         chunk,
                         worker_alignment_spec,
+                        effective_reference_filename,
                         transcript_id_whitelist,
                         read_collector,
                         protein_sequence_creator,

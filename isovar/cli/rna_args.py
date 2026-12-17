@@ -187,7 +187,16 @@ def add_rna_args(parser, *, include_fragment_merging=True):
     rna_group.add_argument(
         "--bam",
         required=True,
-        help="BAM file containing RNAseq reads")
+        help="BAM/CRAM file containing RNAseq reads")
+
+    rna_group.add_argument(
+        "--cram-reference",
+        default=None,
+        metavar="FILE",
+        help=(
+            "Reference FASTA for decoding CRAM inputs when the CRAM header UR: "
+            "or REF_PATH/REF_CACHE cannot be used (falls back to --genome-fasta "
+            "or an installed genome FASTA when omitted)."))
 
     rna_group.add_argument(
         "--min-mapping-quality",
@@ -293,20 +302,30 @@ def add_rna_path_args(parser):
 @contextmanager
 def rna_path_context(args, *, reference_name=None):
     """Open one CLI input and optional reusable index under its effective policy."""
+    from ..alignment_open import open_alignment_file
+
     alignment_file_cls = AlignmentFile
     if alignment_file_cls is None:
         from pysam import AlignmentFile as alignment_file_cls
     collector = read_collector_from_args(args)
+    ref_fasta = cram_reference_from_args(args)
     with ExitStack() as contexts:
-        bam = contexts.enter_context(alignment_file_cls(
-            args.bam, reference_filename=args.genome_fasta,
-            threads=args.num_rna_decompression_threads))
+        bam = contexts.enter_context(open_alignment_file(
+            args.bam,
+            reference_filename=ref_fasta,
+            threads=args.num_rna_decompression_threads,
+            alignment_file_cls=alignment_file_cls))
         library = None
         if args.library_cache:
             from ..rna_library import prepare_rna_library
 
-            prepared = prepare_rna_library(args.bam, args.library_cache,
-                                           read_collector=collector, reference_name=reference_name)
+            prepare_kwargs = dict(
+                read_collector=collector,
+                reference_name=reference_name,
+            )
+            if ref_fasta is not None:
+                prepare_kwargs["reference_filename"] = ref_fasta
+            prepared = prepare_rna_library(args.bam, args.library_cache, **prepare_kwargs)
             library = contexts.enter_context(prepared.open(
                 mitochondrion_by_length=collector.match_mitochondrion_by_length))
         yield bam, collector, library
@@ -330,19 +349,41 @@ def make_rna_reads_arg_parser(**kwargs):
     return parser
 
 
-def alignment_file_from_args(args):
+def cram_reference_from_args(args, *, genome=None):
+    """Resolve an optional CRAM reference FASTA path from parsed CLI args."""
+    from ..alignment_open import resolve_cram_reference
+
+    explicit = getattr(args, "cram_reference", None)
+    genome_fasta = getattr(args, "genome_fasta", None) or getattr(args, "reference_fasta", None)
+    bam_path = getattr(args, "bam", None)
+    if isinstance(bam_path, (list, tuple)):
+        bam_path = next((p for p in bam_path if p), None)
+    return resolve_cram_reference(
+        bam_path,
+        reference_filename=explicit,
+        genome_fasta=genome_fasta,
+        genome=genome,
+    )
+
+
+def alignment_file_from_args(args, *, genome=None):
     """
     Use parsed arguments to open an indexed BAM/CRAM file of aligned RNA reads.
 
     Raises CommandInputError if it is missing, unreadable, SAM or unindexed.
     """
+    from ..alignment_open import open_alignment_file
+
     alignment_file_cls = AlignmentFile
     if alignment_file_cls is None:
         from pysam import AlignmentFile as alignment_file_cls
+    ref_fasta = cram_reference_from_args(args, genome=genome)
     try:
-        alignment_file = alignment_file_cls(
+        alignment_file = open_alignment_file(
             args.bam,
-            threads=args.num_rna_decompression_threads)
+            threads=args.num_rna_decompression_threads,
+            reference_filename=ref_fasta,
+            alignment_file_cls=alignment_file_cls)
     except (OSError, ValueError) as error:
         raise CommandInputError("Cannot open alignment file %s: %s" % (args.bam, error)) from error
     if not (alignment_file.is_bam or alignment_file.is_cram):

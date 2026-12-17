@@ -146,9 +146,28 @@ def run_isovar_from_parsed_args(args, *, alignment_file=None, read_collector=Non
     germline_variants = germline_variants_from_args(args, variants)
     sv_kwargs = sv_kwargs_from_args(args, variants)
     if alignment_file is None:
-        alignment_file = alignment_file_from_args(args)
+        from ..alignment_open import installed_genome_fasta_path, is_cram_path
+        from .rna_args import cram_reference_from_args
+
+        genome = next(
+            (getattr(v, "genome", None) for v in variants if getattr(v, "genome", None) is not None),
+            None,
+        )
+        if (
+            cram_reference_from_args(args) is None
+            and is_cram_path(getattr(args, "bam", None))
+            and installed_genome_fasta_path(genome) is not None
+        ):
+            alignment_file = alignment_file_from_args(args, genome=genome)
+        else:
+            alignment_file = alignment_file_from_args(args)
     num_workers = getattr(args, "num_workers", 1)
     extra = {"num_workers": num_workers} if num_workers != 1 else {}
+    from .rna_args import cram_reference_from_args
+
+    cram_ref = cram_reference_from_args(args)
+    if cram_ref is not None:
+        extra["reference_filename"] = cram_ref
     return runner(
         variants=variants,
         alignment_file=alignment_file,
