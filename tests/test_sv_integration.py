@@ -313,13 +313,13 @@ def test_run_isovar_auto_partitions_structural_variants_from_variants(tmp_path, 
     assert results[0].top_protein_sequence is not None
     assert results[0].top_protein_sequence.amino_acids == EXPECTED_CHIMERIC_AA
 
-    # 2. Mixed small Variant + StructuralVariant + unresolved <INS> skips unresolved SV with warning
+    # 2. Mixed small Variant + StructuralVariant + opaque unresolved <BND> skips unresolved SV with warning
     snv = Variant("1", 1010, "G", "A", genome=genome, normalize_contig_names=False)
     sv = loaded_svs[0]
-    unresolved_ins = StructuralVariant("1", 1050, "INS", ref="A", alt="<INS>", genome=genome)
+    unresolved_bnd = StructuralVariant("1", 1050, "BND", ref="A", alt="<BND>", genome=genome)
     caplog.set_level("WARNING", logger="isovar")
     mixed = run_isovar(
-        variants=VariantCollection([snv, sv, unresolved_ins]),
+        variants=VariantCollection([snv, sv, unresolved_bnd]),
         alignment_file=str(bam_path),
         read_collector=ReadCollector(use_soft_clipped_bases=True),
         protein_sequence_creator=ProteinSequenceCreator(),
@@ -431,3 +431,492 @@ def test_cli_sv_vcf_flag_is_retired_and_headerless_sv_vcf_requires_genome(tmp_pa
         ])
     assert err.value.code == 2
     assert "--genome" in capsys.readouterr().err
+
+
+def _make_single_contig_multi_exon_genome():
+    """Single-contig gene with 2 exons for DEL/DUP/CNV/INS tests.
+
+    Exon 1: 1-based [1001, 1030] (0-based [1000, 1030)): DONOR_DNA (10 codons: MAEGSKVLRP)
+    Exon 2: 1-based [1201, 1230] (0-based [1200, 1230)): 10 codons (A A A G G G S S S *)
+    Exon 3: 1-based [1401, 1427] (0-based [1400, 1427)): ACCEPTOR_DNA (FWDYINQK*)
+    """
+    exon1 = DONOR_DNA  # 30 bp: MAEGSKVLRP
+    exon2 = "GCTGCTGCTGGTGGTGGTTCTTCTTCTGCC"  # 30 bp: AAAGGGSSSA
+    exon3 = ACCEPTOR_DNA  # 27 bp: FWDYINQK*
+    full_seq = exon1 + exon2 + exon3
+
+    class FakeGene:
+        def __init__(self, gid, name):
+            self.id = gid
+            self.name = name
+            self.transcripts = []
+            self.is_protein_coding = True
+            self.biotype = "protein_coding"
+
+        def __lt__(self, other):
+            return self.id < other.id
+
+        def __eq__(self, other):
+            return isinstance(other, FakeGene) and self.id == other.id
+
+        def __hash__(self):
+            return hash(self.id)
+
+    class FakeTranscript:
+        def __init__(self, gene):
+            self.id = "ENST_MULTI1"
+            self.name = "MULTI1-201"
+            self.gene = gene
+            self.gene_id = gene.id
+            self.gene_name = gene.name
+            self.contig = "1"
+            self.start = 1001
+            self.end = 1427
+            self.strand = "+"
+            self.on_backward_strand = False
+            self.exons = [
+                SimpleNamespace(start=1001, end=1030),
+                SimpleNamespace(start=1201, end=1230),
+                SimpleNamespace(start=1401, end=1427),
+            ]
+            self.exon_intervals = [(1001, 1030), (1201, 1230), (1401, 1427)]
+            self.sequence = full_seq
+            self.coding_sequence = full_seq
+            self.protein_sequence = "MAEGSKVLRPAAAGGGSSSAFWDYINQK"
+            self.complete = True
+            self.contains_start_codon = True
+            self.contains_stop_codon = True
+            self.start_codon_complete = True
+            self.stop_codon_complete = True
+            self.first_start_codon_spliced_offset = 0
+            self.last_stop_codon_spliced_offset = len(full_seq) - 1
+            self.start_codon_spliced_offsets = [0, 1, 2]
+            self.stop_codon_spliced_offsets = [len(full_seq) - 3, len(full_seq) - 2, len(full_seq) - 1]
+            self.is_protein_coding = True
+
+        def spliced_offset(self, position):
+            offset = 0
+            for ex in self.exons:
+                if ex.start <= position <= ex.end:
+                    return offset + (position - ex.start)
+                offset += ex.end - ex.start + 1
+            raise ValueError(f"Position {position} outside exons")
+
+        def __lt__(self, other):
+            return self.id < other.id
+
+        def __eq__(self, other):
+            return isinstance(other, FakeTranscript) and self.id == other.id
+
+        def __hash__(self):
+            return hash(self.id)
+
+    gene = FakeGene("ENSG_MULTI1", "MULTI1")
+    tx = FakeTranscript(gene)
+    gene.transcripts.append(tx)
+
+    class FakeGenome:
+        reference_name = "GRCh38"
+        release = 115
+        species = SimpleNamespace(latin_name="homo_sapiens")
+        fasta = None
+
+        def contigs(self):
+            return ["1"]
+
+        def genes_at_locus(self, contig, start, end=None):
+            return [gene] if contig == "1" else []
+
+        def gene_ids_at_locus(self, contig, start, end=None):
+            return [gene.id] if contig == "1" else []
+
+        def transcripts_at_locus(self, contig, start, end=None):
+            return [tx] if contig == "1" else []
+
+        def transcript_ids_at_locus(self, contig, start, end=None):
+            return [tx.id] if contig == "1" else []
+
+        def transcript_by_id(self, tid):
+            return tx
+
+    return FakeGenome(), exon1, exon2, exon3
+
+
+def _write_bam_from_segments(tmp_path, name, contigs, build_records):
+    header = pysam.AlignmentHeader.from_dict(
+        dict(
+            SQ=[dict(SN=c, LN=20000) for c in contigs],
+            RG=[dict(ID="a")],
+        )
+    )
+    unsorted = tmp_path / f"{name}_unsorted.bam"
+    bam_path = tmp_path / f"{name}_sorted.bam"
+    with pysam.AlignmentFile(str(unsorted), "wb", header=header) as out:
+        for seg in build_records(header):
+            out.write(seg)
+    pysam.sort("-o", str(bam_path), str(unsorted))
+    pysam.index(str(bam_path))
+    return bam_path
+
+
+def test_resolve_sv_adjacencies_covers_ct_strands_cnv_ins_and_single_breakends():
+    from isovar.sv_source_preparation import resolve_sv_adjacencies
+
+    # Delly CT orientation mappings
+    for ct, expected_sides in [
+        ("3to5", ("left", "right")),
+        ("5to3", ("right", "left")),
+        ("3to3", ("left", "left")),
+        ("5to5", ("right", "right")),
+    ]:
+        sv = StructuralVariant(
+            "1", 1030, "BND", ref="T", alt="<TRA>",
+            mate_contig="2", mate_start=2001,
+            info={"connection_type": ct}, genome="GRCh38",
+        )
+        geom = resolve_sv_adjacencies(sv)
+        assert geom.is_actionable
+        assert len(geom.junctions) == 1
+        assert (geom.junctions[0][0].keeps, geom.junctions[0][1].keeps) == expected_sides
+        assert geom.limitations == ()
+
+    # Sniffles/LUMPY STRANDS orientation mappings (including :count suffix)
+    for strands, expected_sides in [
+        ("+-", ("left", "right")),
+        ("-+:7", ("right", "left")),
+        ("++", ("left", "left")),
+        ("--", ("right", "right")),
+    ]:
+        sv = StructuralVariant(
+            "1", 1030, "BND", ref="T", alt="<TRA>",
+            mate_contig="2", mate_start=2001, genome="GRCh38",
+        )
+        geom = resolve_sv_adjacencies(sv, vcf_info={"STRANDS": strands})
+        assert len(geom.junctions) == 1
+        assert (geom.junctions[0][0].keeps, geom.junctions[0][1].keeps) == expected_sides
+
+    # Unoriented <TRA> expands all 4 kept-side pairs with explicit limitation
+    unoriented_tra = StructuralVariant(
+        "1", 1030, "BND", ref="T", alt="<TRA>",
+        mate_contig="2", mate_start=2001, genome="GRCh38",
+    )
+    geom_un = resolve_sv_adjacencies(unoriented_tra)
+    assert len(geom_un.junctions) == 4
+    assert "unoriented_breakend_all_orientations_evaluated" in geom_un.limitations
+
+    # CNV variants: CN0/CN1 -> DEL, CN3 -> DUP hypothesis, CN2 -> skipped, untyped CNV -> DEL + DUP
+    cn0 = StructuralVariant("1", 1030, "CNV", end=1400, alt="<CN0>", info={"copy_number": 0}, genome="GRCh38")
+    assert resolve_sv_adjacencies(cn0).junctions[0][0].keeps == "left"
+    assert resolve_sv_adjacencies(cn0).junctions[0][1].keeps == "right"
+
+    cn2 = StructuralVariant("1", 1030, "CNV", end=1400, alt="<CN2>", info={"copy_number": 2}, genome="GRCh38")
+    assert not resolve_sv_adjacencies(cn2).is_actionable
+
+    cn3 = StructuralVariant("1", 1030, "CNV", end=1400, alt="<CN3>", info={"copy_number": 3}, genome="GRCh38")
+    geom_cn3 = resolve_sv_adjacencies(cn3)
+    assert len(geom_cn3.junctions) == 1
+    assert (geom_cn3.junctions[0][0].keeps, geom_cn3.junctions[0][1].keeps) == ("right", "left")
+    assert "cnv_gain_tandem_duplication_hypothesis" in geom_cn3.limitations
+
+    cnv_untyped = StructuralVariant("1", 1030, "CNV", end=1400, alt="<CNV>", genome="GRCh38")
+    geom_cnv = resolve_sv_adjacencies(cnv_untyped)
+    assert len(geom_cnv.junctions) == 2
+    assert "untyped_cnv_deletion_and_tandem_duplication_hypotheses" in geom_cnv.limitations
+
+    # Single breakends
+    sb_left = StructuralVariant("1", 1030, "BND", ref="T", alt="T.", genome="GRCh38")
+    geom_sb = resolve_sv_adjacencies(sb_left)
+    assert geom_sb.is_actionable
+    assert len(geom_sb.single_breakends) == 1
+    assert geom_sb.single_breakends[0].keeps == "left"
+
+    sb_right = StructuralVariant("1", 1030, "BND", ref="T", alt=".ACGTT", genome="GRCh38")
+    assert resolve_sv_adjacencies(sb_right).single_breakends[0].keeps == "right"
+
+    # Opaque <BND> without mate or single-breakend alt remains non-actionable
+    opaque_bnd = StructuralVariant("1", 1030, "BND", ref="T", alt="<BND>", genome="GRCh38")
+    assert not resolve_sv_adjacencies(opaque_bnd).is_actionable
+
+
+def test_symbolic_tra_delly_ct_sniffles_strands_and_unoriented(tmp_path, monkeypatch):
+    """Delly <TRA> (CT=3to5), Sniffles <TRA> (STRANDS=+-), and unoriented <TRA> all reconstruct."""
+    from varcode import load_vcf
+
+    bam_path = _write_chimeric_bam(tmp_path)
+    genome = _make_fake_genome()
+    monkeypatch.setattr(StructuralVariant, "effects", lambda self: [])
+
+    tra_cases = [
+        ("DELLY_CT", "1\t1030\tDELLY_CT\tT\t<TRA>\t.\tPASS\tSVTYPE=TRA;CHR2=2;END=2001;CT=3to5\n", False),
+        ("SNIFFLES_STRANDS", "1\t1030\tSNIFFLES_STRANDS\tT\t<TRA>\t.\tPASS\tSVTYPE=TRA;CHR2=2;POS2=2001;STRANDS=+-\n", False),
+        ("UNORIENTED_TRA", "1\t1030\tUNORIENTED_TRA\tT\t<TRA>\t.\tPASS\tSVTYPE=TRA;CHR2=2;END=2001\n", True),
+    ]
+    for eid, row, expect_unoriented_limitation in tra_cases:
+        vcf = tmp_path / f"{eid.lower()}.vcf"
+        vcf.write_text(
+            "##fileformat=VCFv4.2\n"
+            "##reference=GRCh38\n"
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+            f"{row}"
+        )
+        loaded = load_vcf(str(vcf), genome=genome, parse_structural_variants=True)
+        results = run_isovar(
+            variants=loaded,
+            alignment_file=str(bam_path),
+            nc_orf_catalog=None,
+        )
+        assert len(results) == 1
+        res = results[0]
+        assert res.sv_rna_result["event_id"] == eid
+        assert res.top_protein_sequence is not None
+        assert res.top_protein_sequence.amino_acids == EXPECTED_CHIMERIC_AA
+        assert res.num_alt_fragments == 3
+        has_lim = "unoriented_breakend_all_orientations_evaluated" in res.sv_rna_result["limitations"]
+        assert has_lim is expect_unoriented_limitation
+
+        # Also verify passing the VCF path directly via sv_variants= recovers the row cleanly
+        via_path = run_isovar(
+            variants=(),
+            alignment_file=str(bam_path),
+            sv_variants=str(vcf),
+            sv_genome=genome,
+            nc_orf_catalog=None,
+        )
+        assert len(via_path) == 1
+        assert via_path[0].top_protein_sequence.amino_acids == EXPECTED_CHIMERIC_AA
+
+
+def test_symbolic_ins_sequence_resolved_and_rna_discovered(tmp_path, monkeypatch):
+    """Both <INS> with SVINSSEQ/INSSEQ and sequence-unresolved <INS> reconstruct mutant protein."""
+    from varcode import load_vcf
+
+    genome, exon1, exon2, _exon3 = _make_single_contig_multi_exon_genome()
+    monkeypatch.setattr(StructuralVariant, "effects", lambda self: [])
+    # Insert 9 bp ("TTTTGGGAT" -> FWD) after 1-based pos 1021 (7 codons = 21 bp >= SV_MIN_ANCHOR_BASES=18)
+    inserted = "TTTTGGGAT"
+    # Full exon1 (30bp) with 9bp inserted after offset 21 (1-based 1021): MAEGSKV + FWD + LRP
+    seq_cigar_ins = exon1[:21] + inserted + exon1[21:]
+
+    def make_cigar_ins_reads(header):
+        segs = []
+        for i in range(3):
+            seg = pysam.AlignedSegment(header)
+            seg.query_name = f"ins_cigar_{i}"
+            seg.reference_id = header.get_tid("1")
+            seg.reference_start = 1000
+            seg.cigarstring = f"21M{len(inserted)}I9M"
+            seg.flag = 0
+            seg.query_sequence = seq_cigar_ins
+            seg.query_qualities = pysam.qualitystring_to_array("I" * len(seq_cigar_ins))
+            seg.mapping_quality = 60
+            seg.set_tag("RG", "a")
+            segs.append(seg)
+        return segs
+
+    bam_cigar = _write_bam_from_segments(tmp_path, "ins_cigar", ["1"], make_cigar_ins_reads)
+
+    # 1. Sequence-resolved <INS> with SVINSSEQ -> literal insertion pipeline
+    vcf_resolved = tmp_path / "ins_resolved.vcf"
+    vcf_resolved.write_text(
+        "##fileformat=VCFv4.2\n"
+        "##reference=GRCh38\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        f"1\t1021\tMANTA_INS_SEQ\tT\t<INS>\t.\tPASS\tSVTYPE=INS;SVINSSEQ={inserted}\n"
+    )
+    loaded_res = load_vcf(str(vcf_resolved), genome=genome, parse_structural_variants=True)
+    res_list = run_isovar(variants=loaded_res, alignment_file=str(bam_cigar), nc_orf_catalog=None)
+    assert len(res_list) == 1
+    r_seq = res_list[0]
+    assert getattr(r_seq.variant, "is_structural", False) is True
+    assert r_seq.sv_rna_result["event_id"] == "MANTA_INS_SEQ"
+    assert r_seq.sv_rna_result["resolution_mode"] == "literal_alt_assembly"
+    assert r_seq.top_protein_sequence is not None
+    assert r_seq.top_protein_sequence.amino_acids == "MAEGSKVFWDLRP"
+    assert r_seq.num_alt_fragments == 3
+
+    # 2. Sequence-unresolved <INS> (no SVINSSEQ/INSSEQ) -> RNA CIGAR I discovery!
+    vcf_unres = tmp_path / "ins_unres.vcf"
+    vcf_unres.write_text(
+        "##fileformat=VCFv4.2\n"
+        "##reference=GRCh38\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        "1\t1021\tSNIFFLES_INS_NOSEQ\tT\t<INS:ME:ALU>\t.\tPASS\tSVTYPE=INS\n"
+    )
+    loaded_unres = load_vcf(str(vcf_unres), genome=genome, parse_structural_variants=True)
+    unres_list = run_isovar(variants=loaded_unres, alignment_file=str(bam_cigar), nc_orf_catalog=None)
+    assert len(unres_list) == 1
+    r_unres = unres_list[0]
+    assert r_unres.sv_rna_result["event_id"] == "SNIFFLES_INS_NOSEQ"
+    assert "unresolved_insertion_sequence_rna_discovery" in r_unres.sv_rna_result["limitations"]
+    assert r_unres.top_protein_sequence is not None
+    assert r_unres.top_protein_sequence.amino_acids == "MAEGSKVFWDLRP"
+    assert r_unres.num_alt_fragments == 3
+
+    # 3. Sequence-unresolved <INS> witnessed ONLY by breakpoint soft-clipped short reads (default ReadCollector!)
+    clip_seq = DONOR_DNA + ACCEPTOR_DNA  # 30M aligned to exon1 [1000,1030) + 27S inserted novel stop-bearing tail
+    def make_ins_clip_reads(header):
+        segs = []
+        for i in range(3):
+            seg = pysam.AlignedSegment(header)
+            seg.query_name = f"ins_clip_{i}"
+            seg.reference_id = header.get_tid("1")
+            seg.reference_start = 1000
+            seg.cigarstring = f"{len(DONOR_DNA)}M{len(ACCEPTOR_DNA)}S"
+            seg.flag = 0
+            seg.query_sequence = clip_seq
+            seg.query_qualities = pysam.qualitystring_to_array("I" * len(clip_seq))
+            seg.mapping_quality = 60
+            seg.set_tag("RG", "a")
+            segs.append(seg)
+        return segs
+
+    bam_clip = _write_bam_from_segments(tmp_path, "ins_clip", ["1"], make_ins_clip_reads)
+    ins_clip_sv = StructuralVariant("1", 1030, "INS", ref="T", alt="<INS>", genome=genome)
+    clip_results = run_isovar(variants=[ins_clip_sv], alignment_file=str(bam_clip), nc_orf_catalog=None)
+    assert len(clip_results) == 1
+    assert clip_results[0].top_protein_sequence is not None
+    assert clip_results[0].top_protein_sequence.amino_acids == EXPECTED_CHIMERIC_AA
+    assert clip_results[0].num_alt_fragments == 3
+
+    # Explicit soft_clip_policy="drop" / use_soft_clipped_bases=False is still strictly honored!
+    dropped_results = run_isovar(
+        variants=[ins_clip_sv],
+        alignment_file=str(bam_clip),
+        read_collector=ReadCollector(use_soft_clipped_bases=False),
+        nc_orf_catalog=None,
+    )
+    assert len(dropped_results) == 1
+    assert dropped_results[0].top_protein_sequence is None
+
+
+def test_single_breakend_reconstructs_both_clipped_and_sa_discovered_partners(tmp_path, monkeypatch):
+    """GRIDSS/Severus single breakend (T.) reconstructs soft-clipped novel sequence AND SA:-discovered partners."""
+    genome = _make_fake_genome()
+    monkeypatch.setattr(StructuralVariant, "effects", lambda self: [])
+    single_bnd = StructuralVariant("1", 1030, "BND", ref="T", alt="T.", genome=genome)
+
+    # 1. Chimeric SA: split reads discover the unknown chr2 partner directly from RNA
+    bam_sa = _write_chimeric_bam(tmp_path)
+    res_sa = run_isovar(variants=[single_bnd], alignment_file=str(bam_sa), nc_orf_catalog=None)
+    assert len(res_sa) == 1
+    assert res_sa[0].top_protein_sequence is not None
+    assert res_sa[0].top_protein_sequence.amino_acids == EXPECTED_CHIMERIC_AA
+    assert res_sa[0].num_alt_fragments == 3
+    assert "single_breakend_partner_unplaced" in res_sa[0].sv_rna_result["limitations"]
+
+    # 2. Breakpoint soft-clipped reads (unplaced viral/novel sequence, no SA:) reconstruct under default ReadCollector
+    novel_seq = DONOR_DNA + ACCEPTOR_DNA
+    def make_clip_reads(header):
+        segs = []
+        for i in range(3):
+            seg = pysam.AlignedSegment(header)
+            seg.query_name = f"sb_clip_{i}"
+            seg.reference_id = header.get_tid("1")
+            seg.reference_start = 1000
+            seg.cigarstring = f"{len(DONOR_DNA)}M{len(ACCEPTOR_DNA)}S"
+            seg.flag = 0
+            seg.query_sequence = novel_seq
+            seg.query_qualities = pysam.qualitystring_to_array("I" * len(novel_seq))
+            seg.mapping_quality = 60
+            seg.set_tag("RG", "a")
+            segs.append(seg)
+        return segs
+
+    bam_clip = _write_bam_from_segments(tmp_path, "sb_clip", ["1", "2"], make_clip_reads)
+    res_clip = run_isovar(variants=[single_bnd], alignment_file=str(bam_clip), nc_orf_catalog=None)
+    assert len(res_clip) == 1
+    assert res_clip[0].top_protein_sequence is not None
+    assert res_clip[0].top_protein_sequence.amino_acids == EXPECTED_CHIMERIC_AA
+    assert res_clip[0].num_alt_fragments == 3
+
+
+def test_cnv_loss_gain_untyped_and_neutral_cn2(tmp_path, monkeypatch, caplog):
+    """<CN0>/<CN1> deletion, <CN3> tandem dup, and untyped <CNV> reconstruct; <CN2> is skipped."""
+    genome, exon1, exon2, exon3 = _make_single_contig_multi_exon_genome()
+    monkeypatch.setattr(StructuralVariant, "effects", lambda self: [])
+
+    # 1. Exon-2 deletion spanning 1-based [1031, 1400]: joins exon1 end (1030) to exon3 start (1401)
+    # Breakpoints: start=1030 (keeps left -> 1030), end=1400 (end+1=1401 keeps right -> 1401).
+    # Wait:exon1->exon3 splice join across deletion is at exact breakpoint diagonal!
+    # Make breakpoints inside exon1 (1024) and inside exon3 (1407) so it's unambiguously not an annotated splice:
+    # Delete 1-based [1025, 1406] (start=1024, end=1406): keeps exon1[:24] (MAEGSKVL) + exon3[6:] (DYINQK*)
+    del_seq = exon1[:24] + exon3[6:]
+    def make_del_reads(header):
+        segs = []
+        for i in range(3):
+            seg = pysam.AlignedSegment(header)
+            seg.query_name = f"cn0_del_{i}"
+            seg.reference_id = header.get_tid("1")
+            seg.reference_start = 1000
+            # 24M covering [1000,1024), 382D skipping [1024,1406), 21M covering [1406,1427)
+            seg.cigarstring = f"24M{1406 - 1024}D{len(exon3) - 6}M"
+            seg.flag = 0
+            seg.query_sequence = del_seq
+            seg.query_qualities = pysam.qualitystring_to_array("I" * len(del_seq))
+            seg.mapping_quality = 60
+            seg.set_tag("RG", "a")
+            segs.append(seg)
+        return segs
+
+    bam_del = _write_bam_from_segments(tmp_path, "cnv_del", ["1"], make_del_reads)
+    cn0 = StructuralVariant("1", 1024, "CNV", end=1406, ref="N", alt="<CN0>", info={"copy_number": 0}, genome=genome)
+    cn1 = StructuralVariant("1", 1024, "CNV", end=1406, ref="N", alt="<CN1>", info={"copy_number": 1}, genome=genome)
+    cn2 = StructuralVariant("1", 1024, "CNV", end=1406, ref="N", alt="<CN2>", info={"copy_number": 2}, genome=genome)
+    untyped_cnv = StructuralVariant("1", 1024, "CNV", end=1406, ref="N", alt="<CNV>", genome=genome)
+
+    caplog.set_level("WARNING", logger="isovar")
+    del_results = run_isovar(
+        variants=[cn0, cn1, cn2, untyped_cnv],
+        alignment_file=str(bam_del),
+        nc_orf_catalog=None,
+    )
+    # CN2 is skipped with warning; CN0, CN1, and untyped CNV all reconstruct!
+    assert len(del_results) == 3
+    assert "Skipping unresolved structural variant" in caplog.text
+    for res in del_results:
+        assert res.top_protein_sequence is not None
+        assert res.top_protein_sequence.amino_acids == "MAEGSKVLDYINQK"
+        assert res.num_alt_fragments == 3
+
+    # 2. <CN3> tandem duplication of exon1+exon2: 1-based start=1000, end=1230 ->
+    # tandem junction joins 1-based end=1230 (keeps left -> exon2 end) back to start+1=1001 (keeps right -> exon1 start)!
+    # Chimeric back-spliced read: exon2 [1200,1230) -> exon1 [1000,1030) via SA: split alignment!
+    dup_seq = exon2 + exon1  # 30 bp exon2 (AAAGGGSSSA) + 30 bp exon1 (MAEGSKVLRP)
+    def make_dup_reads(header):
+        segs = []
+        for i in range(3):
+            prim = pysam.AlignedSegment(header)
+            prim.query_name = f"cn3_dup_{i}"
+            prim.reference_id = header.get_tid("1")
+            prim.reference_start = 1200
+            prim.cigarstring = f"{len(exon2)}M{len(exon1)}S"
+            prim.flag = 0
+            prim.query_sequence = dup_seq
+            prim.query_qualities = pysam.qualitystring_to_array("I" * len(dup_seq))
+            prim.mapping_quality = 60
+            prim.set_tag("RG", "a")
+            prim.set_tag("SA", f"1,1001,+,{len(exon2)}S{len(exon1)}M,60,0;")
+
+            supp = pysam.AlignedSegment(header)
+            supp.query_name = f"cn3_dup_{i}"
+            supp.reference_id = header.get_tid("1")
+            supp.reference_start = 1000
+            supp.cigarstring = f"{len(exon2)}H{len(exon1)}M"
+            supp.flag = 2048
+            supp.query_sequence = exon1
+            supp.query_qualities = pysam.qualitystring_to_array("I" * len(exon1))
+            supp.mapping_quality = 60
+            supp.set_tag("RG", "a")
+            supp.set_tag("SA", f"1,1201,+,{len(exon2)}M{len(exon1)}S,60,0;")
+
+            segs.extend([prim, supp])
+        return segs
+
+    bam_dup = _write_bam_from_segments(tmp_path, "cnv_dup", ["1"], make_dup_reads)
+    cn3 = StructuralVariant("1", 1000, "CNV", end=1230, ref="N", alt="<CN3>", info={"copy_number": 3}, genome=genome)
+    dup_results = run_isovar(variants=[cn3], alignment_file=str(bam_dup), nc_orf_catalog=None)
+    assert len(dup_results) == 1
+    assert dup_results[0].top_protein_sequence is not None
+    assert dup_results[0].top_protein_sequence.amino_acids == "AAAGGGSSSAMAEGSKVLRP"
+    assert dup_results[0].num_alt_fragments == 3
+    assert "cnv_gain_tandem_duplication_hypothesis" in dup_results[0].sv_rna_result["limitations"]

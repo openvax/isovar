@@ -1,11 +1,13 @@
 """Prepare validated SV nominations for the existing RNA audit workflow."""
 
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from typing import Any
 
 from pyensembl import Genome
 from varcode import ContigResolver
 from varcode.structural_variant import Breakend
+from varcode.sv_allele_parser import breakend_local_side
 
 from .contig_resolution import resolve_reference_contig
 from .fusion import FusionBreakpoint, FusionReference
@@ -13,19 +15,219 @@ from .sv_rna_reconciliation import hypotheses_from_varcode
 from .sv_sources import SVSourceRecord
 
 
+_CONNECTION_TYPE_SIDES: dict[str, tuple[str, str]] = {
+    "3to5": ("left", "right"),
+    "5to3": ("right", "left"),
+    "3to3": ("left", "left"),
+    "5to5": ("right", "right"),
+}
+_STRANDS_SIDES: dict[str, tuple[str, str]] = {
+    "+-": ("left", "right"),
+    "-+": ("right", "left"),
+    "++": ("left", "left"),
+    "--": ("right", "right"),
+}
+_DNA_BASES = frozenset("ACGT")
+
+
+@dataclass(frozen=True)
+class ResolvedSVGeometry:
+    """Actionable reconstruction geometry derived from a ``StructuralVariant``.
+
+    Separates oriented paired junctions, single-breakend loci, sequence-resolved
+    literal insertions, and explicit provenance limitations without mutating
+    source records or fabricating unobserved DNA coordinates.
+    """
+
+    junctions: tuple[tuple[Breakend, Breakend], ...] = ()
+    single_breakends: tuple[Breakend, ...] = ()
+    literal_insertion_sequence: str | None = None
+    limitations: tuple[str, ...] = ()
+
+    @property
+    def is_actionable(self) -> bool:
+        return bool(self.junctions or self.single_breakends or self.literal_insertion_sequence)
+
+
+def _info_scalar_string(info: Mapping[str, Any], key: str) -> str | None:
+    value = info.get(key)
+    if isinstance(value, (list, tuple)):
+        if len(value) != 1:
+            return None
+        value = value[0]
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    if not stripped or stripped == ".":
+        return None
+    return stripped
+
+
+def _info_copy_number(info: Mapping[str, Any]) -> int | None:
+    for key in ("copy_number", "CN"):
+        value = info.get(key)
+        if isinstance(value, (list, tuple)):
+            if len(value) != 1:
+                continue
+            value = value[0]
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, int):
+            return value
+        if isinstance(value, str) and value.strip().isdigit():
+            return int(value.strip())
+    return None
+
+
+def _inferred_breakend_sides(info: Mapping[str, Any]) -> tuple[str, str] | None:
+    for key in ("connection_type", "CT"):
+        raw = _info_scalar_string(info, key)
+        if raw is not None:
+            mapped = _CONNECTION_TYPE_SIDES.get(raw.lower())
+            if mapped is not None:
+                return mapped
+    for key in ("STRANDS", "strands"):
+        raw = _info_scalar_string(info, key)
+        if raw is not None:
+            token = raw.split(":", 1)[0].strip()
+            mapped = _STRANDS_SIDES.get(token)
+            if mapped is not None:
+                return mapped
+    return None
+
+
+def resolve_sv_adjacencies(
+    variant: Any,
+    *,
+    vcf_info: Mapping[str, Any] | None = None,
+) -> ResolvedSVGeometry:
+    """Resolve actionable breakend, insertion, or CNV reconstruction geometry.
+
+    Supports:
+    - Oriented junctions from varcode (``DEL``, ``DUP``, ``INV``, paired ``BND``)
+    - Symbolic ``<TRA>`` / ``<BND>`` with ``CHR2`` + ``POS2``/``END`` using
+      Delly ``CT`` (``3to5``/``5to3``/``3to3``/``5to5``) or ``STRANDS``
+      (``+-``/``-+``/``++``/``--``), or evaluating candidate orientations when
+      unoriented
+    - Single breakends (``T.``, ``.T``, ``ACGT.``, ``.ACGT``) with known local
+      retained side and RNA-discovered partner
+    - Symbolic ``<INS>`` (both sequence-resolved via ``alt_assembly`` /
+      ``INSSEQ`` / ``SVINSSEQ`` and RNA-discovered insertion-site events)
+    - Copy-number calls (``<CN0>``/``<CN1>`` deletion, ``<CN3>+`` tandem
+      duplication hypothesis, untyped ``<CNV>`` with ``end > start``; copy-
+      neutral ``<CN2>`` is skipped)
+    """
+    merged_info: dict[str, Any] = {}
+    if isinstance(vcf_info, Mapping):
+        merged_info.update(vcf_info)
+    variant_info = getattr(variant, "info", None)
+    if isinstance(variant_info, Mapping):
+        merged_info.update(variant_info)
+
+    raw_junctions = tuple(getattr(variant, "junctions", ()) or ())
+    if raw_junctions:
+        if all(
+            getattr(end, "keeps", None) in ("left", "right")
+            for pair in raw_junctions
+            for end in pair
+        ):
+            return ResolvedSVGeometry(junctions=raw_junctions)
+        inferred = _inferred_breakend_sides(merged_info)
+        resolved_pairs: list[tuple[Breakend, Breakend]] = []
+        expanded_unknown = False
+        for first, second in raw_junctions:
+            k1 = first.keeps if first.keeps in ("left", "right") else (inferred[0] if inferred else None)
+            k2 = second.keeps if second.keeps in ("left", "right") else (inferred[1] if inferred else None)
+            k1_options = (k1,) if k1 in ("left", "right") else ("left", "right")
+            k2_options = (k2,) if k2 in ("left", "right") else ("left", "right")
+            if len(k1_options) > 1 or len(k2_options) > 1:
+                expanded_unknown = True
+            for s1 in k1_options:
+                for s2 in k2_options:
+                    pair = (first._replace(keeps=s1), second._replace(keeps=s2))
+                    if pair not in resolved_pairs:
+                        resolved_pairs.append(pair)
+        limitations = ("unoriented_breakend_all_orientations_evaluated",) if expanded_unknown else ()
+        return ResolvedSVGeometry(junctions=tuple(resolved_pairs), limitations=limitations)
+
+    sv_type = getattr(variant, "sv_type", None)
+    contig = getattr(variant, "contig", None)
+    start = getattr(variant, "start", None)
+    end = getattr(variant, "end", start)
+    if contig is None or start is None:
+        return ResolvedSVGeometry()
+
+    if sv_type == "BND":
+        alt = getattr(variant, "symbolic_alt", None) or getattr(variant, "alt", None)
+        local_side = breakend_local_side(alt)
+        if local_side in ("left", "right"):
+            return ResolvedSVGeometry(
+                single_breakends=(Breakend(contig, int(start), local_side),),
+                limitations=("single_breakend_partner_unplaced",),
+            )
+        return ResolvedSVGeometry()
+
+    if sv_type == "INS":
+        raw_seq = (
+            getattr(variant, "alt_assembly", None)
+            or _info_scalar_string(merged_info, "INSSEQ")
+            or _info_scalar_string(merged_info, "SVINSSEQ")
+        )
+        literal_seq = None
+        if isinstance(raw_seq, str):
+            upper = raw_seq.strip().upper()
+            if upper and set(upper) <= _DNA_BASES:
+                literal_seq = upper
+        ins_junction = (
+            (Breakend(contig, int(start), "left"), Breakend(contig, int(start) + 1, "right")),
+        )
+        limitations = () if literal_seq else ("unresolved_insertion_sequence_rna_discovery",)
+        return ResolvedSVGeometry(
+            junctions=ins_junction,
+            literal_insertion_sequence=literal_seq,
+            limitations=limitations,
+        )
+
+    if sv_type == "CNV":
+        if end is None or int(end) <= int(start):
+            return ResolvedSVGeometry()
+        cn = _info_copy_number(merged_info)
+        if cn == 2:
+            return ResolvedSVGeometry()
+        del_j = (Breakend(contig, int(start), "left"), Breakend(contig, int(end) + 1, "right"))
+        dup_j = (Breakend(contig, int(start) + 1, "right"), Breakend(contig, int(end), "left"))
+        if cn in (0, 1):
+            return ResolvedSVGeometry(junctions=(del_j,))
+        if cn is not None and cn >= 3:
+            return ResolvedSVGeometry(
+                junctions=(dup_j,),
+                limitations=("cnv_gain_tandem_duplication_hypothesis",),
+            )
+        return ResolvedSVGeometry(
+            junctions=(del_j, dup_j),
+            limitations=("untyped_cnv_deletion_and_tandem_duplication_hypotheses",),
+        )
+
+    return ResolvedSVGeometry()
+
+
 @dataclass(frozen=True)
 class SVSourceView:
     """One oriented nomination, in the original source contig vocabulary."""
 
     view_id: str
-    donor: FusionBreakpoint
-    acceptor: FusionBreakpoint
+    donor: FusionBreakpoint | None
+    acceptor: FusionBreakpoint | None
     regions: tuple[tuple[str, int, int], ...]
 
     def to_dict(self, reference_name: str) -> dict[str, Any]:
         """Return the audit's existing input schema, without RNA evidence."""
-        return dict(reference_name=reference_name, donor=asdict(self.donor),
-                    acceptor=asdict(self.acceptor), regions=[list(region) for region in self.regions])
+        return dict(
+            reference_name=reference_name,
+            donor=asdict(self.donor) if self.donor is not None else None,
+            acceptor=asdict(self.acceptor) if self.acceptor is not None else None,
+            regions=[list(region) for region in self.regions],
+        )
 
 
 @dataclass(frozen=True)
@@ -85,7 +287,8 @@ def _reference_model(transcript: Any, source_contig: str, reference_name: str,
 
 def prepare_sv_source_record(record: SVSourceRecord, genome: Genome,
                              resolver: ContigResolver, *, annotation: str,
-                             annotation_flank: int = 10000, region_flank: int = 500) -> PreparedSVSourceRecord:
+                             annotation_flank: int = 10000, region_flank: int = 500,
+                             geometry: ResolvedSVGeometry | None = None) -> PreparedSVSourceRecord:
     """Prepare one resolved source through the shared reference/hypothesis flow.
 
     Parameters
@@ -102,6 +305,10 @@ def prepare_sv_source_record(record: SVSourceRecord, genome: Genome,
     annotation_flank, region_flank : int
         Nonnegative bases on either side of the nominated retained base, for
         transcript selection and regional RNA acquisition, respectively.
+    geometry : ResolvedSVGeometry or None, optional
+        Optional resolved breakend geometry overriding ``variant.junctions``
+        (used for unoriented ``<TRA>``, single breakends, ``<INS>``, and
+        ``<CNV>`` events).
 
     Returns
     -------
@@ -124,10 +331,14 @@ def prepare_sv_source_record(record: SVSourceRecord, genome: Genome,
     for value in (annotation_flank, region_flank):
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             raise ValueError('SV source flanks must be nonnegative integers')
-    ends = tuple(dict.fromkeys(end for pair in variant.junctions for end in pair))
+    junctions = tuple(variant.junctions) if geometry is None else geometry.junctions
+    single_breakends = () if geometry is None else geometry.single_breakends
+    extra_limitations = () if geometry is None else geometry.limitations
+    ends = tuple(dict.fromkeys([*(end for pair in junctions for end in pair), *single_breakends]))
     resolved = {end.contig: resolve_reference_contig(resolver, end.contig) for end in ends}
     limitations = [f'annotation_contig_unresolved:{name}: {resolution.diagnostic}'
                    for name, resolution in resolved.items() if resolution.resolved_name is None]
+    limitations.extend(extra_limitations)
     transcripts: dict[str, tuple[Any, str]] = {}
     gene_names: set[str] = set()
     for end in ends:
@@ -155,12 +366,16 @@ def prepare_sv_source_record(record: SVSourceRecord, genome: Genome,
     hypotheses = (() if any(value.resolved_name is None for value in resolved.values()) else
                   tuple(hypotheses_from_varcode(record.for_annotation(genome, resolver).effects())))
     views = []
-    for index, (first, second) in enumerate(variant.junctions, 1):
+    for index, (first, second) in enumerate(junctions, 1):
         for orientation, (left, right) in (('forward', (first, second)), ('reverse', (second, first))):
             regions = tuple((end.contig, max(0, end.position - 1 - region_flank),
                              end.position + region_flank) for end in (left, right))
             views.append(SVSourceView(f'{index}-{orientation}', _breakpoint(left, True),
                                       _breakpoint(right, False), regions))
+    for index, end in enumerate(single_breakends, 1):
+        region = ((end.contig, max(0, end.position - 1 - region_flank), end.position + region_flank),)
+        views.append(SVSourceView(f'single-{index}-donor', _breakpoint(end, True), None, region))
+        views.append(SVSourceView(f'single-{index}-acceptor', None, _breakpoint(end, False), region))
     return PreparedSVSourceRecord(genome.reference_name, annotation, tuple(references), hypotheses,
                                   tuple(views), tuple(limitations), tuple(sorted(gene_names)),
                                   tuple(dict.fromkeys(f'{end.contig}:{end.position}-{end.position}' for end in ends)),

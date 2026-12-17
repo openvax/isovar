@@ -120,10 +120,15 @@ def protein_sequences_generator_from_args(args):
 
         return _generate_small()
 
-    from ..sv_integration import extract_vcf_record_ids, sv_protein_sequences_generator
+    from ..sv_integration import (
+        extract_vcf_record_ids,
+        extract_vcf_record_info,
+        sv_protein_sequences_generator,
+    )
 
     sv_kwargs = sv_kwargs_from_args(args, variants)
     sv_record_ids = extract_vcf_record_ids(variants)
+    sv_record_info = extract_vcf_record_info(variants)
     sv_genome = next(
         (getattr(v, "genome", None) for v in variants if getattr(v, "genome", None) is not None),
         None,
@@ -148,6 +153,7 @@ def protein_sequences_generator_from_args(args):
                 source=getattr(args, "bam", "rna") or "rna",
                 sv_options=sv_kwargs.get("sv_options"),
                 record_ids=sv_record_ids or None,
+                record_info=sv_record_info or None,
             )
 
     return _generate()

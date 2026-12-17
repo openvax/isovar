@@ -515,6 +515,38 @@ def alignment_gaps(read, collector=None):
     return gaps
 
 
+def alignment_insertions(read, collector=None):
+    """Return observed CIGAR pure-insertion joins (no reference gap, ``inserted > 0``).
+
+    Parameters
+    ----------
+    read : pysam.AlignedSegment
+        One actual alignment record.
+    collector : ReadCollector, optional
+        Explicit read/end policy, applied to original alignments.
+
+    Returns
+    -------
+    list of tuple
+        ``(left_placement, right_placement, "I", inserted_bases)`` for aligned
+        blocks separated only by inserted query bases without a reference gap.
+    """
+    insertions, last, previous_query = [], None, None
+    view = (collector.read_sequence_view(read) if collector is not None
+            and (collector.trim_adapters or collector.trim_poly_a) else None)
+    for q, r, n, gap, inserted in _aligned_blocks(read):
+        eligible = view is None or (previous_query is not None and view.contains_usable_interval(previous_query, q + 1))
+        if last is not None and gap is None and inserted > 0 and r == last + 1 and eligible:
+            insertions.append((
+                (read.reference_name, last, "+"),
+                (read.reference_name, r, "+"),
+                "I",
+                read.query_sequence[q - inserted:q].upper(),
+            ))
+        last, previous_query = r + n - 1, q + n - 1
+    return insertions
+
+
 class ObservationChoices(dict):
     """Original observation membership with cached fragment/placement summaries.
 

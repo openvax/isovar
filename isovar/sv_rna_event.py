@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from collections import defaultdict
 
-from .rna_observation import RnaObservationStore, alignment_gaps
+from .rna_observation import RnaObservationStore, alignment_gaps, alignment_insertions
 from .rna_path_assembly import SEQUENCE_BRIDGE_BASES
-from .rna_path_geometry import next_position, reverse_position
+from .rna_path_geometry import next_position, path_insertion_breaks, reverse_position
 from .sv_rna_relations import LINKAGE_STATUSES
 
 MIN_RETAINED_INTRON_OVERHANG = 10
@@ -137,8 +137,11 @@ class OrientedAdjacency:
 
     Parameters
     ----------
-    donor, acceptor : FusionBreakpoint
+    donor, acceptor : FusionBreakpoint or None
         Oriented retained-partner boundaries of the nominated DNA adjacency.
+        Exactly one side may be ``None`` for a single breakend whose mate
+        locus is unknown; equal ``donor`` and ``acceptor`` represent an
+        insertion site between adjacent reference bases.
     max_shift : int
         Declared bound for junction homology/breakpoint placement shifts.
     annotated : set of tuple
@@ -148,7 +151,11 @@ class OrientedAdjacency:
     """
 
     def __init__(self, donor, acceptor, max_shift, annotated, tolerance):
+        if donor is None and acceptor is None:
+            raise ValueError("OrientedAdjacency requires at least one oriented breakpoint")
         self.donor, self.acceptor, self.max_shift = donor, acceptor, max_shift
+        self.is_single_breakend = (donor is None) != (acceptor is None)
+        self.is_insertion = (donor is not None and acceptor is not None and donor == acceptor)
         self.donor_sites = {left for left, _ in annotated}
         self.acceptor_sites = {right for _, right in annotated}
         self.nearby = defaultdict(set)
@@ -156,17 +163,21 @@ class OrientedAdjacency:
             for shift in range(-tolerance, tolerance + 1):
                 self.nearby[contig, low + shift, strand].add(right)
         self.tolerance = tolerance
-        # The adjacency is read-through-ambiguous when any placement on its
-        # diagonal joins an annotated exon end to an annotated exon start
-        # downstream on the same strand: cis-splicing can make that RNA.
-        self.read_through = any(
-            is_forward_splice(left, right) and left in self.donor_sites and right in self.acceptor_sites
-            for left, right in (self._at(d, -d) for d in range(-max_shift, max_shift + 1)))
-        # A duplication-like adjacency joins a base back to one upstream of it
-        # on the same strand. Forward joins happen within either copy, so they
-        # never cross it.
-        left, right = self._at(0, 0)
-        self.backward = left[::2] == right[::2] and not is_forward_splice(left, right)
+        if self.is_single_breakend or self.is_insertion:
+            self.read_through = False
+            self.backward = False
+        else:
+            # The adjacency is read-through-ambiguous when any placement on its
+            # diagonal joins an annotated exon end to an annotated exon start
+            # downstream on the same strand: cis-splicing can make that RNA.
+            self.read_through = any(
+                is_forward_splice(left, right) and left in self.donor_sites and right in self.acceptor_sites
+                for left, right in (self._at(d, -d) for d in range(-max_shift, max_shift + 1)))
+            # A duplication-like adjacency joins a base back to one upstream of it
+            # on the same strand. Forward joins happen within either copy, so they
+            # never cross it.
+            left, right = self._at(0, 0)
+            self.backward = left[::2] == right[::2] and not is_forward_splice(left, right)
 
     def _at(self, d, a):
         """The donor and acceptor bases at these signed distances from the breakpoints."""
@@ -197,14 +208,56 @@ class OrientedAdjacency:
         forward join (an ordinary splice or a small CIGAR deletion) cannot
         cross a duplication-like adjacency, because one copy can make it.
         """
+        if self.is_single_breakend:
+            if self.donor is not None:
+                d = _distance(left, self.donor, "donor")
+                if d is None:
+                    return None, None
+                if kind == "D" and not self.near_breakpoint(d, None, unplaced):
+                    return None, None
+                if self.on_diagonal(d, None, unplaced):
+                    return ("splice_ambiguous_event_junction" if is_forward_splice(left, right)
+                            else "breakpoint_junction"), [d, None]
+                if d < 0 and not self.near_breakpoint(d, None, unplaced):
+                    return None, None
+                if is_forward_splice(left, right):
+                    return None, None
+                return "event_compatible_junction", [d, None]
+            a = _distance(right, self.acceptor, "acceptor")
+            if a is None:
+                return None, None
+            if kind == "D" and not self.near_breakpoint(None, a, unplaced):
+                return None, None
+            if self.on_diagonal(None, a, unplaced):
+                return ("splice_ambiguous_event_junction" if is_forward_splice(left, right)
+                        else "breakpoint_junction"), [None, a]
+            if a < 0 and not self.near_breakpoint(None, a, unplaced):
+                return None, None
+            if is_forward_splice(left, right):
+                return None, None
+            return "event_compatible_junction", [None, a]
+
         d, a = _distance(left, self.donor, "donor"), _distance(right, self.acceptor, "acceptor")
         if d is None or a is None:
             return None, None
+        if self.is_insertion:
+            if right == next_position(left):
+                if unplaced <= 0:
+                    return None, None
+                if d == 0 and a == 0:
+                    return "breakpoint_junction", [0, 0]
+                if self.on_diagonal(d, a, unplaced) and unplaced >= 3:
+                    return "breakpoint_junction", [d, a]
+                return None, None
+            if kind == "I":
+                return None, None
         # CIGAR deletions are alignment indels unless they place the nominated
         # adjacency itself. Apply the same rule during seeding and export.
         if kind == "D" and not self.near_breakpoint(d, a, unplaced):
             return None, None
         if self.on_diagonal(d, a, unplaced):
+            if self.is_insertion and unplaced == 0:
+                return None, None
             return ("splice_ambiguous_event_junction" if self.read_through else "breakpoint_junction"), [d, a]
         if self.backward and is_forward_splice(left, right):
             return None, None
@@ -219,20 +272,28 @@ class OrientedAdjacency:
         Junction bases may be assigned to either partner, but the RNA cannot
         contain reference bases from past both breakpoints (``d + a < 0``).
         """
+        if d is None:
+            return -self.max_shift <= a <= unplaced
+        if a is None:
+            return -self.max_shift <= d <= unplaced
         return 0 <= d + a <= unplaced and min(d, a) >= -self.max_shift
 
     def near_breakpoint(self, d, a, unplaced):
         """Within ``max_shift`` of the adjacency: a noisy placement of it, if weaker."""
+        if d is None:
+            return -self.max_shift <= a <= unplaced + self.max_shift
+        if a is None:
+            return -self.max_shift <= d <= unplaced + self.max_shift
         return max(d, a) <= unplaced + self.max_shift and min(d, a) >= -self.max_shift
 
     def clips(self, positions, length):
         """(i, j, assignment) where placed sequence stops exactly at a breakpoint."""
         found = []
-        if positions[-1] is None:
+        if self.donor is not None and positions[-1] is None:
             last = next(q for q in range(length - 1, -1, -1) if positions[q] is not None)
             if _distance(positions[last], self.donor, "donor") == 0:
                 found.append((last, last + 1, [0, None]))
-        if positions[0] is None:
+        if self.acceptor is not None and positions[0] is None:
             first = next(q for q, p in enumerate(positions) if p is not None)
             if _distance(positions[first], self.acceptor, "acceptor") == 0:
                 found.append((first - 1, first, [None, 0]))
@@ -417,7 +478,12 @@ def sv_path_seeds(observations, event, annotated, anchored, competing, key=None,
     seeds = {}
     for o in observations:
         cores = []
-        for i, j, kind in o.breaks:
+        obs_breaks = o.breaks
+        if event.is_insertion:
+            ins_breaks = tuple((i, j, "I") for i, j in path_insertion_breaks(o.positions))
+            if ins_breaks:
+                obs_breaks = obs_breaks + ins_breaks
+        for i, j, kind in obs_breaks:
             left, right = o.positions[i], o.positions[j]
             use, relation = classify_join(event, annotated, left, right, j - i - 1, kind)
             if use == "annotated":
@@ -426,6 +492,8 @@ def sv_path_seeds(observations, event, annotated, anchored, competing, key=None,
                 continue
             if use == "event" and key is None:
                 cores.append((i, j, relation, kind))
+                continue
+            if kind == "I":
                 continue
             regional = (use is None and relation is None and (anchored(left) or anchored(right))
                         and not event.relation(reverse_position(right), reverse_position(left), j - i - 1)[0] and kind != "D")
@@ -447,7 +515,7 @@ def sv_path_seeds(observations, event, annotated, anchored, competing, key=None,
                 relation=relation, fragments=set(), observations=[], kinds=set(),
                 near_breakpoint=relation in ("breakpoint_junction", "event_compatible_junction",
                                              "splice_ambiguous_event_junction")
-                and event.near_breakpoint(*event.relation(o.positions[i], o.positions[j], j - i - 1)[1], j - i - 1)))
+                and event.near_breakpoint(*event.relation(o.positions[i], o.positions[j], j - i - 1, kind=kind)[1], j - i - 1)))
             seed["fragments"].add(o.fragment)
             seed["observations"].append((o, i))
             seed["kinds"].add(kind)
@@ -499,6 +567,14 @@ class SvObservationStore(RnaObservationStore):
         self.gap_kinds = defaultdict(set)
         self.exon_clipped = set()
         self.retained_introns = defaultdict(set)
+        self.track_insertions = False
+
+    def _register(self, identity, observations):
+        super()._register(identity, observations)
+        if self.track_insertions:
+            for o in observations:
+                for i, j in path_insertion_breaks(o.positions):
+                    self.joins[o.positions[i], o.positions[j]].append((o, i, j, "I"))
 
     def classify(self, event, annotated, anchored, exonic=None, splice_donors=None):
         """Sort segments by their CIGAR joins, without building single records.
@@ -510,7 +586,7 @@ class SvObservationStore(RnaObservationStore):
         the event.
         """
         now, lazy, competing = set(), defaultdict(lambda: defaultdict(set)), defaultdict(set)
-        breakpoints = [(b.contig, b.position) for b in (event.donor, event.acceptor)]
+        breakpoints = [(b.contig, b.position) for b in (event.donor, event.acceptor) if b is not None]
         donors_by_contig = index_splice_donors_by_contig(splice_donors) if splice_donors else None
         for identity, records in self.groups.items():
             if donors_by_contig:
@@ -543,6 +619,14 @@ class SvObservationStore(RnaObservationStore):
                 elif kind != "D" and all(r is None for _, r in classes) and any(
                         anchored(p) for p in (left, right, reverse_position(left), reverse_position(right))):
                     lazy["regional_novel_junction"][canonical_join(left, right)].add(identity)
+            if event.is_insertion:
+                for left, right, kind, inserted in alignment_insertions(read, self.collector):
+                    oriented = [(left, right), (reverse_position(right), reverse_position(left))]
+                    if any(classify_join(event, annotated, *join, len(inserted), kind)[0] == "event"
+                           for join in oriented):
+                        self.gaps[left, right][identity] = inserted
+                        self.gap_kinds[left, right].add(kind)
+                        now.add(identity)
             # SAM permits soft clips inside terminal hard clips.
             if self.collector.use_soft_clipped_bases and has_breakpoint_clip(read, breakpoints):
                 now.add(identity)

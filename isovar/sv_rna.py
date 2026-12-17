@@ -228,8 +228,13 @@ def _validate_sv_rna_inputs(config: _SvConfig) -> _SvConfig:
     if (not all((config.event_id, config.reference_name, config.sample_id, config.source))
             or not isinstance(config.event_provenance, dict) or not config.event_provenance):
         raise ValueError("SV reconstruction requires event, reference, sample, source and event provenance")
-    if (not isinstance(config.donor, FusionBreakpoint)
-            or not isinstance(config.acceptor, FusionBreakpoint)):
+    has_donor = isinstance(config.donor, FusionBreakpoint)
+    has_acceptor = isinstance(config.acceptor, FusionBreakpoint)
+    if (
+        (config.donor is not None and not has_donor)
+        or (config.acceptor is not None and not has_acceptor)
+        or not (has_donor or has_acceptor)
+    ):
         raise TypeError("Expected oriented FusionBreakpoint inputs")
     for value in (
         config.min_anchor_bases, config.min_overlap, config.min_alternative_fragments,
@@ -325,9 +330,10 @@ def _collect_sv_observations(bam, config: _SvConfig) -> _SvCollected:
         else frozenset()
     )
 
+    breakpoints = tuple(b for b in (config.donor, config.acceptor) if b is not None)
     records, acquisition = collect_sv_records(
         bam, config.regions, config.references, config.max_records, config.max_queries,
-        (config.donor, config.acceptor), config.breakpoint_window,
+        breakpoints, config.breakpoint_window,
     )
     header = bam.header.to_dict()
     store = SvObservationStore(
@@ -335,6 +341,7 @@ def _collect_sv_observations(bam, config: _SvConfig) -> _SvCollected:
         header, config.sample_id, config.source,
     )
     store.sequence_overlaps = config.exon_anchored_clips
+    store.track_insertions = event.is_insertion
     now, lazy, competing = store.classify(
         event, annotated, anchored,
         exonic if config.exon_anchored_clips else None,
@@ -393,6 +400,7 @@ def _collect_sv_observations(bam, config: _SvConfig) -> _SvCollected:
                 header, config.sample_id, config.source,
             )
             store.sequence_overlaps = config.exon_anchored_clips
+            store.track_insertions = event.is_insertion
             now, lazy, competing = store.classify(
                 event, annotated, anchored,
                 exonic if config.exon_anchored_clips else None,
@@ -574,7 +582,7 @@ def _build_sv_path_results(
     event = collected.event
     inclusion_thresholds = config.inclusion_thresholds
     adjacency = [entry for (left, right), entries in store.joins.items() for entry in entries
-                 if event.relation(left, right, entry[2] - entry[1] - 1)[0] == "breakpoint_junction"]
+                 if event.relation(left, right, entry[2] - entry[1] - 1, kind=entry[3])[0] == "breakpoint_junction"]
     clip_support = defaultdict(list)
     for o in store.observations.values():
         for i, j, assignment in event.clips(o.positions, len(o.sequence)):
@@ -640,7 +648,8 @@ def _build_sv_result(
         read_lineage=dict(scope="eligible_records_within_input_read_group", reads=store.lineage.evidence()),
         cell_umi_evidence=store.cell_umi.evidence(),
         event_provenance=config.event_provenance,
-        donor=asdict(config.donor), acceptor=asdict(config.acceptor),
+        donor=asdict(config.donor) if config.donor is not None else None,
+        acceptor=asdict(config.acceptor) if config.acceptor is not None else None,
         reference_models=[dict(transcript_id=r.transcript_id, annotation=r.annotation, contig=r.contig,
                                strand=r.strand, sequence_sha256=sha256(r.sequence.encode()).hexdigest())
                           for r in config.references],

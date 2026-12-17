@@ -150,6 +150,29 @@ def path_breaks(positions):
     return [(i, j) for i, j in zip(placed, placed[1:]) if positions[j] != next_position(positions[i])]
 
 
+def path_insertion_breaks(positions):
+    """Locate pure insertions: adjacent reference bases separated by unplaced query bases.
+
+    Parameters
+    ----------
+    positions : sequence of Position or None
+        One placement per query base: (contig, zero-based base, strand), or
+        None for an observed base whose placement is unresolved.
+
+    Returns
+    -------
+    list of tuple[int, int]
+        Flanking placed indices ``(i, j)`` with ``j > i + 1`` whose placements
+        are contiguous on the reference (``positions[j] == next_position(positions[i])``).
+    """
+    placed = [q for q, p in enumerate(positions) if p is not None]
+    return [
+        (i, j)
+        for i, j in zip(placed, placed[1:])
+        if j > i + 1 and positions[j] == next_position(positions[i])
+    ]
+
+
 def merge_intervals(intervals):
     """Merge touching or overlapping intervals without filling gaps.
 
