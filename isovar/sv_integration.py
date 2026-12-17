@@ -35,6 +35,7 @@ from .default_parameters import (
     SV_MAX_QUERIES,
     SV_MAX_RECORDS,
 )
+from .dna import reverse_complement_dna
 from .effect_prediction import top_varcode_effect
 from .file_identity import file_sha256
 from .filtering import apply_filters
@@ -51,7 +52,17 @@ from .sv_rna_relations import EVENT_LINKED_RELATIONS, RETAINED_INTRON_RELATIONS
 from .sv_source_preparation import prepare_sv_source_record, resolve_sv_adjacencies
 from .sv_sources import SVSourceRecord, read_sv_source
 from .translation_key import TranslationKey
+from .unmapped_rescue import (
+    RescuedRead,
+    RescueTarget,
+    UnmappedRescueReport,
+    insertion_rescue_target,
+    rescue_oea_at_loci,
+    rescue_unmapped_tail as _rescue_unmapped_tail,
+    sv_junction_rescue_target,
+)
 from .value_object import ValueObject
+from .variant_helpers import interbase_range_affected_by_variant_on_transcript
 
 logger = get_logger(__name__)
 
@@ -577,6 +588,266 @@ def _top_sv_effect(variant, transcript_id_whitelist=None, *, literal_fallback=No
     return effect
 
 
+def _insertion_rescue_targets_for_variant(
+    literal_variant,
+    inserted_sequence: str,
+    *,
+    record_id: str,
+    bam_contig: str,
+    transcript_id_whitelist=None,
+    flank: int = 150,
+) -> list[RescueTarget]:
+    """Build genomic-plus-oriented ``RescueTarget`` templates around a literal insertion."""
+    targets: list[RescueTarget] = []
+    seen_templates: set[tuple[str, str, str]] = set()
+    try:
+        transcripts = list(getattr(literal_variant, "transcripts", ()) or ())
+    except Exception:
+        transcripts = []
+    for transcript in transcripts:
+        if transcript_id_whitelist is not None and transcript.id not in transcript_id_whitelist:
+            continue
+        strand = getattr(transcript, "strand", None)
+        if strand not in ("+", "-"):
+            continue
+        try:
+            t_seq = transcript.sequence.upper()
+            start_off, end_off = interbase_range_affected_by_variant_on_transcript(
+                literal_variant, transcript
+            )
+        except Exception:
+            continue
+        if start_off != end_off or not (0 <= start_off <= len(t_seq)):
+            continue
+        if strand == "+":
+            left_flank = t_seq[max(0, start_off - flank) : start_off]
+            right_flank = t_seq[start_off : min(len(t_seq), start_off + flank)]
+        else:
+            left_flank = reverse_complement_dna(t_seq[start_off : min(len(t_seq), start_off + flank)])
+            right_flank = reverse_complement_dna(t_seq[max(0, start_off - flank) : start_off])
+        if len(left_flank) < 8 or len(right_flank) < 8:
+            continue
+        key = (left_flank, inserted_sequence.upper(), right_flank)
+        if key in seen_templates:
+            continue
+        seen_templates.add(key)
+        targets.append(
+            insertion_rescue_target(
+                target_id=f"{record_id}:ins:{transcript.id}",
+                left_flank=left_flank,
+                inserted_sequence=inserted_sequence,
+                right_flank=right_flank,
+                ref_allele="",
+                contig=bam_contig,
+                breakpoint=int(literal_variant.start),
+                metadata={"transcript_id": transcript.id},
+            )
+        )
+    return targets
+
+
+def _rescued_insertion_read_to_allele_read(
+    rescued: RescuedRead,
+    target: RescueTarget,
+) -> AlleleRead | None:
+    """Convert a full-interval rescued insertion read into a genomic-plus ``AlleleRead``."""
+    if rescued.span_mode != "full_interval" or target.required_interval is None:
+        return None
+    req_lo, req_hi = target.required_interval
+    q_plus = (
+        rescued.screened_sequence
+        if rescued.strand == "+"
+        else reverse_complement_dna(rescued.screened_sequence)
+    )
+    prefix_len = req_lo - rescued.target_start
+    allele_len = req_hi - req_lo
+    if prefix_len < 0 or allele_len <= 0:
+        return None
+    if rescued.edit_distance == 0:
+        if prefix_len + allele_len > len(q_plus):
+            return None
+        prefix = q_plus[:prefix_len]
+        allele = q_plus[prefix_len : prefix_len + allele_len]
+        suffix = q_plus[prefix_len + allele_len :]
+    else:
+        import edlib  # ty: ignore[import-not-found]
+        import re
+
+        target_slice = target.sequence[rescued.target_start : rescued.target_end]
+        aln = edlib.align(q_plus, target_slice, mode="NW", task="path")
+        cigar = aln.get("cigar")
+        if not cigar:
+            return None
+        t_pos = rescued.target_start
+        q_pos = 0
+        q_req_lo: int | None = None
+        q_req_hi: int | None = None
+        for length_str, op in re.findall(r"(\d+)([=XID])", cigar):
+            length = int(length_str)
+            if op in ("=", "X"):
+                for _ in range(length):
+                    if q_req_lo is None and t_pos >= req_lo:
+                        q_req_lo = q_pos
+                    if q_req_hi is None and t_pos >= req_hi:
+                        q_req_hi = q_pos
+                    t_pos += 1
+                    q_pos += 1
+            elif op == "I":
+                # Insertion in target relative to query (deletion in query)
+                for _ in range(length):
+                    if q_req_lo is None and t_pos >= req_lo:
+                        q_req_lo = q_pos
+                    if q_req_hi is None and t_pos >= req_hi:
+                        q_req_hi = q_pos
+                    t_pos += 1
+            elif op == "D":
+                # Extra query base relative to target
+                q_pos += length
+        if q_req_lo is None:
+            q_req_lo = q_pos
+        if q_req_hi is None:
+            q_req_hi = q_pos
+        if not (0 <= q_req_lo < q_req_hi <= len(q_plus)):
+            return None
+        prefix = q_plus[:q_req_lo]
+        allele = q_plus[q_req_lo:q_req_hi]
+        suffix = q_plus[q_req_hi:]
+    return AlleleRead(
+        prefix=prefix,
+        allele=allele,
+        suffix=suffix,
+        name=rescued.segment_identity[1],
+        source_alignments=((rescued.segment_identity, not bool(rescued.sam_flag & 256)),),
+    )
+
+
+def _reference_flank_at_breakpoint(
+    refs: list[FusionReference],
+    breakpoint: FusionBreakpoint,
+    *,
+    keep_side: str,
+    flank: int = 150,
+) -> tuple[str, str] | None:
+    """Extract ``(kept_seq, wild_type_span)`` in breakpoint orientation from transcript models."""
+    pos = int(breakpoint.position)
+    for ref in refs:
+        if ref.contig != breakpoint.contig:
+            continue
+        seq = ref.sequence.upper()
+        # Build genomic 0-based -> transcript offset index across exons.
+        positions: list[int] = []
+        for ex_start, ex_end in ref.exons:
+            positions.extend(range(ex_start, ex_end))
+        if ref.strand == "-":
+            positions.reverse()
+        if len(positions) != len(seq):
+            continue
+        # Find nearest exonic base at or adjacent to breakpoint.
+        try:
+            idx = positions.index(pos)
+        except ValueError:
+            # Allow 1-bp exon-boundary offset (0-based exclusive end).
+            try:
+                idx = positions.index(pos - 1) + 1
+            except ValueError:
+                continue
+        # Orient sequence into breakpoint.strand direction.
+        if ref.strand != breakpoint.strand:
+            oriented_seq = reverse_complement_dna(seq)
+            oriented_idx = len(seq) - idx
+        else:
+            oriented_seq = seq
+            oriented_idx = idx
+        wt_span = oriented_seq[max(0, oriented_idx - flank) : min(len(oriented_seq), oriented_idx + flank)]
+        if keep_side == "donor":
+            kept = oriented_seq[max(0, oriented_idx - flank) : oriented_idx]
+        else:
+            kept = oriented_seq[oriented_idx : min(len(oriented_seq), oriented_idx + flank)]
+        if len(kept) >= 12:
+            return kept, wt_span
+    return None
+
+
+def _sv_junction_rescue_targets(
+    *,
+    record_id: str,
+    view_id: str,
+    donor: FusionBreakpoint | None,
+    acceptor: FusionBreakpoint | None,
+    refs: list[FusionReference],
+) -> list[RescueTarget]:
+    """Build donor+acceptor junction ``RescueTarget``(s) for Tier 1 OEA / Tier 2 ``*`` rescue."""
+    if donor is None or acceptor is None or not refs:
+        return []
+    donor_info = _reference_flank_at_breakpoint(refs, donor, keep_side="donor")
+    acceptor_info = _reference_flank_at_breakpoint(refs, acceptor, keep_side="acceptor")
+    if donor_info is None or acceptor_info is None:
+        return []
+    donor_seq, wt_donor = donor_info
+    acceptor_seq, wt_acceptor = acceptor_info
+    targets = [
+        sv_junction_rescue_target(
+            target_id=f"{record_id}:{view_id}:junction",
+            donor_sequence=donor_seq,
+            acceptor_sequence=acceptor_seq,
+            wild_type_donor=wt_donor,
+            wild_type_acceptor=wt_acceptor,
+            contig=donor.contig,
+            breakpoint=donor.position,
+            metadata={"view_id": view_id, "anchor": "donor"},
+        )
+    ]
+    if acceptor.contig != donor.contig or abs(acceptor.position - donor.position) > 500:
+        targets.append(
+            sv_junction_rescue_target(
+                target_id=f"{record_id}:{view_id}:junction:acceptor_anchor",
+                donor_sequence=donor_seq,
+                acceptor_sequence=acceptor_seq,
+                wild_type_donor=wt_donor,
+                wild_type_acceptor=wt_acceptor,
+                contig=acceptor.contig,
+                breakpoint=acceptor.position,
+                metadata={"view_id": view_id, "anchor": "acceptor"},
+            )
+        )
+    return targets
+
+
+def _run_unmapped_rescue_for_targets(
+    alignment_file,
+    targets: list[RescueTarget],
+    *,
+    rescue_unmapped_oea: bool,
+    rescue_unmapped_tail: bool,
+) -> tuple[list[RescuedRead], dict[str, Any] | None]:
+    if not targets or (not rescue_unmapped_oea and not rescue_unmapped_tail):
+        return [], None
+    reports: dict[str, Any] = {}
+    rescued: list[RescuedRead] = []
+    seen_seg: set[tuple[str, str, int]] = set()
+    if rescue_unmapped_oea:
+        try:
+            oea_report: UnmappedRescueReport = rescue_oea_at_loci(alignment_file, targets)
+            reports["oea"] = oea_report.to_dict()
+            for r in oea_report.rescued_reads:
+                if r.segment_identity not in seen_seg:
+                    seen_seg.add(r.segment_identity)
+                    rescued.append(r)
+        except Exception as error:
+            logger.debug("Tier 1 OEA unmapped rescue skipped: %s", error)
+    if rescue_unmapped_tail:
+        try:
+            tail_report: UnmappedRescueReport = _rescue_unmapped_tail(alignment_file, targets)
+            reports["unmapped_tail"] = tail_report.to_dict()
+            for r in tail_report.rescued_reads:
+                if r.segment_identity not in seen_seg:
+                    seen_seg.add(r.segment_identity)
+                    rescued.append(r)
+        except Exception as error:
+            logger.debug("Tier 2 unmapped-tail rescue skipped: %s", error)
+    return rescued, (reports if reports else None)
+
+
 def reconstruct_sv_protein_sequences(
     record: SVSourceRecord,
     alignment_file,
@@ -598,6 +869,8 @@ def reconstruct_sv_protein_sequences(
     exon_anchored_clips=False,
     include_exploratory_orfs=False,
     vcf_info=None,
+    rescue_unmapped_oea=True,
+    rescue_unmapped_tail=False,
 ):
     """Run ``reconstruct_sv_rna`` for one SV nomination and assemble ``ProteinSequence`` objects.
 
@@ -612,6 +885,7 @@ def reconstruct_sv_protein_sequences(
     variant = _sv_variant_for_result(record, genome, resolver)
 
     literal_read_evidence = None
+    literal_rescue_reports = None
     if geometry.literal_insertion_sequence is not None:
         literal_variant = _build_literal_insertion_variant(
             record.variant, geometry.literal_insertion_sequence, genome, resolver
@@ -622,6 +896,51 @@ def reconstruct_sv_protein_sequences(
                     variant=literal_variant,
                     alignment_file=alignment_file,
                 )
+                if (rescue_unmapped_oea or rescue_unmapped_tail) and getattr(
+                    alignment_file, "references", None
+                ):
+                    bam_refs_ins = {str(ref) for ref in alignment_file.references}
+                    has_chr_ins = any(ref.startswith("chr") for ref in bam_refs_ins)
+                    bam_c = _adapt_contig(literal_variant.contig, bam_refs_ins, has_chr_ins)
+                    ins_targets = _insertion_rescue_targets_for_variant(
+                        literal_variant,
+                        geometry.literal_insertion_sequence,
+                        record_id=record.record_id,
+                        bam_contig=bam_c,
+                        transcript_id_whitelist=transcript_id_whitelist,
+                    )
+                    rescued_ins, literal_rescue_reports = _run_unmapped_rescue_for_targets(
+                        alignment_file,
+                        ins_targets,
+                        rescue_unmapped_oea=rescue_unmapped_oea,
+                        rescue_unmapped_tail=rescue_unmapped_tail,
+                    )
+                    if rescued_ins:
+                        targets_by_id = {t.target_id: t for t in ins_targets}
+                        existing_segs = {
+                            sa[0]
+                            for r in literal_read_evidence.alt_reads
+                            for sa in (getattr(r, "source_alignments", ()) or ())
+                        }
+                        extra_reads: list[AlleleRead] = []
+                        for rr in rescued_ins:
+                            if rr.segment_identity in existing_segs:
+                                continue
+                            converted = _rescued_insertion_read_to_allele_read(
+                                rr, targets_by_id[rr.target_id]
+                            )
+                            if converted is not None:
+                                existing_segs.add(rr.segment_identity)
+                                extra_reads.append(converted)
+                        if extra_reads:
+                            literal_read_evidence = ReadEvidence(
+                                trimmed_base1_start=literal_read_evidence.trimmed_base1_start,
+                                trimmed_ref=literal_read_evidence.trimmed_ref,
+                                trimmed_alt=literal_read_evidence.trimmed_alt,
+                                ref_reads=literal_read_evidence.ref_reads,
+                                alt_reads=tuple(literal_read_evidence.alt_reads) + tuple(extra_reads),
+                                other_reads=literal_read_evidence.other_reads,
+                            )
                 assessment = protein_sequence_creator.assess_variant_reads(
                     literal_variant,
                     literal_read_evidence.alt_reads,
@@ -666,6 +985,8 @@ def reconstruct_sv_protein_sequences(
                     views=[],
                     exploratory_orfs=None,
                 )
+                if literal_rescue_reports is not None:
+                    sv_rna_summary["unmapped_rescue"] = literal_rescue_reports
                 return variant, literal_read_evidence, literal_proteins, sv_rna_summary
 
     prepared = prepare_sv_source_record(
@@ -689,6 +1010,7 @@ def reconstruct_sv_protein_sequences(
     exploratory_exports = []
     sv_translations: list[SVTranslation] = []
     all_event_reads: OrderedDict[tuple, AlleleRead] = OrderedDict()
+    sv_rescue_targets: list[RescueTarget] = []
 
     for view in prepared.views:
         if view.donor is not None:
@@ -750,6 +1072,16 @@ def reconstruct_sv_protein_sequences(
             exon_anchored_clips=use_exon_clips,
         )
         view_results.append(res)
+        if rescue_unmapped_oea or rescue_unmapped_tail:
+            sv_rescue_targets.extend(
+                _sv_junction_rescue_targets(
+                    record_id=record.record_id,
+                    view_id=view.view_id,
+                    donor=donor,
+                    acceptor=acceptor,
+                    refs=refs,
+                )
+            )
         observations = res.get("observations") or {}
 
         for path in res.get("paths") or ():
@@ -877,6 +1209,34 @@ def reconstruct_sv_protein_sequences(
     if max_prots and max_prots > 0:
         protein_sequences = protein_sequences[:max_prots]
 
+    sv_rescue_reports = literal_rescue_reports
+    if sv_rescue_targets and (rescue_unmapped_oea or rescue_unmapped_tail):
+        rescued_sv, junction_reports = _run_unmapped_rescue_for_targets(
+            alignment_file,
+            sv_rescue_targets,
+            rescue_unmapped_oea=rescue_unmapped_oea,
+            rescue_unmapped_tail=rescue_unmapped_tail,
+        )
+        if junction_reports is not None:
+            sv_rescue_reports = junction_reports
+        existing_event_segs = {
+            sa[0]
+            for rd in all_event_reads.values()
+            for sa in (getattr(rd, "source_alignments", ()) or ())
+        }
+        for rr in rescued_sv:
+            if rr.segment_identity in existing_event_segs:
+                continue
+            existing_event_segs.add(rr.segment_identity)
+            rescued_ar = AlleleRead(
+                prefix="",
+                allele=rr.screened_sequence,
+                suffix="",
+                name=rr.segment_identity[1],
+                source_alignments=((rr.segment_identity, not bool(rr.sam_flag & 256)),),
+            )
+            all_event_reads.setdefault(rescued_ar.source_alignments, rescued_ar)
+
     if not all_event_reads and not protein_sequences and literal_read_evidence is not None:
         read_evidence = literal_read_evidence
     else:
@@ -896,6 +1256,8 @@ def reconstruct_sv_protein_sequences(
         views=view_results,
         exploratory_orfs=exploratory_exports if include_exploratory_orfs else None,
     )
+    if sv_rescue_reports is not None:
+        sv_rna_summary["unmapped_rescue"] = sv_rescue_reports
     return variant, read_evidence, protein_sequences, sv_rna_summary
 
 

@@ -14,7 +14,7 @@
 
 from importlib import import_module
 
-__version__ = "2.7.0"
+__version__ = "2.8.0"
 
 # Lazily resolved top-level public API so importing ``isovar`` (or its CLI)
 # stays fast and avoids loading heavy runtime dependencies until needed.
@@ -194,7 +194,20 @@ _LAZY_EXPORTS = {
     "antigen_gene_selection": (".antigen_targets", "antigen_gene_selection"),
     "prepare_antigen_reference": (".antigen_targets", "prepare_antigen_reference"),
     "reconstruct_viral_sequences": (".viral_sequences", "reconstruct_viral_sequences"),
+    "rescue_viral_from_unmapped": (".viral_sequences", "rescue_viral_from_unmapped"),
     "write_viral_fasta": (".viral_sequences", "write_viral_fasta"),
+    "RescueTarget": (".unmapped_rescue", "RescueTarget"),
+    "RescuedRead": (".unmapped_rescue", "RescuedRead"),
+    "UnmappedRescueReport": (".unmapped_rescue", "UnmappedRescueReport"),
+    "RescueBaitIndex": (".unmapped_rescue", "RescueBaitIndex"),
+    "screen_unmapped_read": (".unmapped_rescue", "screen_unmapped_read"),
+    "rescue_oea_unmapped_mates": (".unmapped_rescue", "rescue_oea_unmapped_mates"),
+    "rescue_oea_at_loci": (".unmapped_rescue", "rescue_oea_at_loci"),
+    "rescue_unmapped_tail": (".unmapped_rescue", "rescue_unmapped_tail"),
+    "viral_rescue_targets_from_fasta": (".unmapped_rescue", "viral_rescue_targets_from_fasta"),
+    "insertion_rescue_target": (".unmapped_rescue", "insertion_rescue_target"),
+    "sv_junction_rescue_target": (".unmapped_rescue", "sv_junction_rescue_target"),
+    "variant_window_rescue_target": (".unmapped_rescue", "variant_window_rescue_target"),
     "write_viral_proteins": (".viral_coding", "write_viral_proteins"),
     "quantify_antigen_isoforms": (".isoform_quantification", "quantify_antigen_isoforms"),
     "add_isoform_abundances": (".isoform_quantification", "add_isoform_abundances"),
