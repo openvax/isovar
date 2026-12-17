@@ -268,6 +268,10 @@ def greedy_merge_helper(
         return list(variant_sequences), False
 
     obs_masks, needs_exact = _precompute_observation_group_masks(variant_sequences)
+    obs_counts = [
+        len(observation_groups(seq.reads)) if exact else mask.bit_count()
+        for seq, mask, exact in zip(variant_sequences, obs_masks, needs_exact)
+    ]
 
     # Score all valid pairwise merges without materializing VariantSequence
     # objects for pairs that will be discarded when a better merge wins.
@@ -281,17 +285,22 @@ def greedy_merge_helper(
                 n_obs = len(observation_groups(left.reads | right.reads))
             else:
                 n_obs = (obs_masks[i] | obs_masks[j]).bit_count()
-            candidates.append((overlap, n_obs, i, j))
+            min_side = obs_counts[i] if obs_counts[i] < obs_counts[j] else obs_counts[j]
+            candidates.append((overlap, n_obs, min_side, i, j))
 
     if not candidates:
         return list(variant_sequences), False
 
-    # Largest overlap first, then most reads, then canonical sequence indices.
-    candidates.sort(key=lambda c: (-c[0], -c[1], c[2], c[3]))
+    # Prefer the largest overlapping base-observation support (min_side * overlap)
+    # so multi-read consensus tiles always merge with each other before a 1-read
+    # sequencing error with a +1 bp longer flank can hijack a clean contig (#842).
+    # For equal-support inputs (e.g. unit singletons), min_side is identical and
+    # overlap length decides exactly as before.
+    candidates.sort(key=lambda c: (-(c[2] * c[0]), -c[1], -c[0], c[3], c[4]))
 
     used = set()
     merged_variant_sequences = []
-    for overlap, n_reads, i, j in candidates:
+    for overlap, n_reads, _min_side, i, j in candidates:
         if i in used or j in used:
             continue
         used.add(i)
@@ -327,21 +336,19 @@ def greedy_merge(
     variant_sequences = list(variant_sequences)
     intermediate_candidates = []
 
-    def preserve_candidates(candidates):
-        intermediate_candidates[:] = merge_identical_sequences(
-            intermediate_candidates + list(candidates))
-
     if preserve_intermediate_candidates:
-        preserve_candidates(variant_sequences)
+        intermediate_candidates.extend(variant_sequences)
     merged_any = True
     while merged_any:
         variant_sequences, merged_any = greedy_merge_helper(
             variant_sequences,
             min_overlap_size=min_overlap_size)
         if preserve_intermediate_candidates and merged_any:
-            preserve_candidates(variant_sequences)
+            intermediate_candidates.extend(variant_sequences)
     if preserve_intermediate_candidates:
-        return sorted(intermediate_candidates, key=_candidate_sort_key)
+        return sorted(
+            merge_identical_sequences(intermediate_candidates),
+            key=_candidate_sort_key)
     return variant_sequences
 
 
@@ -423,12 +430,22 @@ def collapse_substrings(variant_sequences):
             return True
         return False
 
-    # Longest first, with content-based ties so an ambiguous contained read
-    # is always assigned to the same parent regardless of input order.
+    # Longest first, then highest observation-group support so high-support
+    # consensus sequences absorb shorter contained reads before rare equal-length
+    # sequencing errors that happen to sort earlier alphabetically (#842).
+    # Content-based ties remain deterministic regardless of input order.
     n_strictly_longer = 0
-    for short_variant_sequence in sorted(
-            variant_sequences,
-            key=lambda seq: (-len(seq), _candidate_sort_key(seq))):
+    obs_by_idx = [len(observation_groups(seq.reads)) for seq in variant_sequences]
+    ordered_indices = sorted(
+        range(len(variant_sequences)),
+        key=lambda idx: (
+            -len(variant_sequences[idx]),
+            -obs_by_idx[idx],
+            _candidate_sort_key(variant_sequences[idx]),
+        ),
+    )
+    for orig_idx in ordered_indices:
+        short_variant_sequence = variant_sequences[orig_idx]
         seq_len = len(short_variant_sequence)
         if current_len is not None and seq_len < current_len:
             n_strictly_longer += len(pending_for_longer_index)

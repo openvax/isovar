@@ -581,6 +581,17 @@ class ProteinSequenceCreator:
             "Full mutant cDNA sequence: %s (len=%d)",
             variant_sequence.sequence,
             len(variant_sequence))
+        filtered_sequence = variant_sequence.filter_to_consensus_alignment(
+            reverse=(reference_context.strand == "-"),
+            min_coverage=self.min_variant_sequence_coverage,
+        )
+        if filtered_sequence is None:
+            logger.debug(
+                "Unable to resolve consensus aligned coordinates for %s",
+                variant_sequence,
+            )
+            return None
+        variant_sequence = filtered_sequence
         variant_orf = match_variant_sequence_to_reference_context(
             variant_sequence,
             reference_context,
