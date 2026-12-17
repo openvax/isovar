@@ -42,6 +42,7 @@ from .allele_read_helpers import (
 from .assembly import iterative_overlap_assembly, merge_identical_sequences
 from .genetic_code import translate_cdna
 from .protein_sequence_helpers import (
+    distinct_reading_frame_protein_sequences,
     sort_protein_sequences,
     group_equivalent_translations,
     validate_protein_sequence_preference,
@@ -840,7 +841,9 @@ class ProteinSequenceCreator:
             min_support_fraction=self.min_protein_sequence_support_fraction)
 
         if self.max_protein_sequences_per_variant:
-            protein_sequences = protein_sequences[:self.max_protein_sequences_per_variant]
+            num_frames = len(distinct_reading_frame_protein_sequences(protein_sequences))
+            limit = max(self.max_protein_sequences_per_variant, num_frames)
+            protein_sequences = protein_sequences[:limit]
         return protein_sequences
 
     def protein_sequences_from_read_evidence_generator(
