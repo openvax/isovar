@@ -107,9 +107,10 @@ def count_reads(reads):
     identities = set()
     legacy_count = 0
     for read in reads:
-        keys = source_read_ids(read)
-        if keys:
-            identities.update(keys)
+        alignments = getattr(read, "source_alignments", ())
+        if alignments:
+            for key, _ in alignments:
+                identities.add(key)
         else:
             legacy_count += getattr(read, "source_read_count", 1)
     return len(identities) + legacy_count
@@ -144,9 +145,10 @@ def fragment_ids(reads):
     """Read-group-aware fragment keys, with raw names for legacy objects."""
     result = set()
     for read in reads:
-        keys = source_read_ids(read)
-        if keys:
-            result.update(key[:2] for key in keys)
+        alignments = getattr(read, "source_alignments", ())
+        if alignments:
+            for key, _ in alignments:
+                result.add(key[:2])
         else:
             result.add(getattr(read, "name", read))
     return result

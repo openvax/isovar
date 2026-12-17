@@ -1330,11 +1330,12 @@
         },
         "stages": {
           "stage": "independent_protein_validation",
+          "translations_without_mutation": 8,
           "translations_with_mutation": 37,
           "reference_matching_rejected": 10,
           "reference_context_count": 1,
-          "translation_count": 37,
-          "rna_candidate_count": 47
+          "translation_count": 45,
+          "rna_candidate_count": 55
         },
         "passes_all_filters": true,
         "filter_values": {
@@ -1366,8 +1367,8 @@
             "contains_mutation": true,
             "frameshift": false,
             "ends_with_stop_codon": false,
-            "supporting_reads": 35,
-            "supporting_template_names": 35,
+            "supporting_reads": 36,
+            "supporting_template_names": 36,
             "supporting_read_names": [
               "050f0f95-9578-44f7-a831-1edb1fbbc2df_0",
               "07b08431-3373-411a-b92d-eb3bb7f0a7c2_0",
@@ -1403,10 +1404,11 @@
               "907ce335-4fef-4b37-b39e-f63ef15621ea_0",
               "c838dea2-aee5-45fd-9f43-bc941f96a1a4_0",
               "d0309e67-08bc-4d12-bf02-74ae2648eed2_0",
-              "f97e20b0-8503-437b-bfac-dfe1a59afbce_0"
+              "f97e20b0-8503-437b-bfac-dfe1a59afbce_0",
+              "fcff774f-3152-48c5-9b1b-17a18bcb5a1d_0"
             ],
             "retained_cdna_min_coverages": [
-              28
+              29
             ],
             "mutation_containing_peptide_windows": 25,
             "checks": [
@@ -1503,11 +1505,12 @@
         },
         "stages": {
           "stage": "independent_protein_validation",
+          "translations_without_mutation": 8,
           "translations_with_mutation": 37,
           "reference_matching_rejected": 10,
           "reference_context_count": 1,
-          "translation_count": 37,
-          "rna_candidate_count": 47
+          "translation_count": 45,
+          "rna_candidate_count": 55
         },
         "passes_all_filters": true,
         "filter_values": {
@@ -1539,8 +1542,8 @@
             "contains_mutation": true,
             "frameshift": false,
             "ends_with_stop_codon": false,
-            "supporting_reads": 35,
-            "supporting_template_names": 35,
+            "supporting_reads": 36,
+            "supporting_template_names": 36,
             "supporting_read_names": [
               "050f0f95-9578-44f7-a831-1edb1fbbc2df_0",
               "07b08431-3373-411a-b92d-eb3bb7f0a7c2_0",
@@ -1576,10 +1579,11 @@
               "907ce335-4fef-4b37-b39e-f63ef15621ea_0",
               "c838dea2-aee5-45fd-9f43-bc941f96a1a4_0",
               "d0309e67-08bc-4d12-bf02-74ae2648eed2_0",
-              "f97e20b0-8503-437b-bfac-dfe1a59afbce_0"
+              "f97e20b0-8503-437b-bfac-dfe1a59afbce_0",
+              "fcff774f-3152-48c5-9b1b-17a18bcb5a1d_0"
             ],
             "retained_cdna_min_coverages": [
-              28
+              29
             ],
             "mutation_containing_peptide_windows": 25,
             "checks": [
@@ -21576,10 +21580,11 @@
         },
         "stages": {
           "stage": "independent_protein_validation",
+          "reference_matching_rejected": 7,
           "translations_with_mutation": 72,
           "reference_context_count": 1,
           "translation_count": 72,
-          "rna_candidate_count": 72
+          "rna_candidate_count": 79
         },
         "passes_all_filters": true,
         "filter_values": {
@@ -21751,10 +21756,11 @@
         },
         "stages": {
           "stage": "independent_protein_validation",
+          "reference_matching_rejected": 7,
           "translations_with_mutation": 72,
           "reference_context_count": 1,
           "translation_count": 72,
-          "rna_candidate_count": 72
+          "rna_candidate_count": 79
         },
         "passes_all_filters": true,
         "filter_values": {

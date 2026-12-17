@@ -100,11 +100,180 @@ def group_unique_sequences(
     return groups
 
 
-# Flank quality-trimming geometry constants (#834).
+# Flank quality-trimming geometry constants (#834, unified terminal/column trim).
 _FLANK_OSCILLATION_RADIUS = 75
 _FLANK_OSCILLATION_MIN_INTERIOR_DIPS = 7
 _DANGLING_INDEL_MAX_TAIL = 12
 _DANGLING_INDEL_MAX_REF_GAP = 20
+_COLUMN_CONSENSUS_MIN_FRAGMENTS = 3
+_SYSTEMATIC_LOW_Q_MIN_BASE_FRACTION = 0.9
+_SYSTEMATIC_LOW_Q_MIN_DIP_FRACTION = 0.5
+
+
+def _read_fragment_key(read):
+    """Read-group-aware fragment key for one AlleleRead without allocating sets."""
+    alignments = getattr(read, "source_alignments", ())
+    if alignments:
+        return alignments[0][0][:2]
+    return getattr(read, "name", read)
+
+
+def _mott_usable_interval(qualities, threshold):
+    """Return ``[left, right)`` after Mott/BWA inward terminal quality trimming.
+
+    Walks inward from both read ends maximizing ``sum(threshold - q)``.
+    Monotonic terminal decay and Illumina Q=2 B-tails climb monotonically and
+    are cleanly stripped, while interior low-Q dips that recover outward (such
+    as Dorado RNA004 modified-base dips or ONT direct-RNA pore oscillations)
+    stay negative and are never amputated.
+    """
+    n = len(qualities)
+    running = 0
+    best = 0
+    right = n
+    for i in range(n - 1, -1, -1):
+        q = qualities[i]
+        if q is None:
+            break
+        running += threshold - q
+        if running <= 0:
+            break
+        if running >= best:
+            best = running
+            right = i
+
+    running = 0
+    best = 0
+    left = 0
+    for i in range(right):
+        q = qualities[i]
+        if q is None:
+            break
+        running += threshold - q
+        if running <= 0:
+            break
+        if running >= best:
+            best = running
+            left = i + 1
+
+    return left, right
+
+
+def _mott_covers_variant(mott_left, mott_right, plen, alen):
+    """True when the Mott-trimmed usable read still covers the focal allele."""
+    if alen > 0:
+        return mott_left <= plen and mott_right >= plen + alen
+    # Deletion junction lies at interbase offset ``plen``: require at least one
+    # immediately adjacent surviving base touching the junction from either side.
+    return mott_left <= plen <= mott_right and mott_right > mott_left
+
+
+def _read_genomic_positions(read):
+    """Map query index -> 0-based genomic coordinate for aligned bases."""
+    blocks = read.reference_blocks
+    if not blocks:
+        return None
+    mapping = {}
+    for qs, qe, rs, re in blocks:
+        blen = qe - qs if (qe - qs) < (re - rs) else (re - rs)
+        for offset in range(blen):
+            mapping[qs + offset] = rs + offset
+    return mapping
+
+
+def _slice_allele_read(read, start, end):
+    """Return ``read`` sliced to ``[start, end)``, or the exact object if unchanged."""
+    if start == 0 and end == len(read.sequence):
+        return read
+    plen = len(read.prefix)
+    alen = len(read.allele)
+    p_keep = plen - start
+    s_keep = end - (plen + alen)
+    qualities = getattr(read, "quality_scores", None)
+    return AlleleRead(
+        prefix=read.prefix[start:] if p_keep else "",
+        allele=read.allele,
+        suffix=read.suffix[:s_keep] if s_keep > 0 else "",
+        name=read.name,
+        source_read_count=read.source_read_count,
+        reference_blocks=AlleleRead._slice_reference_blocks(
+            read.reference_blocks, start, end
+        ),
+        splice_junctions=read.splice_junctions,
+        compatible_transcript_ids=read.compatible_transcript_ids,
+        source_alignments=read.source_alignments,
+        source_alignment_paths=read.source_alignment_paths,
+        source_read_views=read.source_read_views,
+        quality_scores=qualities[start:end] if qualities is not None else None,
+        source_allele_qualities=read.source_allele_qualities,
+        is_secondary=getattr(read, "is_secondary", None),
+    )
+
+
+def _systematic_low_quality_columns(reads, min_flank_base_quality):
+    """Find aligned genomic coordinates with systematic low-Q consensus dips.
+
+    Protects reproducible chemistry/modification dips (e.g. Dorado RNA004 SUP
+    m6A or pseudouridine sites) where at least ``_COLUMN_CONSENSUS_MIN_FRAGMENTS``
+    independent fragments cover the coordinate, at least half show
+    ``Q < min_flank_base_quality`` at that exact coordinate, and at least 90%
+    agree on the same base. Stochastic per-read sequencing errors never satisfy
+    both conditions and continue to trim cleanly.
+    """
+    lowq_frags = defaultdict(set)
+    for read in reads:
+        qualities = getattr(read, "quality_scores", None)
+        blocks = read.reference_blocks
+        if qualities is None or not blocks:
+            continue
+        fid = _read_fragment_key(read)
+        for qs, qe, rs, re in blocks:
+            blen = qe - qs if (qe - qs) < (re - rs) else (re - rs)
+            for offset in range(blen):
+                q = qualities[qs + offset]
+                if q is not None and q < min_flank_base_quality:
+                    lowq_frags[rs + offset].add(fid)
+
+    min_dip_frags = max(
+        2,
+        int(-(-_COLUMN_CONSENSUS_MIN_FRAGMENTS * _SYSTEMATIC_LOW_Q_MIN_DIP_FRACTION // 1)),
+    )
+    candidates = {
+        gpos for gpos, fset in lowq_frags.items() if len(fset) >= min_dip_frags
+    }
+    if not candidates:
+        return {}
+
+    all_frags = defaultdict(set)
+    base_votes = defaultdict(lambda: defaultdict(set))
+    for read in reads:
+        qualities = getattr(read, "quality_scores", None)
+        blocks = read.reference_blocks
+        if qualities is None or not blocks:
+            continue
+        fid = _read_fragment_key(read)
+        seq = read.sequence
+        for qs, qe, rs, re in blocks:
+            blen = qe - qs if (qe - qs) < (re - rs) else (re - rs)
+            for offset in range(blen):
+                gpos = rs + offset
+                if gpos in candidates:
+                    all_frags[gpos].add(fid)
+                    base_votes[gpos][seq[qs + offset]].add(fid)
+
+    protected = {}
+    for gpos in candidates:
+        n_frags = len(all_frags[gpos])
+        if n_frags < _COLUMN_CONSENSUS_MIN_FRAGMENTS:
+            continue
+        if len(lowq_frags[gpos]) / n_frags < _SYSTEMATIC_LOW_Q_MIN_DIP_FRACTION:
+            continue
+        best_base, best_fset = max(
+            base_votes[gpos].items(), key=lambda kv: (len(kv[1]), kv[0])
+        )
+        if len(best_fset) / n_frags >= _SYSTEMATIC_LOW_Q_MIN_BASE_FRACTION:
+            protected[gpos] = best_base
+    return protected
 
 
 def _count_interior_low_quality_dips(qualities, plen, alen, min_flank_base_quality):
@@ -193,50 +362,91 @@ def _trim_back_dangling_indel(
 
 
 def trim_low_quality_flanks(allele_reads, min_flank_base_quality):
-    """Trim low-quality flanking bases outward from the variant locus.
+    """Trim low-quality flanking bases using modality-agnostic terminal and column rules.
 
     Mirrors ``trim_N_nucleotides`` using per-base Phred qualities so low-quality
-    read-end decay (e.g. Illumina Q2-Q9 tails or ONT Kit14 quality error bursts)
-    does not fracture consensus read support or inflate unique assembly
-    substrings.
+    read-end decay (e.g. Illumina Q2-Q9 tails, Illumina Q=2 B-tails, or ONT
+    Kit14 error bursts) does not fracture consensus read support or inflate
+    unique assembly substrings.
 
-    Two safeguards prevent truncation on nanopore data (#834):
-    - When at least half of quality-bearing reads at the locus exhibit pervasive
-      interior low-Q oscillations (7+ distinct dips within +/-75 bp that recover
-      back to ``>= min_flank_base_quality``, typical of native ONT direct-RNA),
-      outward single-base trimming is skipped so valid coding windows are not
-      amputated.
-    - Whenever a flank is trimmed at a low-Q base, the trim boundary is pulled
-      back past any short dangling non-intron CIGAR indel block so shifted
-      homopolymer tails cannot merge into clean candidates and poison
+    Safeguards across sequencing chemistries:
+    - **Native ONT direct-RNA oscillations (#834):** when at least half of
+      quality-bearing reads at the locus exhibit pervasive interior low-Q
+      oscillations (7+ distinct dips within +/-75 bp that recover outward to
+      ``>= min_flank_base_quality``), outward single-base trimming is skipped so
+      valid coding windows are not amputated.
+    - **Systematic site-specific low-Q dips (e.g. Dorado RNA004 m6A/pseudouridine):**
+      aligned genomic coordinates where >=3 independent fragments show both a
+      systematic low-Q dip (>=50% of fragments below threshold) and >=90% base
+      consensus are stepped over rather than terminating flank extension.
+    - **Terminal low-Q B-tails covering the variant allele (e.g. Illumina Q=2
+      B-tails on EPHB4):** Mott/BWA inward terminal trimming identifies reads
+      whose focal variant allele sits inside a degraded terminal tail. When
+      clean variant-spanning reads exist at the locus, those dead-tail reads
+      are excluded from cDNA consensus assembly (never laundered into support
+      and never allowed to veto full-length consensus, while remaining intact
+      in raw ``ReadEvidence.alt_reads``); if every read at the locus is low-Q,
+      all reads are retained unchanged. Reads whose variant base is an isolated
+      low-Q dip flanked by high-Q sequence have their flanks trimmed normally.
+    - **Dangling post-indel homopolymer tails (#834):** whenever a flank is
+      trimmed at a low-Q base, the boundary is pulled back past any short
+      non-intron CIGAR indel block so shifted homopolymer tails cannot poison
       ``aligned_reference_prefix``.
 
     The variant allele itself is never modified. Reads with ``quality_scores``
-    unavailable (``None``) or whose flanking bases all meet the threshold are
+    unavailable (``None``) or whose flanking bases require no trimming are
     returned as the exact original objects.
     """
     reads = list(allele_reads)
     if not min_flank_base_quality or min_flank_base_quality <= 0:
         return reads
+
     q_read_count = 0
     oscillating_count = 0
+    clean_reads = []
+    btail_flags = []
+
     for read in reads:
         qualities = getattr(read, "quality_scores", None)
         if qualities is None:
+            clean_reads.append(read)
+            btail_flags.append(False)
             continue
         q_read_count += 1
+        plen = len(read.prefix)
+        alen = len(read.allele)
         if (
             _count_interior_low_quality_dips(
-                qualities, len(read.prefix), len(read.allele), min_flank_base_quality
+                qualities, plen, alen, min_flank_base_quality
             )
             >= _FLANK_OSCILLATION_MIN_INTERIOR_DIPS
         ):
             oscillating_count += 1
-    if q_read_count > 0 and oscillating_count * 2 >= q_read_count:
+        mott_left, mott_right = _mott_usable_interval(qualities, min_flank_base_quality)
+        if _mott_covers_variant(mott_left, mott_right, plen, alen):
+            clean_reads.append(read)
+            btail_flags.append(False)
+        else:
+            btail_flags.append(True)
+
+    if q_read_count == 0 or oscillating_count * 2 >= q_read_count:
         return reads
 
+    # Never empty a locus where every read's variant allele sits in a low-Q tail.
+    has_clean_reads = bool(clean_reads)
+    active_reads = [
+        read for read, is_btail in zip(reads, btail_flags)
+        if not (is_btail and has_clean_reads)
+    ]
+    protected_cols = _systematic_low_quality_columns(active_reads, min_flank_base_quality)
+
     trimmed = []
-    for read in reads:
+    for read, is_btail in zip(reads, btail_flags):
+        if is_btail:
+            if has_clean_reads:
+                continue
+            trimmed.append(read)
+            continue
         qualities = getattr(read, "quality_scores", None)
         if qualities is None:
             trimmed.append(read)
@@ -244,26 +454,26 @@ def trim_low_quality_flanks(allele_reads, min_flank_base_quality):
         plen = len(read.prefix)
         alen = len(read.allele)
         slen = len(read.suffix)
-        # Never erase flanks on reads whose variant allele itself fails the quality
-        # threshold; doing so would turn a low-quality discordant read into a
-        # vacuous empty-flank match against every candidate sequence.
-        if any(
-            q is not None and q < min_flank_base_quality
-            for q in qualities[plen : plen + alen]
-        ):
-            trimmed.append(read)
-            continue
+        seq = read.sequence
+        gmap = _read_genomic_positions(read) if protected_cols else None
+
         p_keep = 0
         for step in range(1, plen + 1):
-            q = qualities[plen - step]
+            idx = plen - step
+            q = qualities[idx]
             if q is not None and q < min_flank_base_quality:
-                break
+                gpos = gmap.get(idx) if gmap is not None else None
+                if gpos is None or protected_cols.get(gpos) != seq[idx]:
+                    break
             p_keep = step
         s_keep = 0
         for step in range(slen):
-            q = qualities[plen + alen + step]
+            idx = plen + alen + step
+            q = qualities[idx]
             if q is not None and q < min_flank_base_quality:
-                break
+                gpos = gmap.get(idx) if gmap is not None else None
+                if gpos is None or protected_cols.get(gpos) != seq[idx]:
+                    break
             s_keep = step + 1
         if p_keep == 0 and s_keep == 0 and (plen > 0 or slen > 0):
             trimmed.append(read)
@@ -277,34 +487,14 @@ def trim_low_quality_flanks(allele_reads, min_flank_base_quality):
             plen,
             alen,
             trim_left=(start > 0),
-            trim_right=(end < len(read.sequence)),
+            trim_right=(end < len(seq)),
         )
         p_keep = plen - start
         s_keep = end - (plen + alen)
         if p_keep == 0 and s_keep == 0 and (plen > 0 or slen > 0):
             trimmed.append(read)
             continue
-        if start == 0 and end == len(read.sequence):
-            trimmed.append(read)
-            continue
-        trimmed.append(AlleleRead(
-            prefix=read.prefix[start:] if p_keep else "",
-            allele=read.allele,
-            suffix=read.suffix[:s_keep],
-            name=read.name,
-            source_read_count=read.source_read_count,
-            reference_blocks=AlleleRead._slice_reference_blocks(
-                read.reference_blocks, start, end
-            ),
-            splice_junctions=read.splice_junctions,
-            compatible_transcript_ids=read.compatible_transcript_ids,
-            source_alignments=read.source_alignments,
-            source_alignment_paths=read.source_alignment_paths,
-            source_read_views=read.source_read_views,
-            quality_scores=qualities[start:end],
-            source_allele_qualities=read.source_allele_qualities,
-            is_secondary=getattr(read, "is_secondary", None),
-        ))
+        trimmed.append(_slice_allele_read(read, start, end))
     return trimmed
 
 

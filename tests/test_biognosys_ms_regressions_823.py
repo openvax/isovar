@@ -402,8 +402,10 @@ def test_trim_low_quality_flanks_preserves_allele_and_slices_blocks():
     assert trimmed.quality_scores == (30, 30, 30, 30, 30, 30, 30, 30, 30)
     assert trimmed.reference_blocks == ((0, 9, 103, 112),)
 
-    # Reads whose variant allele itself fails the quality floor are NOT trimmed,
-    # so discordant low-Q reads cannot become vacuous empty-flank matches.
+    # Reads whose variant allele itself sits inside a dead terminal low-Q tail
+    # (Mott inward trimming consumes the variant locus) are excluded from cDNA
+    # assembly when clean variant-spanning reads exist, and retained untouched
+    # when every read at the locus is low-Q.
     low_allele = AlleleRead(
         prefix="ACGT", allele="G", suffix="TTGG", name="r_low_allele", quality_scores=(0,) * 9
     )
@@ -411,7 +413,8 @@ def test_trim_low_quality_flanks_preserves_allele_and_slices_blocks():
     hq = AlleleRead(prefix="ACGT", allele="G", suffix="TTGG", name="r2", quality_scores=(30,) * 9)
     noq = AlleleRead(prefix="ACGT", allele="G", suffix="TTGG", name="r3", quality_scores=None)
     out = trim_low_quality_flanks([hq, noq, low_allele], min_flank_base_quality=10)
-    assert out[0] is hq and out[1] is noq and out[2] is low_allele
+    assert len(out) == 2 and out[0] is hq and out[1] is noq
+    assert trim_low_quality_flanks([low_allele], min_flank_base_quality=10) == [low_allele]
 
 
 def test_low_quality_flank_errors_do_not_truncate_balanced_49aa_protein(monkeypatch):

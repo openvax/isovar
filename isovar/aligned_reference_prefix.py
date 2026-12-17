@@ -1,6 +1,7 @@
 """Transfer local coding phase through observed, transcript-compatible alignments."""
 
 from bisect import bisect_right
+from functools import lru_cache
 from itertools import accumulate
 
 from .dna import reverse_complement_dna
@@ -63,6 +64,18 @@ class SplicedCoordinates:
         return self.before[-1] - 1 - before if self.reverse else before
 
 
+class _ExonIntervalAdapter:
+    __slots__ = ("exon_intervals",)
+
+    def __init__(self, exon_intervals):
+        self.exon_intervals = exon_intervals
+
+
+@lru_cache(maxsize=4096)
+def _cached_spliced_coordinates(exon_intervals, reverse):
+    return SplicedCoordinates(_ExonIntervalAdapter(exon_intervals), reverse)
+
+
 def aligned_reference_prefix(variant_sequence, reference_context):
     """Return RNA/reference prefixes, first-codon offset and edit distance.
 
@@ -92,7 +105,10 @@ def aligned_reference_prefix(variant_sequence, reference_context):
     g_start, g_end = base0_interval_for_variant(reference_context.variant)
     results = set()
     for transcript in reference_context.transcripts:
-        spliced = SplicedCoordinates(transcript, reverse)
+        spliced = _cached_spliced_coordinates(
+            tuple((start, end) for start, end in transcript.exon_intervals),
+            reverse,
+        )
         reference_start = spliced.boundary(g_end if reverse else g_start) - len(reference)
         pairs = {}
         for q, g in mappings.items():

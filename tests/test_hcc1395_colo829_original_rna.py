@@ -29,7 +29,9 @@ def test_colo829_naxd_original_rna_mutant_protein():
     assert protein.amino_acids == "DADGLWLVAQQPALIHGYRKAVLTSNHVEFSRLYDAVLRGPMDSDDSHG"
     assert (protein.mutation_start_idx, protein.mutation_end_idx) == (24, 25)
     assert protein.amino_acids[24:25] == "S"
-    assert protein.num_supporting_fragments == 66
+    # Mott inward trimming excludes 2 reads whose variant base sits inside a dead
+    # Illumina Q=2 B-tail from cDNA assembly while preserving all 81 raw alt_reads.
+    assert protein.num_supporting_fragments == 64
 
 
 def test_hcc1395_prdx5_direct_rna_support_without_default_translation():

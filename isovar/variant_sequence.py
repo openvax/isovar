@@ -23,8 +23,6 @@ interior) or the entire sequence may be discarded (if a variant base falls
 below the threshold).
 """
 
-from collections import defaultdict
-
 import numpy as np
 
 
@@ -33,6 +31,26 @@ from .logging import get_logger
 from .read_identity import alignment_constraints, compatible_alignments, observation_groups
 
 logger = get_logger(__name__)
+_EMPTY_PLACEMENT = object()
+
+
+def _iter_merged_spans(flat_spans):
+    """Yield disjoint sorted ``(lo, hi)`` spans from a flat ``[lo, hi, ...]`` list."""
+    if len(flat_spans) == 2:
+        yield flat_spans[0], flat_spans[1]
+        return
+    pairs = sorted(
+        (flat_spans[i], flat_spans[i + 1]) for i in range(0, len(flat_spans), 2)
+    )
+    cur_lo, cur_hi = pairs[0]
+    for lo, hi in pairs[1:]:
+        if lo <= cur_hi:
+            if hi > cur_hi:
+                cur_hi = hi
+        else:
+            yield cur_lo, cur_hi
+            cur_lo, cur_hi = lo, hi
+    yield cur_lo, cur_hi
 
 
 class VariantSequence(ValueObject):
@@ -406,30 +424,105 @@ class VariantSequence(ValueObject):
         """
         # getattr: sequences pickled before this slot existed lack it.
         if getattr(self, "_aligned_positions_cache", None) is None:
-            placements = defaultdict(set)
             seq_len = len(self)
             prefix_len = len(self.prefix)
-            # Deduplicate identical (read prefix length, reference_blocks) before
-            # expanding per-base genomic positions; at high depth thousands of
-            # reads share the exact same exon alignment blocks (#89).
+            # Deduplicate identical (read prefix length, reference_blocks) and
+            # collapse all blocks sharing the same genomic-to-sequence offset
+            # delta ``g0 - q0 - shift`` into merged spans before filling offsets.
             unique_layouts = {
                 (len(read.prefix), read.reference_blocks)
                 for read in self.reads
             }
+            spans_by_delta = {}
             for read_prefix_len, ref_blocks in unique_layouts:
                 shift = prefix_len - read_prefix_len
                 previous_end = None
                 for q0, q1, g0, _ in ref_blocks:
                     # Query bases between blocks are insertions, not unobserved.
-                    start = q0 if previous_end is None else previous_end
-                    lo = start if start > -shift else -shift
-                    hi = q1 if q1 < seq_len - shift else seq_len - shift
-                    for query in range(lo, hi):
-                        placements[shift + query].add(g0 + query - q0 if query >= q0 else None)
+                    if previous_end is not None and previous_end < q0:
+                        ins_lo = previous_end + shift
+                        if ins_lo < 0:
+                            ins_lo = 0
+                        ins_hi = q0 + shift
+                        if ins_hi > seq_len:
+                            ins_hi = seq_len
+                        if ins_lo < ins_hi:
+                            existing = spans_by_delta.get(None)
+                            if existing is None:
+                                spans_by_delta[None] = [ins_lo, ins_hi]
+                            elif len(existing) == 2 and ins_lo <= existing[1] and ins_hi >= existing[0]:
+                                if ins_lo < existing[0]:
+                                    existing[0] = ins_lo
+                                if ins_hi > existing[1]:
+                                    existing[1] = ins_hi
+                            else:
+                                existing.append(ins_lo)
+                                existing.append(ins_hi)
+                    block_start = q0 if (previous_end is None or previous_end <= q0) else previous_end
+                    blk_lo = block_start + shift
+                    if blk_lo < 0:
+                        blk_lo = 0
+                    blk_hi = q1 + shift
+                    if blk_hi > seq_len:
+                        blk_hi = seq_len
+                    if blk_lo < blk_hi:
+                        delta = g0 - q0 - shift
+                        existing = spans_by_delta.get(delta)
+                        if existing is None:
+                            spans_by_delta[delta] = [blk_lo, blk_hi]
+                        elif len(existing) == 2 and blk_lo <= existing[1] and blk_hi >= existing[0]:
+                            if blk_lo < existing[0]:
+                                existing[0] = blk_lo
+                            if blk_hi > existing[1]:
+                                existing[1] = blk_hi
+                        else:
+                            existing.append(blk_lo)
+                            existing.append(blk_hi)
                     previous_end = q1
-            self._aligned_positions_cache = tuple(
-                tuple(sorted(placements[offset], key=lambda g: (g is None, g)))
-                if offset in placements else () for offset in range(seq_len))
+
+            first = [_EMPTY_PLACEMENT] * seq_len
+            multi = None
+            for delta, flat_spans in spans_by_delta.items():
+                if delta is None:
+                    for lo, hi in _iter_merged_spans(flat_spans):
+                        for offset in range(lo, hi):
+                            cur = first[offset]
+                            if cur is _EMPTY_PLACEMENT:
+                                first[offset] = None
+                            elif cur is not None:
+                                if multi is None:
+                                    multi = {offset: {cur, None}}
+                                elif offset in multi:
+                                    multi[offset].add(None)
+                                else:
+                                    multi[offset] = {cur, None}
+                else:
+                    for lo, hi in _iter_merged_spans(flat_spans):
+                        for offset in range(lo, hi):
+                            g = offset + delta
+                            cur = first[offset]
+                            if cur is _EMPTY_PLACEMENT:
+                                first[offset] = g
+                            elif cur != g:
+                                if multi is None:
+                                    multi = {offset: {cur, g}}
+                                elif offset in multi:
+                                    multi[offset].add(g)
+                                else:
+                                    multi[offset] = {cur, g}
+
+            empty = _EMPTY_PLACEMENT
+            if multi is None:
+                self._aligned_positions_cache = tuple(
+                    [() if v is empty else (v,) for v in first]
+                )
+            else:
+                self._aligned_positions_cache = tuple([
+                    tuple(sorted(multi[offset], key=lambda g: (g is None, g)))
+                    if offset in multi
+                    else (() if first[offset] is empty else (first[offset],))
+                    for offset in range(seq_len)
+                ])
         return self._aligned_positions_cache
 
     def min_coverage(self):

@@ -177,6 +177,73 @@ def _greedy_merge_candidate_pairs(
     return sorted(candidate_pairs)
 
 
+def _precompute_observation_group_masks(variant_sequences):
+    """Precompute per-sequence bitmasks for O(1) ``len(observation_groups(a | b))``.
+
+    Returns ``(obs_masks, needs_exact)`` where ``obs_masks[i]`` has one bit per
+    distinct observation-group key in ``variant_sequences[i].reads`` and
+    ``needs_exact[i]`` is True only when a segment key in sequence ``i`` belongs
+    to more than one distinct observation-group key across ``variant_sequences``
+    (e.g. a retained single-mate view coexisting with a merged-pair view of the
+    same segment), in which case pairwise scoring falls back to exact
+    ``observation_groups(left.reads | right.reads)``.
+    """
+    read_obs_key = {}
+    seg_to_obs_key = {}
+    shared_seg_keys = set()
+
+    for seq in variant_sequences:
+        for read in seq.reads:
+            if read in read_obs_key:
+                continue
+            alignments = getattr(read, "source_alignments", ())
+            if alignments:
+                if len(alignments) == 1:
+                    seg_key = alignments[0][0]
+                    obs_key = (0, seg_key)
+                    prev = seg_to_obs_key.get(seg_key)
+                    if prev is None:
+                        seg_to_obs_key[seg_key] = obs_key
+                    elif prev != obs_key:
+                        shared_seg_keys.add(seg_key)
+                else:
+                    seg_keys = frozenset(key for key, _ in alignments)
+                    obs_key = (1, seg_keys)
+                    for seg_key in seg_keys:
+                        prev = seg_to_obs_key.get(seg_key)
+                        if prev is None:
+                            seg_to_obs_key[seg_key] = obs_key
+                        elif prev != obs_key:
+                            shared_seg_keys.add(seg_key)
+            else:
+                obs_key = (2, read)
+            read_obs_key[read] = obs_key
+
+    obs_key_bit = {}
+    next_bit = 1
+    obs_masks = []
+    needs_exact = []
+    for seq in variant_sequences:
+        mask = 0
+        seq_needs_exact = False
+        for read in seq.reads:
+            obs_key = read_obs_key[read]
+            bit = obs_key_bit.get(obs_key)
+            if bit is None:
+                bit = next_bit
+                obs_key_bit[obs_key] = bit
+                next_bit <<= 1
+            mask |= bit
+            if shared_seg_keys and not seq_needs_exact:
+                for seg_key, _ in getattr(read, "source_alignments", ()):
+                    if seg_key in shared_seg_keys:
+                        seq_needs_exact = True
+                        break
+        obs_masks.append(mask)
+        needs_exact.append(seq_needs_exact)
+    return obs_masks, needs_exact
+
+
 def greedy_merge_helper(
         variant_sequences,
         min_overlap_size=MIN_VARIANT_SEQUENCE_ASSEMBLY_OVERLAP_SIZE):
@@ -194,17 +261,27 @@ def greedy_merge_helper(
     # between duplicate entries cannot change their support score.
     variant_sequences = sorted(
         merge_identical_sequences(variant_sequences), key=_candidate_sort_key)
+    candidate_pairs = _greedy_merge_candidate_pairs(
+        variant_sequences,
+        min_overlap_size=min_overlap_size)
+    if not candidate_pairs:
+        return list(variant_sequences), False
+
+    obs_masks, needs_exact = _precompute_observation_group_masks(variant_sequences)
+
     # Score all valid pairwise merges without materializing VariantSequence
     # objects for pairs that will be discarded when a better merge wins.
     candidates = []
-    for i, j in _greedy_merge_candidate_pairs(
-            variant_sequences,
-            min_overlap_size=min_overlap_size):
+    for i, j in candidate_pairs:
         left = variant_sequences[i]
         right = variant_sequences[j]
         overlap = left.merge_overlap_size(right, min_overlap_size=min_overlap_size)
         if overlap is not None:
-            candidates.append((overlap, len(observation_groups(left.reads | right.reads)), i, j))
+            if needs_exact[i] or needs_exact[j]:
+                n_obs = len(observation_groups(left.reads | right.reads))
+            else:
+                n_obs = (obs_masks[i] | obs_masks[j]).bit_count()
+            candidates.append((overlap, n_obs, i, j))
 
     if not candidates:
         return list(variant_sequences), False
