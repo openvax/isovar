@@ -168,6 +168,7 @@ def _run_phase1_for_variants(
     resolved_sample_id,
     resolved_library_ids,
     rna_source_name,
+    library_counts=None,
 ):
     effective_sample_id = resolved_sample_id or "sample"
     chunk_variants = [v for _, v in indexed_variants]
@@ -191,6 +192,23 @@ def _run_phase1_for_variants(
             source=rna_source_name,
             known_variants=known_variants,
         )
+        if library_counts is not None and isinstance(nc_orf_result, dict):
+            nc_inner = nc_orf_result.get("result")
+            if isinstance(nc_inner, dict):
+                nc_inner = dict(nc_inner)
+                nc_inner["library_counts"] = library_counts.to_dict()
+                enriched_cands = []
+                for cand in nc_inner.get("protein_candidates", ()):
+                    cand_copy = dict(cand)
+                    sup = cand_copy.get("rna_support") or {}
+                    cand_copy.update(
+                        library_counts.normalize_counts(
+                            reads=sup.get("reads"), fragments=sup.get("fragments")
+                        )
+                    )
+                    enriched_cands.append(cand_copy)
+                nc_inner["protein_candidates"] = enriched_cands
+                nc_orf_result = dict(nc_orf_result, result=nc_inner)
         if read_evidence.alt_reads:
             predicted_effect_kwargs = dict(
                 variant=variant,
@@ -217,6 +235,7 @@ def _run_phase1_for_variants(
             nc_orf_result=nc_orf_result,
             sample_id=resolved_sample_id,
             library_ids=resolved_library_ids,
+            library_counts=library_counts,
             _predicted_effect_loader=predicted_effect_loader,
         )
         isovar_result = apply_filters(
@@ -247,6 +266,7 @@ def _phase1_worker_entrypoint(payload):
         resolved_sample_id,
         resolved_library_ids,
         rna_source_name,
+        library_counts,
     ) = payload
 
     genome = indexed_variants[0][1].genome if indexed_variants else None
@@ -284,6 +304,7 @@ def _phase1_worker_entrypoint(payload):
             resolved_sample_id=resolved_sample_id,
             resolved_library_ids=resolved_library_ids,
             rna_source_name=rna_source_name,
+            library_counts=library_counts,
         )
 
 
@@ -309,7 +330,8 @@ def run_isovar(
         sample_id=None,
         library_ids=None,
         num_workers=1,
-        reference_filename=None):
+        reference_filename=None,
+        library_counts=None):
     """
     This is the main entrypoint into the Isovar library, which collects
     RNA reads supporting variants and translates their coding sequence
@@ -436,15 +458,18 @@ def run_isovar(
         ``IsovarResult`` (inferred automatically when ``alignment_file`` is a
         ``SampleGroup`` or ``PooledAlignmentFiles``).
 
-    num_workers : int
-        Number of worker processes for parallel per-variant Phase-1 read
-        collection, assembly, and translation (default 1, serial).
-
     reference_filename : str or os.PathLike or None
         Optional reference genome FASTA for decoding CRAM alignment inputs.
         When omitted, CRAM paths automatically fall back to an attached
         alignment handle's ``reference_filename``, an installed
         ``genome.genome_fasta_path``, or htslib's built-in resolution.
+
+    library_counts : VariantLibraryCounts or None
+        Optional whole-library denominator object (for example computed once
+        via :meth:`VariantLibraryCounts.from_flagstat`) attached to every
+        returned ``IsovarResult`` (small variants, ncORFs, and structural
+        variants) so RPM/FPM rates on ``N_total`` and ``N_aligned`` are
+        available without rescanning the BAM/CRAM.
 
     Returns
     -------
@@ -457,6 +482,13 @@ def run_isovar(
     phasing_error_rates = validate_locus_error_rates(phasing_error_rates)
     if isinstance(num_workers, bool) or not isinstance(num_workers, int) or num_workers < 1:
         raise ValueError(f"num_workers must be a positive integer, got {num_workers!r}")
+    if library_counts is not None:
+        from .variant_library_counts import VariantLibraryCounts
+
+        if not isinstance(library_counts, VariantLibraryCounts):
+            raise TypeError(
+                "library_counts must be a VariantLibraryCounts instance or None"
+            )
     if filter_thresholds is None:
         filter_thresholds = OrderedDict(DEFAULT_FILTER_THRESHOLDS)
 
@@ -628,6 +660,7 @@ def run_isovar(
                         resolved_sample_id,
                         resolved_library_ids,
                         rna_source_name,
+                        library_counts,
                     )
                     for chunk in chunks
                 ]
@@ -668,6 +701,7 @@ def run_isovar(
                 resolved_sample_id=resolved_sample_id,
                 resolved_library_ids=resolved_library_ids,
                 rna_source_name=rna_source_name,
+                library_counts=library_counts,
             )
             results = [res for _, res in ordered_pairs]
         if results:
@@ -734,13 +768,25 @@ def run_isovar(
                 record_ids=sv_record_ids or None,
                 record_info=sv_record_info or None,
             )
-            if resolved_sample_id is not None or resolved_library_ids is not None:
-                sv_results = [
-                    r.clone_with_updates(
-                        sample_id=resolved_sample_id,
-                        library_ids=resolved_library_ids,
+            if (
+                resolved_sample_id is not None
+                or resolved_library_ids is not None
+                or library_counts is not None
+            ):
+                updated_sv_results = []
+                for r in sv_results:
+                    sv_raw = r.sv_rna_result
+                    if library_counts is not None and isinstance(sv_raw, dict):
+                        sv_raw = dict(sv_raw)
+                        sv_raw["library_counts"] = library_counts.to_dict()
+                    updated_sv_results.append(
+                        r.clone_with_updates(
+                            sample_id=resolved_sample_id if resolved_sample_id is not None else r.sample_id,
+                            library_ids=resolved_library_ids if resolved_library_ids is not None else r.library_ids,
+                            library_counts=library_counts,
+                            sv_rna_result=sv_raw,
+                        )
                     )
-                    for r in sv_results
-                ]
+                sv_results = updated_sv_results
             results.extend(sv_results)
         return results

@@ -23,6 +23,7 @@ from .read_collector import ReadCollector
 from .rna_library import RnaLibraryIndex, original_library_context
 from .rna_path_geometry import position_runs
 from .rna_reconstruction import discover_rna_paths, support_rna_paths
+from .variant_library_counts import VariantLibraryCounts
 from .viral_coding import viral_coding_predictions, viral_coding_references
 
 
@@ -88,7 +89,8 @@ def reconstruct_viral_sequences(
         max_discovery_reads: int = 10000, max_paths: int = 256, min_overlap: int = 30,
         scratch_dir: str | Path | None = None, reference_cache: str | Path | None = None,
         read_collector: ReadCollector | None = None, library_index: RnaLibraryIndex | None = None,
-        read_filter_identity: str | None = None) -> dict[str, Any]:
+        read_filter_identity: str | None = None,
+        library_counts: VariantLibraryCounts | None = None) -> dict[str, Any]:
     """Recover viral-associated nucleotide paths from the complete declared input.
 
     Parameters
@@ -125,6 +127,12 @@ def reconstruct_viral_sequences(
         avoids rescanning the full library for each reconstruction task.
     read_filter_identity : str, optional
         Stable custom-filter identity required when reusing a library index.
+    library_counts : VariantLibraryCounts, optional
+        Precomputed whole-library denominators (for example from
+        :meth:`VariantLibraryCounts.from_flagstat`) used to attach uniform
+        ``reads_per_million`` / ``fragments_per_million`` (and ``aligned_*``
+        rates) to reconstructed viral sequences and contigs without rescanning
+        the BAM/CRAM.
 
     Returns
     -------
@@ -138,6 +146,14 @@ def reconstruct_viral_sequences(
     """
     if not sample_id or not source:
         raise ValueError("Explicit sample_id and source are required")
+    if library_counts is not None:
+        if not isinstance(library_counts, VariantLibraryCounts):
+            raise TypeError("library_counts must be a VariantLibraryCounts instance or None")
+        if library_counts.sample_id != sample_id:
+            raise ValueError(
+                "library_counts sample_id %r disagrees with sample_id %r"
+                % (library_counts.sample_id, sample_id)
+            )
     samples = {r["SM"] for r in bam.header.to_dict().get("RG", []) if r.get("SM")}
     if len(samples) > 1:
         raise ValueError("The BAM declares multiple samples; reconstruct each sample separately")
@@ -208,7 +224,32 @@ def reconstruct_viral_sequences(
         counts = _contig_support(contigs, candidates, support, discovery)
     for row in candidates:
         row["mapping"] = [list(run) for run in position_runs(row.pop("placements"))]
-    return dict(schema="isovar.viral_sequences.v1", sample_id=sample_id, source=source,
+        if library_counts is not None:
+            row.update(
+                library_counts.normalize_counts(
+                    reads=row["supporting_segments"],
+                    fragments=row["supporting_fragments"],
+                )
+            )
+            compat_rates = library_counts.normalize_counts(fragments=row["compatible_fragments"])
+            uniq_rates = library_counts.normalize_counts(fragments=row["unique_fragments"])
+            row["compatible_fragments_per_million"] = compat_rates["fragments_per_million"]
+            row["compatible_aligned_fragments_per_million"] = compat_rates[
+                "aligned_fragments_per_million"
+            ]
+            row["unique_fragments_per_million"] = uniq_rates["fragments_per_million"]
+            row["unique_aligned_fragments_per_million"] = uniq_rates[
+                "aligned_fragments_per_million"
+            ]
+    if library_counts is not None:
+        for row in counts:
+            row.update(
+                library_counts.normalize_counts(
+                    reads=row["aligned_segments"],
+                    fragments=row["aligned_fragments"],
+                )
+            )
+    payload = dict(schema="isovar.viral_sequences.v1", sample_id=sample_id, source=source,
                 collection=dict(collector.collection_parameters(), read_filter_identity=read_filter_identity),
                 reference=identity, coding_reference=coding_reference, selected_contigs=contigs,
                 input=dict(records=statistics['records_scanned'], unique_records=statistics['unique_records'],
@@ -219,6 +260,9 @@ def reconstruct_viral_sequences(
                              "no_viral_absence_or_tumor_origin_claim",
                              "fragment_counts_are_not_molecule_counts", "unreported_alignments_not_recovered",
                              "overlap_assembly_does_not_establish_end_to_end_phase"])
+    if library_counts is not None:
+        payload["library_counts"] = library_counts.to_dict()
+    return payload
 
 
 def write_viral_fasta(result, path):

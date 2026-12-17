@@ -15,7 +15,7 @@ from .input_args import (
     add_scratch_dir_arg,
 )
 from .output_args import add_force_arg, add_log_level_arg, add_output_dir_arg
-from .rna_args import add_rna_path_args, rna_path_context
+from .rna_args import add_rna_path_args, cram_reference_from_args, rna_path_context
 from .validation import input_error
 
 logger = get_logger(__name__)
@@ -90,6 +90,13 @@ def make_parser(prog="isovar isoforms"):
                              help="Minimum supporting fragments required for proteins.fa entries "
                                   "(default: %(default)s)")
     add_scratch_dir_arg(reconstruct, help="Existing directory for temporary disk indexes")
+    reconstruct.add_argument(
+        "--library-cpm",
+        action="store_true",
+        default=False,
+        help="Compute whole-library N_total and N_aligned denominators via fast "
+             "htslib flagstat and attach RPM/FPM rates to isoforms.json.",
+    )
     quantify = actions.add_parser("quantify", help="Run installed Salmon against the complete competing transcriptome")
     add_input_arg(quantify, required=True, help="Reconstruction isoforms.json")
     quantify.add_argument("--transcriptome", required=True, help="Full matching background transcript FASTA")
@@ -132,6 +139,16 @@ def run(args=None, prog=None):
         annotation_name = options.annotation_name or _infer_annotation_name(options.gtf)
         with rna_path_context(options, reference_name=options.assembly) as (bam, collector, library):
             _warn_sample_id_mismatch(bam, options.sample_id)
+            lib_counts = None
+            if getattr(options, "library_cpm", False):
+                from ..variant_library_counts import VariantLibraryCounts
+
+                lib_counts = VariantLibraryCounts.from_flagstat(
+                    bam,
+                    options.sample_id,
+                    threads=getattr(options, "num_rna_decompression_threads", 1),
+                    reference_filename=cram_reference_from_args(options),
+                )
             prepared = prepare_antigen_reference(
                 bam, genes=options.gene, gene_set=options.gene_set,
                 genome_fasta=options.genome_fasta, gtf=options.gtf,
@@ -143,7 +160,8 @@ def run(args=None, prog=None):
                 reference_identity=prepared.identity, max_discovery_reads=options.max_discovery_reads,
                 max_paths=options.max_paths, min_overlap=options.min_overlap, scratch_dir=options.scratch_dir,
                 discovery_partition=options.discovery_partition,
-                read_collector=collector, library_index=library)
+                read_collector=collector, library_index=library,
+                library_counts=lib_counts)
             result["input"]["sha256"] = digest(options.bam)
             result["target_selection"] = prepared.target_selection
         output.mkdir(parents=True, exist_ok=options.force)

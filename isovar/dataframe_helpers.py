@@ -291,8 +291,22 @@ def isovar_results_to_dataframe(isovar_results):
 
     Returns pandas.DataFrame
     """
-    records = [isovar_result.to_record() for isovar_result in isovar_results]
-    if not records:
+    results = list(isovar_results)
+    if not results:
         # Keep the header so that an empty result is still a valid table.
         return pd.DataFrame(columns=IsovarResult.record_columns())
-    return pd.DataFrame.from_records(records)
+    records = [isovar_result.to_record() for isovar_result in results]
+    frame = pd.DataFrame.from_records(records)
+    counts_list = [getattr(res, "library_counts", None) for res in results]
+    non_null_counts = [c for c in counts_list if c is not None]
+    if not non_null_counts:
+        return frame
+    first = non_null_counts[0]
+    if len(non_null_counts) == len(results) and all(c == first for c in non_null_counts):
+        return first.add_to_dataframe(frame)
+    # Mixed libraries or partially attached library_counts: enrich row-by-row.
+    rows = []
+    for idx, counts in enumerate(counts_list):
+        sub = frame.iloc[[idx]]
+        rows.append(counts.add_to_dataframe(sub) if counts is not None else sub)
+    return pd.concat(rows, ignore_index=True)

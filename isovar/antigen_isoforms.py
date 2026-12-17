@@ -25,6 +25,7 @@ from .rna_library import RnaLibraryIndex, original_library_context
 from .rna_path_geometry import PlacementIndex, position_runs
 from .rna_reconstruction import discover_rna_paths, path_contains, support_rna_paths
 from .transcript_path_frames import TranscriptPathModel
+from .variant_library_counts import VariantLibraryCounts
 
 
 def _coding(sequence, positions, models):
@@ -131,7 +132,8 @@ def reconstruct_antigen_isoforms(
         max_discovery_reads: int = 10000, max_paths: int = 256, min_overlap: int = 30,
         discovery_partition: Literal['panel', 'gene'] = 'panel',
         scratch_dir: str | Path | None = None, read_collector: ReadCollector | None = None,
-        library_index: RnaLibraryIndex | None = None, read_filter_identity: str | None = None) -> dict[str, Any]:
+        library_index: RnaLibraryIndex | None = None, read_filter_identity: str | None = None,
+        library_counts: VariantLibraryCounts | None = None) -> dict[str, Any]:
     """Reconstruct targeted RNA without a nominated mutation.
 
     Parameters
@@ -164,6 +166,12 @@ def reconstruct_antigen_isoforms(
         Stable identity required when reusing an index with a custom filter.
     scratch_dir : str or Path, optional
         Temporary index/conversion directory when no library index is supplied.
+    library_counts : VariantLibraryCounts, optional
+        Precomputed whole-library denominators (for example from
+        :meth:`VariantLibraryCounts.from_flagstat`) used to attach uniform
+        ``reads_per_million`` / ``fragments_per_million`` (and ``aligned_*``
+        rates) to isoforms, partial sequences, and protein groups without
+        rescanning the BAM/CRAM.
 
     Returns
     -------
@@ -180,6 +188,14 @@ def reconstruct_antigen_isoforms(
     targets = tuple(sorted(targets, key=lambda t: t.reference.transcript_id))
     if not sample_id or not source:
         raise ValueError("Explicit sample_id and source are required")
+    if library_counts is not None:
+        if not isinstance(library_counts, VariantLibraryCounts):
+            raise TypeError("library_counts must be a VariantLibraryCounts instance or None")
+        if library_counts.sample_id != sample_id:
+            raise ValueError(
+                "library_counts sample_id %r disagrees with sample_id %r"
+                % (library_counts.sample_id, sample_id)
+            )
     samples = {row["SM"] for row in bam.header.to_dict().get("RG", []) if row.get("SM")}
     if len(samples) > 1:
         raise ValueError("The BAM declares multiple samples; reconstruct each sample separately")
@@ -245,14 +261,42 @@ def reconstruct_antigen_isoforms(
         row["mapping"] = [list(run) for run in position_runs(row.pop("placements"))]
         if row.get("sequence_status") == "not_observed":
             row["coverage"] = []
-    return dict(schema="isovar.antigen_isoforms.v1", sample_id=sample_id, source=source,
+        if library_counts is not None:
+            row.update(
+                library_counts.normalize_counts(
+                    reads=row["supporting_segments"],
+                    fragments=row["supporting_fragments"],
+                )
+            )
+            compat_rates = library_counts.normalize_counts(fragments=row["compatible_fragments"])
+            uniq_rates = library_counts.normalize_counts(fragments=row["unique_fragments"])
+            row["compatible_fragments_per_million"] = compat_rates["fragments_per_million"]
+            row["compatible_aligned_fragments_per_million"] = compat_rates[
+                "aligned_fragments_per_million"
+            ]
+            row["unique_fragments_per_million"] = uniq_rates["fragments_per_million"]
+            row["unique_aligned_fragments_per_million"] = uniq_rates[
+                "aligned_fragments_per_million"
+            ]
+    protein_groups = _protein_groups(candidates + partial, support)
+    if library_counts is not None:
+        for group in protein_groups:
+            group_rates = library_counts.normalize_counts(fragments=group["compatible_fragments"])
+            group["compatible_fragments_per_million"] = group_rates["fragments_per_million"]
+            group["compatible_aligned_fragments_per_million"] = group_rates[
+                "aligned_fragments_per_million"
+            ]
+    payload = dict(schema="isovar.antigen_isoforms.v1", sample_id=sample_id, source=source,
                 collection=dict(collector.collection_parameters(), read_filter_identity=read_filter_identity),
                 reference=reference_identity or {}, targets=[asdict(t) for t in targets],
                 input=dict(records=statistics['records_scanned'], unique_records=statistics['unique_records'],
                            eligible_segments=statistics['eligible_segments'], excluded_records=statistics['excluded_records'], header=bam.header.to_dict()),
                 discovery=discovery, isoforms=candidates, partial_sequences=partial, support=support,
-                protein_groups=_protein_groups(candidates + partial, support), quantification=None,
+                protein_groups=protein_groups, quantification=None,
                 limitations=["exact_overlap_reconstruction", "RNA_does_not_establish_translation",
                              "fragment_counts_are_not_molecule_counts",
                              "unreported_alignments_not_recovered",
                              "overlap_assembly_does_not_establish_end_to_end_phase"])
+    if library_counts is not None:
+        payload["library_counts"] = library_counts.to_dict()
+    return payload

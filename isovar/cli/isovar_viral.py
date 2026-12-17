@@ -7,7 +7,7 @@ from ..logging import configure_cli_logging, get_logger
 from .help import HelpArgumentParser
 from .input_args import add_genome_fasta_arg, add_sample_id_arg, add_scratch_dir_arg
 from .output_args import add_force_arg, add_log_level_arg, add_output_dir_arg
-from .rna_args import add_rna_path_args, rna_path_context
+from .rna_args import add_rna_path_args, cram_reference_from_args, rna_path_context
 from .validation import input_error
 
 logger = get_logger(__name__)
@@ -39,6 +39,13 @@ def make_parser(prog="isovar viral-rna"):
                         help="Minimum amino-acid length written to proteins.fa (default: %(default)s)")
     add_scratch_dir_arg(parser, help="Temporary disk-index directory")
     parser.add_argument("--reference-cache", help="PyEnsembl genomic-FASTA cache directory")
+    parser.add_argument(
+        "--library-cpm",
+        action="store_true",
+        default=False,
+        help="Compute whole-library N_total and N_aligned denominators via fast "
+             "htslib flagstat and attach RPM/FPM rates to viral.json.",
+    )
     add_log_level_arg(parser)
     return parser
 
@@ -74,6 +81,16 @@ def run(args=None, prog=None):
                     options.sample_id,
                     next(iter(bam_samples)),
                 )
+            lib_counts = None
+            if getattr(options, "library_cpm", False):
+                from ..variant_library_counts import VariantLibraryCounts
+
+                lib_counts = VariantLibraryCounts.from_flagstat(
+                    bam,
+                    options.sample_id,
+                    threads=getattr(options, "num_rna_decompression_threads", 1),
+                    reference_filename=cram_reference_from_args(options),
+                )
             result = reconstruct_viral_sequences(
                 bam, genome_fasta=fasta, sample_id=options.sample_id, source=str(bam_path),
                 contigs=options.contig,
@@ -81,7 +98,8 @@ def run(args=None, prog=None):
                 reference_name=reference_name,
                 max_discovery_reads=options.max_discovery_reads, max_paths=options.max_paths,
                 min_overlap=options.min_overlap, scratch_dir=options.scratch_dir,
-                reference_cache=options.reference_cache, read_collector=collector, library_index=library)
+                reference_cache=options.reference_cache, read_collector=collector, library_index=library,
+                library_counts=lib_counts)
         result["input"]["sha256"] = digest(bam_path)
         output.mkdir(parents=True, exist_ok=options.force)
         publish_json(output / "viral.json", result)

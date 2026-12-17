@@ -25,7 +25,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, Sequence
 from copy import deepcopy
 import csv
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -48,6 +48,7 @@ from .rna_validation import (
     validate_translation,
 )
 from .sv_rna_orf_export import export_sv_rna_orfs
+from .variant_library_counts import VariantLibraryCounts
 from .variant_rna_orfs import variant_orf_translation_table
 
 CANDIDATE_KINDS: tuple[str, ...] = (
@@ -375,6 +376,13 @@ class RNACandidateSet:
             by_id[candidate.candidate_id] = candidate
             merged_candidates.append(candidate)
 
+        if (
+            "library_counts" in self.metadata
+            and "library_counts" in other.metadata
+            and self.metadata["library_counts"] != other.metadata["library_counts"]
+        ):
+            raise ValueError("Conflicting library_counts in RNACandidateSet.merge")
+
         return RNACandidateSet(
             candidates=tuple(merged_candidates),
             sample_id=self.sample_id,
@@ -385,6 +393,42 @@ class RNACandidateSet:
             unresolved=self.unresolved + other.unresolved,
             limitations=self.limitations + other.limitations,
             metadata={**self.metadata, **other.metadata},
+        )
+
+    def with_library_counts(self, library_counts: VariantLibraryCounts) -> RNACandidateSet:
+        """Return a copy annotated with whole-library RPM/FPM rates on every candidate.
+
+        Attaches ``reads_per_million``, ``fragments_per_million``,
+        ``aligned_reads_per_million``, and ``aligned_fragments_per_million`` to
+        each candidate's ``rna_support.extra`` and stores denominator provenance
+        under ``metadata["library_counts"]``.
+        """
+        if not isinstance(library_counts, VariantLibraryCounts):
+            raise TypeError("library_counts must be a VariantLibraryCounts instance")
+        if library_counts.sample_id != self.sample_id:
+            raise ValueError(
+                f"library_counts sample_id {library_counts.sample_id!r} disagrees with "
+                f"RNACandidateSet sample_id {self.sample_id!r}"
+            )
+        updated_candidates = []
+        for cand in self.candidates:
+            rates = library_counts.normalize_counts(
+                reads=cand.rna_support.reads,
+                fragments=cand.rna_support.fragments,
+            )
+            new_extra = {**cand.rna_support.extra, **rates}
+            new_support = replace(cand.rna_support, extra=new_extra)
+            updated_candidates.append(replace(cand, rna_support=new_support))
+        return RNACandidateSet(
+            candidates=tuple(updated_candidates),
+            sample_id=self.sample_id,
+            source=self.source,
+            reference_name=self.reference_name,
+            species=self.species,
+            evidence_sets=self.evidence_sets,
+            unresolved=self.unresolved,
+            limitations=self.limitations,
+            metadata={**self.metadata, "library_counts": library_counts.to_dict()},
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -1383,7 +1427,11 @@ def _from_isovar_results(
 
     small_variant_results: list[IsovarResult] = []
     attached_sets: list[RNACandidateSet] = []
+    attached_library_counts: list[VariantLibraryCounts] = []
     for item in results:
+        item_counts = getattr(item, "library_counts", None)
+        if isinstance(item_counts, VariantLibraryCounts):
+            attached_library_counts.append(item_counts)
         sv_res = getattr(item, "sv_rna_result", None)
         if isinstance(sv_res, Mapping):
             sv_raw = dict(sv_res)
@@ -1394,10 +1442,16 @@ def _from_isovar_results(
             small_variant_results.append(item)
         nc_res = getattr(item, "nc_orf_result", None)
         if isinstance(nc_res, Mapping):
-            nc_raw = dict(nc_res)
-            nc_raw.setdefault("sample_id", effective_sample)
-            nc_raw.setdefault("source", effective_source)
-            attached_sets.append(candidates_from_result(nc_raw))
+            nc_payload = (
+                nc_res.get("result")
+                if "schema" not in nc_res and isinstance(nc_res.get("result"), Mapping)
+                else nc_res
+            )
+            if isinstance(nc_payload, Mapping) and "schema" in nc_payload:
+                nc_raw = dict(nc_payload)
+                nc_raw.setdefault("sample_id", effective_sample)
+                nc_raw.setdefault("source", effective_source)
+                attached_sets.append(candidates_from_result(nc_raw))
 
     export = export_protein_hypotheses(
         small_variant_results,
@@ -1420,6 +1474,10 @@ def _from_isovar_results(
                 metadata=extra.metadata,
             )
         combined = combined.merge(extra)
+    if attached_library_counts:
+        first_counts = attached_library_counts[0]
+        if all(c == first_counts for c in attached_library_counts) and first_counts.sample_id == effective_sample:
+            combined = combined.with_library_counts(first_counts)
     return combined
 
 
@@ -1448,6 +1506,7 @@ def candidates_from_result(
     *,
     sample_id: str | None = None,
     source: str | None = None,
+    library_counts: VariantLibraryCounts | None = None,
     **export_options: Any,
 ) -> RNACandidateSet:
     """Normalize any Isovar result into one typed :class:`RNACandidateSet`.
@@ -1467,6 +1526,9 @@ def candidates_from_result(
         Required when adapting ``IsovarResult`` objects (unless ``sample_id``
         is already set on the results). For dict results that already record
         their scope, optional values are checked for agreement.
+    library_counts : VariantLibraryCounts, optional
+        Optional whole-library denominator object applied to every returned
+        candidate via :meth:`RNACandidateSet.with_library_counts`.
     **export_options
         Forwarded to :func:`isovar.export_protein_hypotheses` for
         ``IsovarResult`` inputs.
@@ -1482,10 +1544,11 @@ def candidates_from_result(
             raise ValueError("Supplied sample_id disagrees with RNACandidateSet")
         if source is not None and result.source != source:
             raise ValueError("Supplied source disagrees with RNACandidateSet")
-        return result
+        return result.with_library_counts(library_counts) if library_counts is not None else result
 
     if isinstance(result, IsovarResult):
-        return _from_isovar_results([result], sample_id=sample_id, source=source, **export_options)
+        cset = _from_isovar_results([result], sample_id=sample_id, source=source, **export_options)
+        return cset.with_library_counts(library_counts) if library_counts is not None else cset
 
     if isinstance(result, Mapping):
         if export_options:
@@ -1504,26 +1567,37 @@ def candidates_from_result(
                 candidate_set = adapter(result)
             except (KeyError, TypeError) as error:
                 raise ValueError(f"Malformed {schema} result: {error}") from error
+            embedded_counts = result.get("library_counts")
+            if isinstance(embedded_counts, Mapping):
+                restored_counts = VariantLibraryCounts.from_dict(embedded_counts)
+                if restored_counts.sample_id == candidate_set.sample_id:
+                    candidate_set = candidate_set.with_library_counts(restored_counts)
         if sample_id is not None and candidate_set.sample_id != sample_id:
             raise ValueError("Supplied sample_id disagrees with the RNA result")
         if source is not None and candidate_set.source != source:
             raise ValueError("Supplied source disagrees with the RNA result")
-        return candidate_set
+        return (
+            candidate_set.with_library_counts(library_counts)
+            if library_counts is not None
+            else candidate_set
+        )
 
     if isinstance(result, Iterable) and not isinstance(result, (str, bytes)):
         items = list(result)
         if not items:
             if sample_id is None or source is None:
                 raise ValueError("sample_id and source are required for an empty result sequence")
-            return RNACandidateSet(candidates=(), sample_id=sample_id, source=source)
+            empty = RNACandidateSet(candidates=(), sample_id=sample_id, source=source)
+            return empty.with_library_counts(library_counts) if library_counts is not None else empty
         if all(isinstance(item, IsovarResult) for item in items):
-            return _from_isovar_results(items, sample_id=sample_id, source=source, **export_options)
+            cset = _from_isovar_results(items, sample_id=sample_id, source=source, **export_options)
+            return cset.with_library_counts(library_counts) if library_counts is not None else cset
         combined: RNACandidateSet | None = None
         for item in items:
             adapted = candidates_from_result(item, sample_id=sample_id, source=source)
             combined = adapted if combined is None else combined.merge(adapted)
         assert combined is not None
-        return combined
+        return combined.with_library_counts(library_counts) if library_counts is not None else combined
 
     raise TypeError(f"Unsupported Isovar result type: {type(result).__name__}")
 
@@ -1549,14 +1623,26 @@ def reconstruct_candidates(
     run_isovar_kwargs: Mapping[str, Any] | None = None,
     viral_kwargs: Mapping[str, Any] | None = None,
     isoform_kwargs: Mapping[str, Any] | None = None,
+    library_counts: VariantLibraryCounts | None = None,
 ) -> RNACandidateSet:
     """Reconstruct RNA candidates across any combination of the 6 target families.
 
     Dispatches each requested target modality to its underlying Isovar
     reconstructor without changing biological semantics, then normalizes and
-    merges all outputs into a single :class:`RNACandidateSet`.
+    merges all outputs into a single :class:`RNACandidateSet`. When
+    ``library_counts`` is supplied, the single precomputed whole-library
+    denominator object is reused across every requested family without
+    rescanning ``alignment_file``.
     """
     validate_evidence_scope(sample_id, source)
+    if library_counts is not None:
+        if not isinstance(library_counts, VariantLibraryCounts):
+            raise TypeError("library_counts must be a VariantLibraryCounts instance or None")
+        if library_counts.sample_id != sample_id:
+            raise ValueError(
+                f"library_counts sample_id {library_counts.sample_id!r} disagrees with "
+                f"sample_id {sample_id!r}"
+            )
     sets: list[RNACandidateSet] = []
 
     if variants is not None or sv_variants is not None:
@@ -1575,6 +1661,8 @@ def reconstruct_candidates(
             kwargs.setdefault("germline_variants", germline_variants)
         if sv_variants is not None:
             kwargs.setdefault("sv_variants", sv_variants)
+        if library_counts is not None:
+            kwargs.setdefault("library_counts", library_counts)
         results = run_isovar(variants or (), alignment_file, **kwargs)
         sets.append(candidates_from_result(results, sample_id=sample_id, source=source))
 
@@ -1607,6 +1695,8 @@ def reconstruct_candidates(
         v_kwargs: dict[str, Any] = dict(viral_kwargs or {})
         if read_collector is not None:
             v_kwargs.setdefault("read_collector", read_collector)
+        if library_counts is not None:
+            v_kwargs.setdefault("library_counts", library_counts)
         viral_res = reconstruct_viral_sequences(
             alignment_file,
             genome_fasta=viral_genome_fasta,
@@ -1627,6 +1717,8 @@ def reconstruct_candidates(
         i_kwargs: dict[str, Any] = dict(isoform_kwargs or {})
         if read_collector is not None:
             i_kwargs.setdefault("read_collector", read_collector)
+        if library_counts is not None:
+            i_kwargs.setdefault("library_counts", library_counts)
         iso_res = reconstruct_antigen_isoforms(
             alignment_file,
             targets=isoform_targets,
@@ -1637,12 +1729,13 @@ def reconstruct_candidates(
         sets.append(candidates_from_result(iso_res))
 
     if not sets:
-        return RNACandidateSet(candidates=(), sample_id=sample_id, source=source)
+        empty = RNACandidateSet(candidates=(), sample_id=sample_id, source=source)
+        return empty.with_library_counts(library_counts) if library_counts is not None else empty
 
     combined = sets[0]
     for extra in sets[1:]:
         combined = combined.merge(extra)
-    return combined
+    return combined.with_library_counts(library_counts) if library_counts is not None else combined
 
 
 RNA_CANDIDATES_TSV_COLUMNS: tuple[str, ...] = (
@@ -1661,6 +1754,10 @@ RNA_CANDIDATES_TSV_COLUMNS: tuple[str, ...] = (
     "ambiguous",
     "reads",
     "fragments",
+    "reads_per_million",
+    "fragments_per_million",
+    "aligned_reads_per_million",
+    "aligned_fragments_per_million",
     "umis",
     "cells",
     "evidence_set_id",
@@ -1679,11 +1776,16 @@ def export_rna_candidates(
     *,
     sample_id: str | None = None,
     source: str | None = None,
+    library_counts: VariantLibraryCounts | None = None,
     **export_options: Any,
 ) -> dict[str, Any]:
     """Export any Isovar result as a plain serialized :class:`RNACandidateSet` dict."""
     return candidates_from_result(
-        result, sample_id=sample_id, source=source, **export_options
+        result,
+        sample_id=sample_id,
+        source=source,
+        library_counts=library_counts,
+        **export_options,
     ).to_dict()
 
 
@@ -1726,6 +1828,26 @@ def rna_candidates_tsv_rows(candidate_set: RNACandidateSet) -> list[dict[str, An
             "ambiguous": cand.ambiguous,
             "reads": "" if cand.rna_support.reads is None else cand.rna_support.reads,
             "fragments": "" if cand.rna_support.fragments is None else cand.rna_support.fragments,
+            "reads_per_million": (
+                ""
+                if cand.rna_support.extra.get("reads_per_million") is None
+                else cand.rna_support.extra["reads_per_million"]
+            ),
+            "fragments_per_million": (
+                ""
+                if cand.rna_support.extra.get("fragments_per_million") is None
+                else cand.rna_support.extra["fragments_per_million"]
+            ),
+            "aligned_reads_per_million": (
+                ""
+                if cand.rna_support.extra.get("aligned_reads_per_million") is None
+                else cand.rna_support.extra["aligned_reads_per_million"]
+            ),
+            "aligned_fragments_per_million": (
+                ""
+                if cand.rna_support.extra.get("aligned_fragments_per_million") is None
+                else cand.rna_support.extra["aligned_fragments_per_million"]
+            ),
             "umis": "" if cand.rna_support.umis is None else cand.rna_support.umis,
             "cells": "" if cand.rna_support.cells is None else cand.rna_support.cells,
             "evidence_set_id": cand.rna_support.evidence_set_id or "",
@@ -1747,10 +1869,14 @@ def write_rna_candidates(
     write_tsv: bool = True,
     sample_id: str | None = None,
     source: str | None = None,
+    library_counts: VariantLibraryCounts | None = None,
 ) -> dict[str, Path]:
     """Write a serialized :class:`RNACandidateSet` JSON/JSON.gz (and optional TSV)."""
     candidate_set = candidates_from_result(
-        candidates_or_result, sample_id=sample_id, source=source
+        candidates_or_result,
+        sample_id=sample_id,
+        source=source,
+        library_counts=library_counts,
     )
     out_path = Path(path).expanduser()
     out_path.parent.mkdir(parents=True, exist_ok=True)
