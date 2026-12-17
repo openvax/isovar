@@ -10342,10 +10342,10 @@
         "stages": {
           "stage": "independent_protein_validation",
           "translations_without_mutation": 8,
-          "reference_matching_rejected": 14,
-          "translations_with_mutation": 47,
+          "reference_matching_rejected": 8,
+          "translations_with_mutation": 53,
           "reference_context_count": 1,
-          "translation_count": 55,
+          "translation_count": 61,
           "rna_candidate_count": 69
         },
         "passes_all_filters": false,
@@ -10536,10 +10536,10 @@
         "stages": {
           "stage": "independent_protein_validation",
           "translations_without_mutation": 8,
-          "reference_matching_rejected": 14,
-          "translations_with_mutation": 39,
+          "reference_matching_rejected": 8,
+          "translations_with_mutation": 45,
           "reference_context_count": 1,
-          "translation_count": 47,
+          "translation_count": 53,
           "rna_candidate_count": 61
         },
         "passes_all_filters": false,
@@ -15565,10 +15565,10 @@
         },
         "stages": {
           "stage": "independent_protein_validation",
-          "translations_with_mutation": 112,
-          "reference_matching_rejected": 22,
+          "translations_with_mutation": 120,
+          "reference_matching_rejected": 14,
           "reference_context_count": 1,
-          "translation_count": 112,
+          "translation_count": 120,
           "rna_candidate_count": 134
         },
         "passes_all_filters": true,
@@ -15766,10 +15766,10 @@
         },
         "stages": {
           "stage": "independent_protein_validation",
-          "translations_with_mutation": 112,
-          "reference_matching_rejected": 22,
+          "translations_with_mutation": 120,
+          "reference_matching_rejected": 14,
           "reference_context_count": 1,
-          "translation_count": 112,
+          "translation_count": 120,
           "rna_candidate_count": 134
         },
         "passes_all_filters": true,
@@ -27039,10 +27039,10 @@
         },
         "stages": {
           "stage": "independent_protein_validation",
-          "reference_matching_rejected": 22,
-          "translations_with_mutation": 68,
+          "reference_matching_rejected": 16,
+          "translations_with_mutation": 74,
           "reference_context_count": 2,
-          "translation_count": 68,
+          "translation_count": 74,
           "rna_candidate_count": 45
         },
         "passes_all_filters": true,
@@ -27207,10 +27207,10 @@
         },
         "stages": {
           "stage": "independent_protein_validation",
-          "reference_matching_rejected": 22,
-          "translations_with_mutation": 68,
+          "reference_matching_rejected": 16,
+          "translations_with_mutation": 74,
           "reference_context_count": 2,
-          "translation_count": 68,
+          "translation_count": 74,
           "rna_candidate_count": 45
         },
         "passes_all_filters": true,

@@ -12792,10 +12792,10 @@
         ],
         "stages": {
           "reference_context_count": 1,
-          "rna_candidate_count": 31,
+          "rna_candidate_count": 33,
           "stage": "independent_protein_validation",
-          "translation_count": 31,
-          "translations_with_mutation": 31
+          "translation_count": 33,
+          "translations_with_mutation": 33
         },
         "status": "ok"
       },

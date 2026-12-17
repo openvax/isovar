@@ -74,6 +74,7 @@ class VariantSequence(ValueObject):
         # private slots are derived from reads, not part of value identity
         "_coverage_cache",
         "_aligned_positions_cache",
+        "_aligned_position_counts_cache",
         "_source_alignments_cache",
         "_hash_cache",
     ]
@@ -96,6 +97,7 @@ class VariantSequence(ValueObject):
         self.compatible_transcript_ids = compatible_ids
         self._coverage_cache = None
         self._aligned_positions_cache = None
+        self._aligned_position_counts_cache = None
         self._hash_cache = None
 
     @classmethod
@@ -119,6 +121,7 @@ class VariantSequence(ValueObject):
         instance._source_alignments_cache = source_alignments
         instance._coverage_cache = coverage_cache
         instance._aligned_positions_cache = None
+        instance._aligned_position_counts_cache = None
         instance._hash_cache = None
         return instance
 
@@ -524,6 +527,210 @@ class VariantSequence(ValueObject):
                     for offset in range(seq_len)
                 ])
         return self._aligned_positions_cache
+
+    def aligned_position_counts(self):
+        """Fragment-weighted genomic placement counts at disputed sequence offsets.
+
+        Returns
+        -------
+        dict[int, dict[int | None, int]]
+            Mapping from sequence offset (only offsets where
+            ``len(self.aligned_positions()[offset]) > 1``) to a dictionary
+            mapping each observed zero-based genomic coordinate (or ``None``
+            for an aligned CIGAR insertion) to the number of distinct
+            supporting fragments (via ``read_fragment_key``) observing that
+            placement. Computed lazily and cached.
+        """
+        cached = getattr(self, "_aligned_position_counts_cache", None)
+        if cached is not None:
+            return cached
+
+        placements = self.aligned_positions()
+        disputed_offsets = {
+            offset
+            for offset, observed in enumerate(placements)
+            if len(observed) > 1
+        }
+        if not disputed_offsets:
+            self._aligned_position_counts_cache = {}
+            return self._aligned_position_counts_cache
+
+        from .read_identity import read_fragment_key
+
+        seq_len = len(self)
+        prefix_len = len(self.prefix)
+        layouts_to_frags = {}
+        for read in self.reads:
+            ref_blocks = read.reference_blocks
+            if not ref_blocks:
+                continue
+            key = (len(read.prefix), ref_blocks)
+            frag_set = layouts_to_frags.get(key)
+            if frag_set is None:
+                layouts_to_frags[key] = {read_fragment_key(read)}
+            else:
+                frag_set.add(read_fragment_key(read))
+
+        offset_coord_frags = {offset: {} for offset in disputed_offsets}
+        min_disputed = min(disputed_offsets)
+        max_disputed = max(disputed_offsets)
+
+        for (read_prefix_len, ref_blocks), frag_keys in layouts_to_frags.items():
+            shift = prefix_len - read_prefix_len
+            previous_end = None
+            for q0, q1, g0, _ in ref_blocks:
+                if previous_end is not None and previous_end < q0:
+                    ins_lo = max(0, min_disputed, previous_end + shift)
+                    ins_hi = min(seq_len, max_disputed + 1, q0 + shift)
+                    if ins_lo < ins_hi:
+                        for offset in range(ins_lo, ins_hi):
+                            coord_map = offset_coord_frags.get(offset)
+                            if coord_map is not None:
+                                seen = coord_map.get(None)
+                                if seen is None:
+                                    coord_map[None] = set(frag_keys)
+                                else:
+                                    seen.update(frag_keys)
+                block_start = q0 if (previous_end is None or previous_end <= q0) else previous_end
+                blk_lo = max(0, min_disputed, block_start + shift)
+                blk_hi = min(seq_len, max_disputed + 1, q1 + shift)
+                if blk_lo < blk_hi:
+                    delta = g0 - q0 - shift
+                    for offset in range(blk_lo, blk_hi):
+                        coord_map = offset_coord_frags.get(offset)
+                        if coord_map is not None:
+                            g = offset + delta
+                            seen = coord_map.get(g)
+                            if seen is None:
+                                coord_map[g] = set(frag_keys)
+                            else:
+                                seen.update(frag_keys)
+                previous_end = q1
+
+        counts = {
+            offset: {coord: len(frags) for coord, frags in coord_map.items()}
+            for offset, coord_map in offset_coord_frags.items()
+        }
+        self._aligned_position_counts_cache = counts
+        return counts
+
+    def filter_to_consensus_alignment(
+            self,
+            *,
+            reverse,
+            min_coverage=1,
+            min_consensus_numerator=17,
+            min_consensus_denominator=20):
+        """Exclude rare alignment-shifted outlier reads from disputed upstream offsets.
+
+        When a ``VariantSequence`` carries a strong upstream alignment consensus
+        (default ``>= 85%`` of distinct covering fragments, requiring at least
+        6 vs 1) alongside a small minority of reads whose ``reference_blocks``
+        disagree at one or more upstream offsets (e.g. repeat/homopolymer CIGAR
+        jitter on a deep locus, #842), return a new ``VariantSequence``
+        retaining only reads consistent with the consensus coordinates.
+
+        Returns ``self`` unchanged when no upstream offset is disputed, and
+        ``None`` when any disputed upstream offset lacks a strict consensus or
+        when excluding discordant reads would drop coverage below
+        ``min_coverage``.
+        """
+        placements = self.aligned_positions()
+        seq_len = len(self)
+        if reverse:
+            upstream_start = seq_len - len(self.suffix)
+            upstream_end = seq_len
+        else:
+            upstream_start = 0
+            upstream_end = len(self.prefix)
+
+        disputed = [
+            offset
+            for offset in range(upstream_start, upstream_end)
+            if len(placements[offset]) > 1
+        ]
+        if not disputed:
+            return self
+
+        position_counts = self.aligned_position_counts()
+        consensus = {}
+        for offset in disputed:
+            counts = position_counts.get(offset)
+            if not counts:
+                return None
+            total = sum(counts.values())
+            best_g = None
+            best_count = 0
+            second_count = 0
+            for coord, count in counts.items():
+                if count > best_count:
+                    second_count = best_count
+                    best_count = count
+                    best_g = coord
+                elif count > second_count:
+                    second_count = count
+            if (
+                best_count == second_count
+                or best_count * min_consensus_denominator < total * min_consensus_numerator
+            ):
+                return None
+            consensus[offset] = best_g
+
+        prefix_len = len(self.prefix)
+        min_disputed = disputed[0]
+        max_disputed = disputed[-1]
+
+        def _layout_consistent(read_prefix_len, ref_blocks):
+            if not ref_blocks:
+                return True
+            shift = prefix_len - read_prefix_len
+            previous_end = None
+            for q0, q1, g0, _ in ref_blocks:
+                if previous_end is not None and previous_end < q0:
+                    ins_lo = max(min_disputed, previous_end + shift)
+                    ins_hi = min(max_disputed + 1, q0 + shift)
+                    if ins_lo < ins_hi:
+                        for offset in range(ins_lo, ins_hi):
+                            expected = consensus.get(offset, _EMPTY_PLACEMENT)
+                            if expected is not _EMPTY_PLACEMENT and expected is not None:
+                                return False
+                block_start = q0 if (previous_end is None or previous_end <= q0) else previous_end
+                blk_lo = max(min_disputed, block_start + shift)
+                blk_hi = min(max_disputed + 1, q1 + shift)
+                if blk_lo < blk_hi:
+                    delta = g0 - q0 - shift
+                    for offset in range(blk_lo, blk_hi):
+                        expected = consensus.get(offset, _EMPTY_PLACEMENT)
+                        if expected is not _EMPTY_PLACEMENT and expected != offset + delta:
+                            return False
+                previous_end = q1
+            return True
+
+        layout_ok = {}
+        kept_reads = []
+        for read in self.reads:
+            key = (len(read.prefix), read.reference_blocks)
+            ok = layout_ok.get(key)
+            if ok is None:
+                ok = _layout_consistent(*key)
+                layout_ok[key] = ok
+            if ok:
+                kept_reads.append(read)
+
+        if not kept_reads:
+            return None
+        if len(kept_reads) == len(self.reads):
+            return self
+        filtered = VariantSequence._from_validated(
+            prefix=self.prefix,
+            alt=self.alt,
+            suffix=self.suffix,
+            reads=frozenset(kept_reads),
+            compatible_transcript_ids=self.compatible_transcript_ids,
+        )
+        if min_coverage > 0 and filtered.min_coverage() < min_coverage:
+            return None
+        return filtered
 
     def min_coverage(self):
         """
