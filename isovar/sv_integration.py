@@ -49,7 +49,7 @@ from .sv_rna import reconstruct_sv_rna
 from .sv_rna_orf_export import export_sv_rna_orfs
 from .sv_rna_relations import EVENT_LINKED_RELATIONS, RETAINED_INTRON_RELATIONS
 from .sv_source_preparation import prepare_sv_source_record, resolve_sv_adjacencies
-from .sv_sources import SVSourceRecord, _info as _parse_vcf_info_column, read_sv_source
+from .sv_sources import SVSourceRecord, read_sv_source
 from .translation_key import TranslationKey
 from .value_object import ValueObject
 
@@ -192,6 +192,17 @@ def extract_vcf_record_info(variants) -> dict[Any, dict[str, Any]]:
             if isinstance(raw_info, Mapping) and raw_info:
                 infos[variant] = dict(raw_info)
     return infos
+
+
+def _parse_vcf_info_column(column: str) -> dict[str, str | bool]:
+    """Parse a raw VCF INFO column into literal key-value entries."""
+    fields: dict[str, str | bool] = {}
+    for entry in () if column == "." else column.split(";"):
+        key, separator, value = entry.partition("=")
+        if not key or key in fields:
+            raise ValueError("Empty or repeated INFO key: " + key)
+        fields[key] = value if separator else True
+    return fields
 
 
 def _recover_standard_unresolved_record(
