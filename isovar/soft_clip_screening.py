@@ -64,7 +64,8 @@ def _builtin_adapter_sequences() -> tuple[str, ...]:
     return tuple(seen)
 
 
-def _normalize_adapter_sequences(extra_adapters: Sequence[str] = ()) -> tuple[str, ...]:
+def normalize_adapter_sequences(extra_adapters: Sequence[str] = ()) -> tuple[str, ...]:
+    """Return deduplicated uppercase forward + RC adapter sequences including built-in catalogue."""
     base = _builtin_adapter_sequences()
     if not extra_adapters:
         return base
@@ -77,7 +78,11 @@ def _normalize_adapter_sequences(extra_adapters: Sequence[str] = ()) -> tuple[st
     return tuple(seen)
 
 
-def _is_low_complexity_homopolymer(seq: str) -> bool:
+_normalize_adapter_sequences = normalize_adapter_sequences
+
+
+def is_low_complexity_homopolymer(seq: str) -> bool:
+    """Return True if ``seq`` is empty or >= 85% a single homopolymer nucleotide."""
     if not seq:
         return True
     if len(seq) >= MIN_POLY_A_CLIP_LENGTH:
@@ -87,7 +92,10 @@ def _is_low_complexity_homopolymer(seq: str) -> bool:
     return False
 
 
-def _trim_poly_at_tail(clip: str, *, side: str) -> tuple[int, int]:
+_is_low_complexity_homopolymer = is_low_complexity_homopolymer
+
+
+def trim_poly_at_tail(clip: str, *, side: str) -> tuple[int, int]:
     """Trim a terminal poly-A or poly-T homopolymer tail from the outer edge of ``clip``.
 
     Returns ``(lo, hi)`` relative to ``clip``.
@@ -135,7 +143,10 @@ def _trim_poly_at_tail(clip: str, *, side: str) -> tuple[int, int]:
     return best_cut, n
 
 
-def _trim_adapter_from_clip(
+_trim_poly_at_tail = trim_poly_at_tail
+
+
+def trim_adapter_from_clip(
     clip: str,
     *,
     side: str,
@@ -249,6 +260,9 @@ def _trim_adapter_from_clip(
         if len(sub) < MIN_ADAPTER_FUZZY_OVERLAP:
             return cut, n
     return cut, n
+
+
+_trim_adapter_from_clip = trim_adapter_from_clip
 
 
 def screen_terminal_soft_clip(

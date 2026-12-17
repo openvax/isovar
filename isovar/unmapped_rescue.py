@@ -53,10 +53,10 @@ from .alignment_open import open_alignment_file
 from .dna import reverse_complement_dna
 from .read_identity import segment_identity
 from .soft_clip_screening import (
-    _is_low_complexity_homopolymer,
-    _normalize_adapter_sequences,
-    _trim_adapter_from_clip,
-    _trim_poly_at_tail,
+    is_low_complexity_homopolymer,
+    normalize_adapter_sequences,
+    trim_adapter_from_clip,
+    trim_poly_at_tail,
 )
 from .variant_library_counts import VariantLibraryCounts
 
@@ -379,17 +379,17 @@ def screen_unmapped_read(
     #    For the 5' (left) end of a full unmapped read, only strip adapters
     #    anchored near the 5' edge so a 3' adapter downstream of biological
     #    sequence is never mistaken for a 5' adapter.
-    adapters = _normalize_adapter_sequences(extra_adapters)
+    adapters = normalize_adapter_sequences(extra_adapters)
 
     def _strip_polya_both(s_lo: int, s_hi: int) -> tuple[int, int]:
         sub_s = seq[s_lo:s_hi]
         if sub_s:
-            p_lo, p_hi = _trim_poly_at_tail(sub_s, side="left")
+            p_lo, p_hi = trim_poly_at_tail(sub_s, side="left")
             s_lo += p_lo
             s_hi = s_lo + (p_hi - p_lo)
         sub_s = seq[s_lo:s_hi]
         if sub_s:
-            p_lo, p_hi = _trim_poly_at_tail(sub_s, side="right")
+            p_lo, p_hi = trim_poly_at_tail(sub_s, side="right")
             s_lo += p_lo
             s_hi = s_lo + (p_hi - p_lo)
         return s_lo, s_hi
@@ -419,7 +419,7 @@ def screen_unmapped_read(
     lo, hi = _strip_polya_both(lo, hi)
     sub = seq[lo:hi]
     if sub:
-        a_lo, a_hi = _trim_adapter_from_clip(sub, side="right", adapters=adapters)
+        a_lo, a_hi = trim_adapter_from_clip(sub, side="right", adapters=adapters)
         lo += a_lo
         hi = lo + (a_hi - a_lo)
     lo, hi = _strip_left_edge_adapter(lo, hi)
@@ -428,7 +428,7 @@ def screen_unmapped_read(
     screened = seq[lo:hi]
     if len(screened) < min_length:
         return None, lo, n - hi, "adapter_or_polya_only"
-    if _is_low_complexity_homopolymer(screened):
+    if is_low_complexity_homopolymer(screened):
         return None, lo, n - hi, "low_complexity"
     return screened, lo, n - hi, None
 
