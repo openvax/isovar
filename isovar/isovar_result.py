@@ -73,6 +73,7 @@ class IsovarResult:
     sv_rna_result = None
     sample_id = None
     library_ids = None
+    library_counts = None
 
     # Varcode effect properties exported with a "predicted_effect_" prefix.
     _PREDICTED_EFFECT_FIELDS = (
@@ -178,6 +179,7 @@ class IsovarResult:
             sv_rna_result=None,
             sample_id=None,
             library_ids=None,
+            library_counts=None,
             _predicted_effect_loader=None):
         """
         Parameters
@@ -245,6 +247,7 @@ class IsovarResult:
         self.sv_rna_result = sv_rna_result
         self.sample_id = sample_id
         self.library_ids = tuple(library_ids) if library_ids is not None else None
+        self.library_counts = library_counts
         self.phasing_settings = phasing_settings
         self.variant = variant
         self.read_evidence = read_evidence
@@ -326,6 +329,7 @@ class IsovarResult:
             "sv_rna_result",
             "sample_id",
             "library_ids",
+            "library_counts",
         ]
 
     @property
@@ -1698,3 +1702,114 @@ class IsovarResult:
         Returns int
         """
         return len(self.phased_variants_in_protein_sequence)
+
+    @cached_property
+    def alt_reads_per_million(self):
+        """Alt-supporting reads per million library reads (``N_total`` for flagstat), or None."""
+        counts = self.library_counts
+        if counts is None:
+            return None
+        return counts.normalize_counts(reads=self.num_alt_reads)["reads_per_million"]
+
+    @cached_property
+    def alt_fragments_per_million(self):
+        """Alt-supporting fragments per million library fragments (``N_total`` for flagstat), or None."""
+        counts = self.library_counts
+        if counts is None:
+            return None
+        return counts.normalize_counts(fragments=self.num_alt_fragments)["fragments_per_million"]
+
+    @cached_property
+    def alt_aligned_reads_per_million(self):
+        """Alt-supporting reads per million aligned library reads (``N_aligned``), or None."""
+        counts = self.library_counts
+        if counts is None:
+            return None
+        return counts.normalize_counts(reads=self.num_alt_reads)["aligned_reads_per_million"]
+
+    @cached_property
+    def alt_aligned_fragments_per_million(self):
+        """Alt-supporting fragments per million aligned library fragments (``N_aligned``), or None."""
+        counts = self.library_counts
+        if counts is None:
+            return None
+        return counts.normalize_counts(
+            fragments=self.num_alt_fragments
+        )["aligned_fragments_per_million"]
+
+    @cached_property
+    def reads_per_million(self):
+        """Alias for :attr:`alt_reads_per_million` for uniform target-level access."""
+        return self.alt_reads_per_million
+
+    @cached_property
+    def fragments_per_million(self):
+        """Alias for :attr:`alt_fragments_per_million` for uniform target-level access."""
+        return self.alt_fragments_per_million
+
+    @cached_property
+    def aligned_reads_per_million(self):
+        """Alias for :attr:`alt_aligned_reads_per_million` for uniform target-level access."""
+        return self.alt_aligned_reads_per_million
+
+    @cached_property
+    def aligned_fragments_per_million(self):
+        """Alias for :attr:`alt_aligned_fragments_per_million` for uniform target-level access."""
+        return self.alt_aligned_fragments_per_million
+
+    @cached_property
+    def top_protein_reads_per_million(self):
+        """Top-protein supporting reads per million library reads, or None."""
+        counts = self.library_counts
+        if counts is None:
+            return None
+        return counts.normalize_counts(
+            reads=self.num_reads_supporting_top_protein_sequence
+        )["reads_per_million"]
+
+    @cached_property
+    def top_protein_fragments_per_million(self):
+        """Top-protein supporting fragments per million library fragments, or None."""
+        counts = self.library_counts
+        if counts is None:
+            return None
+        return counts.normalize_counts(
+            fragments=self.num_fragments_supporting_top_protein_sequence
+        )["fragments_per_million"]
+
+    @cached_property
+    def top_protein_aligned_reads_per_million(self):
+        """Top-protein supporting reads per million aligned library reads, or None."""
+        counts = self.library_counts
+        if counts is None:
+            return None
+        return counts.normalize_counts(
+            reads=self.num_reads_supporting_top_protein_sequence
+        )["aligned_reads_per_million"]
+
+    @cached_property
+    def top_protein_aligned_fragments_per_million(self):
+        """Top-protein supporting fragments per million aligned library fragments, or None."""
+        counts = self.library_counts
+        if counts is None:
+            return None
+        return counts.normalize_counts(
+            fragments=self.num_fragments_supporting_top_protein_sequence
+        )["aligned_fragments_per_million"]
+
+    @cached_property
+    def library_normalized_support(self):
+        """Summary dict of alt and top-protein RPM/FPM rates plus denominator provenance, or None."""
+        counts = self.library_counts
+        if counts is None:
+            return None
+        return {
+            "alt": counts.normalize_counts(
+                reads=self.num_alt_reads, fragments=self.num_alt_fragments
+            ),
+            "top_protein": counts.normalize_counts(
+                reads=self.num_reads_supporting_top_protein_sequence,
+                fragments=self.num_fragments_supporting_top_protein_sequence,
+            ),
+            "library_counts": counts.to_dict(),
+        }

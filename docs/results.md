@@ -66,34 +66,67 @@ do not divide by library size or effective transcript length.
 ### Counts per million for one library
 
 When the BAM or CRAM represents one complete library, pass its sample ID to
-`isovar run --library-cpm`. Use the same ID as the SAM read-group sample
-(`@RG SM`) when present.
+`isovar run --library-cpm` (or `--library-cpm` on `isovar viral-rna` and
+`isovar isoforms reconstruct`, or `--bam` on `isovar rna-candidates`). Use the
+same ID as the SAM read-group sample (`@RG SM`) when present.
 
 ```sh
 isovar run --vcf somatic.vcf --bam tumor-rna.bam --library-cpm tumor --output tumor.csv
 ```
 
-For each allele class and the total, the export adds separate rates.
-For example, `alt_reads_per_million` is one million times `num_alt_reads`
-divided by `library_reads`; `alt_fragments_per_million` divides the raw ALT
-template count by `library_fragments`. Two eligible overlapping mates add two
-segments and one template to the denominators. Secondary and supplementary
-placements of a segment count once. The same read collector applies mapping
-quality, duplicate, secondary, QC and missing-quality rules across the whole
-file. Locus-specific allele assignment still requires bases covering the site.
+By default (`--library-cpm-method auto`), Isovar uses compiled htslib
+`flagstat` (`VariantLibraryCounts.from_flagstat` / `LibraryCounts.from_flagstat`)
+in O(1) memory across complete pure paired-end (`read1 == read2`) and pure
+single-end BAM/CRAM libraries. This reports both whole-library denominators
+without conflating them:
 
-The output retains raw counts, sample ID, alignment path, read groups and
-collection policy. Small libraries are counted in memory; larger libraries
-spill sequentially to hash-partitioned temporary files (use `--scratch-dir`
-to direct temporary partitions away from system `/tmp`, or pass
-`--library-cache` to reuse denominators from a prepared original-RNA index
-without rescanning the BAM). Each invocation uses only its own library.
-Mixed or partially labelled `@RG SM` sample labels and multi-library `@RG LB`
-headers are rejected. An empty eligible library has zero denominators and
-empty rate cells. Omit `--library-cpm` when the complete library size is
-unknown, including for a regional BAM extract. These rates measure locus
-support per library and do not estimate UMI abundance or differential
-expression.
+- **`N_total`** (`library_total_reads`, `library_total_fragments`): all QC-pass
+  primary sequenced reads/fragments (mapped + unmapped), invariant to whether
+  viral or SV contigs were present in the aligner reference index. Primary
+  `reads_per_million` and `fragments_per_million` (e.g. `alt_reads_per_million`,
+  `alt_fragments_per_million`) divide by `N_total` when `flagstat` is used.
+- **`N_aligned`** (`library_aligned_reads`, `library_aligned_fragments`),
+  `library_unmapped_reads`, `library_mapping_rate`, and
+  `library_unmapped_records_unavailable` (flagged `True` when unmapped records
+  were stripped from the BAM): reported alongside `N_total`, with
+  `aligned_reads_per_million` and `aligned_fragments_per_million` rates.
+
+Incomplete or regional paired-end extracts (`read1 != read2`), mixed
+paired/single-end files, and stricter alignment eligibility filters
+(`--min-mapping-quality > 1`, `--library-cpm-method exact`, or `--library-cache`)
+automatically use exact per-read template deduplication
+(`VariantLibraryCounts.from_alignment` / `from_rna_library`), which applies
+mapping quality, duplicate, secondary, QC, and missing-quality rules across the
+whole aligned file and reports `library_denominator_basis = "aligned"`.
+
+In Python, compute denominators once per BAM/CRAM and reuse `library_counts`
+across all target classes without rescanning:
+
+```python
+from isovar import (
+    LibraryCounts,
+    reconstruct_antigen_isoforms,
+    reconstruct_candidates,
+    reconstruct_viral_sequences,
+    run_isovar,
+)
+
+counts = LibraryCounts.from_flagstat("tumor-rna.bam", sample_id="tumor", threads=4)
+results = run_isovar("somatic.vcf", "tumor-rna.bam", library_counts=counts)
+```
+
+`counts.to_sampling_profile("tumor-rna.bam")` also estimates empirical read and
+insert geometries from a bounded sample so `normalize_rna_feature_support` can
+compute effective-length densities (`per_effective_kb_per_million`) without a
+hand-crafted `library.json`.
+
+The output retains raw counts, sample ID, alignment path, read groups, counting
+method, denominator basis, and collection policy. Mixed or partially labelled
+`@RG SM` sample labels and multi-library `@RG LB` headers are rejected. An
+empty eligible library has zero denominators and empty rate cells. Omit
+`--library-cpm` when the complete library size is unknown, including for a
+regional BAM extract. These rates measure locus or target support per library
+and do not estimate UMI abundance or differential expression.
 
 ### Other measures of RNA support
 

@@ -91,20 +91,27 @@ def isovar_results_dataframe_from_args(args):
     from .rna_args import alignment_file_from_args
 
     collector = read_collector_from_args(args)
+    cram_ref = cram_reference_from_args(args)
+    cpm_method = getattr(args, "library_cpm_method", "auto")
     with alignment_file_from_args(args) as bam:
         try:
             if library_cache is not None:
                 from ..rna_library import prepare_rna_library
 
-                cram_ref = cram_reference_from_args(args)
                 prepare_kwargs = {"read_collector": collector}
                 if cram_ref is not None:
                     prepare_kwargs["reference_filename"] = cram_ref
                 prepared = prepare_rna_library(args.bam, library_cache, **prepare_kwargs)
                 counts = VariantLibraryCounts.from_rna_library(prepared, collector, library_cpm)
             else:
-                counts = VariantLibraryCounts.from_alignment(
-                    bam, collector, library_cpm, scratch_dir=scratch_dir
+                counts = VariantLibraryCounts.from_alignment_auto(
+                    bam,
+                    collector,
+                    library_cpm,
+                    method=cpm_method,
+                    threads=getattr(args, "num_rna_decompression_threads", 1),
+                    reference_filename=cram_ref,
+                    scratch_dir=scratch_dir,
                 )
         except (ValueError, OSError) as error:
             raise CommandInputError(str(error)) from error
@@ -120,7 +127,17 @@ def make_parser(prog=None):
         "--library-cpm",
         metavar="SAMPLE_ID",
         help="Declare --bam a complete single-sample library and report allele "
-        "reads and fragments per million eligible reads and fragments.",
+        "reads and fragments per million whole-library reads and fragments.",
+    )
+    group.add_argument(
+        "--library-cpm-method",
+        choices=("auto", "flagstat", "exact"),
+        default="auto",
+        help="Denominator counting method for --library-cpm: 'auto' uses fast "
+        "compiled htslib flagstat (N_total + N_aligned) on complete pure PE/SE "
+        "libraries with automatic exact-scan fallback; 'flagstat' requires "
+        "flagstat; 'exact' runs full per-read template deduplication "
+        "(default: %(default)s).",
     )
     add_library_cache_arg(
         parser,
