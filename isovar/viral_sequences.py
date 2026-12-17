@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -271,3 +271,111 @@ def write_viral_fasta(result, path):
         for row in result["sequences"]:
             out.write(">%s viral_contigs=%s rna_strand=unknown transcript_completeness=unknown\n%s\n" % (
                 row["id"], ",".join(row["viral_contigs"]), row["sequence"]))
+
+
+def rescue_viral_from_unmapped(
+    bam: pysam.AlignmentFile | str | Path,
+    *,
+    viral_fasta: str | Path,
+    sample_id: str,
+    source: str,
+    contigs: Iterable[str] | None = None,
+    host_competitor_sequences: Sequence[str] = (),
+    library_counts: VariantLibraryCounts | None = None,
+    threads: int = 1,
+    k: int = 19,
+    max_error_rate: float = 0.08,
+    min_aligned_bases: int = 25,
+    min_base_quality: int = 10,
+    min_competitive_margin: int = 1,
+    reference_filename: str | Path | None = None,
+    max_unmapped_records: int | None = None,
+) -> dict[str, Any]:
+    """Fish viral reads from ``bam.fetch('*')`` on human-only or combined BAMs (#839).
+
+    Streams unplaced/both-unmapped records once through a unified
+    :class:`isovar.unmapped_rescue.RescueBaitIndex` compiled from
+    ``viral_fasta`` without scanning mapped human alignments. Automatically
+    computes fast htslib ``flagstat`` whole-library denominators (``N_total``
+    and ``N_aligned``) when ``library_counts`` is not supplied, and explicitly
+    reports ``status="unassessed"`` with ``unmapped_records_unavailable=True``
+    whenever unmapped records were stripped from the BAM/CRAM.
+    """
+    from .unmapped_rescue import rescue_unmapped_tail, viral_rescue_targets_from_fasta
+
+    if not sample_id or not source:
+        raise ValueError("Explicit sample_id and source are required")
+    if library_counts is not None:
+        if not isinstance(library_counts, VariantLibraryCounts):
+            raise TypeError("library_counts must be a VariantLibraryCounts instance or None")
+        if library_counts.sample_id != sample_id:
+            raise ValueError(
+                "library_counts sample_id %r disagrees with sample_id %r"
+                % (library_counts.sample_id, sample_id)
+            )
+    else:
+        try:
+            library_counts = VariantLibraryCounts.from_flagstat(
+                bam,
+                sample_id,
+                threads=threads,
+                reference_filename=reference_filename,
+            )
+        except (OSError, ValueError):
+            library_counts = None
+
+    targets = viral_rescue_targets_from_fasta(viral_fasta, contigs=contigs)
+    report = rescue_unmapped_tail(
+        bam,
+        targets,
+        k=k,
+        max_error_rate=max_error_rate,
+        min_aligned_bases=min_aligned_bases,
+        min_base_quality=min_base_quality,
+        min_competitive_margin=min_competitive_margin,
+        competitor_sequences=host_competitor_sequences,
+        library_counts=library_counts,
+        reference_filename=reference_filename,
+        max_unmapped_records=max_unmapped_records,
+    )
+    target_summaries = report.target_summary()
+    contig_rows = []
+    for target in targets:
+        row = dict(
+            target_summaries.get(
+                target.target_id,
+                {
+                    "target_id": target.target_id,
+                    "target_kind": "viral",
+                    "rescued_reads": 0,
+                    "rescued_fragments": 0,
+                    "origins": [],
+                },
+            )
+        )
+        row["contig"] = target.target_id
+        if library_counts is not None and "reads_per_million" not in row:
+            row.update(library_counts.normalize_counts(reads=0, fragments=0))
+        contig_rows.append(row)
+
+    limitations = ["unmapped_rescue_not_full_realignment"]
+    if report.unmapped_records_unavailable:
+        limitations.append("unmapped_records_unavailable")
+    if not report.competitive_host_verification_performed:
+        limitations.append("competitive_host_verification_not_performed")
+
+    payload: dict[str, Any] = {
+        "schema": "isovar.viral_unmapped_rescue.v1",
+        "sample_id": sample_id,
+        "source": source,
+        "status": report.status,
+        "reason": report.reason,
+        "unmapped_records_unavailable": report.unmapped_records_unavailable,
+        "selected_contigs": [t.target_id for t in targets],
+        "contigs": contig_rows,
+        "report": report.to_dict(),
+        "limitations": limitations,
+    }
+    if library_counts is not None:
+        payload["library_counts"] = library_counts.to_dict()
+    return payload

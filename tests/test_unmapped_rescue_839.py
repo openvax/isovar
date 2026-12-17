@@ -1,0 +1,567 @@
+"""Tests for fast Tier 1 OEA + Tier 2 bam.fetch('*') k-mer rescue (#839)."""
+
+from __future__ import annotations
+
+import gzip
+from pathlib import Path
+import random
+import time
+
+import pysam
+import pytest
+from varcode.structural_variant import StructuralVariant
+
+from isovar import (
+    LibraryCounts,
+    ProteinSequenceCreator,
+    ReadCollector,
+    RescueBaitIndex,
+    RescueTarget,
+    insertion_rescue_target,
+    rescue_oea_at_loci,
+    rescue_oea_unmapped_mates,
+    rescue_unmapped_tail,
+    rescue_viral_from_unmapped,
+    run_isovar,
+    screen_unmapped_read,
+    sv_junction_rescue_target,
+    variant_window_rescue_target,
+)
+from isovar.dna import reverse_complement_dna
+from isovar.read_identity import fragment_ids
+from tests.test_sv_integration import (
+    _make_single_contig_multi_exon_genome,
+    _write_bam_from_segments,
+)
+
+
+def _mapped(
+    header: pysam.AlignmentHeader,
+    name: str,
+    contig: str,
+    start: int,
+    seq: str,
+    flag: int,
+    *,
+    mate_contig: str | None = None,
+    mate_start: int | None = None,
+    rg: str = "a",
+    mapq: int = 60,
+) -> pysam.AlignedSegment:
+    r = pysam.AlignedSegment(header)
+    r.query_name = name
+    r.flag = flag
+    r.reference_id = header.get_tid(contig)
+    r.reference_start = start
+    r.mapping_quality = mapq
+    r.cigar = [(0, len(seq))]
+    r.query_sequence = seq
+    r.query_qualities = pysam.qualitystring_to_array("I" * len(seq))
+    if mate_contig is not None:
+        r.next_reference_id = header.get_tid(mate_contig)
+    if mate_start is not None:
+        r.next_reference_start = mate_start
+    r.set_tag("RG", rg)
+    return r
+
+
+def _oea_unmapped_mate(
+    header: pysam.AlignmentHeader,
+    name: str,
+    anchor_contig: str,
+    anchor_start: int,
+    seq: str,
+    *,
+    is_read2: bool = True,
+    rg: str = "a",
+    qual_char: str = "I",
+) -> pysam.AlignedSegment:
+    """SAM v1.6 OEA unmapped mate placed at its mapped partner's coordinate."""
+    r = pysam.AlignedSegment(header)
+    r.query_name = name
+    r.flag = (129 if is_read2 else 65) | 4  # paired, unmapped, mate mapped
+    tid = header.get_tid(anchor_contig)
+    r.reference_id = tid
+    r.reference_start = anchor_start
+    r.next_reference_id = tid
+    r.next_reference_start = anchor_start
+    r.mapping_quality = 0
+    r.query_sequence = seq
+    r.query_qualities = pysam.qualitystring_to_array(qual_char * len(seq))
+    r.set_tag("RG", rg)
+    return r
+
+
+def _tail_unmapped(
+    header: pysam.AlignmentHeader,
+    name: str,
+    seq: str,
+    *,
+    flag: int = 65 | 4 | 8,
+    rg: str = "a",
+    qual_char: str = "I",
+) -> pysam.AlignedSegment:
+    """Both-unmapped / unplaced SAM record stored in ``*``."""
+    r = pysam.AlignedSegment(header)
+    r.query_name = name
+    r.flag = flag
+    r.reference_id = -1
+    r.reference_start = -1
+    r.next_reference_id = -1
+    r.next_reference_start = -1
+    r.mapping_quality = 0
+    r.query_sequence = seq
+    r.query_qualities = pysam.qualitystring_to_array(qual_char * len(seq))
+    r.set_tag("RG", rg)
+    return r
+
+
+def test_crt_bait_index_guaranteed_hit_across_strands_and_mixed_targets():
+    rng = random.Random(839)
+    # Mix a large (>300 kb) viral panel target with short SV/INS/variant targets in one index.
+    long_viral = "".join(rng.choice("ACGT") for _ in range(350_000))
+    short_sv = "".join(rng.choice("ACGT") for _ in range(240))
+    short_ins = "".join(rng.choice("ACGT") for _ in range(260))
+    targets = [
+        RescueTarget(target_id="VIR1", kind="viral", sequence=long_viral),
+        RescueTarget(target_id="SV1", kind="sv_junction", sequence=short_sv),
+        RescueTarget(target_id="INS1", kind="insertion", sequence=short_ins),
+    ]
+    index = RescueBaitIndex(targets, k=19)
+    assert index.long_target_stride == 5
+    assert index.query_stride == 4
+    assert index.guaranteed_exact_hit_length == 38
+
+    # Exhaustively verify CRT guaranteed hit across EVERY modulo phase 0..19 on both strands
+    for offset in range(20):
+        probe_fwd = long_viral[1000 + offset : 1000 + offset + 38]
+        probe_rc = reverse_complement_dna(probe_fwd)
+        assert 0 in index.candidate_target_indices(probe_fwd)
+        assert 0 in index.candidate_target_indices(probe_rc)
+        # Short target (indexed at stride 1) hits on even shorter 25 bp windows!
+        sv_probe = short_sv[30 + offset : 30 + offset + 25]
+        assert 1 in index.candidate_target_indices(sv_probe)
+        assert 1 in index.candidate_target_indices(reverse_complement_dna(sv_probe))
+
+    # Homopolymer and N-only reads never trigger false hits
+    assert index.candidate_target_indices("A" * 100) == ()
+    assert index.candidate_target_indices("N" * 100) == ()
+
+    # Reject non-coprime strides explicitly
+    with pytest.raises(ValueError, match="coprime"):
+        RescueBaitIndex(targets[:1], k=19, long_target_stride=4, query_stride=6)
+
+
+def test_adapter_polya_lowq_screening_and_competitive_rejection():
+    rng = random.Random(101)
+    bio = "".join(rng.choice("ACGT") for _ in range(60))
+    truseq = "AGATCGGAAGAGCACACGTCTGAACTCCAGTCAC"
+    contaminated = bio + truseq + "A" * 15
+    screened, trim_l, trim_r, reason = screen_unmapped_read(contaminated, [35] * len(contaminated))
+    assert reason is None
+    assert screened == bio
+    assert trim_l == 0 and trim_r == len(truseq) + 15
+
+    # Pure adapter / poly-A / homopolymer / low-Q reads rejected cleanly
+    assert screen_unmapped_read(truseq + "A" * 20)[0] is None
+    assert screen_unmapped_read("A" * 80)[3] == "adapter_or_polya_only"
+    assert screen_unmapped_read(bio, [2] * len(bio))[3] == "low_quality"
+
+    # Competitive rejection against wild-type reference & missing-anchor rejection
+    left = "".join(rng.choice("ACGT") for _ in range(80))
+    right = "".join(rng.choice("ACGT") for _ in range(80))
+    ins_seq = "".join(rng.choice("ACGT") for _ in range(36))
+    target = insertion_rescue_target(
+        target_id="INS_COMP",
+        left_flank=left,
+        inserted_sequence=ins_seq,
+        right_flank=right,
+        ref_allele="",
+        contig="1",
+        breakpoint=1000,
+    )
+    header = pysam.AlignmentHeader.from_dict(dict(SQ=[dict(SN="1", LN=5000)], RG=[dict(ID="a")]))
+    # 1. Genuine insertion-spanning OEA mate with 3' poly-A tail -> RESCUED
+    good_read = _oea_unmapped_mate(header, "good1", "1", 900, left[-30:] + ins_seq + right[:30] + "A" * 15)
+    # 2. Wild-type read matching left + right (no insertion) -> REJECTED competitively
+    wt_read = _oea_unmapped_mate(header, "wt1", "1", 900, left[-45:] + right[:45])
+    # 3. Read matching ONLY left flank (no insertion anchor) -> REJECTED missing anchor / competitor
+    flank_only = _oea_unmapped_mate(header, "flank1", "1", 900, left[:60])
+    # 4. Pure poly-A junk -> REJECTED
+    polya_junk = _oea_unmapped_mate(header, "junk1", "1", 900, "A" * 80)
+
+    report = rescue_oea_unmapped_mates([good_read, wt_read, flank_only, polya_junk], [target])
+    assert report.status == "assessed"
+    assert len(report.rescued_reads) == 1
+    rr = report.rescued_reads[0]
+    assert rr.origin == "unmapped_oea_rescue"
+    assert rr.fragment_id == ("a", "good1")
+    assert rr.span_mode == "full_interval"
+    assert rr.edit_distance == 0
+    assert rr.trimmed_right >= 15
+    assert report.competitive_host_verification_performed is True
+    assert report.rejected_counts.get("missing_required_anchor", 0) >= 1
+
+    # 5. Near-identical competitor (1-SNP viral/host paralog) -> rejected specifically as competing_placement_outside_targets
+    paralog_target = RescueTarget(
+        target_id="VIR_PARALOG",
+        kind="viral",
+        sequence=bio,
+        competitor_sequences=(bio,),
+    )
+    comp_read = _oea_unmapped_mate(header, "comp1", "1", 900, bio)
+    comp_report = rescue_oea_unmapped_mates([comp_read], [paralog_target])
+    assert len(comp_report.rescued_reads) == 0
+    assert comp_report.rejected_counts.get("competing_placement_outside_targets", 0) == 1
+
+
+def test_tier1_oea_rescue_large_insertion_assembles_mutant_protein(tmp_path, monkeypatch):
+    """Tier 1 OEA unmapped mates spanning a 36 bp <INS> are rescued and translated in run_isovar."""
+    genome, exon1, exon2, exon3 = _make_single_contig_multi_exon_genome()
+    # Provide genomic start/stop codon positions on the synthetic FakeTranscript so
+    # varcode's Insertion effect annotator can resolve reference contexts cleanly.
+    tx = genome.transcript_by_id("ENST_MULTI1")
+    tx.start_codon_positions = [1001, 1002, 1003]
+    tx.stop_codon_positions = [1425, 1426, 1427]
+    # Exon 1 is 1-based [1001, 1030] (30 bp). Insert 36 bp (12 in-frame codons: AWD * 4)
+    # right after 1-based position 1015 (codon boundary at offset 15).
+    ins_pos_1based = 1015
+    ins_seq = "GCTTGGGAT" * 4  # 36 bp (AWD * 4), distinct non-homopolymer sequence
+    ins_sv = StructuralVariant(
+        "1",
+        ins_pos_1based,
+        "INS",
+        ref="",
+        alt="<INS>",
+        info={"INSSEQ": ins_seq},
+        genome=genome,
+    )
+    monkeypatch.setattr(StructuralVariant, "effects", lambda self: [])
+
+    # Full mutant transcript sequence around insertion (exon1[:15] + ins_seq + exon1[15:] + exon2 + exon3)
+    tx_seq = exon1 + exon2 + exon3
+    mut_span = tx_seq[:15] + ins_seq + tx_seq[15:]
+
+    # Build BAM with ONLY OEA pairs:
+    # - R1 maps upstream on exon1 (1000..1012, does NOT span insertion at 1015!)
+    # - R2 is unmapped (flag=129|4), placed at R1's coordinate per SAM v1.6, carrying the 36 bp <INS>!
+    def build_records(header):
+        segs = []
+        for i in range(4):
+            qname = f"oea_ins_{i}"
+            r1 = _mapped(
+                header,
+                qname,
+                "1",
+                1000,
+                exon1[:12],
+                65 | 8,  # paired, R1, mate unmapped
+                mate_contig="1",
+                mate_start=1000,
+            )
+            r2 = _oea_unmapped_mate(header, qname, "1", 1000, mut_span, is_read2=True)
+            segs.extend([r1, r2])
+        return segs
+
+    bam_path = _write_bam_from_segments(tmp_path, "oea_ins", ["1"], build_records)
+
+    # With rescue_unmapped_oea=False: 0 alt reads, 0 proteins (mapped R1 never spans insertion!)
+    no_rescue = run_isovar(
+        variants=[ins_sv],
+        alignment_file=str(bam_path),
+        read_collector=ReadCollector(),
+        protein_sequence_creator=ProteinSequenceCreator(),
+        nc_orf_catalog=None,
+        sv_options={"rescue_unmapped_oea": False},
+    )
+    assert len(no_rescue) == 1
+    assert no_rescue[0].top_protein_sequence is None
+
+    # With default rescue_unmapped_oea=True: Tier 1 rescues all 4 OEA mates and translates AWD*4!
+    rescued = run_isovar(
+        variants=[ins_sv],
+        alignment_file=str(bam_path),
+        read_collector=ReadCollector(),
+        protein_sequence_creator=ProteinSequenceCreator(),
+        nc_orf_catalog=None,
+    )
+    assert len(rescued) == 1
+    res = rescued[0]
+    assert res.top_protein_sequence is not None
+    assert "AWDAWDAWDAWD" in res.top_protein_sequence.amino_acids
+    assert res.num_alt_fragments == 4
+    assert res.sv_rna_result["unmapped_rescue"]["oea"]["rescued_fragment_count"] == 4
+
+
+def test_tier1_oea_and_tier2_tail_rescue_sv_junction_no_double_counting(tmp_path):
+    """Tier 1 OEA + Tier 2 '*' rescue on an SV junction preserves fragment identity (no double count)."""
+    donor_seq = "ATGGCTGAACTGACCAAGCTGGAATCGATC"
+    acceptor_seq = "GTCCGAATCGGATTCGACCTGAAGCTGTAA"
+    # Pad flanks to make realistic 50bp donor + 50bp acceptor + distinct WT continuations
+    rng = random.Random(202)
+    extra_d = "".join(rng.choice("ACGT") for _ in range(30))
+    extra_a = "".join(rng.choice("ACGT") for _ in range(30))
+    wt_d_cont = "".join(rng.choice("ACGT") for _ in range(40))
+    wt_a_prev = "".join(rng.choice("ACGT") for _ in range(40))
+
+    d_full = extra_d + donor_seq
+    a_full = acceptor_seq + extra_a
+    junc_read_seq = d_full[-35:] + a_full[:35]  # 70 bp spanning breakpoint cleanly
+    wt_donor_read = d_full[-35:] + wt_d_cont[:35]
+
+    target = sv_junction_rescue_target(
+        target_id="DEL_JUNC1",
+        donor_sequence=d_full,
+        acceptor_sequence=a_full,
+        wild_type_donor=d_full + wt_d_cont,
+        wild_type_acceptor=wt_a_prev + a_full,
+        contig="1",
+        breakpoint=1030,
+    )
+
+    def build_records(header):
+        return [
+            # Pair 1: OEA pair at donor breakpoint (R1 mapped + R2 unmapped spanning junction)
+            _mapped(header, "frag_oea", "1", 980, d_full[:40], 65 | 8, mate_contig="1", mate_start=980),
+            _oea_unmapped_mate(header, "frag_oea", "1", 980, junc_read_seq, is_read2=True),
+            # Pair 2: OEA wild-type read -> must be rejected competitively!
+            _mapped(header, "frag_wt", "1", 980, d_full[:40], 65 | 8, mate_contig="1", mate_start=980),
+            _oea_unmapped_mate(header, "frag_wt", "1", 980, wt_donor_read, is_read2=True),
+            # Pair 3: Both-unmapped pair in '*' where R1 spans junction (reverse strand!)
+            _tail_unmapped(header, "frag_tail", reverse_complement_dna(junc_read_seq), flag=65 | 4 | 8),
+            _tail_unmapped(header, "frag_tail", "CGTAGCTA" * 8, flag=129 | 4 | 8),
+        ]
+
+    bam_path = _write_bam_from_segments(tmp_path, "sv_rescue", ["1", "2"], build_records)
+
+    oea = rescue_oea_at_loci(bam_path, [target], flank=500)
+    assert oea.status == "assessed"
+    assert [r.fragment_id for r in oea.rescued_reads] == [("a", "frag_oea")]
+    assert oea.rescued_reads[0].origin == "unmapped_oea_rescue"
+    assert sum(oea.rejected_counts.values()) == 1
+
+    tail = rescue_unmapped_tail(bam_path, [target])
+    assert tail.status == "assessed"
+    assert [r.fragment_id for r in tail.rescued_reads] == [("a", "frag_tail")]
+    assert tail.rescued_reads[0].origin == "unmapped_tail_rescue"
+    assert tail.rescued_reads[0].strand == "-"
+
+    # Verify fragment deduplication if R1 of frag_oea is already counted alongside rescued R2
+    from isovar.allele_read import AlleleRead
+
+    mapped_r1 = AlleleRead("", d_full[:40], "", "frag_oea", source_alignments=((("a", "frag_oea", 64), True),))
+    rescued_r2 = AlleleRead(
+        "",
+        oea.rescued_reads[0].screened_sequence,
+        "",
+        "frag_oea",
+        source_alignments=((oea.rescued_reads[0].segment_identity, True),),
+    )
+    assert fragment_ids([mapped_r1, rescued_r2]) == {("a", "frag_oea")}
+
+
+def test_tier2_viral_rescue_human_only_bam_and_stripped_unmapped_provenance(tmp_path):
+    """Human-only BAM (no viral contig in @SQ) rescues HPV16 from '*' with N_total RPM/FPM."""
+    hpv_text = gzip.decompress(
+        (Path(__file__).parent / "data/viral/hpv16-GDC.fa.gz").read_bytes()
+    ).decode()
+    hpv_dna = "".join(hpv_text.splitlines()[1:]).upper()
+    viral_fa = tmp_path / "hpv16.fa"
+    viral_fa.write_text(f">HPV16\n{hpv_dna}\n")
+    pysam.faidx(str(viral_fa))
+
+    rng = random.Random(465)
+    human_chr1 = "".join(rng.choice("ACGT") for _ in range(5000))
+
+    header = pysam.AlignmentHeader.from_dict(
+        dict(
+            SQ=[dict(SN="chr1", LN=len(human_chr1))],
+            RG=[dict(ID="a", SM="tumor")],
+        )
+    )
+    # 20 mapped human pairs + 2 HPV16 both-unmapped pairs (one with 1 SNP + 3' poly-A tail)
+    # + 1 human-identical both-unmapped pair (competitively rejected) + 2 random unmapped pairs.
+    # Total = 25 PE pairs (50 reads), aligned = 20 pairs (40 reads), unmapped = 10 reads.
+    unsorted = tmp_path / "human_only_unsorted.bam"
+    bam_path = tmp_path / "human_only.bam"
+    with pysam.AlignmentFile(unsorted, "wb", header=header) as w:
+        for i in range(20):
+            pos = 100 + i * 100
+            r1 = _mapped(header, f"h{i}", "chr1", pos, human_chr1[pos : pos + 75], 65 | 2, mate_contig="chr1", mate_start=pos + 50)
+            r2 = _mapped(header, f"h{i}", "chr1", pos + 50, human_chr1[pos + 50 : pos + 125], 129 | 2, mate_contig="chr1", mate_start=pos)
+            w.write(r1)
+            w.write(r2)
+        # HPV16 pair 1: both mates from HPV16 E7 (+ and - strands)
+        w.write(_tail_unmapped(header, "hpv_frag1", hpv_dna[560:640], flag=65 | 4 | 8))
+        w.write(_tail_unmapped(header, "hpv_frag1", reverse_complement_dna(hpv_dna[620:700]), flag=129 | 4 | 8))
+        # HPV16 pair 2: R1 has 1 sequencing error + 12 bp poly-A tail; R2 is unrelated noise
+        mut_hpv = hpv_dna[700:740] + ("A" if hpv_dna[740] != "A" else "C") + hpv_dna[741:780] + "A" * 12
+        w.write(_tail_unmapped(header, "hpv_frag2", mut_hpv, flag=65 | 4 | 8))
+        w.write(_tail_unmapped(header, "hpv_frag2", "".join(rng.choice("ACGT") for _ in range(75)), flag=129 | 4 | 8))
+        # Human-matching unmapped pair -> must be rejected competitively when host_competitor_sequences provided
+        w.write(_tail_unmapped(header, "human_unmap", human_chr1[2000:2075], flag=65 | 4 | 8))
+        w.write(_tail_unmapped(header, "human_unmap", human_chr1[2050:2125], flag=129 | 4 | 8))
+        # 2 random unmapped noise pairs
+        for i in range(2):
+            w.write(_tail_unmapped(header, f"noise{i}", "".join(rng.choice("ACGT") for _ in range(75)), flag=65 | 4 | 8))
+            w.write(_tail_unmapped(header, f"noise{i}", "".join(rng.choice("ACGT") for _ in range(75)), flag=129 | 4 | 8))
+    pysam.sort("-o", str(bam_path), str(unsorted))
+    pysam.index(str(bam_path))
+
+    res = rescue_viral_from_unmapped(
+        bam_path,
+        viral_fasta=viral_fa,
+        sample_id="tumor",
+        source=str(bam_path),
+        host_competitor_sequences=[human_chr1],
+    )
+    assert res["status"] == "assessed"
+    assert res["unmapped_records_unavailable"] is False
+    assert res["library_counts"]["total_fragments"] == 25
+    assert res["library_counts"]["aligned_fragments"] == 20
+    hpv_row = res["contigs"][0]
+    assert hpv_row["contig"] == "HPV16"
+    assert hpv_row["rescued_reads"] == 3
+    assert hpv_row["rescued_fragments"] == 2
+    # Universal N_total FPM (2 / 25 * 1e6 = 80,000) and N_aligned FPM (2 / 20 * 1e6 = 100,000)
+    assert hpv_row["fragments_per_million"] == pytest.approx(2 * 1e6 / 25)
+    assert hpv_row["aligned_fragments_per_million"] == pytest.approx(2 * 1e6 / 20)
+
+    # Stripped-unmapped BAM (0 unmapped records) -> explicit status="unassessed", NEVER silent zero!
+    stripped_unsorted = tmp_path / "stripped_u.bam"
+    stripped_bam = tmp_path / "stripped.bam"
+    with pysam.AlignmentFile(stripped_unsorted, "wb", header=header) as w:
+        for i in range(10):
+            pos = 100 + i * 100
+            w.write(_mapped(header, f"h{i}", "chr1", pos, human_chr1[pos : pos + 75], 65 | 2, mate_contig="chr1", mate_start=pos + 50))
+            w.write(_mapped(header, f"h{i}", "chr1", pos + 50, human_chr1[pos + 50 : pos + 125], 129 | 2, mate_contig="chr1", mate_start=pos))
+    pysam.sort("-o", str(stripped_bam), str(stripped_unsorted))
+    pysam.index(str(stripped_bam))
+
+    unassessed = rescue_viral_from_unmapped(
+        stripped_bam,
+        viral_fasta=viral_fa,
+        sample_id="tumor",
+        source=str(stripped_bam),
+    )
+    assert unassessed["status"] == "unassessed"
+    assert unassessed["reason"] == "unmapped_records_unavailable"
+    assert unassessed["unmapped_records_unavailable"] is True
+    assert "unmapped_records_unavailable" in unassessed["limitations"]
+
+
+def test_tier2_o1_seek_skips_mapped_human_reads_benchmark(tmp_path):
+    """Tier 2 bam.fetch('*') seeks in O(1) past 50,000 mapped human reads and scans only '*'."""
+    rng = random.Random(8390)
+    human_seq = "".join(rng.choice("ACGT") for _ in range(2000))
+    target_seq = "".join(rng.choice("ACGT") for _ in range(1500))
+    header = pysam.AlignmentHeader.from_dict(
+        dict(SQ=[dict(SN="chr1", LN=len(human_seq))], RG=[dict(ID="a", SM="tumor")])
+    )
+    bam_path = tmp_path / "large_mapped.bam"
+    # Write sorted mapped records first, then '*' unmapped tail at end so indexing is immediate
+    with pysam.AlignmentFile(bam_path, "wb", header=header) as w:
+        for i in range(50_000):
+            pos = (i * 1500) // 50_000  # monotonically non-decreasing coordinate order
+            w.write(_mapped(header, f"hm{i}", "chr1", pos, human_seq[pos : pos + 50], 0))
+        for i in range(197):
+            w.write(_tail_unmapped(header, f"noise{i}", "".join(rng.choice("ACGT") for _ in range(75)), flag=4))
+        for i in range(3):
+            w.write(_tail_unmapped(header, f"hit{i}", target_seq[200 + i * 50 : 275 + i * 50], flag=4))
+    pysam.index(str(bam_path))
+
+    target = RescueTarget(target_id="VIR_BENCH", kind="viral", sequence=target_seq)
+    t0 = time.perf_counter()
+    report = rescue_unmapped_tail(bam_path, [target], competitor_sequences=[human_seq])
+    elapsed = time.perf_counter() - t0
+
+    assert report.status == "assessed"
+    # Scanned ONLY the 200 unmapped tail records — completely skipped all 50,000 mapped reads!
+    assert report.unmapped_records_scanned == 200
+    assert len(report.rescued_reads) == 3
+    assert elapsed < 2.0
+
+
+def test_variant_window_rescue_target_helper():
+    rng = random.Random(55)
+    left = "".join(rng.choice("ACGT") for _ in range(60))
+    right = "".join(rng.choice("ACGT") for _ in range(60))
+    # 3-SNV clustered somatic window (within 8% edit distance of WT so competitive check decides!)
+    ref_core = "ACGTACGTACGT"
+    mut_core = "TCGAACGTACGA"
+    target = variant_window_rescue_target(
+        target_id="DENSE_MNV",
+        left_flank=left,
+        mutant_core=mut_core,
+        right_flank=right,
+        reference_core=ref_core,
+        contig="chr7",
+        breakpoint=1000,
+    )
+    header = pysam.AlignmentHeader.from_dict(dict(SQ=[dict(SN="chr7", LN=5000)], RG=[dict(ID="a")]))
+    hit = _oea_unmapped_mate(header, "mut1", "chr7", 950, left[-30:] + mut_core + right[:30])
+    wt = _oea_unmapped_mate(header, "wt1", "chr7", 950, left[-30:] + ref_core + right[:30])
+    rep = rescue_oea_unmapped_mates([hit, wt], [target])
+    assert [r.fragment_id for r in rep.rescued_reads] == [("a", "mut1")]
+    assert rep.rejected_counts.get("competing_placement_outside_targets", 0) == 1
+
+
+def test_long_insertion_boundary_spans_and_tier2_sv_options_in_run_isovar(tmp_path, monkeypatch):
+    """Long <INS> boundary spans (left/right junction) and Tier 2 '*' rescue via sv_options."""
+    rng = random.Random(909)
+    left = "".join(rng.choice("ACGT") for _ in range(80))
+    right = "".join(rng.choice("ACGT") for _ in range(80))
+    # 120 bp insertion — longer than an 80 bp short read, so single reads span left OR right junction
+    long_ins = "".join(rng.choice("ACGT") for _ in range(120))
+    target = insertion_rescue_target(
+        target_id="LONG_INS_120",
+        left_flank=left,
+        inserted_sequence=long_ins,
+        right_flank=right,
+        ref_allele="",
+        contig="1",
+        breakpoint=1000,
+    )
+    header = pysam.AlignmentHeader.from_dict(dict(SQ=[dict(SN="1", LN=5000)], RG=[dict(ID="a")]))
+    left_junc = _oea_unmapped_mate(header, "lj1", "1", 950, left[-40:] + long_ins[:40])
+    right_junc = _oea_unmapped_mate(header, "rj1", "1", 950, long_ins[-40:] + right[:40])
+    interior_only = _oea_unmapped_mate(header, "mid1", "1", 950, long_ins[20:100])
+    rep = rescue_oea_unmapped_mates([left_junc, right_junc, interior_only], [target])
+    by_frag = {r.fragment_id[1]: r for r in rep.rescued_reads}
+    assert set(by_frag) == {"lj1", "rj1"}
+    assert by_frag["lj1"].span_mode == "left_junction"
+    assert by_frag["rj1"].span_mode == "right_junction"
+
+    # End-to-end Tier 2 '*' rescue via run_isovar(..., sv_options={"rescue_unmapped_tail": True})
+    genome, exon1, exon2, exon3 = _make_single_contig_multi_exon_genome()
+    tx = genome.transcript_by_id("ENST_MULTI1")
+    tx.start_codon_positions = [1001, 1002, 1003]
+    tx.stop_codon_positions = [1425, 1426, 1427]
+    ins_seq = "GCTTGGGAT" * 4
+    ins_sv = StructuralVariant(
+        "1", 1015, "INS", ref="", alt="<INS>", info={"INSSEQ": ins_seq}, genome=genome
+    )
+    monkeypatch.setattr(StructuralVariant, "effects", lambda self: [])
+    mut_span = (exon1 + exon2 + exon3)[:15] + ins_seq + (exon1 + exon2 + exon3)[15:]
+
+    def build_tail_only(hdr):
+        segs = [
+            _mapped(hdr, "bg0", "1", 1000, exon1[:12], 0),
+        ]
+        for i in range(3):
+            segs.append(_tail_unmapped(hdr, f"tail_ins_{i}", mut_span, flag=65 | 4 | 8))
+            segs.append(_tail_unmapped(hdr, f"tail_ins_{i}", "ACGT" * 10, flag=129 | 4 | 8))
+        return segs
+
+    bam_tail = _write_bam_from_segments(tmp_path, "tail_ins", ["1"], build_tail_only)
+    res_tail = run_isovar(
+        variants=[ins_sv],
+        alignment_file=str(bam_tail),
+        nc_orf_catalog=None,
+        sv_options={"rescue_unmapped_oea": False, "rescue_unmapped_tail": True},
+    )
+    assert len(res_tail) == 1
+    assert res_tail[0].top_protein_sequence is not None
+    assert "AWDAWDAWDAWD" in res_tail[0].top_protein_sequence.amino_acids
+    assert res_tail[0].num_alt_fragments == 3
+    assert res_tail[0].sv_rna_result["unmapped_rescue"]["unmapped_tail"]["rescued_fragment_count"] == 3

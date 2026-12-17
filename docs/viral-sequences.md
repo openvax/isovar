@@ -194,3 +194,32 @@ are external alignment steps, not additional `isovar viral-rna` options. See the
 
 Sources: [GDC reference files](https://gdc.cancer.gov/about-data/gdc-data-processing/gdc-reference-files)
 and its [viral sequence list](https://gdc.cancer.gov/system/files/public/file/GRCh83.d1.vd1_virus_decoy.txt).
+
+### Fast unmapped-tail k-mer rescue on human-only BAMs
+
+For indexed BAM/CRAM files aligned to a human-only reference where unmapped
+reads were retained (for example STAR `--outSAMunmapped Within`),
+`isovar.rescue_viral_from_unmapped` (built on the target-agnostic
+`isovar.unmapped_rescue` kernel shared with Tier 1 OEA and Tier 2 `*` SV /
+`<INS>` rescue) seeks directly to `bam.fetch('*')` in O(1) without rescanning
+mapped human alignments:
+
+```python
+from isovar import rescue_viral_from_unmapped
+
+result = rescue_viral_from_unmapped(
+    "tumor-human-only.bam",
+    viral_fasta="gdc-viral-panel.fa",
+    sample_id="tumor-1",
+    source="tumor-human-only.bam",
+    host_competitor_sequences=host_sequences,
+)
+```
+
+Rescued hits undergo `#827` terminal adapter/poly-A/low-Q screening and
+competitive verification against supplied host competitor sequences, retain
+original `(RG, QNAME, mate_bits)` fragment identities, and normalize against
+whole-library `N_total` (mapped + unmapped QC-pass via `flagstat`) alongside
+`N_aligned`. When a BAM lacks unmapped records (`primary - primary mapped == 0`),
+the result reports `status="unassessed"` with `unmapped_records_unavailable=True`
+rather than a silent zero.
