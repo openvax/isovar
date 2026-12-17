@@ -60,21 +60,90 @@ def mutant_peptide_window_count(protein_sequence, peptide_length):
     return max(0, last_start - first_start + 1)
 
 
-def sort_protein_sequences(protein_sequences, preference=PROTEIN_SEQUENCE_PREFERENCE,
-                           peptide_length=PROTEIN_CONTEXT_PEPTIDE_LENGTH,
-                           min_support_fraction=MIN_PROTEIN_SEQUENCE_SUPPORT_FRACTION):
-    """
-    Sort candidates without dropping reads or changing their support counts.
+def _num_reference_transcripts(protein_sequence):
+    """Count distinct reference transcripts backing a ProteinSequence safely."""
+    transcript_ids = set()
+    for translation in getattr(protein_sequence, "translations", ()) or ():
+        context = getattr(translation, "reference_context", None)
+        if context is None:
+            continue
+        for transcript in getattr(context, "transcripts", ()) or ():
+            transcript_ids.add(getattr(transcript, "id", transcript))
+    return len(transcript_ids)
 
-    Support ranks by fragments, reads, mismatches and then length.
-    Balanced maximizes useful peptide windows within a relative compatible
-    read-name support budget. Context ignores that relative budget. Neither
-    mode treats the budget as a calibrated confidence or expression estimate.
+
+def protein_reading_frame_keys(protein_sequence):
+    """Return distinct ``(strand, reference_codon_phase, translation_table)`` keys.
+
+    All annotated transcripts translating a variant in the same coding reading
+    frame share the same reference CDS codon phase
+    ``(len(sequence_before_variant_locus) - offset_to_first_complete_codon) % 3``
+    on that strand, independent of upstream UTR/exon length, context-ladder
+    window size, or noisy upstream RNA indels.
+
+    Returns an empty ``frozenset`` when translations lack reference-context
+    metadata (e.g. synthetic test stubs or SV-RNA translations).
     """
-    validate_protein_sequence_preference(preference, peptide_length, min_support_fraction)
+    keys = set()
+    for translation in getattr(protein_sequence, "translations", ()) or ():
+        if getattr(translation, "is_sv_translation", False):
+            continue
+        context = getattr(translation, "reference_context", None)
+        if context is None:
+            continue
+        seq_before = getattr(context, "sequence_before_variant_locus", None)
+        codon_offset = getattr(context, "offset_to_first_complete_codon", None)
+        if seq_before is None or codon_offset is None:
+            continue
+        strand = getattr(context, "strand", None)
+        table = getattr(context, "translation_table", 1)
+        keys.add((strand, (len(seq_before) - codon_offset) % 3, table))
+    return frozenset(keys)
+
+
+def distinct_reading_frame_protein_sequences(protein_sequences):
+    """Return the highest-ranked protein sequence per distinct coding reading frame.
+
+    Preserves input rank order. For single-frame loci (and candidates lacking
+    annotated reading-frame metadata such as SV-RNA translations or synthetic
+    stubs), returns at most ``[protein_sequences[0]]``. For multi-reading-frame
+    loci (such as ``CDKN2A`` ``p16INK4a`` / ``p14ARF``), returns the top-ranked
+    mutant representative for each distinct expressed coding reading frame.
+    """
     protein_sequences = list(protein_sequences)
+    if not protein_sequences:
+        return []
+    first = protein_sequences[0]
+    first_keys = protein_reading_frame_keys(first)
+    if len(first_keys) != 1 or not first.contains_mutation:
+        return [first]
+    seen_frames = set(first_keys)
+    selected = [first]
+    for protein in protein_sequences[1:]:
+        if not protein.contains_mutation:
+            continue
+        keys = protein_reading_frame_keys(protein)
+        if len(keys) != 1:
+            continue
+        (frame_key,) = keys
+        if frame_key not in seen_frames:
+            seen_frames.add(frame_key)
+            selected.append(protein)
+    return selected
+
+
+def _sort_single_pool(protein_sequences, preference, peptide_length, min_support_fraction):
     if preference == "support":
-        return sorted(protein_sequences, key=ProteinSequence.ascending_sort_key, reverse=True)
+        return sorted(
+            protein_sequences,
+            key=lambda p: (
+                p.ascending_sort_key(),
+                _num_reference_transcripts(p),
+                p.amino_acids, p.mutation_start_idx, p.mutation_end_idx,
+                p.ends_with_stop_codon, p.frameshift,
+            ),
+            reverse=True,
+        )
     best_support = max((p.num_supporting_fragments for p in protein_sequences if p.contains_mutation), default=0)
 
     def key(p):
@@ -90,12 +159,80 @@ def sort_protein_sequences(protein_sequences, preference=PROTEIN_SEQUENCE_PREFER
             # within the same budget; never pretend it is a complete peptide.
             min(len(p.amino_acids), peptide_length),
             p.ascending_sort_key(),
+            # Prefer broader annotated transcript consensus on exact context/support
+            # ties before falling back to deterministic lexicographic content order.
+            _num_reference_transcripts(p),
             # Deterministic content ties, independent of input/hash order.
             p.amino_acids, p.mutation_start_idx, p.mutation_end_idx,
             p.ends_with_stop_codon, p.frameshift,
         )
 
     return sorted(protein_sequences, key=key, reverse=True)
+
+
+def sort_protein_sequences(protein_sequences, preference=PROTEIN_SEQUENCE_PREFERENCE,
+                           peptide_length=PROTEIN_CONTEXT_PEPTIDE_LENGTH,
+                           min_support_fraction=MIN_PROTEIN_SEQUENCE_SUPPORT_FRACTION):
+    """
+    Sort candidates without dropping reads or changing their support counts.
+
+    Support ranks by fragments, reads, mismatches and then length.
+    Balanced maximizes useful peptide windows within a relative compatible
+    read-name support budget. Context ignores that relative budget. Neither
+    mode treats the budget as a calibrated confidence or expression estimate.
+
+    At multi-reading-frame coding loci (e.g. ``CDKN2A`` ``p16INK4a`` /
+    ``p14ARF``), each distinct expressed mutant reading frame selects its best
+    representative within its own support budget, and those distinct-frame
+    representatives are ranked ahead of redundant shorter context-ladder
+    substrings and secondary same-frame hypotheses. Single-frame loci are
+    ranked identically to a single flat pool.
+    """
+    validate_protein_sequence_preference(preference, peptide_length, min_support_fraction)
+    protein_sequences = list(protein_sequences)
+    if len(protein_sequences) <= 1:
+        return protein_sequences
+
+    frame_groups = {}
+    for protein in protein_sequences:
+        if not protein.contains_mutation:
+            continue
+        keys = protein_reading_frame_keys(protein)
+        if len(keys) == 1:
+            (frame_key,) = keys
+            frame_groups.setdefault(frame_key, []).append(protein)
+
+    if len(frame_groups) < 2:
+        return _sort_single_pool(
+            protein_sequences,
+            preference=preference,
+            peptide_length=peptide_length,
+            min_support_fraction=min_support_fraction,
+        )
+
+    representatives = [
+        _sort_single_pool(
+            group,
+            preference=preference,
+            peptide_length=peptide_length,
+            min_support_fraction=min_support_fraction,
+        )[0]
+        for group in frame_groups.values()
+    ]
+    representatives = _sort_single_pool(
+        representatives,
+        preference=preference,
+        peptide_length=peptide_length,
+        min_support_fraction=min_support_fraction,
+    )
+    rep_ids = {id(p) for p in representatives}
+    remaining = _sort_single_pool(
+        [p for p in protein_sequences if id(p) not in rep_ids],
+        preference=preference,
+        peptide_length=peptide_length,
+        min_support_fraction=min_support_fraction,
+    )
+    return representatives + remaining
 
 
 def group_equivalent_translations(translations):

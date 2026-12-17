@@ -46,6 +46,35 @@ Candidates are ranked, never merged across conflicting haplotypes.
 are returned, after ranking. Allele read counts are reported separately from
 each candidate's support.
 
+## Multi-reading-frame coding loci
+
+A small fraction of human coding exons are translated in more than one
+annotated reading frame — most famously `CDKN2A` exon 2 (`p16INK4a` and
+`p14ARF`), as well as overlapping sense/antisense coding genes. Because a
+single somatic variant inside a shared dual-coding exon alters two completely
+different mutant proteins, Isovar identifies distinct expressed mutant reading
+frames by `(strand, reference_codon_phase, translation_table)`:
+
+- Each distinct mutant reading frame chooses its best context-balanced
+  representative within its own fragment support budget, so a longer or slightly
+  deeper reading frame never pushes an alternate reading frame behind redundant
+  shorter context-ladder substrings.
+- The top representative of each distinct mutant reading frame is ranked first
+  (`#1`, `#2`, ...), ahead of covered shorter ladder windows and secondary
+  same-frame hypotheses. On exact ties in peptide windows, support, mismatches,
+  and length, broader annotated transcript consensus breaks ties before
+  deterministic lexicographic sequence order.
+- Under a positive `max_protein_sequences_per_variant` cap (including the
+  default of `1`), Isovar keeps at least one mutant representative per distinct
+  expressed coding reading frame (`max(cap, num_distinct_mutant_frames)`).
+  Single-frame loci are unaffected (`<= 1` sequence under default settings),
+  and synonymous (`contains_mutation=False`) second frames are never promoted
+  or retained.
+- `IsovarResult.distinct_reading_frame_protein_sequences` exposes the exact
+  per-frame representatives (always 1 per distinct mutant reading frame, even
+  when `max_protein_sequences_per_variant=0` retains all ladder hypotheses) for
+  downstream epitope and vaccine callers.
+
 ## The two thresholds
 
 1. **Support fraction (default 0.85).** A candidate's compatible read names,

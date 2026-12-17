@@ -30,6 +30,7 @@ from .protein_differences import (
     format_protein_differences,
     summarize_protein_differences,
 )
+from .protein_sequence_helpers import distinct_reading_frame_protein_sequences
 from .read_identity import count_reads, fragment_ids
 from .variant_helpers import interbase_range_affected_by_variant_on_transcript
 
@@ -605,6 +606,20 @@ class IsovarResult:
             return self.sorted_protein_sequences[0]
         else:
             return None
+
+    @cached_property
+    def distinct_reading_frame_protein_sequences(self):
+        """Top-ranked protein sequence per distinct coding reading frame.
+
+        For ordinary single-frame loci this contains at most
+        ``[self.top_protein_sequence]``. For multi-reading-frame coding loci
+        (such as ``CDKN2A`` ``p16INK4a`` / ``p14ARF``), returns the
+        highest-ranked mutant representative for each distinct expressed coding
+        reading frame in ``self.sorted_protein_sequences``.
+
+        Returns list of ProteinSequence
+        """
+        return distinct_reading_frame_protein_sequences(self.sorted_protein_sequences)
 
     @cached_property
     def protein_sequence_mutation_start_idx(self):
