@@ -278,12 +278,55 @@ def test_command_loads_germline_vcf_and_reports_attribution_columns(tmp_path, ca
     assert exit_info.value.code == 2 and "--germline-vcf" in capsys.readouterr().err
 
 
-def test_run_isovar_rejects_a_variant_that_is_both_somatic_and_germline():
+def test_run_isovar_shared_allele_keeps_annotation_but_strict_mode_rejects():
     from .testing_helpers import data_path
 
     vcf, bam = data_path("data/b16.f10/b16.vcf"), data_path("data/b16.f10/b16.combined.sorted.bam")
-    with pytest.raises(ValueError, match="both somatic and germline"):
-        run_isovar(vcf, bam, germline_variants=vcf)
+    with pytest.raises(ValueError, match="exact somatic/germline overlap"):
+        run_isovar(vcf, bam, germline_variants=vcf, germline_overlap="error")
+    results = run_isovar(vcf, bam, germline_variants=vcf, nc_orf_catalog=None)
+    assert len(results) == 4
+    assert all(not r.germline_read_evidence for r in results)
+
+
+def test_normal_vcf_scope_and_exact_alleles_keep_phase_and_build(tmp_path):
+    from argparse import Namespace
+    from pyensembl import cached_release
+    from varcode import Variant
+    from isovar.cli.validation import CommandInputError, germline_variants_from_args
+    from isovar.main import matched_germline_context
+
+    genome = cached_release(87)
+    focal = Variant("1", 20000, "A", "C", genome)
+    path = tmp_path / "normal.vcf"
+    path.write_text(
+        "##fileformat=VCFv4.2\n##reference=GRCh38\n"
+        '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
+        '##FORMAT=<ID=PS,Number=1,Type=Integer,Description="Phase set">\n'
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tN\n"
+        "1\t20000\t.\tA\tC,G\t.\tPASS\t.\tGT:PS\t1|2:19990\n"
+        "1\t40000\t.\tT\tG\t.\tPASS\t.\tGT:PS\t1|0:19990\n")
+    args = Namespace(germline_vcf=[str(path)], germline_overlap="drop")
+    with pytest.warns(UserWarning, match="Dropping"):
+        cli = germline_variants_from_args(args, [focal])
+    with pytest.warns(UserWarning, match="Dropping"):
+        api = matched_germline_context(path, [focal], genome, window_bp=10000, overlap_policy="drop")
+    for ctx in (cli, api):
+        other, = ctx
+        assert (other.start, other.alt) == (20000, "G")
+        gt = ctx.variants.genotype(other, "N")
+        assert gt.phased and gt.phase_set == 19990 and gt.alleles == (1, 2)
+        assert ctx.metadata["window_bp"] == 10000
+    args.germline_overlap = "keep"
+    assert len(germline_variants_from_args(args, [focal])) == 2
+    args.germline_window_bp = "all"
+    assert len(germline_variants_from_args(args, [focal])) == 3
+    args.germline_overlap = "error"
+    with pytest.raises(CommandInputError, match="exact somatic/germline overlap"):
+        germline_variants_from_args(args, [focal])
+    path.write_text(path.read_text().replace("GRCh38", "GRCh37"))
+    with pytest.raises(ValueError, match="GRCh37"):
+        matched_germline_context(path, [focal], genome, window_bp=10000, overlap_policy="drop")
 
 
 def test_command_accepts_repeatable_germline_vcf_and_germline_context(tmp_path):
