@@ -1,11 +1,12 @@
 """
 Export every protein hypothesis for each variant, with the nucleotide
-translations behind it and scoped RNA evidence, as JSON plus a TSV with one
-row per translation. All proteins are kept unless
+translations behind it and scoped RNA evidence. The default TSV has one
+row per translation. Request JSON for machine exchange. All proteins are kept unless
 --max-protein-sequences-per-variant says otherwise.
 """
 
 import json
+from pathlib import Path
 import sys
 
 from ..default_parameters import CELL_RECONSTRUCTION_MODES as MODES
@@ -37,12 +38,16 @@ _group.add_argument(
     help="Also report cell barcode/UMI labels behind each allele and protein (single-cell data)")
 add_output_file_arg(
     parser,
-    default="isovar-protein-hypotheses.json",
-    help="JSON output file, gzip-compressed if it ends in .gz; the TSV is written beside it "
-         "with .tsv in place of .json (default: %(default)s)",
+    default="isovar-protein-hypotheses.tsv",
+    help="Use .tsv or .tsv.gz for a standalone table (default %(default)s). "
+         "Use .json or .json.gz for machine-readable evidence plus the TSV.",
     group=_group,
 )
 
+_group.add_argument(
+    "--compact", action="store_true",
+    help="Omit read IDs, RNA candidate catalogs and per-fragment records. "
+         "Preserve every protein, translation, rank and support count. Automatic for .tsv.")
 _group.add_argument(
     "--cell-reconstruction", choices=MODES,
     help="Also reconstruct by this pool and attribute original reads to scoped cells (JSON)")
@@ -70,8 +75,15 @@ def run(args=None, *, prog=None):
             write_protein_hypotheses,
         )
 
-        check_outputs(args, "output", protein_hypotheses_tsv_path(args.output))
+        tsv = protein_hypotheses_tsv_path(args.output)
+        table_only = tsv == Path(args.output).expanduser()
+        check_outputs(args, "output", None if table_only else tsv)
         quality_policy = base_quality_policy_from_args(args)
+        if table_only and (args.cell_reconstruction or args.include_reference_completion or quality_policy):
+            raise ValueError("--cell-reconstruction, --include-reference-completion and --min-base-quality "
+                             "require JSON output (--output FILE.json or FILE.json.gz)")
+        if args.compact and args.cell_reconstruction:
+            raise ValueError("--cell-reconstruction requires full read identities. Omit --compact.")
         if not args.cell_reconstruction and (args.cell_groups is not None or (
                 not args.partial_read_support and any(value is not None for value in
                                                       (args.cell_max_edits, args.cell_min_overlap)))):
@@ -105,7 +117,8 @@ def run(args=None, *, prog=None):
                 read_collector=collector, base_quality_policy=quality_policy,
                 partial_read_support=args.partial_read_support, support_max_edits=max_edits,
                 support_min_overlap=min_overlap, filter_thresholds=filter_threshold_dict_from_args(args),
-                include_reference_completion=args.include_reference_completion)
+                include_reference_completion=args.include_reference_completion,
+                compact=table_only or args.compact)
             if args.cell_reconstruction:
                 export["cell_reconstruction"] = reconstruct_cell_groups(
                     results, alignment_file, sample_id=args.sample_id, source=source_label,
@@ -114,6 +127,6 @@ def run(args=None, *, prog=None):
                     read_collector=collector, base_quality_policy=quality_policy,
                     partial_read_support=args.partial_read_support)
         written = write_protein_hypotheses(export, args.output)
-        logger.info("Wrote %s and %s", written["json"], written["tsv"])
+        logger.info("Wrote %s", " and ".join(map(str, written.values())))
     except (CommandInputError, ValueError, OSError) as error:
         input_error(command, error)

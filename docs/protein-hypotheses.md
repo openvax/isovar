@@ -2,23 +2,38 @@
 
 `isovar protein-hypotheses` exports every mutant protein Isovar reconstructs
 for each variant, the nucleotide translations behind each protein, and the RNA
-reads that support them. It is meant for tools that combine or re-rank
-candidates from several sources, such as Topiary and Vaxrank. It does not pick
-the top protein, and it adds nothing Isovar did not observe.
+support for each. The default table keeps every alternative in Isovar's
+ranked order, including synonymous cDNAs that give the same protein.
 
-The other table commands report one row per protein or translation. This format
-also keeps:
+## Choose the output
 
-- **unframed RNA**, through the event's [RNA assessment](variant-read-assessment.md),
-  with explicit reasons no ordinary-CDS protein was reconstructed;
-- **every alternative**, in Isovar's ranked order, including synonymous cDNAs
-  that give the same protein;
-- **which hypotheses are shorter windows of another**, without merging them;
-- **which reads support what**, as hashed read identities, so that evidence from
-  different hypotheses, runs or exports can be combined without counting a read
-  twice.
+For human review, run
 
-## Quick start
+```sh
+isovar protein-hypotheses --vcf variants.vcf --bam tumor-rna.bam \
+    --sample-id tumor-1 --output tumor-1.tsv
+```
+
+Omitting `--output` writes just `isovar-protein-hypotheses.tsv`. Each row
+contains a translation. Variants without a reconstructed hypothesis still
+have a row with blank protein and translation fields. Read and fragment
+counts are retained. Evidence set IDs are blank. Use `--output tumor-1.tsv.gz`
+for a compressed table.
+
+For machine exchange, choose the evidence detail needed by the consumer.
+
+| Output options | Contents in addition to the table |
+|---|---|
+| `--output tumor-1.json.gz --compact` | Ranked proteins, translations, counts, filters and provenance under `isovar.protein_hypotheses.compact.v1` |
+| `--output tumor-1.json.gz` | Full `isovar.protein_hypotheses.v2` evidence with hashed read identities and the [RNA assessment](variant-read-assessment.md), including unframed candidates |
+
+Use the full export to combine overlapping read sets or reconstruct cells.
+Counts alone cannot identify shared reads. Compact exports omit per-fragment
+scores but keep aggregate partial-read scores when requested. Quality
+partitions and reference completion require a JSON destination. In Python,
+pass `compact=True` to `export_protein_hypotheses` for the smaller schema.
+
+## Exchange full evidence
 
 ```sh
 isovar protein-hypotheses --vcf variants.vcf --bam tumor-rna.bam \
