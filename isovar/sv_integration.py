@@ -34,6 +34,10 @@ from .default_parameters import (
     SV_MAX_PATHS,
     SV_MAX_QUERIES,
     SV_MAX_RECORDS,
+    SV_MAX_SCANNED_RECORDS,
+    SV_MAX_READ_GROUPS,
+    SV_MAX_QUERY_BASES,
+    SV_TIMEOUT_SECONDS,
 )
 from .dna import reverse_complement_dna
 from .effect_prediction import top_varcode_effect
@@ -47,6 +51,7 @@ from .protein_sequence_creator import ProteinSequenceCreator
 from .read_collector import ReadCollector
 from .read_evidence import ReadEvidence
 from .sv_rna import reconstruct_sv_rna
+from .sv_rna_collection import SVBudgetExceeded, SVSearchBudget
 from .sv_rna_orf_export import export_sv_rna_orfs
 from .sv_rna_relations import EVENT_LINKED_RELATIONS, RETAINED_INTRON_RELATIONS
 from .sv_source_preparation import prepare_sv_source_record, resolve_sv_adjacencies
@@ -819,6 +824,7 @@ def _run_unmapped_rescue_for_targets(
     *,
     rescue_unmapped_oea: bool,
     rescue_unmapped_tail: bool,
+    budget: SVSearchBudget | None = None,
 ) -> tuple[list[RescuedRead], dict[str, Any] | None]:
     if not targets or (not rescue_unmapped_oea and not rescue_unmapped_tail):
         return [], None
@@ -827,12 +833,18 @@ def _run_unmapped_rescue_for_targets(
     seen_seg: set[tuple[str, str, int]] = set()
     if rescue_unmapped_oea:
         try:
-            oea_report: UnmappedRescueReport = rescue_oea_at_loci(alignment_file, targets)
+            oea_report: UnmappedRescueReport = rescue_oea_at_loci(
+                alignment_file, targets, on_scan=budget.scan if budget is not None else None,
+            )
+            if budget is not None:
+                budget.check()
             reports["oea"] = oea_report.to_dict()
             for r in oea_report.rescued_reads:
                 if r.segment_identity not in seen_seg:
                     seen_seg.add(r.segment_identity)
                     rescued.append(r)
+        except SVBudgetExceeded:
+            raise
         except Exception as error:
             logger.debug("Tier 1 OEA unmapped rescue skipped: %s", error)
     if rescue_unmapped_tail:
@@ -864,6 +876,10 @@ def reconstruct_sv_protein_sequences(
     max_records=_DEFAULT_SV_MAX_RECORDS,
     max_queries=_DEFAULT_SV_MAX_QUERIES,
     max_paths=_DEFAULT_SV_MAX_PATHS,
+    max_scanned_records=SV_MAX_SCANNED_RECORDS,
+    max_read_groups=SV_MAX_READ_GROUPS,
+    max_query_bases=SV_MAX_QUERY_BASES,
+    timeout_seconds=SV_TIMEOUT_SECONDS,
     include_regional_candidates=True,
     include_retained_introns=True,
     exon_anchored_clips=False,
@@ -873,6 +889,13 @@ def reconstruct_sv_protein_sequences(
     rescue_unmapped_tail=False,
 ):
     """Run ``reconstruct_sv_rna`` for one SV nomination and assemble ``ProteinSequence`` objects.
+
+    The integrated indexed search stays within the larger of the annotation,
+    region and primary breakpoint flanks. The standalone SV audit can search
+    more broadly. All orientations share a scan limit, a limit on segment
+    groups and their query bases, and a cooperative wall-clock deadline.
+    Budget exhaustion returns an explicitly unassessed event with no partial
+    translations. Literal insertion assembly and opt-in tail scans are separate.
 
     Returns
     -------
@@ -989,6 +1012,11 @@ def reconstruct_sv_protein_sequences(
                     sv_rna_summary["unmapped_rescue"] = literal_rescue_reports
                 return variant, literal_read_evidence, literal_proteins, sv_rna_summary
 
+    budget = SVSearchBudget(
+        flank=max(annotation_flank, region_flank, SV_BREAKPOINT_WINDOW),
+        max_scanned_records=max_scanned_records, max_read_groups=max_read_groups,
+        max_query_bases=max_query_bases, timeout_seconds=timeout_seconds,
+    )
     prepared = prepare_sv_source_record(
         record,
         genome,
@@ -997,6 +1025,7 @@ def reconstruct_sv_protein_sequences(
         annotation_flank=annotation_flank,
         region_flank=region_flank,
         geometry=geometry,
+        include_hypotheses=False,
     )
 
     bam_refs: set[str] = {str(ref) for ref in (getattr(alignment_file, "references", ()) or ())}
@@ -1011,6 +1040,16 @@ def reconstruct_sv_protein_sequences(
     sv_translations: list[SVTranslation] = []
     all_event_reads: OrderedDict[tuple, AlleleRead] = OrderedDict()
     sv_rescue_targets: list[RescueTarget] = []
+
+    def unassessed(reason):
+        logger.warning("Stopped SV RNA reconstruction for %s (%s): %s",
+                       record.record_id, reason, budget.summary())
+        evidence = ReadEvidence(variant.start, variant.ref or "", variant.alt or "", (), (), ())
+        return variant, evidence, [], dict(
+            event_id=record.record_id, sv_type=variant.sv_type, gene_names=list(prepared.gene_names),
+            status="unassessed", budget_exceeded=str(reason), budget=budget.summary(),
+            limitations=[*prepared.limitations, str(reason)], views=[], exploratory_orfs=None,
+        )
 
     for view in prepared.views:
         if view.donor is not None:
@@ -1052,25 +1091,29 @@ def reconstruct_sv_protein_sequences(
             and (transcript_id_whitelist is None or m.transcript_id in transcript_id_whitelist)
         ]
 
-        res = reconstruct_sv_rna(
-            alignment_file,
-            event_id=f"{record.record_id}:{view.view_id}",
-            reference_name=genome.reference_name,
-            donor=donor,
-            acceptor=acceptor,
-            regions=regions,
-            references=refs,
-            sample_id=sample_id,
-            source=source,
-            event_provenance={"record_id": record.record_id, "view_id": view.view_id},
-            read_collector=sv_read_collector,
-            max_records=max_records,
-            max_queries=max_queries,
-            max_paths=max_paths,
-            include_regional_candidates=include_regional_candidates,
-            include_retained_introns=include_retained_introns,
-            exon_anchored_clips=use_exon_clips,
-        )
+        try:
+            res = reconstruct_sv_rna(
+                alignment_file,
+                event_id=f"{record.record_id}:{view.view_id}",
+                reference_name=genome.reference_name,
+                donor=donor,
+                acceptor=acceptor,
+                regions=regions,
+                references=refs,
+                sample_id=sample_id,
+                source=source,
+                event_provenance={"record_id": record.record_id, "view_id": view.view_id},
+                read_collector=sv_read_collector,
+                max_records=max_records,
+                max_queries=max_queries,
+                max_paths=max_paths,
+                include_regional_candidates=include_regional_candidates,
+                include_retained_introns=include_retained_introns,
+                exon_anchored_clips=use_exon_clips,
+                budget=budget,
+            )
+        except SVBudgetExceeded as error:
+            return unassessed(error)
         view_results.append(res)
         if rescue_unmapped_oea or rescue_unmapped_tail:
             sv_rescue_targets.extend(
@@ -1211,12 +1254,16 @@ def reconstruct_sv_protein_sequences(
 
     sv_rescue_reports = literal_rescue_reports
     if sv_rescue_targets and (rescue_unmapped_oea or rescue_unmapped_tail):
-        rescued_sv, junction_reports = _run_unmapped_rescue_for_targets(
-            alignment_file,
-            sv_rescue_targets,
-            rescue_unmapped_oea=rescue_unmapped_oea,
-            rescue_unmapped_tail=rescue_unmapped_tail,
-        )
+        try:
+            rescued_sv, junction_reports = _run_unmapped_rescue_for_targets(
+                alignment_file,
+                sv_rescue_targets,
+                rescue_unmapped_oea=rescue_unmapped_oea,
+                rescue_unmapped_tail=rescue_unmapped_tail,
+                budget=budget,
+            )
+        except SVBudgetExceeded as error:
+            return unassessed(error)
         if junction_reports is not None:
             sv_rescue_reports = junction_reports
         existing_event_segs = {
@@ -1254,6 +1301,7 @@ def reconstruct_sv_protein_sequences(
         gene_names=list(prepared.gene_names),
         limitations=list(prepared.limitations),
         views=view_results,
+        budget=budget.summary(),
         exploratory_orfs=exploratory_exports if include_exploratory_orfs else None,
     )
     if sv_rescue_reports is not None:
@@ -1345,6 +1393,7 @@ def run_sv_variants(
             filter_thresholds=filter_thresholds,
             filter_flags=filter_flags,
         )
+        isovar_result.filter_values["sv_rna_within_budget"] = not sv_rna_summary.get("budget_exceeded")
         results.append(isovar_result)
     return results
 

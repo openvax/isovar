@@ -509,6 +509,8 @@ class IsovarResult:
         ########################################################################
         # filters
         ########################################################################
+        if self.sv_rna_result is not None:
+            d["sv_rna_budget_exceeded"] = self.sv_rna_result.get("budget_exceeded")
         for filter_name, filter_value in self.filter_values.items():
             d["filter:%s" % filter_name] = filter_value
         d["passes_all_filters"] = self.passes_all_filters

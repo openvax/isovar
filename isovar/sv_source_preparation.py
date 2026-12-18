@@ -288,7 +288,8 @@ def _reference_model(transcript: Any, source_contig: str, reference_name: str,
 def prepare_sv_source_record(record: SVSourceRecord, genome: Genome,
                              resolver: ContigResolver, *, annotation: str,
                              annotation_flank: int = 10000, region_flank: int = 500,
-                             geometry: ResolvedSVGeometry | None = None) -> PreparedSVSourceRecord:
+                             geometry: ResolvedSVGeometry | None = None,
+                             include_hypotheses: bool = True) -> PreparedSVSourceRecord:
     """Prepare one resolved source through the shared reference/hypothesis flow.
 
     Parameters
@@ -305,6 +306,9 @@ def prepare_sv_source_record(record: SVSourceRecord, genome: Genome,
     annotation_flank, region_flank : int
         Nonnegative bases on either side of the nominated retained base, for
         transcript selection and regional RNA acquisition, respectively.
+    include_hypotheses : bool
+        Include DNA-effect hypotheses for comparison reports. RNA discovery
+        uses the breakends and transcript models independently of those effects.
     geometry : ResolvedSVGeometry or None, optional
         Optional resolved breakend geometry overriding ``variant.junctions``
         (used for unoriented ``<TRA>``, single breakends, ``<INS>``, and
@@ -363,7 +367,7 @@ def prepare_sv_source_record(record: SVSourceRecord, genome: Genome,
             limitations.append(limitation)
     if not references:
         limitations.append('No usable reference transcripts in breakpoint windows; exon-anchored clip seeding unavailable')
-    hypotheses = (() if any(value.resolved_name is None for value in resolved.values()) else
+    hypotheses = (() if not include_hypotheses or any(value.resolved_name is None for value in resolved.values()) else
                   tuple(hypotheses_from_varcode(record.for_annotation(genome, resolver).effects())))
     views = []
     for index, (first, second) in enumerate(junctions, 1):

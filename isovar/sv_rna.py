@@ -26,7 +26,7 @@ from .rna_observation import ObservationIndex, alignment_gaps
 from .rna_observation import RnaObservation as RnaObservation
 from .rna_path_assembly import extend_path_both_directions, supported_alternatives
 from .rna_path_geometry import interval_contains, merge_intervals
-from .sv_rna_collection import collect_sv_records
+from .sv_rna_collection import SVSearchBudget, collect_sv_records
 from .sv_rna_event import (
     MIN_RETAINED_INTRON_OVERHANG,
     OrientedAdjacency,
@@ -115,6 +115,11 @@ class _SvConfig:
     max_evidence_groups: Any
     library_index: Any
     read_filter_identity: Any
+    budget: SVSearchBudget | None = None
+
+    def check_budget(self):
+        if self.budget is not None:
+            self.budget.check()
 
     @property
     def thresholds(self) -> tuple[int, float, float]:
@@ -215,6 +220,8 @@ def _validate_sv_rna_inputs(config: _SvConfig) -> _SvConfig:
     """Validate ``reconstruct_sv_rna`` parameters and normalize derived inputs."""
     if not isinstance(config.dense_support, bool):
         raise ValueError("dense_support must be True or False")
+    if config.budget is not None and config.dense_support:
+        raise ValueError("Integrated SV search budgets do not apply to dense support")
     if config.scratch_dir is not None and not config.dense_support:
         raise ValueError("scratch_dir requires dense_support")
     if not config.dense_support and (
@@ -284,6 +291,7 @@ def _collect_inclusion_splices(store: SvObservationStore, config: _SvConfig):
     """Collect MAPQ-gated splice junctions for intronic ORF inclusion assessment."""
     inclusion_splices, mapq_255_excluded = defaultdict(set), False
     for identity, members in store.groups.items():
+        config.check_budget()
         for read in members:
             if read.mapping_quality == 255 and not config.inclusion_mapq_255_is_unique:
                 mapq_255_excluded = True
@@ -333,12 +341,12 @@ def _collect_sv_observations(bam, config: _SvConfig) -> _SvCollected:
     breakpoints = tuple(b for b in (config.donor, config.acceptor) if b is not None)
     records, acquisition = collect_sv_records(
         bam, config.regions, config.references, config.max_records, config.max_queries,
-        breakpoints, config.breakpoint_window,
+        breakpoints, config.breakpoint_window, budget=config.budget,
     )
     header = bam.header.to_dict()
     store = SvObservationStore(
         records, config.read_collector, config.max_extension_segments,
-        header, config.sample_id, config.source,
+        header, config.sample_id, config.source, budget=config.budget,
     )
     store.sequence_overlaps = config.exon_anchored_clips
     store.track_insertions = event.is_insertion
@@ -370,6 +378,16 @@ def _collect_sv_observations(bam, config: _SvConfig) -> _SvCollected:
                 q_start, q_end = base + 1, min(lengths[contig], base + 1 + 500)
             else:
                 q_start, q_end = max(0, base - 500), base
+            if config.budget is not None:
+                config.check_budget()
+                # A long spliced alignment can nominate a donor well outside
+                # the window that retrieved it. Never expand the search there.
+                window = next(((a, b) for c, a, b in acquisition["breakpoint_windows"]
+                               if c == contig and a <= base < b), None)
+                if window is None:
+                    continue
+                q_start = max(q_start, window[0])
+                q_end = min(q_end, window[1])
             if q_start >= q_end:
                 continue
             if queries >= config.max_queries or len(record_map) >= config.max_records:
@@ -377,6 +395,8 @@ def _collect_sv_observations(bam, config: _SvConfig) -> _SvCollected:
                 break
             queries += 1
             for read in bam.fetch(contig, q_start, q_end):
+                if config.budget is not None:
+                    config.budget.scan()
                 if read.query_name is None:
                     continue
                 key = sam_record_id(read)
@@ -387,17 +407,12 @@ def _collect_sv_observations(bam, config: _SvConfig) -> _SvCollected:
                     break
                 record_map[key] = read
                 extra_added = True
+        acquisition.update(queries=queries, records=len(record_map), limitations=sorted(limitations))
         if extra_added:
             records = [record_map[k] for k in sorted(record_map)]
-            acquisition = dict(
-                acquisition,
-                queries=queries,
-                records=len(records),
-                limitations=sorted(limitations),
-            )
             store = SvObservationStore(
                 records, config.read_collector, config.max_extension_segments,
-                header, config.sample_id, config.source,
+                header, config.sample_id, config.source, budget=config.budget,
             )
             store.sequence_overlaps = config.exon_anchored_clips
             store.track_insertions = event.is_insertion
@@ -437,10 +452,12 @@ def _extend_seed_paths(
     # one long junction read veto a well-supported regional isoform.
     scopes = [("regional", store), ("seed_spanning", pool)] if config.assemble else [("seed_spanning", pool)]
     for scope, index in scopes:
+        config.check_budget()
         scope_pruned = []
         for sequence, positions, voters, ends in extend_path_both_directions(
                 core_sequence, core_positions, index, config.min_overlap, config.thresholds,
-                max(1, config.max_paths - len(state.paths)), scope_pruned, state.notes):
+                max(1, config.max_paths - len(state.paths)), scope_pruned, state.notes,
+                check_budget=config.budget.check if config.budget is not None else None):
             path = sequence, positions
             represented = [existing for existing in state.paths if contains_seed(existing, path)]
             if represented:
@@ -519,6 +536,7 @@ def _seed_and_extend_paths(collected: _SvCollected, config: _SvConfig) -> _SeedS
     thresholds = config.thresholds
     for batch, gated in batches():
         for (core_sequence, core_positions), seed in batch:
+            config.check_budget()
             core = (core_sequence, core_positions)
             if core in seen:
                 continue
@@ -589,6 +607,7 @@ def _build_sv_path_results(
             clip_support["donor" if assignment[0] == 0 else "acceptor"].append((o, i, j, "clip"))
     results, used, junction_cache, witness_groups = [], {}, {}, {}
     for (sequence, positions), (rows, voters) in state.paths.items():
+        config.check_budget()
         result, evidence = build_sv_path_result(
             sequence, positions, voters, store, event, collected.annotated, adjacency, clip_support,
             lambda *path: sv_frame_evidence(
@@ -602,6 +621,7 @@ def _build_sv_path_results(
                 lineage=store.lineage.support, competing_splices=collected.inclusion_splices,
                 inclusion_thresholds=inclusion_thresholds,
                 witness_groups=witness_groups,
+                check_budget=config.budget.check if config.budget is not None else None,
             ),
             junction_cache=junction_cache,
             splice_donors=collected.splice_donors,
@@ -688,7 +708,8 @@ def reconstruct_sv_rna(bam, *, event_id, reference_name, donor, acceptor, region
                        inclusion_min_mapping_quality=SV_INCLUSION_MIN_MAPPING_QUALITY,
                        inclusion_mapq_255_is_unique=SV_INCLUSION_MAPQ_255_IS_UNIQUE,
                        dense_support=False, scratch_dir=None, max_evidence_groups=None,
-                       library_index: "RnaLibraryIndex | None" = None, read_filter_identity: str | None = None):
+                       library_index: "RnaLibraryIndex | None" = None, read_filter_identity: str | None = None,
+                       budget: SVSearchBudget | None = None):
     """Reconstruct RNA paths for one nominated, oriented DNA adjacency.
 
     Paths start at unannotated RNA junctions (and, when soft-clipped bases are
@@ -796,6 +817,10 @@ def reconstruct_sv_rna(bam, *, event_id, reference_name, donor, acceptor, region
         another disk when more space is needed; this does not change results.
         A temporary original-record index is built here unless ``library_index``
         is supplied. Discovery work remains private to the current event view.
+    budget : SVSearchBudget, optional
+        Shared scan, group, query-base and elapsed time limits for integrated
+        breakpoint-window discovery. Raises SVBudgetExceeded when exhausted.
+        Standalone regional and dense audits use their own search bounds.
     library_index : RnaLibraryIndex, optional
         Open context from ``prepare_rna_library(...).open()`` for this same BAM
         and read eligibility policy. Reuse it across dense event views to avoid
@@ -839,17 +864,20 @@ def reconstruct_sv_rna(bam, *, event_id, reference_name, donor, acceptor, region
         inclusion_mapq_255_is_unique=inclusion_mapq_255_is_unique,
         dense_support=dense_support, scratch_dir=scratch_dir,
         max_evidence_groups=max_evidence_groups,
-        library_index=library_index, read_filter_identity=read_filter_identity,
+        library_index=library_index, read_filter_identity=read_filter_identity, budget=budget,
     ))
     if config.dense_support:
         from .sv_rna_dense import reconstruct_dense_sv_rna
 
         return reconstruct_dense_sv_rna(bam, config.dense_options())
 
+    config.check_budget()
     collected = _collect_sv_observations(bam, config)
     state = _seed_and_extend_paths(collected, config)
     path_results = _build_sv_path_results(collected, state, config)
-    return _build_sv_result(config, collected, state, path_results)
+    result = _build_sv_result(config, collected, state, path_results)
+    config.check_budget()
+    return result
 
 
 SV_RNA_INPUT_KEYS = frozenset((

@@ -920,3 +920,96 @@ def test_cnv_loss_gain_untyped_and_neutral_cn2(tmp_path, monkeypatch, caplog):
     assert dup_results[0].top_protein_sequence.amino_acids == "AAAGGGSSSAMAEGSKVLRP"
     assert dup_results[0].num_alt_fragments == 3
     assert "cnv_gain_tandem_duplication_hypothesis" in dup_results[0].sv_rna_result["limitations"]
+
+
+@pytest.mark.parametrize("sv_type", ["DEL", "DUP"])
+def test_megabase_sv_integrated_fetch_stays_near_breakpoints(tmp_path, monkeypatch, sv_type):
+    genome, *_ = _make_single_contig_multi_exon_genome()
+    monkeypatch.setattr(StructuralVariant, "effects", lambda self: [])
+    tx = genome.transcript_by_id("ENST_MULTI1")
+    tx.exons[1] = SimpleNamespace(start=1_000_001, end=1_000_030)
+    tx.exons[2] = SimpleNamespace(start=2_631_401, end=2_631_427)
+    sv = StructuralVariant("1", 1024, sv_type, end=2_631_406, ref="N", alt=f"<{sv_type}>", genome=genome)
+    path = tmp_path / "megabase.bam"
+    header = pysam.AlignmentHeader.from_dict(dict(SQ=[dict(SN="1", LN=3_000_000)]))
+    with pysam.AlignmentFile(str(path), "wb", header=header) as out:
+        for pos in (1000, 1_000_000, 2_631_400):
+            read = pysam.AlignedSegment(header)
+            read.query_name = f"at-{pos}"
+            read.reference_id = 0
+            read.reference_start = pos
+            read.cigarstring = "30M"
+            read.query_sequence = "G" * 30
+            read.mapping_quality = 60
+            if pos == 1000:
+                read.set_tag("SA", "1,1000001,+,30M,60,0;")
+            out.write(read)
+    pysam.index(str(path))
+    queries = []
+
+    class RecordingBam:
+        def __getattr__(self, name):
+            return getattr(bam, name)
+
+        def fetch(self, contig, start, end, **kwargs):
+            queries.append((contig, start, end))
+            return bam.fetch(contig, start, end, **kwargs)
+
+    with pysam.AlignmentFile(str(path)) as bam:
+        result, = run_isovar([sv], RecordingBam(), nc_orf_catalog=None)
+    assert result.sv_rna_result["views"]
+    assert queries
+    assert all(end <= 11_025 or start >= 2_621_405 for _, start, end in queries)
+    assert all(view["acquisition"]["records"] == 2 for view in result.sv_rna_result["views"])
+
+
+@pytest.mark.parametrize("options,reason", [
+    ({"max_scanned_records": 1}, "scanned_record_limit"),
+    ({"max_read_groups": 3}, "read_group_limit"),
+    ({"max_query_bases": 1}, "query_base_limit"),
+    ({"timeout_seconds": 1}, "timeout"),
+])
+def test_sv_budget_shared_by_views_never_returns_partial_protein(tmp_path, monkeypatch, options, reason):
+    from isovar import sv_rna_collection
+
+    monkeypatch.setattr(StructuralVariant, "effects", lambda self: [])
+    if reason == "timeout":
+        ticks = iter([10.0, 12.0])
+        monkeypatch.setattr(sv_rna_collection, "monotonic", lambda: next(ticks, 12.0))
+    bam_path = _write_chimeric_bam(tmp_path)
+    genome = _make_fake_genome()
+    next_sv = StructuralVariant("1", 15000, "DEL", end=16000, ref="N", alt="<DEL>", genome=genome)
+    stopped, following = run_isovar(
+        variants=(), alignment_file=str(bam_path), sv_variants=[_write_sv_vcf(tmp_path), next_sv],
+        sv_genome=genome, sv_options=options, nc_orf_catalog=None,
+        filter_flags=[], filter_thresholds={},
+    )
+    assert stopped.sv_rna_result["status"] == "unassessed"
+    assert stopped.sv_rna_result["budget_exceeded"] == reason
+    assert stopped.top_protein_sequence is None
+    assert not stopped.passes_all_filters
+    assert not stopped.filter_values["sv_rna_within_budget"]
+    assert stopped.num_alt_reads == 0
+    if reason == "read_group_limit":
+        # Three split reads suffice for a translated first view. The second
+        # orientation cannot claim a fresh budget or publish the first alone.
+        assert stopped.sv_rna_result["budget"]["read_groups"] == 3
+    assert following.sv_rna_result["views"]
+    assert following.passes_all_filters
+    assert following.filter_values["sv_rna_within_budget"]
+    frame = isovar_results_to_dataframe([stopped, following])
+    assert frame.loc[0, "sv_rna_budget_exceeded"] == reason
+    assert pd.isna(frame.loc[1, "sv_rna_budget_exceeded"])
+
+
+def test_cli_sv_search_limits():
+    from isovar.cli.protein_sequence_args import make_protein_sequences_arg_parser, sv_kwargs_from_args
+
+    args = make_protein_sequences_arg_parser().parse_args([
+        "--vcf", "foo.vcf", "--bam", "test.bam", "--include-sv-exploratory-orfs",
+        "--sv-max-scanned-records", "52", "--sv-max-read-groups", "20",
+        "--sv-max-query-bases", "10000", "--sv-timeout-seconds", "45",
+    ])
+    assert sv_kwargs_from_args(args) == dict(sv_options=dict(
+        max_scanned_records=52, max_read_groups=20, max_query_bases=10000,
+        timeout_seconds=45, include_exploratory_orfs=True))

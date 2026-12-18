@@ -112,30 +112,47 @@ def _ineligible(read, collector):
     return collector.alignment_filter_reason(read)
 
 
-def _linked_pieces(first, second, group):
-    """Reuse the reciprocal SA-path validator on two actual records of one segment."""
-    sources = [source_alignments_from_pysam(r, r.query_name) for r in (first, second)]
-    if sources[0] == sources[1]:
-        return False
+def segment_links(group):
+    """Find reciprocal SA links, parsing each alignment only once per segment."""
+    if len(group) < 2:
+        return set()
     placements = defaultdict(set)
-    for read in group:
-        for segment, placement in source_alignments_from_pysam(read, read.query_name):
+    observations = {}
+    for i, read in enumerate(group):
+        source = source_alignments_from_pysam(read, read.query_name)
+        for segment, placement in source:
             placements[segment].add(placement)
-    observations = []
-    for read, source in zip((first, second), sources):
-        pairs = read.get_aligned_pairs(matches_only=True)
-        if not pairs:
-            return False
-        q, _ = pairs[len(pairs) // 2]
-        observations.append(SimpleNamespace(
-            source_alignments=source,
-            source_alignment_paths=source_alignment_paths_from_pysam(read, source, (q, q + 1))))
-    return compatible_phasing_alignments(dict(sources[0]), *observations, placements)
+        # Alternative placements still constrain reciprocal matches, even
+        # when they have no usable SA declaration of their own.
+        if not read.has_tag("SA"):
+            continue
+        # The phasing check needs just the middle aligned query base.
+        # Walk CIGAR blocks without allocating a tuple for every match.
+        blocks = list(_aligned_blocks(read))
+        middle = sum(block[2] for block in blocks) // 2
+        for start, _, length, _, _ in blocks:
+            if middle < length:
+                q = start + middle
+                paths = source_alignment_paths_from_pysam(read, source, (q, q + 1))
+                if paths:
+                    observations[i] = SimpleNamespace(source_alignments=source, source_alignment_paths=paths)
+                break
+            middle -= length
+    return {
+        (i, j)
+        for (i, first), (j, second) in combinations(observations.items(), 2)
+        if first.source_alignments != second.source_alignments
+        and compatible_phasing_alignments(dict(first.source_alignments), first, second, placements)
+    }
 
 
 def _segment_groupings(group, reasons):
     """Maximal sets of mutually linked records; alternatives are never unioned."""
-    links = {(i, j) for i, j in combinations(range(len(group)), 2) if _linked_pieces(group[i], group[j], group)}
+    links = segment_links(group)
+    if not links:
+        if len(group) > _MAX_SEGMENT_PATHS:
+            reasons["segment_grouping_limit"] += 1
+        return [(read,) for read in group]
     subsets = {frozenset([i]) for i in range(len(group))}
     for i in range(len(group)):
         for subset in sorted(subsets, key=sorted):

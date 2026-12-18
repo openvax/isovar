@@ -14,7 +14,7 @@
 
 from importlib import import_module
 
-__version__ = "2.8.1"
+__version__ = "2.8.2"
 
 # Lazily resolved top-level public API so importing ``isovar`` (or its CLI)
 # stays fast and avoids loading heavy runtime dependencies until needed.
@@ -163,6 +163,8 @@ _LAZY_EXPORTS = {
     "FusionTranscript": (".fusion", "FusionTranscript"),
     "reconstruct_fusion": (".fusion", "reconstruct_fusion"),
     "reconstruct_sv_rna": (".sv_rna", "reconstruct_sv_rna"),
+    "SVSearchBudget": (".sv_rna_collection", "SVSearchBudget"),
+    "SVBudgetExceeded": (".sv_rna_collection", "SVBudgetExceeded"),
     "export_sv_rna_orfs": (".sv_rna_orf_export", "export_sv_rna_orfs"),
     "write_sv_rna_orfs": (".sv_rna_orf_export", "write_sv_rna_orfs"),
     "compare_sv_rna_predictions": (".sv_rna_comparison", "compare_sv_rna_predictions"),

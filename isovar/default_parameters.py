@@ -259,6 +259,14 @@ SV_MIN_ALTERNATIVE_FRACTION = 0.1
 SV_MIN_LOCAL_VARIANT_FRACTION = 0.5
 # Resource limits; reaching one is reported, never silent:
 SV_MAX_RECORDS = 10000
+# Integrated SV discovery shares these limits across all oriented views.
+SV_MAX_SCANNED_RECORDS = 100000
+# Allow two complete orientations of a typical DEL/DUP. Long reads are
+# independently constrained by the number of bases materialized.
+SV_MAX_READ_GROUPS = 2 * SV_MAX_RECORDS
+SV_MAX_SEGMENT_PLACEMENTS = 64
+SV_MAX_QUERY_BASES = 5000000
+SV_TIMEOUT_SECONDS = 30
 SV_MAX_QUERIES = 1000
 SV_MAX_PATHS = 100
 # Segments built to extend one path end; the furthest-reaching are used.
