@@ -170,8 +170,9 @@ def run_isovar_from_parsed_args(args, *, alignment_file=None, read_collector=Non
     extra = {"num_workers": num_workers} if num_workers != 1 else {}
     if not retain_rna_assessment:
         extra["retain_rna_assessment"] = False
-    from .rna_args import cram_reference_from_args
+    from .rna_args import cram_reference_from_args, normal_rna_kwargs_from_args
 
+    extra.update(normal_rna_kwargs_from_args(args))
     cram_ref = cram_reference_from_args(args)
     if cram_ref is not None:
         extra["reference_filename"] = cram_ref

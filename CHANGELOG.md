@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.9.0
+
+- Report optional matched-normal RNA counts from a separate BAM or CRAM for small variants in `isovar run` and the Python API (#851, item 4).
+
 ## 1.107.1
 
 - Add ``ty`` static type checking (``[tool.ty]`` in ``pyproject.toml``) to

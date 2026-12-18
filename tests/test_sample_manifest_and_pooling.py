@@ -559,3 +559,93 @@ def test_cli_multi_bam_and_manifest_modes_and_guardrails(tmp_path, capsys):
     )
     assert list(direct_counts["sample_id"]) == ["S_A", "S_B"]
     assert list(direct_counts["num_alt_reads"]) == [1, 1]
+
+
+def test_matched_normal_evidence_is_independent_and_optional(tmp_path):
+    tx, exon, seq, i, j, v1, v2 = _tp53_exon_fixture()
+    header = {"SQ": [{"SN": str(tx.contig), "LN": 81195210}]}
+
+    def library(name, sequences):
+        return _write_indexed_bam(tmp_path / name, header, [
+            {"qname": f"same{k}", "seq": s, "start": exon.start - 1}
+            for k, s in enumerate(sequences)
+        ])
+
+    tumor = library("tumor.bam", [_mutate(seq, {i: v1.alt, j: v2.alt})] * 3)
+    normal = library("normal.bam", [_mutate(seq, {i: v1.alt}), seq])
+    empty = library("empty.bam", [])
+    kwargs = dict(variants=[v1, v2], alignment_file=tumor, nc_orf_catalog=None)
+    baseline = run_isovar(**kwargs)
+    annotated = run_isovar(**kwargs, normal_bam=normal)
+    assert [r.normal_rna.status for r in annotated] == ["alt_observed", "ref_observed"]
+    assert [r.normal_rna.alt for r in annotated] == [1, 0]
+    assert [r.normal_rna.ref for r in annotated] == [1, 2]
+    for before, after in zip(baseline, annotated, strict=True):
+        assert after.clone().normal_rna == after.normal_rna
+        assert before.num_alt_reads == after.num_alt_reads == 3
+        assert before.filter_values == after.filter_values
+        assert before.phased_variants_in_supporting_reads == after.phased_variants_in_supporting_reads
+        assert "num_normal_alt_reads" not in before.to_record()
+        assert after.to_record()["num_normal_alt_reads"] == after.normal_rna.alt
+    raw = isovar.export_protein_hypotheses(baseline, sample_id="patient", source="tumor")
+    saved = isovar.export_protein_hypotheses(annotated, sample_id="patient", source="tumor")
+    for event, result in zip(saved["events"], annotated, strict=True):
+        assert event.pop("normal_rna") == result.normal_rna.to_record()
+    assert raw == saved
+    no_reads = run_isovar(**kwargs, normal_bam=empty)
+    assert no_reads[0].normal_rna.status == "no_coverage"
+    assert no_reads[0].normal_rna.ref == no_reads[0].normal_rna.alt == 0
+
+    assert "normal_rna" not in baseline[0].to_dict()
+    wrong = _write_indexed_bam(tmp_path / "wrong.bam", {
+        "SQ": [{"SN": str(tx.contig), "LN": 42}],
+    }, [])
+    with pytest.raises(ValueError, match="incompatible lengths"):
+        run_isovar(**kwargs, normal_bam=wrong)
+    unindexed = tmp_path / "unindexed.bam"
+    unindexed.write_bytes(normal.read_bytes())
+    with pytest.raises(ValueError, match="indexed BAM or CRAM"):
+        run_isovar(**kwargs, normal_bam=unindexed)
+
+    alias = tmp_path / "alias.bam"
+    alias.hardlink_to(tumor)
+    with pytest.raises(ValueError, match="distinct from every tumor"):
+        run_isovar(**kwargs, normal_bam=alias)
+    with pytest.raises(ValueError, match="requires --normal-bam"):
+        run_isovar(**kwargs, normal_cram_reference="unused.fa")
+
+
+def test_normal_rna_cli_pairs_samples_without_pooling(tmp_path):
+    tx, exon, seq, i, _, variant, _ = _tp53_exon_fixture()
+    header = {"SQ": [{"SN": str(tx.contig), "LN": 81195210}]}
+    alt = _mutate(seq, {i: variant.alt})
+    inputs = []
+    for sid, control in [("early", alt), ("late", seq)]:
+        for name, sequence in [(sid, alt), (sid + ".normal", control)]:
+            _write_indexed_bam(tmp_path / (name + ".bam"), header, [
+                {"qname": "shared", "seq": sequence, "start": exon.start - 1}
+            ])
+        inputs += ["--bam", str(tmp_path / (sid + ".bam"))]
+    vcf = tmp_path / "case.vcf"
+    vcf.write_text("##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+                   f"{variant.contig}\t{variant.start}\t.\t{variant.ref}\t{variant.alt}\t.\tPASS\t.\n")
+    output = tmp_path / "paired.csv"
+    args = ["--vcf", str(vcf), "--genome", "GRCh37", *inputs, "--rna-multiple-samples",
+            "--output", str(output), "--normal-bam"]
+    with pytest.raises(SystemExit):
+        isovar_main.run(args + [str(tmp_path / "early.normal.bam")])
+    assert not output.exists()
+    isovar_main.run(args + [str(tmp_path / "{sample_id}.normal.bam")])
+    frame = pd.read_csv(output)
+    assert list(frame["sample_id"]) == ["early", "late"]
+    assert list(frame["num_alt_reads"]) == [1, 1]
+    assert list(frame["num_normal_alt_reads"]) == [1, 0]
+    assert list(frame["normal_rna_source"]) == ["early.normal.bam", "late.normal.bam"]
+
+    # A normal with the same QNAME as both technical tumor libraries stays separate.
+    for tumor_args, expected in [(inputs[:2], 1), (inputs + ["--rna-combine-alignment-files"], 2)]:
+        isovar_main.run(["--vcf", str(vcf), "--genome", "GRCh37", *tumor_args,
+                         "--normal-bam", str(tmp_path / "early.normal.bam"), "--output", str(output)])
+        frame = pd.read_csv(output)
+        assert list(frame["num_alt_reads"]) == [expected]
+        assert list(frame["num_normal_alt_reads"]) == [1]

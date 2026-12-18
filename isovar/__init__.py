@@ -14,7 +14,7 @@
 
 from importlib import import_module
 
-__version__ = "2.8.7"
+__version__ = "2.9.0"
 
 # Lazily resolved top-level public API so importing ``isovar`` (or its CLI)
 # stays fast and avoids loading heavy runtime dependencies until needed.
@@ -58,6 +58,8 @@ _LAZY_EXPORTS = {
     "KnownVariants": (".known_variants", "KnownVariants"),
     "LocusRead": (".locus_read", "LocusRead"),
     "run_isovar": (".main", "run_isovar"),
+    "NormalRNAEvidence": (".normal_rna", "NormalRNAEvidence"),
+    "normal_rna_paths": (".normal_rna", "normal_rna_paths"),
     "LibraryInput": (".sample_manifest", "LibraryInput"),
     "SampleGroup": (".sample_manifest", "SampleGroup"),
     "SampleManifest": (".sample_manifest", "SampleManifest"),

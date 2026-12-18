@@ -346,6 +346,8 @@ def _event(result, evidence, cell_labels, partial_read_support=False, support_ma
                         result.rna_assessment.to_dict(evidence, labels)),
         protein_hypotheses=protein_hypotheses)
 
+    if getattr(result, "normal_rna", None) is not None:
+        row["normal_rna"] = result.normal_rna.to_record()
     if partial_read_support:
         candidates, transcripts = candidate_catalog(result.sorted_protein_sequences, protein_hypotheses, event_id)
         scored = score_fragments(

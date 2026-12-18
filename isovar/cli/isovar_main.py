@@ -26,6 +26,8 @@ from .output_args import add_output_args
 from .rna_args import (
     cram_reference_from_args,
     enable_multi_bam_args,
+    add_normal_rna_args,
+    normal_rna_kwargs_from_args,
     read_collector_from_args,
     sample_manifest_from_args,
 )
@@ -74,6 +76,7 @@ def isovar_results_dataframe_from_args(args):
                 decompression_threads=args.num_rna_decompression_threads,
                 num_workers=getattr(args, "num_workers", 1),
                 **cram_kwargs,
+                **normal_rna_kwargs_from_args(args),
                 **phasing_parameters_from_args(args, variants),
                 **sv_kwargs,
             )
@@ -86,7 +89,11 @@ def isovar_results_dataframe_from_args(args):
             raise CommandInputError("--library-cache on 'isovar run' requires --library-cpm")
         if scratch_dir is not None:
             raise CommandInputError("--scratch-dir on 'isovar run' requires --library-cpm")
-        return isovar_results_to_dataframe(run_isovar_from_parsed_args(args, retain_rna_assessment=False))
+        try:
+            results = run_isovar_from_parsed_args(args, retain_rna_assessment=False)
+        except (OSError, ValueError) as error:
+            raise CommandInputError(str(error)) from error
+        return isovar_results_to_dataframe(results)
 
     from ..variant_library_counts import VariantLibraryCounts
     from .rna_args import alignment_file_from_args
@@ -114,16 +121,17 @@ def isovar_results_dataframe_from_args(args):
                     reference_filename=cram_ref,
                     scratch_dir=scratch_dir,
                 )
+            results = run_isovar_from_parsed_args(
+                args, alignment_file=bam, read_collector=collector, retain_rna_assessment=False)
         except (ValueError, OSError) as error:
             raise CommandInputError(str(error)) from error
-        results = run_isovar_from_parsed_args(
-            args, alignment_file=bam, read_collector=collector, retain_rna_assessment=False)
     return counts.add_to_dataframe(isovar_results_to_dataframe(results))
 
 
 def make_parser(prog=None):
     parser = make_isovar_arg_parser(prog=prog, description=__doc__)
     enable_multi_bam_args(parser)
+    add_normal_rna_args(parser)
     group = parser.add_argument_group("Library CPM")
     group.add_argument(
         "--library-cpm",

@@ -786,6 +786,9 @@ class SampleManifest:
 def run_isovar_samples(
     variants,
     manifest: SampleManifest | str | os.PathLike[str],
+    *,
+    normal_bam=None,
+    normal_cram_reference=None,
     **run_isovar_kwargs,
 ) -> OrderedDict[str, list]:
     """Run :func:`isovar.run_isovar` per biological sample in ``manifest``.
@@ -801,6 +804,9 @@ def run_isovar_samples(
         Somatic variants or VCF path evaluated consistently across all samples.
     manifest : SampleManifest or path-like
         Declared biological samples and their alignment libraries.
+    normal_bam, normal_cram_reference : path-like or None
+        Normal RNA alignment and optional reference. For independent samples
+        include ``{sample_id}`` in the alignment path.
     **run_isovar_kwargs
         Additional keyword arguments forwarded to :func:`isovar.run_isovar`.
 
@@ -821,11 +827,19 @@ def run_isovar_samples(
     if variants is not None and not isinstance(variants, (str, os.PathLike, list, tuple)):
         variants = tuple(variants)
 
+    from .normal_rna import normal_rna_paths
+
+    controls = normal_rna_paths(
+        normal_bam, normal_cram_reference, sample_ids=manifest.sample_ids,
+        tumor_paths=(lib.path or getattr(lib.alignment_file, "filename", None)
+                     for group in manifest.samples for lib in group.libraries),
+    )
     results_by_sample: OrderedDict[str, list] = OrderedDict()
     for group in manifest.samples:
         results_by_sample[group.sample_id] = run_isovar(
             variants=variants,
             alignment_file=group,
+            **controls.get(group.sample_id, {}),
             **run_isovar_kwargs,
         )
     return results_by_sample
@@ -842,9 +856,12 @@ def sample_results_to_dataframe(results_by_sample: Mapping[str, Sequence[Any]]) 
     from .isovar_result import IsovarResult
 
     records = []
+    normal_columns = []
     for sample_id, results in results_by_sample.items():
         for result in results:
             rec = result.to_record()
+            if not normal_columns and getattr(result, "normal_rna", None) is not None:
+                normal_columns = list(result.normal_rna.to_record())
             lib_ids = getattr(result, "library_ids", None)
             lib_str = ";".join(lib_ids) if lib_ids else ""
             row = OrderedDict([
@@ -853,7 +870,7 @@ def sample_results_to_dataframe(results_by_sample: Mapping[str, Sequence[Any]]) 
             ])
             row.update(rec)
             records.append(row)
-    columns = ["sample_id", "library_ids"] + list(IsovarResult.record_columns())
+    columns = ["sample_id", "library_ids"] + list(IsovarResult.record_columns()) + normal_columns
     if not records:
         return pd.DataFrame(columns=columns)
     return pd.DataFrame.from_records(records, columns=columns)
