@@ -674,6 +674,7 @@ def rescue_oea_at_loci(
     targets: Sequence[RescueTarget],
     *,
     flank: int = 500,
+    on_scan=None,
     reference_filename: str | os.PathLike | None = None,
     **kwargs: Any,
 ) -> UnmappedRescueReport:
@@ -718,6 +719,8 @@ def rescue_oea_at_loci(
                 continue
             seen_windows.add(win)
             for read in bam.fetch(contig, lo, hi):
+                if on_scan is not None:
+                    on_scan()
                 if read.is_unmapped and not read.is_qcfail:
                     local_reads.append(read)
         return rescue_oea_unmapped_mates(local_reads, target_tuple, **kwargs)

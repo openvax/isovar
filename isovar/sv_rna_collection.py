@@ -3,13 +3,82 @@
 from __future__ import annotations
 
 from collections import defaultdict, deque
+from dataclasses import dataclass, field
+from math import isfinite
+from time import monotonic
 
 from .chimeric_alignment import sa_entries
-from .default_parameters import SV_BREAKPOINT_WINDOW, SV_MAX_QUERIES, SV_MAX_RECORDS
+from .default_parameters import (
+    SV_BREAKPOINT_WINDOW, SV_MAX_QUERIES, SV_MAX_RECORDS, SV_MAX_READ_GROUPS,
+    SV_MAX_SCANNED_RECORDS, SV_MAX_QUERY_BASES, SV_MAX_SEGMENT_PLACEMENTS, SV_TIMEOUT_SECONDS,
+)
 from .read_identity import sam_record_id, segment_identity
 from .rna_path_geometry import interval_contains, merge_intervals
 
 _HOP_WINDOW = 1000  # Nearby SA/mate targets share one indexed query.
+
+
+class SVBudgetExceeded(Exception):
+    """Stop this event without promoting an incomplete reconstruction."""
+
+
+@dataclass(slots=True)
+class SVSearchBudget:
+    """Shared limits for the indexed RNA search across one SV's orientations.
+
+    Charge scans before de-duplication and segment groups before materializing
+    per-base observations. A second orientation incurs real work again.
+    """
+
+    flank: int
+    max_scanned_records: int = SV_MAX_SCANNED_RECORDS
+    max_read_groups: int = SV_MAX_READ_GROUPS
+    max_query_bases: int = SV_MAX_QUERY_BASES
+    timeout_seconds: float = SV_TIMEOUT_SECONDS
+    scanned_records: int = field(default=0, init=False)
+    read_groups: int = field(default=0, init=False)
+    query_bases: int = field(default=0, init=False)
+    deadline: float = field(init=False)
+
+    def __post_init__(self):
+        for name in ("flank", "max_scanned_records", "max_read_groups", "max_query_bases"):
+            if type(getattr(self, name)) is not int or getattr(self, name) < 1:
+                raise ValueError(f"{name} must be a positive integer")
+        if (type(self.timeout_seconds) not in (int, float)
+                or not isfinite(self.timeout_seconds) or self.timeout_seconds <= 0):
+            raise ValueError("timeout_seconds must be a finite positive number")
+        self.deadline = monotonic() + self.timeout_seconds
+
+    def check(self):
+        if monotonic() >= self.deadline:
+            raise SVBudgetExceeded("timeout")
+
+    def scan(self):
+        self.check()
+        if self.scanned_records >= self.max_scanned_records:
+            raise SVBudgetExceeded("scanned_record_limit")
+        self.scanned_records += 1
+
+    def build_group(self, records):
+        self.check()
+        if self.read_groups >= self.max_read_groups:
+            raise SVBudgetExceeded("read_group_limit")
+        # A single multiply placed segment can exhaust pairwise linkage
+        # work before the next group. Never truncate its alternatives.
+        if len(records) > SV_MAX_SEGMENT_PLACEMENTS:
+            raise SVBudgetExceeded("segment_placement_limit")
+        bases = sum(r.query_length or r.infer_query_length() or 0 for r in records)
+        if self.query_bases + bases > self.max_query_bases:
+            raise SVBudgetExceeded("query_base_limit")
+        self.read_groups += 1
+        self.query_bases += bases
+
+    def summary(self):
+        return dict(flank=self.flank, max_segment_placements=SV_MAX_SEGMENT_PLACEMENTS,
+                    scanned_records=self.scanned_records,
+                    max_scanned_records=self.max_scanned_records, read_groups=self.read_groups,
+                    max_read_groups=self.max_read_groups, query_bases=self.query_bases,
+                    max_query_bases=self.max_query_bases, timeout_seconds=self.timeout_seconds)
 
 
 def _hop_targets(read):
@@ -29,7 +98,7 @@ def _hop_targets(read):
 
 
 def collect_sv_records(bam, regions, references, max_records=SV_MAX_RECORDS, max_queries=SV_MAX_QUERIES,
-                       breakpoints=(), breakpoint_window=SV_BREAKPOINT_WINDOW):
+                       breakpoints=(), breakpoint_window=SV_BREAKPOINT_WINDOW, *, budget=None):
     """Fetch both breakpoint neighborhoods and their links before background.
 
     Parameters
@@ -46,6 +115,9 @@ def collect_sv_records(bam, regions, references, max_records=SV_MAX_RECORDS, max
         Each is searched ``breakpoint_window`` bases to either side. Distinct
         windows take turns admitting records, then their observed SA/mate
         links are recovered before other regional/reference-exon queries.
+    budget : SVSearchBudget, optional
+        Restrict all indexed queries to the flanks of these breakpoints.
+        Without a budget the standalone regional audit retains its full scope.
 
     Returns
     -------
@@ -58,18 +130,36 @@ def collect_sv_records(bam, regions, references, max_records=SV_MAX_RECORDS, max
     """
     lengths = dict(zip(bam.references, bam.lengths))
     spans, priority = defaultdict(list), set()
+    windows = defaultdict(list)
+    if budget is not None:
+        budget.check()
+        if budget.flank < breakpoint_window:
+            raise ValueError("Search flank cannot be smaller than the breakpoint window")
     for breakpoint in breakpoints:
         if breakpoint.contig not in lengths:
             raise ValueError("Breakpoint contig %r is absent from the alignments" % breakpoint.contig)
+        if breakpoint.position > lengths[breakpoint.contig]:
+            raise ValueError("Breakpoint position exceeds alignment contig length")
         start = max(0, breakpoint.position - breakpoint_window)
         end = min(lengths[breakpoint.contig], breakpoint.position + breakpoint_window)
+        if budget is not None:
+            windows[breakpoint.contig].append((
+                max(0, breakpoint.position - budget.flank),
+                min(lengths[breakpoint.contig], breakpoint.position + budget.flank)))
         spans[breakpoint.contig].append((start, end))
         priority.add((breakpoint.contig, start, end, None))
+    windows = {c: merge_intervals(intervals) for c, intervals in windows.items()}
     for contig, start, end in list(regions) + [(r.contig, a, b) for r in references for a, b in r.exons]:
         if (contig not in lengths or type(start) is not int or type(end) is not int
-                or not 0 <= start < end <= lengths[contig]):
+                or not 0 <= start < end or start >= lengths[contig]
+                or (budget is None and end > lengths[contig])):
             raise ValueError("Invalid or unavailable SV search interval: %r" % ((contig, start, end),))
-        spans[contig].append((start, end))
+        if budget is None:
+            spans[contig].append((start, end))
+        else:
+            for lo, hi in windows.get(contig, ()):
+                if max(lo, start) < min(hi, end):
+                    spans[contig].append((max(lo, start), min(hi, end)))
     searched = {contig: merge_intervals(intervals) for contig, intervals in spans.items()}
     records, hops, region_queries, requested, limitations = {}, [], [], set(), set()
     covered = defaultdict(list)
@@ -98,6 +188,8 @@ def collect_sv_records(bam, regions, references, max_records=SV_MAX_RECORDS, max
             queries += 1
             row['fetched'] = True
             for read in bam.fetch(contig, start, end, multiple_iterators=interleave):
+                if budget is not None:
+                    budget.scan()
                 if read.query_name is None:
                     limitations.add("unnamed_records_skipped")
                     continue
@@ -116,6 +208,8 @@ def collect_sv_records(bam, regions, references, max_records=SV_MAX_RECORDS, max
                 for target_contig, position in hop_targets:
                     if target_contig not in lengths or not 0 <= position < lengths[target_contig]:
                         limitations.add("unavailable_SA_or_mate_contig")
+                    elif budget is not None and not interval_contains(windows.get(target_contig, ()), position):
+                        limitations.add("link_outside_breakpoint_windows")
                     elif (target_contig, position, fragment) not in requested:
                         requested.add((target_contig, position, fragment))
                         targets[target_contig, position].add(fragment)
@@ -147,7 +241,9 @@ def collect_sv_records(bam, regions, references, max_records=SV_MAX_RECORDS, max
                 # Only exhausted, unfiltered queries can make a hop redundant.
                 if interval_contains(covered[contig], position):
                     continue
-                if pending and pending[-1][0] == contig and position - pending[-1][2] < _HOP_WINDOW:
+                if (pending and pending[-1][0] == contig and position - pending[-1][2] < _HOP_WINDOW
+                        and (budget is None or any(lo <= pending[-1][1] and position < hi
+                                                  for lo, hi in windows[contig]))):
                     previous = pending[-1]
                     pending[-1] = (contig, previous[1], position + 1, previous[3] | targets[contig, position])
                 else:
@@ -165,5 +261,7 @@ def collect_sv_records(bam, regions, references, max_records=SV_MAX_RECORDS, max
         searched_regions=[[c, a, b] for c in sorted(searched) for a, b in searched[c]],
         region_queries=region_queries, hop_queries=hops, queries=queries, records=len(records),
         limitations=sorted(limitations),
-        scope="indexed_regions_and_observed_SA_or_mate_locations",
+        scope=("breakpoint_windows" if budget is not None else "indexed_regions_and_observed_SA_or_mate_locations"),
+        **({"breakpoint_windows": [[c, a, b] for c in sorted(windows) for a, b in windows[c]]}
+           if budget is not None else {}),
         genome_wide_competing_placements_assessed=False)

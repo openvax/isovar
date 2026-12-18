@@ -116,3 +116,65 @@ def test_query_cap_prevents_link_and_background_fetches(tmp_path):
     assert acquisition['hop_queries'] == [
         dict(contig='2', start=8000, end=8001, fragments=1, fetched=False, complete=False)]
     assert len(acquisition['region_queries']) == 2 and all(q['complete'] for q in acquisition['region_queries'])
+
+
+def test_budget_clips_explicit_regions_reference_exons_and_link_queries(tmp_path):
+    from isovar.fusion import FusionReference
+    from isovar.sv_rna_collection import SVSearchBudget
+
+    # Even two disjoint windows separated by less than the SA coalescing
+    # distance must not be joined into a single interior fetch.
+    linked = record("split", "1", 1000, "10M", "A" * 10)
+    linked.set_tag("SA", "1,1021,+,10M,60,0;1,1201,+,10M,60,0;1,1481,+,10M,60,0;")
+    middle = record("interior", "1", 1200, "10M", "G" * 10)
+    path = write_bam(tmp_path / "bounds.bam", [linked, middle])
+    ref = FusionReference("tx", "GRCh38", "annotation", "1", "+", ((1200, 1210),), "G" * 10)
+    with pysam.AlignmentFile(str(path)) as bam:
+        selected, audit = collect_sv_records(
+            bam, [("1", 0, 20000)], [ref], breakpoint_window=10,
+            breakpoints=[FusionBreakpoint("1", p, "+") for p in (1000, 1500)],
+            budget=SVSearchBudget(flank=30))
+    assert [r.query_name for r in selected] == ["split"]
+    assert audit["searched_regions"] == [["1", 970, 1030], ["1", 1470, 1530]]
+    assert "link_outside_breakpoint_windows" in audit["limitations"]
+    assert [(h["start"], h["end"]) for h in audit["hop_queries"]] == [(1020, 1021), (1480, 1481)]
+
+
+def test_multiply_placed_segment_parses_each_invalid_sa_once(monkeypatch):
+    from isovar import rna_observation
+
+    records = [record("multi", "1", 1000 + i, "200M", "A" * 200, flag=2048 if i else 0)
+               for i in range(32)]
+    for read in records:
+        read.set_tag("SA", "1,5000,+,200M,60,0;")
+    calls = Counter()
+    parse = rna_observation.source_alignment_paths_from_pysam
+
+    def counted(read, *args):
+        calls[read.reference_start] += 1
+        return parse(read, *args)
+
+    monkeypatch.setattr(rna_observation, "source_alignment_paths_from_pysam", counted)
+    assert rna_observation.segment_links(records) == set()
+    assert calls == Counter(r.reference_start for r in records)
+
+
+def test_segment_placement_budget_rejects_the_whole_group():
+    from isovar import SVBudgetExceeded, SVSearchBudget
+
+    budget = SVSearchBudget(flank=1000)
+    records = [record("multi", "1", 1000 + i, "30M", "A" * 30) for i in range(65)]
+    with pytest.raises(SVBudgetExceeded, match="segment_placement_limit"):
+        budget.build_group(records)
+    assert budget.read_groups == budget.query_bases == 0
+
+
+@pytest.mark.parametrize("options", [
+    {"max_scanned_records": False}, {"max_read_groups": -1}, {"max_query_bases": 0},
+    {"timeout_seconds": float("nan")}, {"timeout_seconds": float("inf")},
+])
+def test_sv_budget_rejects_invalid_limits(options):
+    from isovar import SVSearchBudget
+
+    with pytest.raises(ValueError):
+        SVSearchBudget(flank=1000, **options)

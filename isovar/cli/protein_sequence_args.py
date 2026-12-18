@@ -13,11 +13,15 @@
 
 """CLI argument helpers for grouping and selecting candidate protein sequences."""
 
-from ..default_parameters import MAX_PROTEIN_SEQUENCES_PER_VARIANT
+from ..default_parameters import (
+    MAX_PROTEIN_SEQUENCES_PER_VARIANT, SV_MAX_SCANNED_RECORDS, SV_MAX_READ_GROUPS,
+    SV_MAX_QUERY_BASES, SV_TIMEOUT_SECONDS,
+)
 
 from .rna_args import alignment_file_from_args, read_collector_from_args
 from .validation import (
     non_negative_int,
+    positive_int,
     variant_collection_from_args,
 )
 from .translation_args import (
@@ -67,14 +71,29 @@ def add_sv_args(parser):
         action="store_true",
         default=False,
         help="Also emit exploratory ATG ORFs from SV RNA paths alongside annotated CDS frame transfers.")
+    for option, description, default in (
+        ("max-scanned-records", "indexed alignment records scanned", SV_MAX_SCANNED_RECORDS),
+        ("max-read-groups", "sequenced segments built, grouping alternative placements", SV_MAX_READ_GROUPS),
+        ("max-query-bases", "query bases in built alignment groups", SV_MAX_QUERY_BASES),
+        ("timeout-seconds", "seconds of indexed RNA search (cooperative deadline)", SV_TIMEOUT_SECONDS),
+    ):
+        sv_group.add_argument(
+            "--sv-" + option, type=positive_int,
+            help=f"Maximum {description} per SV across orientations (default {default}). "
+                 "Exhausted events are marked unassessed.")
     return sv_group
 
 
 def sv_kwargs_from_args(args, variants=None):
     """Build optional SV reconstruction keyword overrides from parsed args."""
+    options = {}
+    for key in ("max_scanned_records", "max_read_groups", "max_query_bases", "timeout_seconds"):
+        value = getattr(args, "sv_" + key, None)
+        if value is not None:
+            options[key] = value
     if getattr(args, "include_sv_exploratory_orfs", False):
-        return dict(sv_options={"include_exploratory_orfs": True})
-    return {}
+        options["include_exploratory_orfs"] = True
+    return dict(sv_options=options) if options else {}
 
 
 def make_protein_sequences_arg_parser(**kwargs):

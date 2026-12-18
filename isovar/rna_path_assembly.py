@@ -186,7 +186,7 @@ def _votes(active, t):
 
 
 def _extend(sequence, positions, index, min_overlap, thresholds, budget, pruned, notes, mirrored,
-            initial_used=None, conflicts=None):
+            initial_used=None, conflicts=None, check_budget=None):
     """Extend 3' through exact overlaps which share a placed base with the path.
 
     Continuations are added while every agreeing read agrees on the next base
@@ -202,6 +202,8 @@ def _extend(sequence, positions, index, min_overlap, thresholds, budget, pruned,
     """
     done, stack = [], [(sequence, positions, dict(initial_used or {}), ())]
     while stack:
+        if check_budget is not None:
+            check_budget()
         sequence, positions, used, carried = stack.pop()
         n = len(sequence)
         need = min(min_overlap, n)
@@ -215,6 +217,8 @@ def _extend(sequence, positions, index, min_overlap, thresholds, budget, pruned,
         bases, added, active, forks, stopped, dropped = [], [], extenders, None, False, set()
         extender_count = sum(len(members) for _, _, members in extenders)
         while True:
+            if check_budget is not None and len(bases) % 256 == 0:
+                check_budget()
             votes = _votes(active, n + len(bases))
             if not votes or (bases and (len(votes) > 1 or
                                        2 * sum(len(g[2]) for v in votes.values() for g in v) < extender_count)):
@@ -278,7 +282,7 @@ def _mirrored_choices(voters, index):
 
 
 def extend_path_both_directions(sequence, positions, index, min_overlap, thresholds, budget, pruned, notes,
-                 *, seed_observation=None):
+                 *, seed_observation=None, check_budget=None):
     """Extend an observed RNA seed with consistent original-segment choices.
 
     Parameters
@@ -301,6 +305,8 @@ def extend_path_both_directions(sequence, positions, index, min_overlap, thresho
         Receives recorded alternatives rejected by the threshold policy.
     notes : set[str]
         Receives explicit limits and unresolved placement-choice notes.
+    check_budget : callable, optional
+        Cancellation check between branches and during long extensions.
     seed_observation : RnaObservation, optional
         For a whole-read seed, its actual indexed observation. Prevents an
         alternative placement of that same segment extending its own seed.
@@ -337,11 +343,13 @@ def extend_path_both_directions(sequence, positions, index, min_overlap, thresho
         seed_choices = (_mirrored_choices(initial_choices.values(), index) if reverse_first else initial_choices)
         for first_sequence, first_positions, voters, first_end in _extend(
                 *seed, index, min_overlap, thresholds, budget, pruned, notes, reverse_first,
-                initial_used=seed_choices, conflicts=conflicts if seed_observation is not None else None):
+                initial_used=seed_choices, conflicts=conflicts if seed_observation is not None else None,
+                check_budget=check_budget):
             choices = _mirrored_choices(voters, index)
             for second_sequence, second_positions, more, second_end in _extend(
                     *reverse_path(first_sequence, first_positions), index, min_overlap, thresholds,
-                    budget, pruned, notes, not reverse_first, initial_used=choices, conflicts=conflicts):
+                    budget, pruned, notes, not reverse_first, initial_used=choices, conflicts=conflicts,
+                    check_budget=check_budget):
                 path = ((second_sequence, second_positions) if reverse_first else
                         reverse_path(second_sequence, second_positions))
                 if path in seen:

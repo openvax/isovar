@@ -1240,3 +1240,28 @@ def test_long_reads_show_the_atp5mg_kmt2a_join_is_read_through_ambiguous(tmp_pat
     assert complete_umis(junction["direct_support"]) is None
     assert junction["direct_support"]["label_statuses"] == {"unresolved_xm": 5}
     assert result["status"] == "splice_ambiguous_candidates"
+
+
+def test_colo829_sv3_bounded_discovery_keeps_placed_join():
+    """The selected-site alignments support the junction but do not supply its frame."""
+    from isovar import SVSearchBudget
+
+    data = Path(__file__).parent / "data" / "colo829_whole_run"
+    with gzip.open(data / "ensembl87_cnih3_models.json.gz") as handle:
+        references = [FusionReference(**model) for model in json.load(handle)["models"]]
+    with pysam.AlignmentFile(str(data / "SRR8615617.cnih3_source_candidates.grch38.bam")) as bam:
+        result = reconstruct_sv_rna(
+            bam, event_id="COLO829_SOMATIC_SV3_DEL", reference_name="GRCh38",
+            donor=FusionBreakpoint("chr1", 224595102, "+"),
+            acceptor=FusionBreakpoint("chr1", 224598323, "+"),
+            regions=[], references=references, sample_id="COLO829", source="SRR8615617",
+            event_provenance={"vcf": "colo829-sv-grch38.vcf"},
+            read_collector=ReadCollector(use_soft_clipped_bases=True),
+            budget=SVSearchBudget(flank=10000, timeout_seconds=180), max_paths=1)
+    path, = result["paths"]
+    assert path["event_linkage"]["status"] == "breakpoint_junction"
+    junction, = path["junctions"]
+    assert junction["unplaced_bases"] == "CTATAGTAGAACTTCTTTT"
+    assert junction["direct_support"]["fragments"] == 3
+    assert path["frame_status"] == "no_gene_anchor"
+    assert not path["translations"]

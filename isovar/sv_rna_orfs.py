@@ -18,7 +18,7 @@ def _boundaries(junction):
 
 def exploratory_orfs(sequence, positions, junctions, observations, references, rna_support,
                      min_amino_acids, max_candidates, lineage=None, competing_splices=(), inclusion_thresholds=None,
-                     witness_groups=None):
+                     witness_groups=None, check_budget=None):
     """Enumerate bounded ATG candidates crossing an event-related RNA join.
 
     These are potential translations of observed sequence, separate from
@@ -48,6 +48,8 @@ def exploratory_orfs(sequence, positions, junctions, observations, references, r
                 starts.append((q, coding_end, stop is not None, crossed))
     limited = len(starts) > max_candidates
     for start, coding_end, has_stop, crossed in reversed(starts[-max_candidates:]):
+        if check_budget is not None:
+            check_budget()
         end = coding_end + (3 if has_stop else 0)
         aa, _ = standard_genetic_code.translate(sequence[start:coding_end], first_codon_is_start=True)
         witnesses = junction_interval_witnesses(sequence, positions, start, end, [j for _, j, _ in crossed], observations,

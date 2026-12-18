@@ -445,7 +445,8 @@ def run_isovar(
     sv_options : dict or None
         Optional keyword overrides forwarded to
         :func:`isovar.sv_integration.reconstruct_sv_protein_sequences`
-        (e.g. ``max_records``, ``max_queries``, ``max_paths``,
+        (e.g. ``max_scanned_records``, ``max_read_groups``, ``max_query_bases``,
+        ``timeout_seconds``, ``max_records``, ``max_queries``, ``max_paths``,
         ``include_exploratory_orfs``, ``exon_anchored_clips``).
 
     sample_id : str or None

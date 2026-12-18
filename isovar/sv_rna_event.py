@@ -561,13 +561,19 @@ class SvObservationStore(RnaObservationStore):
         SV join classification, gap kinds and exon-clipped seed identities.
     """
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, budget=None, **kwargs):
+        self.budget = budget
         super().__init__(*args, **kwargs)
         self.gaps = defaultdict(dict)
         self.gap_kinds = defaultdict(set)
         self.exon_clipped = set()
         self.retained_introns = defaultdict(set)
         self.track_insertions = False
+
+    def build(self, identity):
+        if self.budget is not None and identity not in self.built:
+            self.budget.build_group(self.groups[identity])
+        return super().build(identity)
 
     def _register(self, identity, observations):
         super()._register(identity, observations)
@@ -589,6 +595,8 @@ class SvObservationStore(RnaObservationStore):
         breakpoints = [(b.contig, b.position) for b in (event.donor, event.acceptor) if b is not None]
         donors_by_contig = index_splice_donors_by_contig(splice_donors) if splice_donors else None
         for identity, records in self.groups.items():
+            if self.budget is not None:
+                self.budget.check()
             if donors_by_contig:
                 for rec in records:
                     for donor_key in retained_intron_boundaries(rec, donors_by_contig):
