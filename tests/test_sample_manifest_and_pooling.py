@@ -12,6 +12,7 @@
 
 """Regression tests for explicit multi-BAM sample & technical-library grouping (#91)."""
 
+import csv
 import json
 from pathlib import Path
 
@@ -592,6 +593,18 @@ def test_matched_normal_evidence_is_independent_and_optional(tmp_path):
     for event, result in zip(saved["events"], annotated, strict=True):
         assert event.pop("normal_rna") == result.normal_rna.to_record()
     assert raw == saved
+    from isovar.protein_hypotheses import protein_hypotheses_tsv_columns
+
+    assert "normal_rna_status" not in protein_hypotheses_tsv_columns(raw)
+
+    for compact in (True, False):
+        export = isovar.export_protein_hypotheses(annotated, sample_id="patient", source="tumor", compact=compact)
+        path = tmp_path / "control.tsv"
+        isovar.write_protein_hypotheses(export, path)
+        with path.open() as handle:
+            rows = list(csv.DictReader(handle, delimiter="\t"))
+        assert {(row["normal_rna_status"], row["num_normal_alt_reads"]) for row in rows} == {
+            ("alt_observed", "1"), ("ref_observed", "0")}
     no_reads = run_isovar(**kwargs, normal_bam=empty)
     assert no_reads[0].normal_rna.status == "no_coverage"
     assert no_reads[0].normal_rna.ref == no_reads[0].normal_rna.alt == 0
@@ -649,3 +662,14 @@ def test_normal_rna_cli_pairs_samples_without_pooling(tmp_path):
         frame = pd.read_csv(output)
         assert list(frame["num_alt_reads"]) == [expected]
         assert list(frame["num_normal_alt_reads"]) == [1]
+
+    from isovar.cli import isovar_protein_hypotheses
+    table = tmp_path / "proteins.tsv"
+    isovar_protein_hypotheses.run([
+        "--vcf", str(vcf), "--genome", "GRCh37", *inputs[:2], "--sample-id", "early",
+        "--normal-bam", str(tmp_path / "early.normal.bam"), "--output", str(table)])
+    assert not list(tmp_path.glob("proteins.json*"))
+    frame = pd.read_csv(table, sep="\t")
+    assert set(frame["num_alt_reads"]) == {1}
+    assert set(frame["num_normal_alt_reads"]) == {1}
+    assert set(frame["normal_rna_status"]) == {"alt_observed"}

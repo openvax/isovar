@@ -269,3 +269,18 @@ def test_prepare_rna_library_and_original_library_context_support_cram(tmp_path,
             read_filter_identity=None,
         ) as private_idx:
             assert private_idx.statistics["records_scanned"] == 8
+
+
+def test_matched_cram_uses_its_own_fasta_and_leaves_tumor_counts_unchanged(tmp_path, monkeypatch):
+    monkeypatch.setenv("REF_PATH", ":")
+    monkeypatch.setenv("REF_CACHE", str(tmp_path / "empty_ref_cache"))
+    normal, reference, first, second = _make_detached_cram(tmp_path)
+    tumor = tmp_path / "tumor.bam"
+    with pysam.AlignmentFile(str(tumor), "wb", header={"SQ": [{"SN": "1", "LN": 240}]}):
+        pass
+    pysam.index(str(tumor))
+    results = run_isovar(
+        [first, second], tumor, normal_bam=normal, normal_cram_reference=reference, nc_orf_catalog=None)
+    assert [r.num_alt_reads for r in results] == [0, 0]
+    assert [r.normal_rna.alt for r in results] == [4, 4]
+    assert all(r.normal_rna.status == "alt_observed" for r in results)

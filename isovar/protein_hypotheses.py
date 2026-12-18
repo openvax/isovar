@@ -586,7 +586,7 @@ _SCORE_TSV_COLUMNS = ("protein_fractional_fragments", "protein_unique_support_fr
 def protein_hypotheses_tsv_columns(export):
     """Return the ordered TSV column names for a protein-hypotheses export.
 
-    Includes per-event allele read/fragment support, ``filter:*`` columns
+    Includes per-event allele support, optional normal RNA counts, ``filter:*`` columns
     present across the export's events, and ``passes_all_filters``.
 
     Parameters
@@ -601,7 +601,9 @@ def protein_hypotheses_tsv_columns(export):
     """
     filter_names = []
     seen = set()
+    normal_columns = {}
     for event in export.get("events", ()):
+        normal_columns.update(event.get("normal_rna") or {})
         values = (event.get("filters") or {}).get("values") or {}
         for name in values:
             if name not in seen:
@@ -609,7 +611,7 @@ def protein_hypotheses_tsv_columns(export):
                 filter_names.append(name)
     score_columns = _SCORE_TSV_COLUMNS if export.get("partial_read_support") is not None else ()
     filter_columns = tuple("filter:" + name for name in filter_names) + ("passes_all_filters",)
-    return _TSV_COLUMNS + score_columns + filter_columns
+    return _TSV_COLUMNS + tuple(normal_columns) + score_columns + filter_columns
 
 
 def event_tsv_fields(export, event):
@@ -645,6 +647,7 @@ def event_tsv_fields(export, event):
         counts = allele_support.get(allele) or {}
         row["num_%s_reads" % allele] = counts.get("reads", "")
         row["num_%s_fragments" % allele] = counts.get("fragments", "")
+    row.update(event.get("normal_rna") or {})
     for name, value in filter_values.items():
         row["filter:" + name] = value
     return row
