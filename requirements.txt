@@ -8,7 +8,7 @@ pyensembl>=2.36.0,<3
 # (#832), somatic-over-germline conflict fix (#830), sercol removal (#835),
 # redundant MNV + constituent SNV collapse_cis fix (#836), and shared
 # varcode.cli add_germline_args / germline_context_from_args + SV-capable --vcf (#877)).
-varcode>=14.8.0,<15
+varcode>=14.8.0,<16
 pandas>=3,<4
 pysam>=0.15.2
 edlib>=1.3.9.post1,<2
