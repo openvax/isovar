@@ -61,6 +61,42 @@ class _CollectBamAction(Action):
             setattr(namespace, self.dest, values)
 
 
+class SingleNormalPath(Action):
+    """Prevent argparse from silently keeping only the last control."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest, None) is not None:
+            parser.error(f"Specify {option_string} once. Use {{sample_id}} for separate samples.")
+        setattr(namespace, self.dest, values)
+
+
+def add_normal_rna_args(parser):
+    """Add the optional control arguments to workflows using run_isovar."""
+    group = parser.add_argument_group("Matched-normal RNA")
+    group.add_argument(
+        "--normal-bam", action=SingleNormalPath, metavar="PATH",
+        help="Indexed matched-normal RNA BAM/CRAM. Report separate small-variant "
+             "counts without filtering tumor results. For separate samples use "
+             "a path containing {sample_id}.",
+    )
+    group.add_argument(
+        "--normal-cram-reference", action=SingleNormalPath, metavar="FASTA",
+        help="Reference FASTA for --normal-bam only. May contain {sample_id}.",
+    )
+
+
+def normal_rna_kwargs_from_args(args):
+    """Forward only explicitly supplied normal inputs."""
+    if getattr(args, "normal_bam", None) is None:
+        if getattr(args, "normal_cram_reference", None) is not None:
+            raise CommandInputError("--normal-cram-reference requires --normal-bam")
+        return {}
+    inputs = {"normal_bam": args.normal_bam}
+    if getattr(args, "normal_cram_reference", None) is not None:
+        inputs["normal_cram_reference"] = args.normal_cram_reference
+    return inputs
+
+
 def enable_multi_bam_args(parser):
     """Allow repeatable ``--bam`` and ``--sample-manifest`` on a parser with ``add_rna_args``.
 

@@ -76,6 +76,7 @@ class IsovarResult:
     sample_id = None
     library_ids = None
     library_counts = None
+    normal_rna = None
 
     # Varcode effect properties exported with a "predicted_effect_" prefix.
     _PREDICTED_EFFECT_FIELDS = (
@@ -182,7 +183,8 @@ class IsovarResult:
             sample_id=None,
             library_ids=None,
             library_counts=None,
-            _predicted_effect_loader=None):
+            _predicted_effect_loader=None,
+            normal_rna=None):
         """
         Parameters
         ----------
@@ -250,6 +252,7 @@ class IsovarResult:
         self.sample_id = sample_id
         self.library_ids = tuple(library_ids) if library_ids is not None else None
         self.library_counts = library_counts
+        self.normal_rna = normal_rna
         self.phasing_settings = phasing_settings
         self.variant = variant
         self.read_evidence = read_evidence
@@ -332,6 +335,7 @@ class IsovarResult:
             "sample_id",
             "library_ids",
             "library_counts",
+            "normal_rna",
         ]
 
     @property
@@ -397,7 +401,7 @@ class IsovarResult:
         """
         return OrderedDict([
             (k, getattr(self, k))
-            for k in self.fields
+            for k in self.fields if k != "normal_rna" or self.normal_rna is not None
         ])
 
     def clone_with_updates(self, **kwargs):
@@ -523,6 +527,8 @@ class IsovarResult:
         ########################################################################
         # filters
         ########################################################################
+        if self.normal_rna is not None:
+            d.update(self.normal_rna.to_record())
         if self.sv_rna_result is not None:
             d["sv_event_id"] = self.sv_rna_result.get("event_id")
             d["sv_annotation_status"] = annotation_status

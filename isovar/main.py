@@ -416,7 +416,9 @@ def run_isovar(
         *,
         germline_window_bp=DEFAULT_GERMLINE_WINDOW_BP,
         germline_overlap="keep",
-        retain_rna_assessment=True):
+        retain_rna_assessment=True,
+        normal_bam=None,
+        normal_cram_reference=None):
     """
     This is the main entrypoint into the Isovar library, which collects
     RNA reads supporting variants and translates their coding sequence
@@ -436,6 +438,13 @@ def run_isovar(
     alignment_file : pysam.AlignmentFile, SampleGroup, PooledAlignmentFiles, or str
         Aligned tumor RNA reads, the path of a BAM/CRAM file, or an explicitly
         grouped single-sample ``SampleGroup`` / ``PooledAlignmentFiles``.
+
+    normal_bam : path-like, optional
+        Separate indexed matched-normal RNA BAM/CRAM. Annotates small variants
+        without changing the tumor read pool, assembly, phasing or filters.
+
+    normal_cram_reference : path-like, optional
+        FASTA used only for decoding the matched-normal CRAM.
 
     transcript_id_whitelist : set of str or None
         Which transcripts should be considered when predicting DNA-only
@@ -705,6 +714,28 @@ def run_isovar(
             elif hasattr(alignment_file, "close"):
                 stack.callback(alignment_file.close)
 
+        normal_alignment = None
+        if normal_bam is not None or normal_cram_reference is not None:
+            from .normal_rna import normal_rna_paths
+            from .sample_manifest import validate_compatible_references
+
+            tumors = (alignment_file.libraries if isinstance(alignment_file, PooledAlignmentFiles)
+                      else (("tumor", alignment_file),))
+            sid = resolved_sample_id or "sample"
+            paths = normal_rna_paths(
+                normal_bam, normal_cram_reference, sample_ids=[sid],
+                tumor_paths=[getattr(bam, "filename", None) for _, bam in tumors],
+            )[sid]
+            reference = resolve_cram_reference(
+                paths["normal_bam"], reference_filename=paths.get("normal_cram_reference"), genome=genome,
+            )
+            normal_alignment = stack.enter_context(open_alignment_file(
+                paths["normal_bam"], threads=decompression_threads, reference_filename=reference,
+            ))
+            if not (normal_alignment.is_bam or normal_alignment.is_cram) or not normal_alignment.has_index():
+                raise ValueError(f"--normal-bam requires an indexed BAM or CRAM: {paths['normal_bam']}")
+            validate_compatible_references([*tumors, ("matched normal", normal_alignment)])
+
         if read_collector is None:
             read_collector = ReadCollector()
 
@@ -878,4 +909,9 @@ def run_isovar(
                     )
                 sv_results = updated_sv_results
             results.extend(sv_results)
+        if normal_alignment is not None:
+            from .normal_rna import NormalRNAEvidence
+
+            for result in results:
+                result.normal_rna = NormalRNAEvidence.collect(result, normal_alignment, read_collector)
         return results

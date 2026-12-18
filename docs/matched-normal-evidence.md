@@ -1,5 +1,43 @@
 # Matched-normal evidence
 
+## Compare tumor and matched-normal RNA
+
+Use one indexed control alignment for the same individual and reference assembly.
+For a normal CRAM you can supply its decoding FASTA independently of the tumor
+reference.
+
+```bash
+isovar run --vcf somatic.vcf --bam tumor.bam \
+  --normal-bam normal.cram --normal-cram-reference genome.fa --output evidence.csv
+```
+
+In Python, pass `normal_bam` and optionally `normal_cram_reference` to
+`run_isovar` or `run_isovar_samples`. Each result has a `normal_rna` observation
+when a control was requested. The CSV and portable event record include
+`normal_rna_source`, `normal_rna_status`, `num_normal_alt_reads`,
+`num_normal_ref_reads` and `num_normal_other_reads`. The event groups these fields
+under `normal_rna`. No control fields appear in an ordinary tumor-only export.
+
+| Status | Interpretation |
+|---|---|
+| `alt_observed` | At least one eligible read supports the alternate allele. |
+| `ref_observed` | Reference support was observed and alternate support was zero. |
+| `other_only` | Only other alleles were observed. |
+| `no_coverage` | No eligible reads were available at this locus. |
+| `unresolved_contig`, `unsupported_variant` | Counts are unavailable. This includes structural variants. |
+
+The same read eligibility and counting rules apply separately to each alignment.
+Normal observations leave tumor assembly, phasing and filters unchanged. Zero
+alternate reads cannot establish tumor specificity. Alternate reads alone do
+not establish germline origin.
+
+With `--rna-multiple-samples` or a multi-sample manifest, supply a path such as
+`--normal-bam 'controls/{sample_id}.bam'`. The optional normal FASTA can be shared
+or use the same placeholder. Technical tumor libraries grouped into one sample
+share one control. Keep every control outside the tumor library list.
+
+## Assess normal DNA variant calls
+
 `isovar normal-evidence` assesses literal nominated alleles against an explicit
 inventory of normal VCF/BCF products. It writes a new receipt containing local
 genotype and reference-confidence evidence, supplied background alleles, and the
