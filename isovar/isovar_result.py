@@ -23,6 +23,8 @@ from itertools import chain
 
 from functools import cached_property
 
+from varcode.errors import InvalidContigError
+
 from .common import safediv
 from .alignment_score import alignment_score
 from .effect_prediction import effect_outcomes, effect_protein_comparisons, has_mutant_protein_sequence
@@ -436,19 +438,31 @@ class IsovarResult:
             ("pos", self.variant.original_start),
             ("ref", self.variant.original_ref),
             ("alt", self.variant.original_alt),
-            ("overlapping_gene_names",
-                ";".join(self.overlapping_gene_names(only_coding=False))),
-            ("overlapping_gene_ids",
-                ";".join(self.overlapping_gene_ids(only_coding=False))),
-            ("overlapping_coding_gene_names",
-             ";".join(self.overlapping_gene_names(only_coding=True))),
-            ("overlapping_coding_gene_ids",
-             ";".join(self.overlapping_gene_ids(only_coding=True))),
-
         ])
-
+        # A retained scaffold can have RNA observations even if the
+        # annotation dataset has no such contig. Keep zero for a successful
+        # lookup with no overlaps, and missing values for a failed lookup.
+        overlap_counts = ("num_overlapping_genes", "num_overlapping_coding_genes",
+                          "num_overlapping_transcripts", "num_overlapping_coding_transcripts")
+        annotation_status = "available"
+        try:
+            overlaps = dict(
+                overlapping_gene_names=";".join(self.overlapping_gene_names(only_coding=False)),
+                overlapping_gene_ids=";".join(self.overlapping_gene_ids(only_coding=False)),
+                overlapping_coding_gene_names=";".join(self.overlapping_gene_names(only_coding=True)),
+                overlapping_coding_gene_ids=";".join(self.overlapping_gene_ids(only_coding=True)),
+            )
+            counts = {key: getattr(self, key) for key in overlap_counts}
+        except InvalidContigError:
+            if self.sv_rna_result is None:
+                raise
+            annotation_status = "unavailable_contig"
+            overlaps = dict.fromkeys(("overlapping_gene_names", "overlapping_gene_ids",
+                                      "overlapping_coding_gene_names", "overlapping_coding_gene_ids"))
+            counts = dict.fromkeys(overlap_counts)
+        d.update(overlaps)
         for key in self.record_property_names():
-            d[key] = getattr(self, key)
+            d[key] = counts[key] if key in counts else getattr(self, key)
 
         ########################################################################
         # predicted protein changes without looking at RNA reads
@@ -510,6 +524,8 @@ class IsovarResult:
         # filters
         ########################################################################
         if self.sv_rna_result is not None:
+            d["sv_event_id"] = self.sv_rna_result.get("event_id")
+            d["sv_annotation_status"] = annotation_status
             d["sv_rna_budget_exceeded"] = self.sv_rna_result.get("budget_exceeded")
         for filter_name, filter_value in self.filter_values.items():
             d["filter:%s" % filter_name] = filter_value

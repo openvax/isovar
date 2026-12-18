@@ -1030,3 +1030,38 @@ def test_cli_sv_search_limits():
     assert sv_kwargs_from_args(args) == dict(sv_options=dict(
         max_scanned_records=52, max_read_groups=20, max_query_bases=10000,
         timeout_seconds=45, include_exploratory_orfs=True))
+
+
+def test_retained_unannotated_sv_does_not_block_mixed_export(tmp_path, monkeypatch):
+    from pyensembl import cached_release
+
+    genome = cached_release(87)
+    scaffold = "chr17_KI270730v1_random"
+    path = tmp_path / "mixed.bam"
+    with pysam.AlignmentFile(str(path), "wb", header=dict(
+            SQ=[dict(SN=name, LN=10000) for name in ("chr1", scaffold)])):
+        pass
+    pysam.index(str(path))
+    calls = [
+        StructuralVariant(c, 120, "INS", ref="N", alt="ACGTACGT", genome=genome)
+        for c in ("chr1", scaffold)
+    ]
+    results = run_isovar(calls, str(path), sv_genome=genome, nc_orf_catalog=None)
+    frame = isovar_results_to_dataframe(results)
+    assert list(frame["chr"]) == [r.variant.original_contig for r in results]
+    assert list(frame["sv_annotation_status"]) == ["available", "unavailable_contig"]
+    assert frame.loc[1, "sv_event_id"] == results[1].sv_rna_result["event_id"]
+    assert frame.loc[0, "num_overlapping_genes"] == 0
+    for column in ("overlapping_gene_names", "overlapping_gene_ids",
+                   "overlapping_coding_gene_names", "overlapping_coding_gene_ids",
+                   "num_overlapping_genes", "num_overlapping_coding_genes",
+                   "num_overlapping_transcripts", "num_overlapping_coding_transcripts"):
+        assert pd.isna(frame.loc[1, column])
+    assert list(frame["num_alt_reads"]) == [0, 0]
+
+    def broken_lookup(*args, **kwargs):
+        raise ValueError("annotation database error")
+
+    monkeypatch.setattr(type(results[0]), "overlapping_gene_names", broken_lookup)
+    with pytest.raises(ValueError, match="annotation database error"):
+        results[0].to_record()
