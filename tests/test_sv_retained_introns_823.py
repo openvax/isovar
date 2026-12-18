@@ -24,6 +24,7 @@ from isovar.protein_sequence_creator import ProteinSequenceCreator
 from isovar.read_collector import ReadCollector
 from isovar.sv_integration import run_sv_variants
 from isovar.sv_rna import reconstruct_sv_rna
+from isovar.sv_rna_collection import SVSearchBudget
 
 
 def _write_bam(path, contigs, records):
@@ -137,6 +138,20 @@ def test_sv_proximal_retained_intron_short_read_and_long_read_recovery(tmp_path)
     assert tr["departure_relations"] == ["regional_retained_intron"]
     assert "VCNYYLSVILLKYIKST" in tr["amino_acids"]
     assert "YLSVILLKY" in {p["sequence"] for p in tr["candidate_peptides"]}
+
+    # A full intron region is read once. Without it, the extra request
+    # also sees the four bridge reads. Both views reuse the complete plan.
+    for regions, scans in (([("8", 20060, 20560)], 8), ([], 12)):
+        budget = SVSearchBudget(flank=11000, max_scanned_records=scans)
+        with pysam.AlignmentFile(str(bam_path), "rb") as bam:
+            for _ in range(2):
+                covered = reconstruct_sv_rna(
+                    bam, event_id="stk3_t3_8", reference_name="GRCh38", donor=donor,
+                    acceptor=acceptor, regions=regions, references=[ref],
+                    sample_id="HCC1395", source="short_rna", event_provenance={"caller": "test"},
+                    read_collector=ReadCollector.for_rna_paths(), min_overlap=15, budget=budget)
+                assert budget.scanned_records == scans
+                assert covered["paths"] == res["paths"]
 
     # Disabling include_retained_introns suppresses retained-intron seeding cleanly
     with pysam.AlignmentFile(str(bam_path), "rb") as bam:

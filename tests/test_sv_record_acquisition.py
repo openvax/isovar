@@ -6,7 +6,7 @@ import pysam
 import pytest
 
 from isovar.fusion import FusionBreakpoint
-from isovar.sv_rna_collection import collect_sv_records
+from isovar.sv_rna_collection import SVBudgetExceeded, SVSearchBudget, collect_sv_records
 
 from .test_sv_rna import record, write_bam
 
@@ -120,7 +120,6 @@ def test_query_cap_prevents_link_and_background_fetches(tmp_path):
 
 def test_budget_clips_explicit_regions_reference_exons_and_link_queries(tmp_path):
     from isovar.fusion import FusionReference
-    from isovar.sv_rna_collection import SVSearchBudget
 
     # Even two disjoint windows separated by less than the SA coalescing
     # distance must not be joined into a single interior fetch.
@@ -160,8 +159,6 @@ def test_multiply_placed_segment_parses_each_invalid_sa_once(monkeypatch):
 
 
 def test_segment_placement_budget_rejects_the_whole_group():
-    from isovar import SVBudgetExceeded, SVSearchBudget
-
     budget = SVSearchBudget(flank=1000)
     records = [record("multi", "1", 1000 + i, "30M", "A" * 30) for i in range(65)]
     with pytest.raises(SVBudgetExceeded, match="segment_placement_limit"):
@@ -174,7 +171,81 @@ def test_segment_placement_budget_rejects_the_whole_group():
     {"timeout_seconds": float("nan")}, {"timeout_seconds": float("inf")},
 ])
 def test_sv_budget_rejects_invalid_limits(options):
-    from isovar import SVSearchBudget
-
     with pytest.raises(ValueError):
         SVSearchBudget(flank=1000, **options)
+
+
+def test_spliced_background_keeps_linked_and_unrelated_records_in_order(tmp_path):
+    # The spliced alignment overlaps both exons by reference span alone.
+    # The mate and SA queries must not hide other reads at those positions.
+    spliced = record("spliced", "1", 1000, "10M800N10M", "A" * 20)
+    split = record("split", "1", 1000, "10M", "T" * 10)
+    split.set_tag("SA", "1,1201,+,10M,60,0;")
+    supplementary = record("split", "1", 1200, "10M", "C" * 10, flag=2048)
+    first = record("pair", "1", 1000, "10M", "A" * 10, flag=65)
+    mate = record("pair", "1", 1500, "10M", "G" * 10, flag=129)
+    first.next_reference_id, first.next_reference_start = 0, 1500
+    mate.next_reference_id, mate.next_reference_start = 0, 1000
+    left = record("left", "1", 1200, "10M", "A" * 10)
+    right = record("right", "1", 1500, "10M", "T" * 10)
+    gap = record("gap", "1", 1210, "290M", "C" * 290)
+    bridge = record("bridge", "1", 1400, "5M100D5M", "C" * 10)
+    expected = [spliced, first, mate, split, supplementary, left, bridge, right]
+    path = write_bam(tmp_path / "links.bam", expected + [gap])
+    bp = [FusionBreakpoint("1", 1000, "+")]
+    regions = [("1", 1200, 1210), ("1", 1500, 1510)]
+    budget = SVSearchBudget(flank=1000)
+    with pysam.AlignmentFile(str(path)) as bam:
+        def search(**limits):
+            return collect_sv_records(bam, regions, [], breakpoints=bp, breakpoint_window=10,
+                                      budget=budget, **limits)
+
+        selected, audit = search()
+        assert {r.to_string() for r in selected} == {r.to_string() for r in expected}
+        assert audit["queries"] == 4 and audit["hop_queries"][0]["fragments"] == 2
+        # Three primary, seven in the filtered hop, seven in one background
+        # pass. Both gap-only records are charged even though never admitted.
+        assert budget.scanned_records == 17
+        audit["region_queries"].clear()
+        again, repeated = search()
+        assert len(repeated["region_queries"]) == 3
+        assert [r.to_string() for r in again] == [r.to_string() for r in selected]
+        assert budget.scanned_records == 17
+        budget.deadline = 0
+        with pytest.raises(SVBudgetExceeded, match="timeout"):
+            search()
+
+
+@pytest.mark.parametrize("limits", [{"max_records": 2}, {"max_queries": 2}])
+def test_partial_queries_never_populate_reciprocal_search(tmp_path, limits):
+    reads = [record(name, "1", pos, "10M", "C" * 10)
+             for name, pos in (("primary", 1000), ("a", 1100), ("b", 1200))]
+    path = write_bam(tmp_path / "limited.bam", reads)
+    budget = SVSearchBudget(flank=500)
+    with pysam.AlignmentFile(str(path)) as bam:
+        for attempt in (1, 2):
+            selected, audit = collect_sv_records(
+                bam, [("1", 1100, 1110), ("1", 1200, 1210)], [],
+                breakpoints=[FusionBreakpoint("1", 1000, "+")], breakpoint_window=10,
+                budget=budget, **limits)
+            assert {r.query_name for r in selected} == {"primary", "a"}
+            assert not audit["region_queries"][-1]["complete"]
+            assert budget.scanned_records == attempt * (2 if "max_queries" in limits else 3)
+
+
+def test_reuse_requires_same_source_and_search_and_skips_dense_gap(tmp_path):
+    reads = [record("start", "1", 1000, "10M", "T" * 10),
+             record("end", "1", 1500, "10M", "G" * 10)]
+    gap = [record(str(i), "1", 1300, "10M", "A" * 10) for i in range(1000)]
+    path = write_bam(tmp_path / "dense.bam", reads + gap)
+    other = write_bam(tmp_path / "other.bam", [reads[1]])
+    budget = SVSearchBudget(flank=1000, max_scanned_records=100)
+    regions = [("1", 1100, 1110), ("1", 1500, 1510)]
+    bp = [FusionBreakpoint("1", 1000, "+")]
+    with pysam.AlignmentFile(str(path)) as bam:
+        for n in (1, 2):
+            selected, _ = collect_sv_records(bam, regions[:n], [], breakpoints=bp,
+                                             breakpoint_window=10, budget=budget)
+            assert {r.query_name for r in selected} == {r.query_name for r in reads[:n]}
+    selected, _ = collect(other, bp, regions, budget=budget)
+    assert [r.query_name for r in selected] == ["end"]
