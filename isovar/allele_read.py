@@ -60,7 +60,7 @@ class AlleleRead(ValueObject):
         "source_alignments",
         "source_alignment_paths",
         "source_read_views",
-        "quality_scores",
+        "_quality_scores",
         "source_allele_qualities",
         "is_secondary",
         "_hash_cache",
@@ -91,8 +91,8 @@ class AlleleRead(ValueObject):
         self.source_alignments = tuple(source_alignments)
         self.source_alignment_paths = tuple(source_alignment_paths)
         self.source_read_views = tuple(source_read_views)
-        self.quality_scores = None if quality_scores is None else tuple(quality_scores)
-        if self.quality_scores is not None and len(self.quality_scores) != len(self.sequence):
+        self.quality_scores = quality_scores
+        if self._quality_scores is not None and len(self._quality_scores) != len(self.sequence):
             raise ValueError("quality_scores must match the allele read sequence length")
         self.source_allele_qualities = tuple(source_allele_qualities)
         self.is_secondary = is_secondary
@@ -103,6 +103,29 @@ class AlleleRead(ValueObject):
             if compatible_transcript_ids is None
             else frozenset(compatible_transcript_ids))
         self._hash_cache = None
+
+    @property
+    def quality_scores(self):
+        """Original quality tuple, unpacked only when a caller needs it."""
+        return None if self._quality_scores is None else tuple(self._quality_scores)
+
+    @quality_scores.setter
+    def quality_scores(self, values):
+        # A tuple retains a pointer per base for the lifetime of the entire
+        # cohort. Store ordinary SAM scores in one byte each, without using
+        # a sentinel for missing or nonstandard scores.
+        if values is None or isinstance(values, bytes):
+            self._quality_scores = values
+            return
+        scores = tuple(values)
+        try:
+            self._quality_scores = bytes(scores)
+        except (ValueError, TypeError, OverflowError):
+            self._quality_scores = scores
+
+    @quality_scores.deleter
+    def quality_scores(self):
+        del self._quality_scores
 
     def __len__(self):
         return len(self.sequence)
@@ -177,9 +200,12 @@ class AlleleRead(ValueObject):
             source_alignments=self.source_alignments,
             source_alignment_paths=self.source_alignment_paths,
             source_read_views=self.source_read_views,
-            quality_scores=getattr(self, "quality_scores", None),
+            quality_scores=getattr(self, "_quality_scores", None),
             source_allele_qualities=getattr(self, "source_allele_qualities", ()),
             is_secondary=getattr(self, "is_secondary", None))
+        # The classification changes only transcript membership. Share the
+        # immutable sequence across views of the same long read.
+        cloned.sequence = self.sequence
         cloned._hash_cache = getattr(self, "_hash_cache", None)
         return cloned
 
@@ -338,7 +364,7 @@ AlleleRead._fields = tuple(
         "splice_junctions",
         "compatible_transcript_ids",
         "source_read_views",
-        "quality_scores",
+        "_quality_scores",
         "source_allele_qualities",
         "is_secondary",
         "_hash_cache",

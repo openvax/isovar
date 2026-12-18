@@ -71,9 +71,9 @@ def make_isovar_arg_parser(**kwargs):
         "--num-workers",
         type=positive_int,
         default=1,
-        help="Number of worker processes for parallel per-variant read collection, "
+        help="Maximum worker processes for parallel per-variant read collection, "
              "assembly, and translation (default %(default)s, serial; preserves exact "
-             "input order and cross-variant phasing).",
+             "input order and cross-variant phasing). Linux may reduce the pool for available memory.",
     )
     return parser
 
@@ -135,7 +135,7 @@ def phasing_parameters_from_args(args, variants):
                 phasing_error_rates=_phasing_error_rates_from_args(args, variants))
 
 
-def run_isovar_from_parsed_args(args, *, alignment_file=None, read_collector=None):
+def run_isovar_from_parsed_args(args, *, alignment_file=None, read_collector=None, retain_rna_assessment=True):
     """
     Extract parameters from parsed arguments and use them to run Isovar
     """
@@ -168,6 +168,8 @@ def run_isovar_from_parsed_args(args, *, alignment_file=None, read_collector=Non
             alignment_file = alignment_file_from_args(args)
     num_workers = getattr(args, "num_workers", 1)
     extra = {"num_workers": num_workers} if num_workers != 1 else {}
+    if not retain_rna_assessment:
+        extra["retain_rna_assessment"] = False
     from .rna_args import cram_reference_from_args
 
     cram_ref = cram_reference_from_args(args)

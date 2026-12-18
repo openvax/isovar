@@ -1,6 +1,7 @@
 """The protein hypothesis export keeps every alternative and scoped RNA evidence."""
 
 import csv
+import gzip
 from dataclasses import dataclass
 import json
 
@@ -360,3 +361,89 @@ def test_partial_scores_report_catalog_caps(limit, complete):
     exported = export_protein_hypotheses([result], sample_id="s", source="input", partial_read_support=True,
                                         support_min_overlap=3)
     assert exported["events"][0]["partial_read_support"]["catalog_complete"] is complete
+
+
+def test_standalone_table_is_default_and_does_not_hash_evidence(tmp_path, monkeypatch):
+    from isovar.rna_evidence import EvidenceSets
+
+    def unexpected_hash(*args):
+        pytest.fail("TSV export materialized read identities")
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(EvidenceSets, "_store", unexpected_hash)
+    isovar_cli(["protein-hypotheses", "--vcf", VCF, "--bam", BAM, "--sample-id", "b16"])
+    table = tmp_path / "isovar-protein-hypotheses.tsv"
+    assert list(tmp_path.iterdir()) == [table]
+    rows = list(csv.DictReader(table.read_text().splitlines(), delimiter="\t"))
+    assert len({row["event_id"] for row in rows}) == 4
+    assert any(row["translation_id"] for row in rows)
+    assert not any(row["protein_evidence_set_id"] for row in rows)
+
+
+def test_compact_preserves_all_hypotheses_counts_and_partial_scores(tmp_path):
+    from isovar.base_quality import BaseQualityPolicy
+    from isovar.protein_hypotheses import COMPACT_SCHEMA, protein_hypotheses_tsv_rows
+
+    results = run_isovar(VCF, BAM, protein_sequence_creator=ProteinSequenceCreator(
+        max_protein_sequences_per_variant=0))
+    options = dict(sample_id="b16", source=BAM, partial_read_support=True,
+                   base_quality_policy=BaseQualityPolicy(20))
+    full = export_protein_hypotheses(results, **options)
+    compact = export_protein_hypotheses(results, compact=True, **options)
+    assert compact["schema"] == COMPACT_SCHEMA and not compact["evidence_sets"]
+    assert full["evidence_sets"] and full["events"][0]["rna_assessment"]
+    for event in compact["events"]:
+        assert event["rna_assessment"] is None
+        assert "fragments" not in event["partial_read_support"]
+        assert not event["allele_support"]["alt"]["evidence_set_id"]
+        assert "evidence_set_id" not in event["allele_support"]["alt"]["base_quality"]["passed"]
+
+    def comparable(export):
+        return [{k: v for k, v in row.items() if k != "schema" and not k.endswith("evidence_set_id")}
+                for row in protein_hypotheses_tsv_rows(export)]
+
+    assert comparable(full) == comparable(compact)
+    assert len(json.dumps(compact)) < len(json.dumps(full))
+    output = tmp_path / "counts.json"
+    write_protein_hypotheses(compact, output)
+    assert json.loads(output.read_text())["schema"] == COMPACT_SCHEMA
+    assert (tmp_path / "counts.tsv").is_file()
+
+
+def test_standalone_hypotheses_rejects_json_only_options(tmp_path, capsys):
+    with pytest.raises(SystemExit) as err:
+        isovar_cli(["protein-hypotheses", "--vcf", VCF, "--bam", BAM, "--sample-id", "b16",
+                    "--output", str(tmp_path / "counts.tsv"), "--include-reference-completion"])
+    assert err.value.code == 2
+    assert "require JSON output" in capsys.readouterr().err
+    assert not list(tmp_path.iterdir())
+
+
+def test_command_compact_machine_exchange_and_compressed_table(tmp_path):
+    from isovar.protein_hypotheses import COMPACT_SCHEMA
+
+    flags = ["protein-hypotheses", "--vcf", VCF, "--bam", BAM, "--sample-id", "b16"]
+    machine = tmp_path / "counts.json.gz"
+    isovar_cli([*flags, "--compact", "--output", str(machine)])
+    with gzip.open(machine, "rt") as handle:
+        export = json.load(handle)
+    assert export["schema"] == COMPACT_SCHEMA
+    assert not export["evidence_sets"]
+    table = tmp_path / "standalone.tsv.gz"
+    isovar_cli([*flags, "--output", str(table)])
+    with gzip.open(table, "rt") as handle:
+        assert handle.read() == (tmp_path / "counts.tsv").read_text()
+    assert len(list(tmp_path.iterdir())) == 3
+
+
+def test_table_projection_releases_only_unselected_rna_assembly():
+    from isovar.dataframe_helpers import isovar_results_to_dataframe
+    import pandas as pd
+
+    full = run_isovar(VCF, BAM)
+    table = run_isovar(VCF, BAM, retain_rna_assessment=False)
+    assert all(r.rna_assessment is not None for r in full)
+    assert all(r.rna_assessment is None for r in table)
+    pd.testing.assert_frame_equal(isovar_results_to_dataframe(full), isovar_results_to_dataframe(table))
+    options = dict(sample_id="b16", source=BAM, compact=True)
+    assert export_protein_hypotheses(table, **options) == export_protein_hypotheses(full, **options)

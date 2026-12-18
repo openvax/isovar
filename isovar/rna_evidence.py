@@ -125,7 +125,8 @@ class EvidenceSets:
         ``[sample_id, source]``.
     """
 
-    def __init__(self, scope, base_quality_policy=None):
+    def __init__(self, scope, base_quality_policy=None, *, store_identities=True):
+        self.store_identities = store_identities
         self.scope, self.sets = list(scope), {}
         self._set_ids = {}
         self.base_quality_policy = base_quality_policy
@@ -159,13 +160,13 @@ class EvidenceSets:
         """
         The RNA support record of ``reads`` plus ``evidence_set_id``, whose
         hashed read IDs are stored in ``sets``. The ID is null only when a
-        read lacks an identity; no reads is the empty set.
+        read lacks an identity or identity storage is disabled.
         """
         reads = list(reads)
         record, keys = self.record(reads, labels)
         if self.base_quality_policy is not None:
-            record["base_quality"] = self.quality_support(reads, labels)
-        if keys is None:
+            record["base_quality"] = self.quality_support(reads, labels, store_sets=self.store_identities)
+        if keys is None or not self.store_identities:
             return dict(record, evidence_set_id=None)
         return dict(record, evidence_set_id=self._store(keys))
 

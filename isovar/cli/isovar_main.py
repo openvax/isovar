@@ -66,6 +66,7 @@ def isovar_results_dataframe_from_args(args):
             results_by_sample = run_isovar_samples(
                 variants=variants,
                 manifest=manifest,
+                retain_rna_assessment=False,
                 read_collector=read_collector_from_args(args),
                 protein_sequence_creator=protein_sequence_creator_from_args(args),
                 filter_thresholds=filter_threshold_dict_from_args(args),
@@ -85,7 +86,7 @@ def isovar_results_dataframe_from_args(args):
             raise CommandInputError("--library-cache on 'isovar run' requires --library-cpm")
         if scratch_dir is not None:
             raise CommandInputError("--scratch-dir on 'isovar run' requires --library-cpm")
-        return isovar_results_to_dataframe(run_isovar_from_parsed_args(args))
+        return isovar_results_to_dataframe(run_isovar_from_parsed_args(args, retain_rna_assessment=False))
 
     from ..variant_library_counts import VariantLibraryCounts
     from .rna_args import alignment_file_from_args
@@ -115,7 +116,8 @@ def isovar_results_dataframe_from_args(args):
                 )
         except (ValueError, OSError) as error:
             raise CommandInputError(str(error)) from error
-        results = run_isovar_from_parsed_args(args, alignment_file=bam, read_collector=collector)
+        results = run_isovar_from_parsed_args(
+            args, alignment_file=bam, read_collector=collector, retain_rna_assessment=False)
     return counts.add_to_dataframe(isovar_results_to_dataframe(results))
 
 

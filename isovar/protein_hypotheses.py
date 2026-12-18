@@ -13,6 +13,7 @@ reported, not applied.
 """
 
 import csv
+import gzip
 from pathlib import Path
 
 from . import __version__
@@ -41,6 +42,7 @@ from .transcript_edit_helpers import (
 from .translation_helpers import starts_at_annotated_start_codon
 
 SCHEMA = "isovar.protein_hypotheses.v2"
+COMPACT_SCHEMA = "isovar.protein_hypotheses.compact.v1"
 
 _EFFECT_FIELDS = ("gene_name", "gene_id", "transcript_id", "transcript_name", "modifies_protein_sequence")
 
@@ -340,7 +342,7 @@ def _event(result, evidence, cell_labels, partial_read_support=False, support_ma
         protein_sequence_limit=limit, protein_hypotheses_complete=complete,
         edit_attribution=_edit_attribution(result.sorted_protein_sequences),
         protein_sequence_settings=result.protein_sequence_settings,
-        rna_assessment=(None if result.rna_assessment is None else
+        rna_assessment=(None if not evidence.store_identities or result.rna_assessment is None else
                         result.rna_assessment.to_dict(evidence, labels)),
         protein_hypotheses=protein_hypotheses)
 
@@ -350,6 +352,8 @@ def _event(result, evidence, cell_labels, partial_read_support=False, support_ma
             reads.ref_reads + reads.alt_reads + reads.other_reads, candidates, transcripts,
             reads.trimmed_ref, evidence, labels, max_edits=support_max_edits,
             min_overlap=support_min_overlap, catalog_complete=complete)
+        if not evidence.store_identities:
+            del scored["fragments"]
         row["partial_read_support"] = scored
         scores = {score["hypothesis_id"]: score for score in scored["protein_scores"]}
         for protein in protein_hypotheses:
@@ -443,7 +447,7 @@ def analysis_provenance(results, read_collector=None, filter_thresholds=None):
 def export_protein_hypotheses(isovar_results, *, sample_id, source, alignment_header=None,
                               cell_umi_alignment_file=None, read_collector=None, base_quality_policy=None,
                               partial_read_support=False, support_max_edits=1, support_min_overlap=10,
-                              filter_thresholds=None, include_reference_completion=False):
+                              filter_thresholds=None, include_reference_completion=False, compact=False):
     """Export every protein hypothesis and translation, with scoped RNA evidence.
 
     Parameters
@@ -485,6 +489,10 @@ def export_protein_hypotheses(isovar_results, *, sample_id, source, alignment_he
         Attach separate ``reference_completion_hypotheses`` and
         ``reference_completion_exclusions`` entries per event without modifying
         RNA-derived ``protein_hypotheses`` or observed RNA support. Default False.
+    compact : bool
+        Keep every protein, translation, rank and support count in the compact
+        schema. Omit evidence identities, per-fragment scores and the RNA
+        candidate catalog. Counts from compact files cannot be deduplicated.
 
     Returns
     -------
@@ -504,7 +512,7 @@ def export_protein_hypotheses(isovar_results, *, sample_id, source, alignment_he
         validate_comparison_settings(support_max_edits, support_min_overlap)
     results = list(isovar_results)
     scope = [sample_id, source]
-    evidence = ScopedEvidenceSets(scope, base_quality_policy)
+    evidence = ScopedEvidenceSets(scope, base_quality_policy, store_identities=not compact)
     cell_labels = None
     if cell_umi_alignment_file is not None:
         from .cell_evidence import CellUmiAlleles, warn_if_unlabelled
@@ -526,10 +534,13 @@ def export_protein_hypotheses(isovar_results, *, sample_id, source, alignment_he
         **({} if not partial_read_support else dict(partial_read_support=dict(
             max_edits=support_max_edits, min_overlap=support_min_overlap))),
         **({} if not include_reference_completion else dict(reference_completion_included=True)),
-        schema=SCHEMA, isovar_version=__version__, sample_id=sample_id, source=source,
+        schema=COMPACT_SCHEMA if compact else SCHEMA,
+        isovar_version=__version__, sample_id=sample_id, source=source,
         **analysis_provenance(results, read_collector, filter_thresholds),
         evidence_scope=scope, interval_convention="zero_based_half_open",
-        evidence_identity_policy="sha256_of_domain_and_canonical_json; sample/source scoped",
+        evidence_identity_policy=("counts_only" if compact else
+                                  "sha256_of_domain_and_canonical_json; sample/source scoped"),
+        **(dict(omitted=["evidence_identities", "rna_assessment", "per_fragment_scores"]) if compact else {}),
         read_group_metadata="alignment_header" if alignment_header is not None else "not_supplied",
         read_groups=_read_groups(results, alignment_header),
         interpretation="RNA-derived protein hypotheses in Isovar's ranked order; nothing is selected. "
@@ -579,7 +590,7 @@ def protein_hypotheses_tsv_columns(export):
     Parameters
     ----------
     export : dict
-        An ``isovar.protein_hypotheses.v2`` export.
+        A full or compact protein hypotheses export.
 
     Returns
     -------
@@ -605,7 +616,7 @@ def event_tsv_fields(export, event):
     Parameters
     ----------
     export : dict
-        An ``isovar.protein_hypotheses.v2`` export.
+        A full or compact protein hypotheses export.
     event : dict
         One event record from ``export["events"]``.
 
@@ -648,7 +659,7 @@ def protein_hypotheses_tsv_rows(export):
     Parameters
     ----------
     export : dict
-        An ``isovar.protein_hypotheses.v2`` export.
+        A full or compact protein hypotheses export.
 
     Yields
     ------
@@ -713,38 +724,43 @@ def protein_hypotheses_tsv_rows(export):
 
 
 def protein_hypotheses_tsv_path(path):
-    """The TSV written beside a protein hypotheses JSON ``path``."""
+    """Return a TSV destination, including explicitly requested standalone tables."""
+    if str(path).lower().endswith((".tsv", ".tsv.gz")):
+        return Path(path).expanduser()
     stem = json_stem(Path(path).expanduser())
     return stem.with_name(stem.name + ".tsv")
 
 
 def write_protein_hypotheses(export, path):
-    """Write an export as JSON, plus a TSV with one row per translation
+    """Write an export as TSV with optional JSON and one row per translation
     (and one event-level row for variants with no reconstructed hypothesis).
 
     Parameters
     ----------
     export : dict
-        An ``isovar.protein_hypotheses.v2`` export.
+        A full or compact protein hypotheses export.
     path : str or Path
-        The JSON path, gzip-compressed when it ends in ``.gz``. The TSV is
+        Use ``.tsv`` or ``.tsv.gz`` for just the table. Otherwise, supply the JSON path,
+        gzip-compressed when it ends in ``.gz``. The TSV is
         written beside it with ``.tsv`` in place of ``.json`` or ``.json.gz``
         (or appended). Existing files are replaced.
 
     Returns
     -------
     dict
-        The written ``json`` and ``tsv`` paths.
+        The written ``tsv`` path and the ``json`` path when requested.
     """
-    if export.get("schema") != SCHEMA:
+    if export.get("schema") not in (SCHEMA, COMPACT_SCHEMA):
         raise ValueError("Expected an %s export" % SCHEMA)
     path = Path(path).expanduser()
     tsv = protein_hypotheses_tsv_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    write_json(path, export)
-    with tsv.open("w", newline="") as handle:
+    if path != tsv:
+        write_json(path, export, indent=None if export["schema"] == COMPACT_SCHEMA else 2)
+    opener = gzip.open if tsv.suffix.lower() == ".gz" else open
+    with opener(tsv, "wt", newline="") as handle:
         columns = protein_hypotheses_tsv_columns(export)
         writer = csv.DictWriter(handle, fieldnames=columns, delimiter="\t", lineterminator="\n")
         writer.writeheader()
         writer.writerows(protein_hypotheses_tsv_rows(export))
-    return dict(json=path, tsv=tsv)
+    return dict(tsv=tsv) if path == tsv else dict(json=path, tsv=tsv)

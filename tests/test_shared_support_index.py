@@ -199,3 +199,15 @@ def test_adaptive_contexts_preserve_all_candidates_and_support(preference, assem
     with patch.object(helpers, "_variant_sequences_with_shared_read_support", exhaustive_support):
         expected = creator.variant_sequences_from_reads(None, reads)
     assert signature(observed) == signature(expected)
+
+
+def test_repeated_transcript_assignments_preserve_exact_support_intersection():
+    from isovar.shared_read_support import SharedReadSupportIndex
+
+    reads = [AlleleRead("AG", "C", "TT", str(i), compatible_transcript_ids=ids)
+             for i, ids in enumerate([{"a", "b"}, {"b", "c"}, None] * 100)]
+    candidate = VariantSequence("AG", "C", "TT", reads[:2])
+    index = SharedReadSupportIndex(group_unique_sequences(reads), max_prefix=2, max_suffix=2)
+    supported, = index.trim_and_support_no_conflicts([candidate], 1)
+    assert supported.compatible_transcript_ids == frozenset({"b"})
+    assert supported.reads == frozenset(reads)
