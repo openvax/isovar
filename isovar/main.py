@@ -220,6 +220,7 @@ def _run_phase1_for_variants(
     resolved_library_ids,
     rna_source_name,
     library_counts=None,
+    retain_rna_assessment=True,
 ):
     effective_sample_id = resolved_sample_id or "sample"
     chunk_variants = [v for _, v in indexed_variants]
@@ -232,6 +233,11 @@ def _run_phase1_for_variants(
         assessment, protein_sequences = _assess_and_select(
             protein_sequence_creator, variant, read_evidence, transcript_id_whitelist
         )
+        # Table consumers never use the full assembly, including unselected
+        # translations and unmatched RNA. Release it before the next locus
+        # and before returning results across worker process boundaries.
+        if not retain_rna_assessment:
+            assessment = None
         protein_sequences = [p.with_known_variants(known_variants) for p in protein_sequences]
         nc_orf_result = assess_variant_nc_orfs(
             variant,
@@ -318,6 +324,7 @@ def _phase1_worker_entrypoint(payload):
         resolved_library_ids,
         rna_source_name,
         library_counts,
+        retain_rna_assessment,
     ) = payload
 
     genome = indexed_variants[0][1].genome if indexed_variants else None
@@ -356,6 +363,7 @@ def _phase1_worker_entrypoint(payload):
             resolved_library_ids=resolved_library_ids,
             rna_source_name=rna_source_name,
             library_counts=library_counts,
+            retain_rna_assessment=retain_rna_assessment,
         )
 
 
@@ -407,7 +415,8 @@ def run_isovar(
         library_counts=None,
         *,
         germline_window_bp=DEFAULT_GERMLINE_WINDOW_BP,
-        germline_overlap="keep"):
+        germline_overlap="keep",
+        retain_rna_assessment=True):
     """
     This is the main entrypoint into the Isovar library, which collects
     RNA reads supporting variants and translates their coding sequence
@@ -496,6 +505,10 @@ def run_isovar(
         also collected at each germline variant that a result's reads cover
         (`IsovarResult.germline_read_evidence`), so `IsovarReadPhasing` can
         tell whether it is in cis or trans.
+    retain_rna_assessment : bool
+        Keep the full assembly and pre-selection frame candidates on each
+        result for detailed evidence exchange (default True). Set False for
+        table output. Selected proteins, read evidence and phasing remain available.
     germline_window_bp : int or None
         For normal VCF paths load somatic spans and breakend mates with
         this many flanking bases (default 10,000). Use None for all loci,
@@ -735,6 +748,7 @@ def run_isovar(
                         resolved_library_ids,
                         rna_source_name,
                         library_counts,
+                        retain_rna_assessment,
                     )
                     for chunk in chunks
                 ]
@@ -776,6 +790,7 @@ def run_isovar(
                 resolved_library_ids=resolved_library_ids,
                 rna_source_name=rna_source_name,
                 library_counts=library_counts,
+                retain_rna_assessment=retain_rna_assessment,
             )
             results = [res for _, res in ordered_pairs]
         if results:

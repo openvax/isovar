@@ -203,6 +203,9 @@ class AlleleRead(ValueObject):
             quality_scores=getattr(self, "_quality_scores", None),
             source_allele_qualities=getattr(self, "source_allele_qualities", ()),
             is_secondary=getattr(self, "is_secondary", None))
+        # The classification changes only transcript membership. Share the
+        # immutable sequence across views of the same long read.
+        cloned.sequence = self.sequence
         cloned._hash_cache = getattr(self, "_hash_cache", None)
         return cloned
 

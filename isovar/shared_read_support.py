@@ -577,10 +577,13 @@ class SharedReadSupportIndex:
             final_tx_ids = seq_tx_ids
         else:
             final_tx_ids = None
-            for read in reads_fs:
-                ids = getattr(read, "compatible_transcript_ids", None)
-                if ids is not None:
-                    final_tx_ids = self._intersect_transcript_ids(final_tx_ids, ids)
+            # Repeated transcript assignments are idempotent. At deep loci
+            # thousands of reads can have the same few compatibility sets.
+            assignments = {getattr(read, "compatible_transcript_ids", None) for read in reads_fs}
+            for ids in assignments:
+                final_tx_ids = self._intersect_transcript_ids(final_tx_ids, ids)
+                if final_tx_ids == frozenset():
+                    break
 
         res = (reads_fs, final_tx_ids)
         if frozenset_cache is not None:

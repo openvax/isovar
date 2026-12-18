@@ -96,7 +96,7 @@ def run(args=None, *, prog=None):
         if args.cell_groups:
             with open(args.cell_groups) as handle:
                 groups = json.load(handle)
-        results = run_isovar_from_parsed_args(args)
+        results = run_isovar_from_parsed_args(args, retain_rna_assessment=not (table_only or args.compact))
         collector = read_collector_from_args(args)
         with alignment_file_from_args(args) as alignment_file:
             from ..sample_manifest import PooledAlignmentFiles

@@ -434,3 +434,16 @@ def test_command_compact_machine_exchange_and_compressed_table(tmp_path):
     with gzip.open(table, "rt") as handle:
         assert handle.read() == (tmp_path / "counts.tsv").read_text()
     assert len(list(tmp_path.iterdir())) == 3
+
+
+def test_table_projection_releases_only_unselected_rna_assembly():
+    from isovar.dataframe_helpers import isovar_results_to_dataframe
+    import pandas as pd
+
+    full = run_isovar(VCF, BAM)
+    table = run_isovar(VCF, BAM, retain_rna_assessment=False)
+    assert all(r.rna_assessment is not None for r in full)
+    assert all(r.rna_assessment is None for r in table)
+    pd.testing.assert_frame_equal(isovar_results_to_dataframe(full), isovar_results_to_dataframe(table))
+    options = dict(sample_id="b16", source=BAM, compact=True)
+    assert export_protein_hypotheses(table, **options) == export_protein_hypotheses(full, **options)
