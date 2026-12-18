@@ -8,7 +8,8 @@ translation. All query and reference intervals are zero-based and half-open.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from bisect import bisect_left
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import cached_property
 from types import MappingProxyType
@@ -16,7 +17,7 @@ from typing import Literal, NamedTuple
 
 from .fusion import FusionReference
 from .genetic_code import standard_genetic_code
-from .rna_path_geometry import Position, next_position, reverse_position
+from .rna_path_geometry import Position, next_position, position_runs, reverse_position
 
 PathPositions = Sequence[Position | None]
 FocalCoverage = Literal[
@@ -70,6 +71,13 @@ class TranscriptPathModel:
         return None if reference.cds_start is None else standard_genetic_code.translate(
             reference.sequence[reference.cds_start:reference.cds_end], first_codon_is_start=True)[0]
 
+    @cached_property
+    def splice_donors(self) -> tuple[int, ...]:
+        """Last exonic bases before introns, in ascending genomic order."""
+        exons = self.reference.exons
+        return tuple(end - 1 if self.reference.strand == "+" else start
+                     for (_, end), (start, _) in zip(exons, exons[1:]) if start > end)
+
     def __reduce__(self):
         # Rebuild derived indexes; MappingProxyType is intentionally read-only
         # and is not itself pickleable.
@@ -89,16 +97,24 @@ def exact_anchor_runs(sequence: str, positions: PathPositions, model: Transcript
     if len(sequence) != len(positions):
         raise ValueError("Observed RNA needs one placement per base")
     runs: list[ExactAnchor] = []
+    offsets, reference = model.offsets, model.reference.sequence
+    # Keep the open run in local coordinates. Materialize one anchor per
+    # run instead of allocating a replacement tuple for every matching base.
+    start, origin = -1, 0
     for query, (base, position) in enumerate(zip(sequence, positions)):
-        offset = model.offsets.get(position) if position is not None else None
-        if offset is None or model.reference.sequence[offset] != base:
-            continue
-        if runs and runs[-1].query_end == query and runs[-1].transcript_start + query - runs[-1].query_start == offset:
-            runs[-1] = runs[-1]._replace(query_end=query + 1)
-        else:
-            runs.append(ExactAnchor(query, query + 1, offset))
+        offset = offsets.get(position) if position is not None else None
+        if offset is None or reference[offset] != base:
+            if start >= 0:
+                runs.append(ExactAnchor(start, query, origin))
+                start = -1
+        elif start < 0:
+            start, origin = query, offset
+        elif origin + query - start != offset:
+            runs.append(ExactAnchor(start, query, origin))
+            start, origin = query, offset
+    if start >= 0:
+        runs.append(ExactAnchor(start, len(sequence), origin))
     return runs
-
 
 def retained_intron_departures(positions: PathPositions, model: TranscriptPathModel) -> dict[int, str]:
     """Find observed genomic continuations across this model's exon ends.
@@ -108,15 +124,20 @@ def retained_intron_departures(positions: PathPositions, model: TranscriptPathMo
     interpretation relative to one model, not a mature-isoform/causation claim.
     Unplaced sequence, terminal extensions and genomic jumps do not qualify.
     """
+    return _departures_in_runs(position_runs(positions), model)
+
+
+def _departures_in_runs(runs, model: TranscriptPathModel) -> dict[int, str]:
+    """A donor and its next genomic base must lie in the same observed run."""
     departures = {}
-    for query in range(1, len(positions)):
-        previous, current = positions[query - 1:query + 1]
-        offset = model.offsets.get(previous) if previous is not None else None
-        if previous is None or offset is None or offset + 1 >= len(model.positions) or current != next_position(previous):
+    donors = model.splice_donors
+    for begin, end, contig, low, high, strand in runs:
+        if (contig, strand) != (model.reference.contig, model.reference.strand):
             continue
-        expected = model.positions[offset + 1]
-        if expected != current:
-            departures[query] = "retained_intron_entry"
+        for donor in donors[bisect_left(donors, low):bisect_left(donors, high)]:
+            offset = begin + (donor - low if strand == "+" else high - 1 - donor) + 1
+            if offset < end:
+                departures[offset] = "retained_intron_entry"
     return departures
 
 
@@ -243,6 +264,15 @@ def assess_transcript_path(
         after a stop, or outside the observed frame. This does not establish
         allele causation, phase, or a changed protein by itself.
     """
+    return next(_assess_models(sequence, positions, (model,), min_anchor_bases,
+                               permitted_departures, allow_retained_introns, focal_interval))
+
+
+def _assess_models(sequence: str, positions: PathPositions, models: Sequence[TranscriptPathModel],
+                   min_anchor_bases: int, permitted_departures: Mapping[int, str] | None,
+                   allow_retained_introns: bool, focal_interval: tuple[int, int] | None
+                   ) -> Iterator[TranscriptFrameAssessment]:
+    """Validate and index a single observed path once across transcript models."""
     if len(sequence) != len(positions) or not sequence or set(sequence) - set("ACGT"):
         raise ValueError("Observed RNA needs explicit uppercase A/C/G/T bases and one placement per base")
     if any(position is not None and (not isinstance(position, tuple) or len(position) != 3 or
@@ -261,35 +291,45 @@ def assess_transcript_path(
     if any(type(offset) is not int or not 0 <= offset < len(sequence) or not isinstance(relation, str) or not relation
            for offset, relation in departures.items()):
         raise ValueError("Permitted departures need valid query offsets and nonempty relations")
-    if allow_retained_introns:
-        for offset, relation in retained_intron_departures(positions, model).items():
-            departures.setdefault(offset, relation)
-    anchors = tuple(anchor for anchor in exact_anchor_runs(sequence, positions, model)
-                    if anchor.query_end - anchor.query_start >= min_anchor_bases)
-    if not anchors:
-        return TranscriptFrameAssessment(model, anchors, reason="no_sequence_anchor")
-    if model.reference.cds_start is None:
-        return TranscriptFrameAssessment(model, anchors, reason="CDS_unavailable")
-    readings: dict[int, PathFrameReading] = {}
-    collinear: dict[int, PathFrameReading] = {}
-    coding_anchors = other_departures = 0
-    for anchor in anchors:
-        reading = _reading_from_anchor(sequence, positions, model, anchor, min_anchor_bases)
-        if reading is None:
+    runs = position_runs(positions) if allow_retained_introns or len(models) > 1 else ()
+    strands = {(contig, strand) for _, _, contig, _, _, strand in runs}
+    for model in models:
+        ref = model.reference
+        if strands and (ref.contig, ref.strand) not in strands:
+            yield TranscriptFrameAssessment(model, (), reason="no_sequence_anchor")
             continue
-        coding_anchors += 1
-        reading = replace(reading, focal_coverage=_focal_coverage(reading, focal_interval))
-        if reading.departure is None:
-            _retain_longest(collinear, reading)
-        elif reading.departure in departures:
-            reading = replace(reading, departure_relation=departures[reading.departure])
-            _retain_longest(readings, reading)
-        else:
-            other_departures += 1
-    return TranscriptFrameAssessment(
-        model, anchors, tuple(sorted(readings.values(), key=lambda reading: reading.translation_start)),
-        tuple(sorted(collinear.values(), key=lambda reading: reading.translation_start)), other_departures,
-        None if coding_anchors else "no_coding_anchor")
+        anchors = tuple(anchor for anchor in exact_anchor_runs(sequence, positions, model)
+                        if anchor.query_end - anchor.query_start >= min_anchor_bases)
+        if not anchors:
+            yield TranscriptFrameAssessment(model, anchors, reason="no_sequence_anchor")
+            continue
+        if ref.cds_start is None:
+            yield TranscriptFrameAssessment(model, anchors, reason="CDS_unavailable")
+            continue
+        # Explicit junction relations take precedence over model-specific
+        # readthrough. Never carry a retained intron over to a different model.
+        permitted = (_departures_in_runs(runs, model) | departures
+                     if allow_retained_introns else departures)
+        readings: dict[int, PathFrameReading] = {}
+        collinear: dict[int, PathFrameReading] = {}
+        coding_anchors = other_departures = 0
+        for anchor in anchors:
+            reading = _reading_from_anchor(sequence, positions, model, anchor, min_anchor_bases)
+            if reading is None:
+                continue
+            coding_anchors += 1
+            reading = replace(reading, focal_coverage=_focal_coverage(reading, focal_interval))
+            if reading.departure is None:
+                _retain_longest(collinear, reading)
+            elif reading.departure in permitted:
+                reading = replace(reading, departure_relation=permitted[reading.departure])
+                _retain_longest(readings, reading)
+            else:
+                other_departures += 1
+        yield TranscriptFrameAssessment(
+            model, anchors, tuple(sorted(readings.values(), key=lambda reading: reading.translation_start)),
+            tuple(sorted(collinear.values(), key=lambda reading: reading.translation_start)), other_departures,
+            None if coding_anchors else "no_coding_anchor")
 
 
 def _legacy_readings(assessment: TranscriptFrameAssessment) -> dict | None:
@@ -315,13 +355,12 @@ def sv_frame_evidence(sequence: str, positions: PathPositions, departures: Mappi
                       *, allow_retained_introns: bool = False) -> dict:
     """Group translations across all anchored models; keep every alternative."""
     groups, unresolved, reference_readings, other_departures = {}, [], [], 0
-    for model in models:
-        result = _legacy_readings(assess_transcript_path(
-            sequence, positions, model, min_anchor_bases=min_anchor,
-            permitted_departures=departures, allow_retained_introns=allow_retained_introns))
+    for assessment in _assess_models(sequence, positions, models, min_anchor, departures,
+                                     allow_retained_introns, None):
+        result = _legacy_readings(assessment)
         if result is None:
             continue
-        reference = model.reference
+        reference = assessment.model.reference
         if "reason" in result:
             unresolved.append(dict(transcript_id=reference.transcript_id, annotation=reference.annotation,
                                    reason=result["reason"], anchors=result["anchors"]))

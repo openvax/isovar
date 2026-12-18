@@ -8,10 +8,12 @@ import pytest
 from isovar.fusion import FusionReference
 from isovar.rna_path_geometry import next_position
 from isovar.transcript_path_frames import (
+    ExactAnchor,
     TranscriptPathModel,
     assess_transcript_path,
     exact_anchor_runs,
     retained_intron_departures,
+    sv_frame_evidence,
 )
 
 
@@ -152,3 +154,40 @@ def test_invalid_frame_policy_is_explicit(changes):
     reference = model()
     with pytest.raises(ValueError):
         assess_transcript_path(reference.reference.sequence, reference.positions, reference, **changes)
+
+
+@pytest.mark.parametrize("strand", ["+", "-"])
+def test_exact_runs_split_on_mismatch_unplaced_base_and_offset_jump(strand):
+    ref = model(strand)
+    seq, pos = ref.reference.sequence, ref.positions
+    observed = seq[:4] + "N" + seq[5:10] + seq[13:22] + "T" + seq[23:]
+    positions = pos[:10] + pos[13:22] + (None,) + pos[23:]
+    assert exact_anchor_runs(observed, positions, ref) == [
+        ExactAnchor(0, 4, 0), ExactAnchor(5, 10, 5), ExactAnchor(10, 19, 13), ExactAnchor(20, 27, 23)]
+
+
+@pytest.mark.parametrize("strand", ["+", "-"])
+def test_repeated_intron_crossings_require_both_bases_on_the_same_run(strand):
+    ref, _, positions, boundary = retention(strand)
+    pair = positions[boundary - 1:boundary + 1]
+    other = tuple(("chr2", base, direction) for _, base, direction in pair)
+    path = pair + other + (pair[0], None, pair[1]) + pair + (pair[0],)
+    assert retained_intron_departures(path, ref) == {1: "retained_intron_entry", 8: "retained_intron_entry"}
+    adjacent = TranscriptPathModel(replace(ref.reference, exons=((100, 112), (112, 130))))
+    assert retained_intron_departures(adjacent.positions, adjacent) == {}
+
+
+def test_sv_models_keep_retention_local_and_prefer_explicit_relations():
+    ref, sequence, positions, boundary = retention()
+    terminal = TranscriptPathModel(replace(
+        ref.reference, transcript_id="terminal", exons=((100, 112),),
+        sequence=sequence[:9] + "TAA", cds_end=12))
+    for permitted, relation, tids in [
+        ({}, "retained_intron_entry", ["T"]),
+        ({boundary: "breakpoint_junction"}, "breakpoint_junction", ["T", "terminal"]),
+    ]:
+        result = sv_frame_evidence(sequence, positions, permitted, [ref, terminal, model("-")],
+                                   6, set(), (9,), allow_retained_introns=True)
+        translation, = result["translations"]
+        assert translation["transcript_ids"] == tids
+        assert translation["departure_relations"] == [relation]

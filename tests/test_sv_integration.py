@@ -963,9 +963,24 @@ def test_megabase_sv_integrated_fetch_stays_near_breakpoints(tmp_path, monkeypat
     assert all(view["acquisition"]["records"] == 2 for view in result.sv_rna_result["views"])
 
 
+def test_reciprocal_sv_views_share_segment_builds_but_not_evidence_counts(tmp_path, monkeypatch):
+    monkeypatch.setattr(StructuralVariant, "effects", lambda self: [])
+    result, = run_isovar(
+        variants=(), alignment_file=str(_write_chimeric_bam(tmp_path)),
+        sv_variants=_write_sv_vcf(tmp_path), sv_genome=_make_fake_genome(),
+        sv_options={"max_read_groups": 3}, nc_orf_catalog=None,
+    )
+    summary = result.sv_rna_result
+    assert [v["observation_counts"]["built_reads"] for v in summary["views"]] == [3, 3]
+    assert summary["budget"]["read_groups"] == 3
+    assert result.num_alt_fragments == result.num_alt_reads == 3
+    assert result.top_protein_sequence.amino_acids == EXPECTED_CHIMERIC_AA
+
+
 @pytest.mark.parametrize("options,reason", [
     ({"max_scanned_records": 1}, "scanned_record_limit"),
-    ({"max_read_groups": 3}, "read_group_limit"),
+    ({"max_scanned_records": 15}, "scanned_record_limit"),
+    ({"max_read_groups": 2}, "read_group_limit"),
     ({"max_query_bases": 1}, "query_base_limit"),
     ({"timeout_seconds": 1}, "timeout"),
 ])
@@ -990,9 +1005,9 @@ def test_sv_budget_shared_by_views_never_returns_partial_protein(tmp_path, monke
     assert not stopped.passes_all_filters
     assert not stopped.filter_values["sv_rna_within_budget"]
     assert stopped.num_alt_reads == 0
-    if reason == "read_group_limit":
-        # Three split reads suffice for a translated first view. The second
-        # orientation cannot claim a fresh budget or publish the first alone.
+    if options.get("max_scanned_records") == 15:
+        # The first view translated all three split reads. Searching the
+        # reverse view still charges each scan before observation reuse.
         assert stopped.sv_rna_result["budget"]["read_groups"] == 3
     assert following.sv_rna_result["views"]
     assert following.passes_all_filters

@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 
-from .rna_observation import RnaObservationStore, alignment_gaps, alignment_insertions
+from .read_identity import sam_record_id
+from .rna_observation import RnaObservationStore, alignment_gaps, alignment_insertions, build_segment_observations
 from .rna_path_assembly import SEQUENCE_BRIDGE_BASES
 from .rna_path_geometry import next_position, path_insertion_breaks, reverse_position
 from .sv_rna_relations import LINKAGE_STATUSES
@@ -571,9 +572,32 @@ class SvObservationStore(RnaObservationStore):
         self.track_insertions = False
 
     def build(self, identity):
-        if self.budget is not None and identity not in self.built:
-            self.budget.build_group(self.groups[identity])
-        return super().build(identity)
+        if self.budget is None or identity in self.built:
+            return super().build(identity)
+
+        # Discovery can collect different supplementary records in each view.
+        # Require the complete SAM payloads and the same collector. Never share
+        # the view's mutable join index, classification or diagnostic counters.
+        self.budget.check()
+        records = self.groups[identity]
+        cached = self.budget.observation_cache.get(identity)
+        if cached is not None:
+            collector, record_ids, observations, reasons = cached
+            if (collector is self.collector and len(records) == len(record_ids)
+                    and all(sam_record_id(r) == key for r, key in zip(records, record_ids))):
+                self.reasons.update(reasons)
+                self._register(identity, observations)
+                return observations
+
+        self.budget.build_group(records)
+        reasons = Counter()
+        observations = build_segment_observations(
+            identity, records, self.collector, reasons, self.intern, self.geometry_cache)
+        self.budget.observation_cache[identity] = (
+            self.collector, tuple(map(sam_record_id, records)), observations, reasons)
+        self.reasons.update(reasons)
+        self._register(identity, observations)
+        return observations
 
     def _register(self, identity, observations):
         super()._register(identity, observations)
