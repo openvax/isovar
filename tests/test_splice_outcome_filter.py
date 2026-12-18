@@ -3,11 +3,11 @@ from types import SimpleNamespace
 
 import pytest
 from varcode import (
-    EffectCandidate, GermlineContext, MultiOutcomeEffect, MutantTranscript,
+    EffectCandidate, GermlineContext, MutantTranscript,
     RNAEvidence, Variant, apply_rna_evidence_to_effects, iter_candidate_paths,
     make_rna_outcome,
 )
-from varcode.effects import EffectCollection, MutationEffect
+from varcode.effects import EffectCollection, MutationEffect, StructuralVariantEffect
 from varcode.effects import Intronic, Substitution, Unresolved
 from varcode.effect_hypotheses import (
     ClassifiedOutcome, EffectHypothesis, RealizedTranscriptProduct,
@@ -28,9 +28,9 @@ from isovar.isovar_result import IsovarResult
 from isovar.read_evidence import ReadEvidence
 
 
-class Outcomes(MultiOutcomeEffect):
+class Outcomes(StructuralVariantEffect):
     def __init__(self, *effects):
-        super().__init__(variant=None)
+        super().__init__(None, None, primary_effects=())
         self.candidates = tuple(EffectCandidate(e, source="fixture") for e in effects)
 
 

@@ -439,11 +439,20 @@ def refine_predicted_effects_with_phasing(
     if germline is not None:
         for variant in germline_singletons:
             predicted_effect = by_variant[variant].predicted_effect
-            if getattr(predicted_effect, "reference_transcript", None) is not None:
-                refined[variant] = predicted_effect.refine(
-                    phase_resolver=resolver,
-                    germline=germline,
-                )
+            reference_transcript = getattr(predicted_effect, "reference_transcript", None)
+            if reference_transcript is not None:
+                refine_fn = getattr(predicted_effect, "refine", None)
+                if callable(refine_fn):
+                    refined[variant] = refine_fn(
+                        phase_resolver=resolver,
+                        germline=germline,
+                    )
+                else:
+                    refined[variant] = variant.effect_on_transcript(
+                        reference_transcript,
+                        phase_resolver=resolver,
+                        germline=germline,
+                    )
             else:
                 use_filter = (
                     transcript_id_whitelist is not None

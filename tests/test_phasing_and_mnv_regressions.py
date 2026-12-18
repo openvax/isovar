@@ -795,7 +795,7 @@ def test_top_phased_effect_fails_closed_on_unresolved_cis_haplotype():
 
 
 def test_refine_predicted_effects_uses_effect_refine_for_germline_singleton(monkeypatch):
-    """Germline-phased singletons refine in place via effect.refine(...) rather than re-annotating."""
+    """Germline-phased singletons refine on their transcript rather than re-annotating all transcripts."""
     from types import SimpleNamespace
     import isovar.effect_prediction as ep
 
@@ -807,7 +807,9 @@ def test_refine_predicted_effects_uses_effect_refine_for_germline_singleton(monk
     assert len(list(effect_protein_comparisons(initial_effect))) == 2
 
     def _forbid_vc_effects(*args, **kwargs):
-        raise AssertionError("Germline singleton should use effect.refine(), not VariantCollection.effects()")
+        raise AssertionError(
+            "Germline singleton should refine on its single transcript, not VariantCollection.effects()"
+        )
 
     monkeypatch.setattr(ep.VariantCollection, "effects", _forbid_vc_effects)
 
