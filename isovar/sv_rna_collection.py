@@ -27,7 +27,9 @@ class SVSearchBudget:
     """Shared limits for the indexed RNA search across one SV's orientations.
 
     Charge scans before de-duplication and segment groups before materializing
-    per-base observations. A second orientation incurs real work again.
+    per-base observations. Both orientations can reuse completed segment
+    builds. Every new scan and every cache miss still consumes the same
+    event budget, which bounds the lifetime and size of the cache.
     """
 
     flank: int
@@ -39,6 +41,7 @@ class SVSearchBudget:
     read_groups: int = field(default=0, init=False)
     query_bases: int = field(default=0, init=False)
     deadline: float = field(init=False)
+    observation_cache: dict = field(default_factory=dict, init=False, repr=False, compare=False)
 
     def __post_init__(self):
         for name in ("flank", "max_scanned_records", "max_read_groups", "max_query_bases"):

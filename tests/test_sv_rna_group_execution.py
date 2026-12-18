@@ -13,6 +13,7 @@ from isovar.read_lineage import ReadLineage
 from isovar.rna_library import original_library_context
 from isovar.rna_observation import ObservationGeometryCache, _segment_path
 from isovar.rna_path_geometry import overlap_offsets, position_runs
+from isovar.sv_rna_collection import SVBudgetExceeded, SVSearchBudget
 from isovar.sv_rna_event import SvObservationStore
 from isovar.sv_rna_witnesses import junction_interval_witnesses
 from tests.test_sv_rna import HEADER, record, write_bam
@@ -177,3 +178,48 @@ def test_inapplicable_ancestry_does_not_fetch_original_records():
     assert support['reads'] == support['unresolved_reads'] == 2
     assert support['statuses'] == {'unknown_producer': 2}
     assert support['signal_groups'] == 0
+
+
+@pytest.mark.parametrize("change", ["tag", "qualities", "extra_placement", "collector"])
+def test_sv_reuse_requires_complete_unchanged_group_and_policy(change):
+    first = record("segment", "1", 100, "20M", "G" * 20)
+    identity = segment_identity(first)
+    policy = ReadCollector()
+    budget = SVSearchBudget(flank=1000, max_query_bases=20)
+    store = SvObservationStore([first], policy, 5, HEADER.to_dict(), "sample", "rna", budget=budget)
+    store.build(identity)
+    reads = [record("segment", "1", 100, "20M", "G" * 20)]
+    if change == "tag":
+        reads[0].set_tag("SA", "2,1501,+,20M,60,0;")
+    elif change == "qualities":
+        reads[0].query_qualities = [20] * 20
+    elif change == "extra_placement":
+        reads.append(record("segment", "2", 1500, "20M", "G" * 20, flag=2048))
+    else:
+        policy = ReadCollector(soft_clip_policy="drop")
+    other = SvObservationStore(reads, policy, 5, HEADER.to_dict(), "sample", "rna", budget=budget)
+    with pytest.raises(SVBudgetExceeded, match="query_base_limit"):
+        other.build(identity)
+    assert not other.built
+
+
+def test_reused_build_keeps_view_local_joins_and_rejection_counts():
+    reads = [record("segment", "1", 100, "10M30N10M", "G" * 20),
+             record("segment", "2", 1500, "20M", "C" * 20, flag=2048)]
+    reads[0].set_tag("SA", "2,2501,+,20M,60,0;")
+    identity = segment_identity(reads[0])
+    policy = ReadCollector()
+    budget = SVSearchBudget(flank=1000, max_read_groups=1)
+    stores = [SvObservationStore(reads, policy, 5, HEADER.to_dict(), "sample", "rna", budget=budget)
+              for _ in range(3)]
+    first, second, expired = stores
+    for store in (first, second):
+        store.build(identity)
+        store.build(identity)
+        assert store.reasons["SA_declared_piece_not_linked"] == 1
+    assert first.joins and first.joins == second.joins
+    assert first.joins is not second.joins
+    assert budget.read_groups == 1 and budget.query_bases == 40
+    budget.deadline = 0
+    with pytest.raises(SVBudgetExceeded, match="timeout"):
+        expired.build(identity)
