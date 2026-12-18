@@ -88,7 +88,7 @@ def variant_collection_from_args(args, *, allow_structural=False):
 
 
 def germline_variants_from_args(args, variants):
-    """Matched germline variants from ``--germline-vcf`` via ``varcode.cli``."""
+    """Load the scoped GermlineContext, including completeness, genotypes and phase sets."""
     raw = getattr(args, "germline_vcf", None)
     if not raw:
         return None
@@ -96,13 +96,13 @@ def germline_variants_from_args(args, variants):
 
     genome = next(iter(variants)).genome if len(variants) else getattr(args, "genome", None)
     try:
-        context = germline_context_from_args(args, genome=genome)
+        context = germline_context_from_args(args, genome=genome, somatic_variants=variants)
     except (OSError, ValueError) as error:
         paths = raw if isinstance(raw, str) else ", ".join(str(p) for p in raw)
         raise CommandInputError(
             "Cannot load --germline-vcf %s: %s" % (paths, error)
         ) from error
-    return context.variants if context is not None else None
+    return context
 
 
 def check_output_path(path, *, allow_stdout=False):

@@ -157,9 +157,8 @@ def germline_read_evidence(results, germline_variants, alignment_file, read_coll
     ----------
     results : list of IsovarResult
     germline_variants : sequence of varcode.Variant
-        Variants from a matched normal sample. (`run_isovar` rejects a
-        germline variant that is also an input; called directly, such
-        variants are skipped, since their own results hold their reads.)
+        Variants from a matched normal sample. Exact input alleles are
+        skipped since their own results hold their reads.
     alignment_file : pysam.AlignmentFile
         The alignments the results were collected from.
     read_collector : ReadCollector

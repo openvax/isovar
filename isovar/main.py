@@ -22,6 +22,7 @@ import pickle
 
 from pysam import AlignmentFile
 from varcode import GermlineContext, VariantCollection, load_vcf
+from varcode.germline import DEFAULT_GERMLINE_WINDOW_BP, detect_germline_overlap
 
 from .alignment_open import open_alignment_file, resolve_cram_reference
 from .default_parameters import (
@@ -308,6 +309,28 @@ def _phase1_worker_entrypoint(payload):
         )
 
 
+def matched_germline_context(normal, variants, genome, *, window_bp, overlap_policy):
+    """Resolve the patient baseline for annotation without flattening VCF metadata.
+
+    File paths are scoped to the nominated calls. Already loaded collections
+    and contexts retain their supplied scope.
+    """
+    if normal is None:
+        return None
+    if isinstance(normal, GermlineContext):
+        context = normal
+    elif isinstance(normal, VariantCollection):
+        context = GermlineContext.from_variants(normal)
+    else:
+        items = (normal,) if isinstance(normal, (str, os.PathLike)) else tuple(normal)
+        if items and all(isinstance(item, (str, os.PathLike)) for item in items):
+            return GermlineContext.from_germline_vcf(
+                items, genome=genome, somatic_variants=variants, window_bp=window_bp,
+                overlap_policy=overlap_policy, only_passing=True)
+        context = GermlineContext.from_variants(items)
+    return context.resolve_overlaps(variants, overlap_policy)
+
+
 def run_isovar(
         variants,
         alignment_file,
@@ -331,7 +354,10 @@ def run_isovar(
         library_ids=None,
         num_workers=1,
         reference_filename=None,
-        library_counts=None):
+        library_counts=None,
+        *,
+        germline_window_bp=DEFAULT_GERMLINE_WINDOW_BP,
+        germline_overlap="keep"):
     """
     This is the main entrypoint into the Isovar library, which collects
     RNA reads supporting variants and translates their coding sequence
@@ -419,6 +445,16 @@ def run_isovar(
         also collected at each germline variant that a result's reads cover
         (`IsovarResult.germline_read_evidence`), so `IsovarReadPhasing` can
         tell whether it is in cis or trans.
+    germline_window_bp : int or None
+        For normal VCF paths load somatic spans and breakend mates with
+        this many flanking bases (default 10,000). Use None for all loci,
+        including distant alleles on long transcripts. Patient-wide proteome
+        screening needs the complete normal, including variants far from
+        any nominated somatic call.
+    germline_overlap : {"keep", "drop", "error"}
+        Keep exact shared alleles in Varcode's annotation context (default),
+        warn and drop them from the normal, or raise. A nominated allele
+        is never a second phasing observation or a second edit origin.
 
     nc_orf_catalog : {"bundled", True, False, None, "none"} or path-like or orfdata.ORFCatalog
         Non-canonical ORF (uORF/dORF/intORF/lncORF) catalog used to reconstruct
@@ -534,44 +570,24 @@ def run_isovar(
             None,
         )
 
-    provided_germline_context = None
-    germline_collection = None
-    if isinstance(germline_variants, GermlineContext):
-        provided_germline_context = germline_variants
-        germline_collection = germline_variants.variants
-        germline_variants = germline_collection
-    elif isinstance(germline_variants, (str, os.PathLike)):
-        germline_collection = load_vcf(os.fspath(germline_variants), genome=genome)
-        germline_variants = germline_collection
-    elif isinstance(germline_variants, VariantCollection):
-        germline_collection = germline_variants
-    elif germline_variants is not None:
-        germline_items = tuple(germline_variants)
-        if germline_items and all(isinstance(item, (str, os.PathLike)) for item in germline_items):
-            collections = [load_vcf(os.fspath(path), genome=genome) for path in germline_items]
-            germline_collection = (
-                collections[0] if len(collections) == 1 else VariantCollection.union(*collections)
-            )
-            germline_variants = germline_collection
-        else:
-            germline_variants = germline_items
-    raw_germline = tuple(germline_variants or ())
+    germline_context = matched_germline_context(
+        germline_variants, all_variants, genome,
+        window_bp=germline_window_bp, overlap_policy=germline_overlap)
+    # Varcode can annotate exact overlap. The RNA edit index requires one
+    # origin per allele, and a variant cannot be phased against itself.
+    shared = set()
+    if germline_context:
+        for v in small_variants:
+            for normal in germline_context.variants_in_window(v.contig, v.start, v.start):
+                if detect_germline_overlap(v, (normal,)):
+                    shared.add(normal)
     germline_variants = tuple(
-        v for v in raw_germline if not getattr(v, "is_structural", False)
+        v for v in (germline_context or ())
+        if not getattr(v, "is_structural", False) and v not in shared
     )
     for variant in germline_variants:
         require_literal_variant(variant)
     known_variants = KnownVariants(somatic=small_variants, germline=germline_variants)
-    if provided_germline_context is not None:
-        germline_context = provided_germline_context
-    elif germline_variants:
-        germline_context = GermlineContext.from_variants(
-            germline_collection
-            if (germline_collection is not None and len(germline_collection) == len(germline_variants))
-            else germline_variants
-        )
-    else:
-        germline_context = None
 
     from .sample_manifest import PooledAlignmentFiles, SampleGroup
 

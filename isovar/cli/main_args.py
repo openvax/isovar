@@ -49,7 +49,12 @@ def make_isovar_arg_parser(**kwargs):
 
     parser = make_protein_sequences_arg_parser(**kwargs)
     add_filter_args(parser)
-    add_germline_args(parser)
+    germline = add_germline_args(parser)
+    germline.description = (
+        "Normal DNA calls for annotation and phasing. Exact shared alleles can "
+        "annotate the nominated variant but never provide a second phasing observation. "
+        "Patient-wide self-screening requires the full normal (--germline-window-bp all)."
+    )
     group = parser.add_argument_group("Read phasing")
     group.add_argument("--phasing-error-rate", type=open_fraction, default=PHASING_ERROR_RATE,
                        help="Wrong-allele probability floor; use a calibrated value for the reads "

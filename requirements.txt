@@ -1,14 +1,7 @@
 datacache>=1.38.0,<3
 pyensembl>=2.36.0,<3
-# Require varcode>=14.8.0 (preserves MutantTranscript.protein_completeness,
-# deep-intronic het SNP resilience, unified closed/open MutantTranscript
-# junction & template metadata, fast-path RNA evidence, cross-release
-# same-assembly orfdata binding via varcode.bind_orf_reference,
-# EffectCollection.effects_for_variant() / groupby_variant(include_haplotype_members=True)
-# (#832), somatic-over-germline conflict fix (#830), sercol removal (#835),
-# redundant MNV + constituent SNV collapse_cis fix (#836), and shared
-# varcode.cli add_germline_args / germline_context_from_args + SV-capable --vcf (#877)).
-varcode>=14.8.0,<16
+# Scoped matched normals, exact-allele overlap policies and VCF genotype preservation.
+varcode>=15.2.1,<16
 pandas>=3,<4
 pysam>=0.15.2
 edlib>=1.3.9.post1,<2
