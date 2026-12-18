@@ -307,6 +307,83 @@ def _collect_inclusion_splices(store: SvObservationStore, config: _SvConfig):
     return splices, mapq_255_excluded
 
 
+def extend_intron_records(bam, config, records, acquisition, donors):
+    """Extend a complete acquisition only for the nominated coding donors.
+
+    A reciprocal view can reuse this extension only if it independently
+    nominates the same donors after classification of the initial records.
+    """
+    search = config.budget.completed_search if config.budget is not None else None
+    if search is not None and search.introns is not None:
+        previous, queries, extended = search.introns
+        if previous == donors:
+            config.check_budget()
+            acquisition.update(queries=queries, records=len(extended))
+            return extended
+
+    lengths = dict(zip(bam.references, bam.lengths))
+    # Only complete unfiltered regional queries establish coverage.
+    # A fragment-specific mate/SA hop can miss unrelated intron reads.
+    covered = defaultdict(list)
+    if config.budget is not None:
+        for contig, start, end in acquisition["searched_regions"]:
+            covered[contig].append((start, end))
+    record_map = None
+    queries = acquisition["queries"]
+    limitations = set(acquisition["limitations"])
+    for left_pos, _intron_pos in donors:
+        contig, base, strand = left_pos
+        if contig not in lengths:
+            continue
+        if strand == "+":
+            q_start, q_end = base + 1, min(lengths[contig], base + 1 + 500)
+        else:
+            q_start, q_end = max(0, base - 500), base
+        if config.budget is not None:
+            config.check_budget()
+            # A long spliced alignment can nominate a donor well outside
+            # the window that retrieved it. Never expand the search there.
+            window = next(((a, b) for c, a, b in acquisition["breakpoint_windows"]
+                           if c == contig and a <= base < b), None)
+            if window is None:
+                continue
+            q_start = max(q_start, window[0])
+            q_end = min(q_end, window[1])
+        if q_start >= q_end:
+            continue
+        count = len(records) if record_map is None else len(record_map)
+        if queries >= config.max_queries or count >= config.max_records:
+            limitations.add("query_limit" if queries >= config.max_queries else "record_limit")
+            break
+        queries += 1  # Preserve the logical query cap even on a hit.
+        if any(a <= q_start and q_end <= b for a, b in covered[contig]):
+            continue
+        if record_map is None:
+            record_map = search.records.copy() if search is not None else {sam_record_id(r): r for r in records}
+        for read in bam.fetch(contig, q_start, q_end):
+            if config.budget is not None:
+                config.budget.scan()
+            if read.query_name is None:
+                continue
+            key = sam_record_id(read)
+            if key in record_map:
+                continue
+            if len(record_map) >= config.max_records:
+                limitations.add("record_limit")
+                break
+            record_map[key] = read
+        else:
+            if config.budget is not None:
+                covered[contig] = merge_intervals(covered[contig] + [(q_start, q_end)])
+    acquisition.update(queries=queries, limitations=sorted(limitations))
+    if record_map is not None and len(record_map) > len(records):
+        acquisition["records"] = len(record_map)
+        records = [record_map[k] for k in sorted(record_map)]
+    if search is not None and not limitations & {"query_limit", "record_limit"}:
+        search.introns = (donors, queries, records)
+    return records
+
+
 def _collect_sv_observations(bam, config: _SvConfig) -> _SvCollected:
     """Acquire regional alignments, build the observation store, and classify junctions."""
     models = [TranscriptPathModel(r) for r in config.references]
@@ -365,51 +442,9 @@ def _collect_sv_observations(bam, config: _SvConfig) -> _SvCollected:
         if len({i[:2] for i in ids}) >= config.min_alternative_fragments
     ]
     if active_donors and not (set(acquisition["limitations"]) & {"query_limit", "record_limit"}):
-        lengths = dict(zip(bam.references, bam.lengths))
-        record_map = {sam_record_id(r): r for r in records}
-        queries = acquisition["queries"]
-        extra_added = False
-        limitations = set(acquisition["limitations"])
-        for left_pos, _intron_pos in sorted(active_donors):
-            contig, base, strand = left_pos
-            if contig not in lengths:
-                continue
-            if strand == "+":
-                q_start, q_end = base + 1, min(lengths[contig], base + 1 + 500)
-            else:
-                q_start, q_end = max(0, base - 500), base
-            if config.budget is not None:
-                config.check_budget()
-                # A long spliced alignment can nominate a donor well outside
-                # the window that retrieved it. Never expand the search there.
-                window = next(((a, b) for c, a, b in acquisition["breakpoint_windows"]
-                               if c == contig and a <= base < b), None)
-                if window is None:
-                    continue
-                q_start = max(q_start, window[0])
-                q_end = min(q_end, window[1])
-            if q_start >= q_end:
-                continue
-            if queries >= config.max_queries or len(record_map) >= config.max_records:
-                limitations.add("query_limit" if queries >= config.max_queries else "record_limit")
-                break
-            queries += 1
-            for read in bam.fetch(contig, q_start, q_end):
-                if config.budget is not None:
-                    config.budget.scan()
-                if read.query_name is None:
-                    continue
-                key = sam_record_id(read)
-                if key in record_map:
-                    continue
-                if len(record_map) >= config.max_records:
-                    limitations.add("record_limit")
-                    break
-                record_map[key] = read
-                extra_added = True
-        acquisition.update(queries=queries, records=len(record_map), limitations=sorted(limitations))
-        if extra_added:
-            records = [record_map[k] for k in sorted(record_map)]
+        extended = extend_intron_records(bam, config, records, acquisition, sorted(active_donors))
+        if len(extended) > len(records):
+            records = extended
             store = SvObservationStore(
                 records, config.read_collector, config.max_extension_segments,
                 header, config.sample_id, config.source, budget=config.budget,

@@ -973,13 +973,15 @@ def test_reciprocal_sv_views_share_segment_builds_but_not_evidence_counts(tmp_pa
     summary = result.sv_rna_result
     assert [v["observation_counts"]["built_reads"] for v in summary["views"]] == [3, 3]
     assert summary["budget"]["read_groups"] == 3
+    # Six primary/supplementary records, one search and one OEA pass.
+    assert summary["budget"]["scanned_records"] == 12
     assert result.num_alt_fragments == result.num_alt_reads == 3
     assert result.top_protein_sequence.amino_acids == EXPECTED_CHIMERIC_AA
 
 
 @pytest.mark.parametrize("options,reason", [
     ({"max_scanned_records": 1}, "scanned_record_limit"),
-    ({"max_scanned_records": 15}, "scanned_record_limit"),
+    ({"max_scanned_records": 11}, "scanned_record_limit"),
     ({"max_read_groups": 2}, "read_group_limit"),
     ({"max_query_bases": 1}, "query_base_limit"),
     ({"timeout_seconds": 1}, "timeout"),
@@ -1005,9 +1007,9 @@ def test_sv_budget_shared_by_views_never_returns_partial_protein(tmp_path, monke
     assert not stopped.passes_all_filters
     assert not stopped.filter_values["sv_rna_within_budget"]
     assert stopped.num_alt_reads == 0
-    if options.get("max_scanned_records") == 15:
-        # The first view translated all three split reads. Searching the
-        # reverse view still charges each scan before observation reuse.
+    if options.get("max_scanned_records") == 11:
+        # The reciprocal views completed, then OEA rescue exceeded the
+        # scan limit. Discard even the already translated split reads.
         assert stopped.sv_rna_result["budget"]["read_groups"] == 3
     assert following.sv_rna_result["views"]
     assert following.passes_all_filters

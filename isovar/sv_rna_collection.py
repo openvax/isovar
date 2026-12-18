@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from collections import defaultdict, deque
+from copy import deepcopy
 from dataclasses import dataclass, field
+from itertools import groupby
 from math import isfinite
 from time import monotonic
 
@@ -16,6 +18,7 @@ from .read_identity import sam_record_id, segment_identity
 from .rna_path_geometry import interval_contains, merge_intervals
 
 _HOP_WINDOW = 1000  # Nearby SA/mate targets share one indexed query.
+_MAX_GAP_SCANS = 16  # Seek past dense unrequested gaps instead of decoding them.
 
 
 class SVBudgetExceeded(Exception):
@@ -23,12 +26,23 @@ class SVBudgetExceeded(Exception):
 
 
 @dataclass(slots=True)
+class CompletedSearch:
+    """One event's exhausted acquisition and optional intron extension."""
+
+    bam: object
+    plan: tuple
+    records: dict
+    audit: dict
+    introns: tuple | None = None
+
+
+@dataclass(slots=True)
 class SVSearchBudget:
     """Shared limits for the indexed RNA search across one SV's orientations.
 
     Charge scans before de-duplication and segment groups before materializing
-    per-base observations. Both orientations can reuse completed segment
-    builds. Every new scan and every cache miss still consumes the same
+    per-base observations. Both orientations can reuse a completed
+    search and segment builds. Every new scan and every cache miss still consumes the same
     event budget, which bounds the lifetime and size of the cache.
     """
 
@@ -41,6 +55,7 @@ class SVSearchBudget:
     read_groups: int = field(default=0, init=False)
     query_bases: int = field(default=0, init=False)
     deadline: float = field(init=False)
+    completed_search: CompletedSearch | None = field(default=None, init=False, repr=False, compare=False)
     observation_cache: dict = field(default_factory=dict, init=False, repr=False, compare=False)
 
     def __post_init__(self):
@@ -100,6 +115,61 @@ def _hop_targets(read):
     return targets, notes
 
 
+def background_streams(bam, budget, regions, windows, covered):
+    """Serve sorted disjoint queries in order from one scan per window.
+
+    Trim fully searched breakpoint edges. A record spanning multiple
+    queries is first encountered in the earliest one it overlaps, since
+    indexed alignments are coordinate sorted. Keep just one lookahead and
+    seek again if an intervening gap is dense. Consume each stream in full
+    before requesting the next one.
+    """
+    def window(query):
+        c, start, _, _ = query
+        return c, next(lo for lo, hi in windows[c] if lo <= start < hi)
+
+    def take(left, right):
+        nonlocal pending, stream
+        skipped = 0
+        while True:
+            if pending is None:
+                pending = next(stream, None)
+                if pending is None:
+                    return
+                budget.scan()  # Gap-only reads also cost work.
+            if pending.reference_start >= right:
+                return
+            read, pending = pending, None
+            # Indexed overlap includes CIGAR N and D. HTSlib gives an
+            # alignment consuming no reference sequence a span of one.
+            start = read.reference_start
+            end = read.reference_end or start + 1
+            if end <= left:
+                skipped += 1
+                if skipped == _MAX_GAP_SCANS:
+                    stream = bam.fetch(contig, left, stop)
+            elif not any(start < b and a < end for a, b in primary):
+                # The original payload was already admitted by an exhausted
+                # breakpoint query. Avoid formatting and hashing it again.
+                yield read
+
+    for (contig, _), group in groupby(regions, key=window):
+        primary = covered[contig]
+        intervals = []
+        for _, a, b, _ in group:
+            for lo, hi in primary:
+                if lo <= a < hi:
+                    a = hi
+                if lo < b <= hi:
+                    b = lo
+            intervals.append((a, b))
+        stop = intervals[-1][1]
+        stream = bam.fetch(contig, intervals[0][0], stop)
+        pending = None
+        for start, end in intervals:
+            yield take(start, end)
+
+
 def collect_sv_records(bam, regions, references, max_records=SV_MAX_RECORDS, max_queries=SV_MAX_QUERIES,
                        breakpoints=(), breakpoint_window=SV_BREAKPOINT_WINDOW, *, budget=None):
     """Fetch both breakpoint neighborhoods and their links before background.
@@ -127,7 +197,8 @@ def collect_sv_records(bam, regions, references, max_records=SV_MAX_RECORDS, max
     records : list of pysam.AlignedSegment
         Unmodified records, including competing placements, in a stable order.
     acquisition : dict
-        Requested intervals, actual regional/hop queries and limitations.
+        Requested intervals, logical regional/hop queries and limitations.
+        Identical completed searches share physical I/O within an event.
         Records reachable only through unplaced mates or genome-wide
         realignment are not assessed.
     """
@@ -164,11 +235,21 @@ def collect_sv_records(bam, regions, references, max_records=SV_MAX_RECORDS, max
                 if max(lo, start) < min(hi, end):
                     spans[contig].append((max(lo, start), min(hi, end)))
     searched = {contig: merge_intervals(intervals) for contig, intervals in spans.items()}
+    if budget is not None:
+        # Reciprocal views typically request the same search. Retain one
+        # bounded set of original records, never a copy per overlapping exon.
+        # Filtered hops are deterministic only for the complete plan.
+        plan = (sorted(priority), windows, searched, max_records, max_queries)
+        previous = budget.completed_search
+        if previous is not None and previous.bam is bam and previous.plan == plan:
+            budget.check()
+            return list(previous.records.values()), deepcopy(previous.audit)
+        budget.completed_search = None
     records, hops, region_queries, requested, limitations = {}, [], [], set(), set()
     covered = defaultdict(list)
     queries = 0
 
-    def collect(pending, interleave=False):
+    def collect(pending, interleave=False, streams=None):
         """Only breakpoint iterators need independent handles and fair turns."""
         targets = defaultdict(set)
         rows = []
@@ -182,6 +263,13 @@ def collect_sv_records(bam, regions, references, max_records=SV_MAX_RECORDS, max
                 hops.append(row)
             rows.append(row)
 
+        def fetch(query):
+            contig, start, end, _ = query
+            for read in bam.fetch(contig, start, end, multiple_iterators=interleave):
+                if budget is not None:
+                    budget.scan()
+                yield read
+
         def scan(query, row):
             nonlocal queries
             contig, start, end, fragments = query
@@ -190,9 +278,8 @@ def collect_sv_records(bam, regions, references, max_records=SV_MAX_RECORDS, max
                 return
             queries += 1
             row['fetched'] = True
-            for read in bam.fetch(contig, start, end, multiple_iterators=interleave):
-                if budget is not None:
-                    budget.scan()
+            reads = fetch(query) if streams is None else next(streams)
+            for read in reads:
                 if read.query_name is None:
                     limitations.add("unnamed_records_skipped")
                     continue
@@ -259,8 +346,13 @@ def collect_sv_records(bam, regions, references, max_records=SV_MAX_RECORDS, max
     if not limitations & {"query_limit", "record_limit"}:
         background = [(c, a, b, None) for c in sorted(searched) for a, b in searched[c]
                       if not any(start <= a and b <= end for start, end in covered[c])]
-        recover(collect(background))
-    return [records[key] for key in sorted(records)], dict(
+        streams = None
+        if budget is not None:
+            streams = background_streams(
+                bam, budget, background[:max_queries - queries], windows, covered)
+        recover(collect(background, streams=streams))
+    selected = {key: records[key] for key in sorted(records)}
+    audit = dict(
         searched_regions=[[c, a, b] for c in sorted(searched) for a, b in searched[c]],
         region_queries=region_queries, hop_queries=hops, queries=queries, records=len(records),
         limitations=sorted(limitations),
@@ -268,3 +360,6 @@ def collect_sv_records(bam, regions, references, max_records=SV_MAX_RECORDS, max
         **({"breakpoint_windows": [[c, a, b] for c in sorted(windows) for a, b in windows[c]]}
            if budget is not None else {}),
         genome_wide_competing_placements_assessed=False)
+    if budget is not None and not limitations & {"record_limit", "query_limit"}:
+        budget.completed_search = CompletedSearch(bam, plan, selected, deepcopy(audit))
+    return list(selected.values()), audit
