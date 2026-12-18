@@ -220,59 +220,58 @@ def _systematic_low_quality_columns(reads, min_flank_base_quality):
     agree on the same base. Stochastic per-read sequencing errors never satisfy
     both conditions and continue to trim cleanly.
     """
-    lowq_frags = defaultdict(set)
+    # Process all observations of a fragment together. A per-column set of
+    # every covering fragment can otherwise grow as depth times read length.
+    fragments = defaultdict(list)
     for read in reads:
-        qualities = getattr(read, "quality_scores", None)
-        blocks = read.reference_blocks
-        if qualities is None or not blocks:
-            continue
-        fid = _read_fragment_key(read)
-        for qs, qe, rs, re in blocks:
-            blen = qe - qs if (qe - qs) < (re - rs) else (re - rs)
-            for offset in range(blen):
-                q = qualities[qs + offset]
-                if q is not None and q < min_flank_base_quality:
-                    lowq_frags[rs + offset].add(fid)
+        if read.reference_blocks and getattr(read, "quality_scores", None) is not None:
+            fragments[_read_fragment_key(read)].append(read)
+
+    lowq = Counter()
+    for observations in fragments.values():
+        dips = set()
+        for read in observations:
+            qualities = read.quality_scores
+            for qs, qe, rs, re in read.reference_blocks:
+                for offset in range(min(qe - qs, re - rs)):
+                    q = qualities[qs + offset]
+                    if q is not None and q < min_flank_base_quality:
+                        dips.add(rs + offset)
+        lowq.update(dips)
 
     min_dip_frags = max(
         2,
         int(-(-_COLUMN_CONSENSUS_MIN_FRAGMENTS * _SYSTEMATIC_LOW_Q_MIN_DIP_FRACTION // 1)),
     )
-    candidates = {
-        gpos for gpos, fset in lowq_frags.items() if len(fset) >= min_dip_frags
-    }
-    if not candidates:
-        return {}
+    candidates = {pos for pos, count in lowq.items() if count >= min_dip_frags}
+    depth = Counter()
+    votes = Counter()
+    for observations in fragments.values():
+        if not candidates:
+            return {}
+        covered = set()
+        bases = set()
+        for read in observations:
+            for qs, qe, rs, re in read.reference_blocks:
+                for offset in range(min(qe - qs, re - rs)):
+                    pos = rs + offset
+                    if pos in candidates:
+                        covered.add(pos)
+                        bases.add((pos, read.sequence[qs + offset]))
+        votes.update(bases)
+        for pos in covered:
+            depth[pos] += 1
+            # The numerator is already final. A growing denominator can
+            # only lower this fraction, so a failed site cannot recover.
+            if lowq[pos] / depth[pos] < _SYSTEMATIC_LOW_Q_MIN_DIP_FRACTION:
+                candidates.remove(pos)
 
-    all_frags = defaultdict(set)
-    base_votes = defaultdict(lambda: defaultdict(set))
-    for read in reads:
-        qualities = getattr(read, "quality_scores", None)
-        blocks = read.reference_blocks
-        if qualities is None or not blocks:
-            continue
-        fid = _read_fragment_key(read)
-        seq = read.sequence
-        for qs, qe, rs, re in blocks:
-            blen = qe - qs if (qe - qs) < (re - rs) else (re - rs)
-            for offset in range(blen):
-                gpos = rs + offset
-                if gpos in candidates:
-                    all_frags[gpos].add(fid)
-                    base_votes[gpos][seq[qs + offset]].add(fid)
-
-    protected = {}
-    for gpos in candidates:
-        n_frags = len(all_frags[gpos])
-        if n_frags < _COLUMN_CONSENSUS_MIN_FRAGMENTS:
-            continue
-        if len(lowq_frags[gpos]) / n_frags < _SYSTEMATIC_LOW_Q_MIN_DIP_FRACTION:
-            continue
-        best_base, best_fset = max(
-            base_votes[gpos].items(), key=lambda kv: (len(kv[1]), kv[0])
-        )
-        if len(best_fset) / n_frags >= _SYSTEMATIC_LOW_Q_MIN_BASE_FRACTION:
-            protected[gpos] = best_base
+    best = {}
+    for (pos, base), count in votes.items():
+        if pos in candidates and depth[pos] >= _COLUMN_CONSENSUS_MIN_FRAGMENTS:
+            best[pos] = max(best.get(pos, (0, "")), (count, base))
+    protected = {pos: base for pos, (count, base) in best.items()
+                 if count / depth[pos] >= _SYSTEMATIC_LOW_Q_MIN_BASE_FRACTION}
     return protected
 
 

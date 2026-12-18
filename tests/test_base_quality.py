@@ -157,3 +157,19 @@ def test_legacy_identity_and_metadata_roundtrip():
     assert support["base_quality"]["unassessed"]["evidence_set_id"] is None
     with pytest.raises(ValueError, match="length"):
         AlleleRead("A", "C", "GT", "bad", quality_scores=[30])
+
+
+def test_long_read_quality_storage_and_legacy_pickles():
+    scores = tuple(range(256)) * 40
+    read = AlleleRead("A" * (len(scores) - 1), "C", "", "long", quality_scores=scores)
+    assert read.quality_scores == scores
+    assert read.with_compatible_transcript_ids(["tx"]).quality_scores == scores
+    assert isinstance(read.__getstate__()["_quality_scores"], bytes)
+    assert pickle.loads(pickle.dumps(read)).quality_scores == scores
+    state = read.__getstate__()
+    del state["_quality_scores"]
+    state["quality_scores"] = (None, 0, 255, 256) * (len(scores) // 4)
+    restored = AlleleRead.__new__(AlleleRead)
+    restored.__setstate__(state)
+    assert restored.quality_scores == state["quality_scores"]
+    assert pickle.loads(pickle.dumps(restored)).quality_scores == state["quality_scores"]

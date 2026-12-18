@@ -379,3 +379,23 @@ def test_varcode_14_9_native_ct_strands_and_ins_integration(tmp_path, monkeypatc
     assert real_tra.junctions[0][1].keeps == "right"
     tra_hyps = hypotheses_from_varcode(real_tra.effects())
     assert isinstance(tra_hyps, list)
+
+
+def test_systematic_columns_count_each_fragment_once_per_base_and_position():
+    from isovar.allele_read_helpers import _systematic_low_quality_columns
+
+    def observation(name, base="G", quality=5):
+        return AlleleRead("A", base, "C", name, reference_blocks=((0, 3, 12, 15),),
+                          quality_scores=(30, quality, 30))
+
+    first = observation("first")
+    second = observation("second")
+    third = observation("third", quality=30)
+    fourth = observation("fourth", quality=30)
+    reads = [first, second, first, third, fourth]
+    assert _systematic_low_quality_columns(reads, 10) == {13: "G"}
+    # A second placement of the first fragment can cast a distinct base
+    # vote but cannot add another fragment to the denominator.
+    assert _systematic_low_quality_columns(reads + [observation("first", "A")], 10) == {13: "G"}
+    assert _systematic_low_quality_columns(reads + [observation("fifth", quality=30)], 10) == {}
+    assert _systematic_low_quality_columns([first, first, second], 10) == {}
