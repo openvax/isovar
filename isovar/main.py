@@ -18,7 +18,9 @@ from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack
 import multiprocessing
 import os
+from pathlib import Path
 import pickle
+import sys
 
 from pysam import AlignmentFile
 from varcode import GermlineContext, VariantCollection, load_vcf
@@ -96,6 +98,54 @@ def _assess_and_select(creator, variant, read_evidence, transcript_id_whitelist)
             transcript_id_whitelist=transcript_id_whitelist)
     assessment = creator.assess_variant_reads(variant, read_evidence.alt_reads, transcript_id_whitelist)
     return assessment, creator.protein_sequences_from_assessment(assessment)
+
+
+def linux_worker_budget(requested, *, proc=Path("/proc"), cgroup=Path("/sys/fs/cgroup")):
+    """Bound spawned workers by available RAM and visible Linux memory limits.
+
+    Each spawned interpreter can independently load the sequence dictionaries
+    and ORF index. On GRCh38 the COLO829 serial run alone used over 4 GiB.
+    Estimate 4 GiB per worker and reserve 1 GiB for the parent and results.
+    This is a concurrency estimate, not an allocation limit.
+    """
+    available = []
+    gib = 1024 ** 3
+    try:
+        for line in (proc / "meminfo").read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                available.append(int(line.split()[1]) * 1024)
+                break
+    except (OSError, ValueError, IndexError):
+        pass
+
+    # A container may see host-wide MemAvailable. Inspect both its own
+    # cgroup and enclosing limits, including cgroup namespaces rooted at /.
+    groups = [cgroup]
+    try:
+        for line in (proc / "self/cgroup").read_text().splitlines():
+            if line.startswith("0::/") and ".." not in Path(line[3:]).parts:
+                for part in Path(line[4:]).parts:
+                    groups.append(groups[-1] / part)
+    except OSError:
+        pass
+    for group in groups:
+        try:
+            limit = int((group / "memory.max").read_text())
+        except (OSError, ValueError):  # "max" means no limit at this level.
+            continue
+        # Account for resident anonymous memory, without counting potentially
+        # reclaimable file cache from earlier BAM reads against the pool.
+        try:
+            for line in (group / "memory.stat").read_text().splitlines():
+                if line.startswith("anon "):
+                    limit -= int(line.split()[1])
+                    break
+        except (OSError, ValueError, IndexError):
+            pass
+        available.append(limit)
+    if not available:
+        return requested
+    return min(requested, max(1, (min(available) - gib) // (4 * gib)))
 
 
 def _partition_indexed_variants(variants, num_workers):
@@ -429,12 +479,13 @@ def run_isovar(
         filtering, assembly, translation, or phasing.
 
     num_workers : int
-        Number of worker processes used to parallelize independent per-variant
+        Maximum worker processes used to parallelize independent per-variant
         read collection, assembly, and translation (default ``1``, serial).
         Cross-variant phasing, germline phasing, input ordering, fragment
         identities, and competing paths are preserved identically across worker
         counts. Workers open BAM/CRAM handles with 1 htslib decompression
-        thread each to bound total CPU usage.
+        thread each to bound total CPU usage. On Linux the pool can be reduced
+        to fit available memory (including cgroup v2 limits).
 
     germline_variants : varcode.GermlineContext, varcode.VariantCollection, iterable of varcode.Variant, path-like, sequence of paths, or None
         Variants from a matched normal sample, a ``varcode.GermlineContext``,
@@ -659,7 +710,13 @@ def run_isovar(
             and len(small_variants) > 1
             and worker_alignment_spec is not None
         ):
-            chunks = _partition_indexed_variants(small_variants, num_workers)
+            requested = min(num_workers, len(small_variants))
+            workers = linux_worker_budget(requested) if sys.platform == "linux" else requested
+            if workers < requested:
+                logger.warning(
+                    "Reducing RNA workers from %d to %d for available Linux memory "
+                    "(estimated 4 GiB per worker plus 1 GiB for the parent).", requested, workers)
+            chunks = _partition_indexed_variants(small_variants, workers)
             if len(chunks) > 1:
                 payloads = [
                     (

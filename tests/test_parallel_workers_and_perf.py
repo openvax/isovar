@@ -292,3 +292,32 @@ def test_num_workers_equivalence_input_order_phasing_and_germline(tmp_path):
         "--num-workers", "2", "--output", str(out2),
     ])
     pd.testing.assert_frame_equal(pd.read_csv(out1), pd.read_csv(out2))
+
+
+def test_worker_budget_uses_available_memory_and_nested_cgroup_limits(tmp_path):
+    from isovar.main import linux_worker_budget
+
+    proc, group = tmp_path / "proc", tmp_path / "cgroup"
+    (proc / "self").mkdir(parents=True)
+    (group / "job" / "task").mkdir(parents=True)
+    gib = 1024 ** 3
+
+    def budget(n=32):
+        return linux_worker_budget(n, proc=proc, cgroup=group)
+
+    assert budget() == 32
+    (proc / "meminfo").write_text(f"MemAvailable: {33 * gib // 1024} kB\n")
+    assert budget() == 8
+    (proc / "self/cgroup").write_text("0::/job/task\n")
+    (group / "memory.max").write_text("max\n")
+    (group / "job/memory.max").write_text(str(10 * gib))
+    (group / "job/task/memory.max").write_text(str(12 * gib))
+    assert budget() == 2
+    assert budget(1) == 1
+    (group / "job/memory.stat").write_text(f"anon {2 * gib}\nfile {gib}\n")
+    assert budget() == 1
+    (proc / "self/cgroup").write_text("0::/\n")
+    (group / "memory.max").write_text(str(10 * gib))
+    assert budget() == 2
+    (group / "memory.max").write_text(str(6 * gib))
+    assert budget() == 1

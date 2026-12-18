@@ -71,9 +71,9 @@ def make_isovar_arg_parser(**kwargs):
         "--num-workers",
         type=positive_int,
         default=1,
-        help="Number of worker processes for parallel per-variant read collection, "
+        help="Maximum worker processes for parallel per-variant read collection, "
              "assembly, and translation (default %(default)s, serial; preserves exact "
-             "input order and cross-variant phasing).",
+             "input order and cross-variant phasing). Linux may reduce the pool for available memory.",
     )
     return parser
 
