@@ -1065,7 +1065,7 @@ def test_retained_unannotated_sv_does_not_block_mixed_export(tmp_path, monkeypat
     def broken_lookup(*args, **kwargs):
         raise ValueError("annotation database error")
 
-    monkeypatch.setattr(type(results[0]), "overlapping_gene_names", broken_lookup)
+    monkeypatch.setattr(type(results[0]), "overlapping_genes", broken_lookup)
     with pytest.raises(ValueError, match="annotation database error"):
         results[0].to_record()
 

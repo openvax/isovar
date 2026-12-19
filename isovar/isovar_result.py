@@ -450,11 +450,15 @@ class IsovarResult:
                           "num_overlapping_transcripts", "num_overlapping_coding_transcripts")
         annotation_status = "available"
         try:
+            # Serialize each pair from the same ordered genes. The public
+            # overlapping_gene_ids() set has no positional correspondence.
+            genes = self.overlapping_genes(only_coding=False)
+            coding = [g for g in genes if g.is_protein_coding]
             overlaps = dict(
-                overlapping_gene_names=";".join(self.overlapping_gene_names(only_coding=False)),
-                overlapping_gene_ids=";".join(self.overlapping_gene_ids(only_coding=False)),
-                overlapping_coding_gene_names=";".join(self.overlapping_gene_names(only_coding=True)),
-                overlapping_coding_gene_ids=";".join(self.overlapping_gene_ids(only_coding=True)),
+                overlapping_gene_names=";".join(g.name for g in genes),
+                overlapping_gene_ids=";".join(g.id for g in genes),
+                overlapping_coding_gene_names=";".join(g.name for g in coding),
+                overlapping_coding_gene_ids=";".join(g.id for g in coding),
             )
             counts = {key: getattr(self, key) for key in overlap_counts}
         except InvalidContigError:
