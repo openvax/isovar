@@ -17,7 +17,7 @@ placement exists (insertions, soft clips, junction homology).
 """
 
 from collections import defaultdict
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any
 
@@ -139,9 +139,7 @@ class _SvConfig:
         )
 
     def dense_options(self) -> dict[str, Any]:
-        options = {item.name: getattr(self, item.name) for item in fields(self)}
-        options["regions"] = tuple(self.regions)
-        return options
+        return {item.name: getattr(self, item.name) for item in fields(self)}
 
     def parameters_dict(self) -> dict[str, Any]:
         return dict(
@@ -199,6 +197,7 @@ class _SeedSearchState:
     pruned: list[Any] = field(default_factory=list)
     notes: set[str] = field(default_factory=set)
     seed_rows: list[dict[str, Any]] = field(default_factory=list)
+    pending: list[tuple[dict[str, Any], Any, Any]] = field(default_factory=list)
     reconstruction_scopes: defaultdict[Any, set[str]] = field(
         default_factory=lambda: defaultdict(set)
     )
@@ -516,6 +515,18 @@ def _extend_seed_paths(
                 state.pruned.append(branch)
 
 
+def _deferred_seeds(collected, config, state, relation, key, ids):
+    """Materialize a single supported junction in priority order."""
+    if len(ids) > config.max_extension_segments:
+        state.notes.add("seed_segment_limit")
+    chosen = sorted(ids)[:config.max_extension_segments]
+    observations = [o for identity in chosen for o in collected.store.build(identity)]
+    if relation == "regional_retained_intron":
+        return retained_intron_seeds(observations, key)
+    return sv_path_seeds(observations, collected.event, collected.annotated, collected.anchored,
+                         collected.competing, key=key)
+
+
 def _seed_and_extend_paths(collected: _SvCollected, config: _SvConfig) -> _SeedSearchState:
     """Seed candidate paths from event/regional junctions and extend through overlaps."""
     store = collected.store
@@ -551,22 +562,15 @@ def _seed_and_extend_paths(collected: _SvCollected, config: _SvConfig) -> _SeedS
         for k, (relation, key, ids) in enumerate(queue):
             if len(state.paths) >= config.max_paths:
                 state.notes.add("path_limit")
-                state.seed_rows.extend(dict(relation=rel, left=list(left), right=list(right),
-                                            fragments=len({i[:2] for i in seg_ids}), unexplored=True, paths=[])
-                                       for rel, (left, right), seg_ids in queue[k:])
+                for rel, join, seg_ids in queue[k:]:
+                    row = dict(relation=rel, left=list(join[0]), right=list(join[1]),
+                               fragments=len({i[:2] for i in seg_ids}), unexplored=True, paths=[])
+                    state.seed_rows.append(row)
+                    if (config.dense_support and config.assemble and rel != "regional_retained_intron"
+                            and len(state.pending) < config.max_paths):
+                        state.pending.append((row, join, seg_ids))
                 return
-            if len(ids) > config.max_extension_segments:
-                state.notes.add("seed_segment_limit")
-            chosen = sorted(ids)[:config.max_extension_segments]
-            obs_batch = [o for identity in chosen for o in store.build(identity)]
-            if relation == "regional_retained_intron":
-                yield retained_intron_seeds(obs_batch, key), True
-            else:
-                yield sv_path_seeds(
-                    obs_batch,
-                    collected.event, collected.annotated, collected.anchored,
-                    collected.competing, key=key,
-                ), True
+            yield _deferred_seeds(collected, config, state, relation, key, ids), True
 
     thresholds = config.thresholds
     for batch, gated in batches():
@@ -625,12 +629,64 @@ def _seed_and_extend_paths(collected: _SvCollected, config: _SvConfig) -> _SeedS
     return state
 
 
+def _cover_pending_junctions(collected, state, config, results, max_read_length):
+    """Trade surplus dense assemblies for distinct, naturally ended splice paths."""
+    ordinary = ("splice_ambiguous_event_junction", "regional_novel_junction")
+    # Keep every nominated path, the first assembly of each seed, every
+    # potential full-read witness, annotated translation and exploratory ORF.
+    slots = [
+        path for (path, (rows, _)), result in zip(state.paths.items(), results, strict=True)
+        if result["event_linkage"]["status"] in ordinary and len(path[0]) > max_read_length
+        and not result["translations"] and not result["exploratory_orfs"]["candidates"]
+        and all(r["relation"] in ordinary and r["paths"][0] != result["path_id"] for r in rows)
+    ]
+    if not slots:
+        return False
+    spanning = replace(config, assemble=False)
+    changed = False
+    for row, key, ids in state.pending:
+        if not slots:
+            break
+        batch = _deferred_seeds(collected, config, state, row["relation"], key, ids)
+        if not batch:
+            continue
+        core, seed = batch[0]
+        if len(seed["fragments"]) < config.min_alternative_fragments:
+            continue
+        if any(contains_seed(path, core) for path in state.paths):
+            continue
+        # Do not give the assembler a one-path cap. That can stop a path
+        # at a two-base fork and make it look fully witnessed.
+        one = _SeedSearchState()
+        _extend_seed_paths(core, seed, row, store=collected.store, config=spanning, state=one)
+        path = next((p for p in one.paths
+                     if all(reason == "observations_end" for _, reason in one.end_reasons[p])), None)
+        if path is None:
+            continue
+        removed = slots.pop()
+        del state.paths[removed], state.reconstruction_scopes[removed], state.end_reasons[removed]
+        row.pop("unexplored")
+        row.update(left=list(core[1][0]), right=list(core[1][-1]), unplaced_bases=core[0][1:-1],
+                   kinds=sorted(seed["kinds"]), fragments=len(seed["fragments"]),
+                   reads=len({o.identity for o, _ in seed["observations"]}))
+        state.paths[path] = one.paths[path]
+        state.reconstruction_scopes[path] = one.reconstruction_scopes[path]
+        state.end_reasons[path] = one.end_reasons[path]
+        state.notes.update(one.notes)
+        changed = True
+    if changed:
+        state.notes.add("regional_alternatives_limited")
+        for row in state.seed_rows:
+            row["paths"].clear()
+    return changed
+
+
 def _build_sv_path_results(
         collected: _SvCollected,
         state: _SeedSearchState,
         config: _SvConfig,
 ) -> _SvPathResults:
-    """Score, annotate, and rank reconstructed SV paths and gather cited original reads."""
+    """Score paths in discovery order and gather cited original reads."""
     store = collected.store
     event = collected.event
     inclusion_thresholds = config.inclusion_thresholds
@@ -671,10 +727,6 @@ def _build_sv_path_results(
             if result["path_id"] not in row["paths"]:
                 row["paths"].append(result["path_id"])
         used.update(evidence)
-    rank = {status: i for i, status in enumerate(LINKAGE_STATUSES)}
-    results.sort(key=lambda r: (rank.get(r["event_linkage"]["status"], len(rank)),
-                                -max([j["direct_support"]["fragments"] for j in r["junctions"]], default=0),
-                                r["sequence"], r["path_id"]))
     record_ids = {rid for o in used.values() for rid in o.records}
     cited_reads = {rid: r for identity in {o.identity for o in used.values()}
                    for r in store.groups[identity] if (rid := sam_record_id(r)) in record_ids}
@@ -690,6 +742,10 @@ def _build_sv_result(
     """Assemble the serialized ``isovar.sv_rna_candidates.v5`` result dictionary."""
     store = collected.store
     results = path_results.results
+    rank = {status: i for i, status in enumerate(LINKAGE_STATUSES)}
+    results.sort(key=lambda r: (rank.get(r["event_linkage"]["status"], len(rank)),
+                                -max([j["direct_support"]["fragments"] for j in r["junctions"]], default=0),
+                                r["sequence"], r["path_id"]))
     best = next((s for s in LINKAGE_STATUSES if s in {r["event_linkage"]["status"] for r in results}), None)
     return dict(
         schema="isovar.sv_rna_candidates.v5",
@@ -904,12 +960,23 @@ def reconstruct_sv_rna(bam, *, event_id, reference_name, donor, acceptor, region
     if config.dense_support:
         from .sv_rna_dense import reconstruct_dense_sv_rna
 
-        return reconstruct_dense_sv_rna(bam, config.dense_options())
+        config.regions = tuple(config.regions)
+        return reconstruct_dense_sv_rna(bam, config)
+    return discover_sv_rna(bam, config)
+
+
+def discover_sv_rna(bam, config, *, max_read_length=None):
+    """Discover paths on an indexed library or its dense representatives."""
 
     config.check_budget()
     collected = _collect_sv_observations(bam, config)
     state = _seed_and_extend_paths(collected, config)
     path_results = _build_sv_path_results(collected, state, config)
+    if (max_read_length and state.pending
+            and _cover_pending_junctions(collected, state, config, path_results.results, max_read_length)):
+        # Additional segments are now visible to all paths. Refresh witnesses
+        # and citations before dense support recounts the original library.
+        path_results = _build_sv_path_results(collected, state, config)
     result = _build_sv_result(config, collected, state, path_results)
     config.check_budget()
     return result

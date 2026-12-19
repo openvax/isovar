@@ -594,6 +594,16 @@ first priority, followed by breakpoint and exon-anchored clips, and representati
 reserved for distinct full-sequence/placement groups. A late event need not
 fall within the first `--max-records` records.
 
+When dense assembly fills `--max-paths`, Isovar checks up to that many
+deferred splice junctions using only observations spanning each junction.
+It can replace a secondary regional assembly with a naturally ended path for
+an unrepresented junction. It keeps the first assembly of each seed, all
+event-linked paths, annotated translations, exploratory ORFs and paths short
+enough to be spanned by an original read. The report retains `path_limit`
+and adds `regional_alternatives_limited` when a replacement occurs.
+Complete-input support is recounted for the retained set. A regional splice
+alone provides no evidence of somatic causation.
+
 Grouping is automatic. Different names, qualities and cell/UMI labels do not
 consume another group, but even a single sequence difference, another placement
 or partial coverage remains distinct. Each group contributes original

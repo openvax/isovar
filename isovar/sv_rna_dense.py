@@ -29,7 +29,7 @@ from .rna_observation import (
 )
 from .rna_path_assembly import SEQUENCE_BRIDGE_BASES
 from .rna_path_geometry import interval_contains, merge_intervals, reverse_position
-from .sv_rna import reconstruct_sv_rna
+from .sv_rna import discover_sv_rna
 from .sv_rna_event import (
     OrientedAdjacency,
     SvObservationStore,
@@ -122,6 +122,7 @@ def _group_signatures(identity, records):
 
 def _select(groups, db, options, collector, spans, event, annotated, exonic):
     priorities = {}
+    max_read_length = 0
     db.execute('CREATE TABLE alleles (group_id INTEGER PRIMARY KEY, priority INTEGER, signature BLOB, '
                'structure BLOB, UNIQUE (priority, signature))')
     db.execute('CREATE TABLE discovery (rg TEXT, name TEXT, segment INTEGER, group_id INTEGER, size INTEGER)')
@@ -129,6 +130,7 @@ def _select(groups, db, options, collector, spans, event, annotated, exonic):
     for template in groups.templates(regions):
         members = defaultdict(list)
         for read in template:
+            max_read_length = max(max_read_length, read.infer_read_length() or read.query_length or 0)
             members[segment_identity(read)].append(read)
         for identity, records in members.items():
             if not any(a < end and start < b for read in records for a, b in read.get_blocks()
@@ -157,7 +159,7 @@ def _select(groups, db, options, collector, spans, event, annotated, exonic):
     db.commit()
     total = db.execute('SELECT coalesce(sum(size), 0) FROM discovery').fetchone()[0]
     selected, details = _select_group_representatives(groups, db, options)
-    return selected, total, details
+    return selected, total, details, max_read_length
 
 
 def _select_group_representatives(groups, db, options):
@@ -421,14 +423,13 @@ def _support(groups, result, collector, event, annotated, options, exonic=None):
     return dict(reasons)
 
 
-def reconstruct_dense_sv_rna(bam, options):
+def reconstruct_dense_sv_rna(bam, config):
     """Discover bounded hypotheses and recount their witnesses across the input."""
-    options = dict(options)
+    options = config.dense_options()
     scratch = options.pop('scratch_dir')
     library_index = options.pop('library_index')
     read_filter_identity = options.pop('read_filter_identity')
     group_limit = options['max_evidence_groups']
-    options['dense_support'] = False
     collector = options['read_collector']
     spans = _search_regions(bam, options)
     models = [TranscriptPathModel(r) for r in options['references']]
@@ -447,7 +448,7 @@ def reconstruct_dense_sv_rna(bam, options):
                 reference_name=options['reference_name'], read_filter_identity=read_filter_identity))
             statistics = groups.statistics
             exonic = _exonic(options['references']) if options['exon_anchored_clips'] else None
-            selected, available, grouping = _select(groups, db, options, collector, spans, event, annotated, exonic)
+            selected, available, grouping, max_read_length = _select(groups, db, options, collector, spans, event, annotated, exonic)
             unsorted, discovery = str(Path(directory) / 'discovery.unsorted.bam'), str(Path(directory) / 'discovery.bam')
             with pysam.AlignmentFile(unsorted, 'wb', header=bam.header) as output:
                 for read in selected:
@@ -457,7 +458,7 @@ def reconstruct_dense_sv_rna(bam, options):
             pysam.sort('--no-PG', '-o', discovery, unsorted)
             pysam.index(discovery)
             with pysam.AlignmentFile(discovery) as discovery_bam:
-                result = reconstruct_sv_rna(discovery_bam, **dict(options, max_evidence_groups=None))
+                result = discover_sv_rna(discovery_bam, config, max_read_length=max_read_length)
             support_notes = _support(groups, result, collector, event, annotated, options, exonic)
             result['parameters']['dense_support'] = True
             result['parameters']['max_evidence_groups'] = group_limit
