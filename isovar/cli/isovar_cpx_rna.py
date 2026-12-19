@@ -1,4 +1,4 @@
-"""Assemble observed RNA between flanking exons for unresolved CPX records in a VCF."""
+"""Assemble RNA across CPX intervals and compare paths with annotated transcripts."""
 
 from .commands import run_dataframe_command
 from .output_args import add_output_args
@@ -44,7 +44,12 @@ def cpx_dataframe(args):
                     sequence=path.get("sequence", ""), spanning_fragments=path.get("spanning_fragments"),
                     blocks=";".join(f"{i}-{j}={c}:{a}-{b}{strand}"
                                     for i, j, c, a, b, strand in path.get("blocks", ())),
-                    limitations=";".join(result["limitations"])))
+                    limitations=";".join(result["limitations"]),
+                    reference_status=path.get("reference_status", "unassessed"),
+                    reference_match_ids=";".join(path.get("reference_match_ids", ())),
+                    sequence_only_match_ids=";".join(path.get("sequence_only_match_ids", ())),
+                    sequence_difference_ids=";".join(path.get("sequence_difference_ids", ())),
+                    unassessed_reference_ids=";".join(path.get("unassessed_reference_ids", ()))))
     return pd.DataFrame(rows)
 
 
