@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.9.1
+
+- Include matched-normal RNA counts and coverage status in `isovar protein-hypotheses` tables when `--normal-bam` is supplied (#851).
+
 ## 2.9.0
 
 - Report optional matched-normal RNA counts from a separate BAM or CRAM for small variants in `isovar run` and the Python API (#851, item 4).

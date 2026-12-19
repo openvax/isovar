@@ -17,13 +17,14 @@ from .filter_args import filter_threshold_dict_from_args
 from .input_args import add_sample_id_arg, add_source_arg
 from .main_args import make_isovar_arg_parser, run_isovar_from_parsed_args
 from .output_args import add_log_level_arg, add_output_file_arg
-from .rna_args import alignment_file_from_args, read_collector_from_args
+from .rna_args import add_normal_rna_args, alignment_file_from_args, read_collector_from_args
 from .validation import CommandInputError, check_outputs, input_error
 
 logger = get_logger(__name__)
 
 parser = make_isovar_arg_parser(description=__doc__)
 add_base_quality_args(parser)
+add_normal_rna_args(parser)
 parser.set_defaults(max_protein_sequences_per_variant=0)
 add_log_level_arg(parser)
 _group = parser.add_argument_group("Protein hypothesis export")

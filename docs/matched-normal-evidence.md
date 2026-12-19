@@ -36,6 +36,27 @@ With `--rna-multiple-samples` or a multi-sample manifest, supply a path such as
 or use the same placeholder. Technical tumor libraries grouped into one sample
 share one control. Keep every control outside the tumor library list.
 
+### Matched control columns in protein tables
+
+With `--normal-bam`, the standalone protein hypothesis TSV includes the
+control source, assessment status and alternate, reference and other read
+counts. All translations for a locus repeat its control counts. Count the
+locus once when summarizing normal support. A blank count means the locus
+was unassessed. Check `normal_rna_status` to distinguish no coverage from
+observed reference support.
+
+## Supply normal DNA for annotation and phasing
+
+Use `--germline-vcf` for normal DNA calls. By default the loader selects
+somatic spans and breakend mates with 10,000 flanking bases on each side.
+Set `--germline-window-bp all` for distant alleles or a patient-wide
+proteome screen. This can require substantially more memory.
+
+An exact shared allele remains in the annotation context and cannot act
+as an independent phasing observation. Use `--germline-overlap drop` to
+remove it from the normal baseline or `--germline-overlap error` to stop.
+Other alternate alleles at the same site remain eligible.
+
 ## Assess normal DNA variant calls
 
 `isovar normal-evidence` assesses literal nominated alleles against an explicit

@@ -14,6 +14,11 @@ isovar protein-hypotheses --vcf variants.vcf --bam tumor-rna.bam \
     --sample-id tumor-1 --output tumor-1.tsv
 ```
 
+With matched-normal RNA, add `--normal-bam normal-rna.bam` and, for a
+detached CRAM, `--normal-cram-reference reference.fa`. The
+[control columns](matched-normal-evidence.md#matched-control-columns-in-protein-tables)
+apply to each small variant and repeat on every translation row for that variant.
+
 Omitting `--output` writes just `isovar-protein-hypotheses.tsv`. Each row
 contains a translation. Variants without a reconstructed hypothesis still
 have a row with blank protein and translation fields. Read and fragment
