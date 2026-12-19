@@ -165,6 +165,7 @@ _LAZY_EXPORTS = {
     "FusionReference": (".fusion", "FusionReference"),
     "FusionTranscript": (".fusion", "FusionTranscript"),
     "reconstruct_fusion": (".fusion", "reconstruct_fusion"),
+    "reconstruct_cpx_rna": (".cpx_rna", "reconstruct_cpx_rna"),
     "reconstruct_sv_rna": (".sv_rna", "reconstruct_sv_rna"),
     "SVSearchBudget": (".sv_rna_collection", "SVSearchBudget"),
     "SVBudgetExceeded": (".sv_rna_collection", "SVBudgetExceeded"),

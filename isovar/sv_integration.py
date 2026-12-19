@@ -370,9 +370,11 @@ def _load_sv_source_records_with_info(
             item_info = merged_record_info.get(item)
             if not _has_resolved_sv_adjacencies(item, vcf_info=item_info):
                 logger.warning(
-                    "Skipping unresolved structural variant %s (%s)",
+                    "Skipping unresolved structural variant %s (%s)%s",
                     getattr(item, "short_description", item),
                     getattr(item, "sv_type", "SV"),
+                    ". Use isovar cpx-rna to inspect flanking exons"
+                    if getattr(item, "sv_type", None) == "CPX" else "",
                 )
                 continue
             if resolved_genome is None and getattr(item, "genome", None) is not None:

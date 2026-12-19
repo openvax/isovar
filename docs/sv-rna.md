@@ -809,3 +809,33 @@ comparisons must show a change. Noncoding alternatives can still make a
 candidate ambiguous. Paths can share fragments, so never add counts across
 paths. The review leaves the DNA prediction, event filters and ranking
 unchanged. RNA alone cannot demonstrate translation or SV causation.
+
+## Assemble RNA across a complex interval
+
+A complex SV (CPX) may report a span without specifying which ends join.
+Use `isovar cpx-rna` with an indexed RNA alignment and a VCF. The command
+selects complex records and writes a TSV by default.
+
+```bash
+isovar cpx-rna --vcf calls.vcf --genome GRCh38 --bam tumor.bam -o paths.tsv
+```
+
+In Python, pass the open alignment and a genome-bound Varcode call to
+`isovar.reconstruct_cpx_rna(bam, variant)`. Varcode's `exon_contexts()`
+supplies the nearest outside exons in transcript order. Isovar searches
+up to 1,000 bases at either end of each flanking and intersected exon,
+then extends observed sequence through exact placed overlaps. Each path
+includes an anchor in each outside exon. No reference sequence fills gaps.
+
+`blocks` gives zero-based half-open query and genomic intervals with strand.
+The VCF start and end remain one-based. `spanning_fragments` counts distinct
+read-group and query-name pairs with the entire reported sequence and
+placement on one segment. A path assembled across overlaps can have zero.
+The same fragment may support several transcript models or placements.
+Ordinary exon joins can connect the flanks. Event linkage stays unresolved
+and this command makes no protein prediction.
+
+Missing flanks or contigs and hard search limits produce `unassessed`.
+Check `limitations` for truncated searches. A sample without eligible reads,
+a region without coverage and a search without a spanning path have separate
+statuses. None establishes absence of expression.
