@@ -681,6 +681,10 @@ original reads omitted during upstream acquisition, filtering or processing.
 
 ### COLO829 stress test with 547,228 original alignments
 
+Use Isovar 2.10.1 to reproduce the historical candidate and witness digests
+below. Starting in 2.11.0, dense assembly can redistribute slots when the
+path cap is reached. See [which records discovery uses](#which-records-discovery-uses).
+
 For [#568](https://github.com/openvax/isovar/issues/568), we nominated SV3 at
 CNIH3 and deliberately included 7 Mb of background. All six runs found 418,584
 eligible evidence groups. Each support pass examined all 547,228 records.
