@@ -281,3 +281,34 @@ def test_second_segment_can_find_its_first_segment_mate(tmp_path):
         reads.extend([left, right])
     result, = results_for(tmp_path, reads, germline=(MATE_GERMLINE,))
     assert IsovarReadPhasing([result]).in_cis(SOMATIC, MATE_GERMLINE) is True
+
+
+def test_matched_dna_table_resolves_baseline_before_retaining_reads(tmp_path, monkeypatch):
+    import isovar.main as main
+
+    reads = [read("alt%d" % i, "G", "C") for i in range(3)]
+    path = write_bam(tmp_path / "table.bam", reads)
+    variants = [SOMATIC, DISTANT]
+    options = dict(germline_variants=[GERMLINE], nc_orf_catalog=False)
+    expected = run_isovar(variants, str(path), **options)
+    assert expected[1]._has_deferred_predicted_effect
+    expected_rows = [r.to_record() for r in expected]
+
+    calls = []
+    predict = main.top_varcode_effect
+    collect = ReadCollector.read_evidence_generator
+
+    def prediction(*args, **kwargs):
+        calls.append(("DNA", kwargs["variant"]))
+        return predict(*args, **kwargs)
+
+    def collection(*args, **kwargs):
+        calls.append(("RNA", None))
+        return collect(*args, **kwargs)
+
+    monkeypatch.setattr(main, "top_varcode_effect", prediction)
+    monkeypatch.setattr(ReadCollector, "read_evidence_generator", collection)
+    results = run_isovar(variants, str(path), retain_rna_assessment=False, **options)
+    assert calls[:3] == [("DNA", SOMATIC), ("DNA", DISTANT), ("RNA", None)]
+    assert [r.to_record() for r in results] == expected_rows
+    assert results[0].germline_read_evidence[GERMLINE].alt_read_names == {"alt0", "alt1", "alt2"}

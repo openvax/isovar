@@ -82,11 +82,13 @@ def protein_reading_frame_keys(protein_sequence):
     window size, or noisy upstream RNA indels.
 
     Returns an empty ``frozenset`` when translations lack reference-context
-    metadata (e.g. synthetic test stubs or SV-RNA translations).
+    metadata. For annotated SVs the oriented adjacency view replaces strand
+    and phase is measured at the observed departure from the coding model.
     """
     keys = set()
     for translation in getattr(protein_sequence, "translations", ()) or ():
         if getattr(translation, "is_sv_translation", False):
+            keys.update(getattr(translation, "reading_frame_keys", ()))
             continue
         context = getattr(translation, "reference_context", None)
         if context is None:
@@ -105,8 +107,7 @@ def distinct_reading_frame_protein_sequences(protein_sequences):
     """Return the highest-ranked protein sequence per distinct coding reading frame.
 
     Preserves input rank order. For single-frame loci (and candidates lacking
-    annotated reading-frame metadata such as SV-RNA translations or synthetic
-    stubs), returns at most ``[protein_sequences[0]]``. For multi-reading-frame
+    annotated reading-frame metadata such as synthetic stubs), returns at most ``[protein_sequences[0]]``. For multi-reading-frame
     loci (such as ``CDKN2A`` ``p16INK4a`` / ``p14ARF``), returns the top-ranked
     mutant representative for each distinct expressed coding reading frame.
     """
@@ -115,6 +116,17 @@ def distinct_reading_frame_protein_sequences(protein_sequences):
         return []
     first = protein_sequences[0]
     first_keys = protein_reading_frame_keys(first)
+    if any(getattr(t, "is_sv_translation", False) for t in getattr(first, "translations", ()) or ()):
+        # A single SV protein can represent several frames. An exploratory
+        # leader has no annotated frame and must not suppress annotated ones.
+        selected = [first]
+        seen_frames = set(first_keys)
+        for protein in protein_sequences[1:]:
+            keys = protein_reading_frame_keys(protein)
+            if protein.contains_mutation and keys - seen_frames:
+                seen_frames.update(keys)
+                selected.append(protein)
+        return selected
     if len(first_keys) != 1 or not first.contains_mutation:
         return [first]
     seen_frames = set(first_keys)

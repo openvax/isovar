@@ -164,6 +164,13 @@ def test_consensus_alignment_filter_threshold_and_fragment_dedup():
     assert filtered_6v1 is not None
     assert len(filtered_6v1.reads) == 6
     assert "shift0" not in filtered_6v1.read_names
+    # A locus with many transcript contexts must not allocate a full support
+    # set per transcript. A stricter coverage or consensus policy must still run.
+    for _ in range(20):
+        assert vs_6v1.filter_to_consensus_alignment(reverse=False, min_coverage=2) is filtered_6v1
+    assert vs_6v1.filter_to_consensus_alignment(reverse=False, min_coverage=7) is None
+    assert vs_6v1.filter_to_consensus_alignment(reverse=False, min_consensus_numerator=19) is None
+    assert "_consensus_cache" not in vs_6v1.__getstate__()
     assert aligned_reference_prefix(filtered_6v1, context) == (prefix, prefix, 0, 0)
 
     # 10 vs 5 (66.7% < 85%) -> genuine competing alignment still rejected.

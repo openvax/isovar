@@ -23,6 +23,9 @@ interior) or the entire sequence may be discarded (if a variant base falls
 below the threshold).
 """
 
+from dataclasses import dataclass
+from itertools import compress
+
 import numpy as np
 
 
@@ -53,6 +56,22 @@ def _iter_merged_spans(flat_spans):
     yield cur_lo, cur_hi
 
 
+@dataclass(frozen=True, slots=True)
+class _ReadMask:
+    """Exact support using one bit per read in a shared, locus-local pool."""
+
+    pool: tuple
+    mask: int
+
+    def __len__(self):
+        return self.mask.bit_count()
+
+    def __iter__(self):
+        packed = self.mask.to_bytes((self.mask.bit_length() + 7) // 8, "little")
+        flags = np.unpackbits(np.frombuffer(packed, dtype=np.uint8), bitorder="little")
+        return compress(self.pool, flags.tobytes())
+
+
 class VariantSequence(ValueObject):
     """
     Representation of a cDNA sequence containing a mutation
@@ -68,11 +87,12 @@ class VariantSequence(ValueObject):
         # since we often want to look at prefix+alt+suffix, let's cache it
         "sequence",
         # reads which were used to determine this sequences
-        "reads",
+        "_read_support",
         # intersection of classified transcript paths supporting this sequence
         "compatible_transcript_ids",
         # private slots are derived from reads, not part of value identity
         "_coverage_cache",
+        "_consensus_cache",
         "_aligned_positions_cache",
         "_aligned_position_counts_cache",
         "_source_alignments_cache",
@@ -84,10 +104,10 @@ class VariantSequence(ValueObject):
         self.alt = alt
         self.suffix = suffix
         self.sequence = prefix + alt + suffix
-        self.reads = frozenset(reads)
+        self.reads = reads
         self._source_alignments_cache = alignment_constraints(self.reads)
         compatible_ids = None
-        for read in self.reads:
+        for read in self._read_support:
             ids = getattr(read, "compatible_transcript_ids", None)
             if ids is not None:
                 if compatible_ids is None:
@@ -116,7 +136,10 @@ class VariantSequence(ValueObject):
         instance.alt = alt
         instance.suffix = suffix
         instance.sequence = prefix + alt + suffix
-        instance.reads = reads if type(reads) is frozenset else frozenset(reads)
+        if isinstance(reads, _ReadMask):
+            instance._read_support = reads
+        else:
+            instance.reads = reads
         instance.compatible_transcript_ids = compatible_transcript_ids
         instance._source_alignments_cache = source_alignments
         instance._coverage_cache = coverage_cache
@@ -124,6 +147,15 @@ class VariantSequence(ValueObject):
         instance._aligned_position_counts_cache = None
         instance._hash_cache = None
         return instance
+
+    @property
+    def reads(self):
+        """Return the original immutable read set, expanding dense masks on demand."""
+        return frozenset(self._read_support)
+
+    @reads.setter
+    def reads(self, reads):
+        self._read_support = frozenset(reads)
 
     @property
     def _source_alignments(self):
@@ -161,7 +193,7 @@ class VariantSequence(ValueObject):
         return {
             slot: getattr(self, slot)
             for slot in slots
-            if slot != "_hash_cache" and hasattr(self, slot)
+            if slot not in ("_hash_cache", "_consensus_cache") and hasattr(self, slot)
         }
 
     def __setstate__(self, state):
@@ -198,8 +230,8 @@ class VariantSequence(ValueObject):
                 self.alt,
                 self.suffix,
                 self.sequence,
-                len(self.reads),
-                "s" if len(self.reads) == 0 or len(self.reads) > 1 else "")
+                len(self._read_support),
+                "s" if len(self._read_support) == 0 or len(self._read_support) > 1 else "")
 
     def __repr__(self):
         return str(self)
@@ -211,7 +243,7 @@ class VariantSequence(ValueObject):
 
         Returns set of str
         """
-        return {r.name for r in self.reads}
+        return {r.name for r in self._read_support}
 
     def contains(self, other):
         """
@@ -270,7 +302,7 @@ class VariantSequence(ValueObject):
         if len(reads) == 0:
             return self
         new_reads = self.reads.union(reads)
-        if len(new_reads) > len(self.reads):
+        if len(new_reads) > len(self._read_support):
             return VariantSequence(
                 prefix=self.prefix,
                 alt=self.alt,
@@ -434,7 +466,7 @@ class VariantSequence(ValueObject):
             # delta ``g0 - q0 - shift`` into merged spans before filling offsets.
             unique_layouts = {
                 (len(read.prefix), read.reference_blocks)
-                for read in self.reads
+                for read in self._read_support
             }
             spans_by_delta = {}
             for read_prefix_len, ref_blocks in unique_layouts:
@@ -560,7 +592,7 @@ class VariantSequence(ValueObject):
         seq_len = len(self)
         prefix_len = len(self.prefix)
         layouts_to_frags = {}
-        for read in self.reads:
+        for read in self._read_support:
             ref_blocks = read.reference_blocks
             if not ref_blocks:
                 continue
@@ -635,6 +667,13 @@ class VariantSequence(ValueObject):
         when excluding discordant reads would drop coverage below
         ``min_coverage``.
         """
+        # A locus can have many transcript contexts on the same strand. The
+        # alignment vote is independent of their coding frames. Reuse only
+        # this sequence's last filtered subset, never reads from another path.
+        policy = (reverse, min_coverage, min_consensus_numerator, min_consensus_denominator)
+        cached = getattr(self, "_consensus_cache", None)
+        if cached is not None and cached[0] == policy:
+            return cached[1]
         placements = self.aligned_positions()
         seq_len = len(self)
         if reverse:
@@ -708,7 +747,7 @@ class VariantSequence(ValueObject):
 
         layout_ok = {}
         kept_reads = []
-        for read in self.reads:
+        for read in self._read_support:
             key = (len(read.prefix), read.reference_blocks)
             ok = layout_ok.get(key)
             if ok is None:
@@ -719,7 +758,7 @@ class VariantSequence(ValueObject):
 
         if not kept_reads:
             return None
-        if len(kept_reads) == len(self.reads):
+        if len(kept_reads) == len(self._read_support):
             return self
         filtered = VariantSequence._from_validated(
             prefix=self.prefix,
@@ -729,7 +768,8 @@ class VariantSequence(ValueObject):
             compatible_transcript_ids=self.compatible_transcript_ids,
         )
         if min_coverage > 0 and filtered.min_coverage() < min_coverage:
-            return None
+            filtered = None
+        self._consensus_cache = (policy, filtered)
         return filtered
 
     def min_coverage(self):
@@ -801,4 +841,7 @@ class VariantSequence(ValueObject):
 # derived from reads: identical cDNA on different splice paths must stay
 # distinct through assembly.
 VariantSequence._fields = tuple(
-    f for f in VariantSequence._fields if not f.startswith("_"))
+    "reads" if field == "_read_support" else field
+    for field in VariantSequence._fields
+    if field == "_read_support" or not field.startswith("_")
+)

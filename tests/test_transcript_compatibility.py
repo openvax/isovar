@@ -75,3 +75,12 @@ def test_deletion_gap_within_one_exon_is_not_a_splice_conflict():
         [read], [single_exon])
 
     assert annotated.compatible_transcript_ids == frozenset({"deletion"})
+
+
+def test_identical_assignments_share_only_immutable_transcript_ids():
+    reads = [AlleleRead("AAAA", "C", "TTTT", str(i), reference_blocks=((0, 9, 120, 129),))
+             for i in range(64)]
+    classified = annotate_reads_with_transcript_compatibility(reads, [SHORT, LONG])
+    assert classified[0].compatible_transcript_ids == frozenset({"long"})
+    assert all(r.compatible_transcript_ids is classified[0].compatible_transcript_ids for r in classified)
+    assert [r.name for r in classified] == [r.name for r in reads]

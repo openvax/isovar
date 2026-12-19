@@ -218,3 +218,10 @@ Primary definitions: [VCF specification](https://samtools.github.io/hts-specs/VC
 and [GATK reference-confidence blocks](https://gatk.broadinstitute.org/hc/en-us/articles/360035531812-GVCF-Genomic-Variant-Call-Format).
 Strelka's caller-specific fields are documented by
 [Illumina](https://support.illumina.com/help/BaseSpace_App_WGS_v5_OLH_15050955_02/Content/Source/Informatics/Apps/VCFFileAnnotations_appENR_appISCWGS.htm).
+
+
+When adapting results with `candidates_from_result`, look in
+`candidate.origin["normal_rna"]` or the unresolved event's `normal_rna` field.
+The corresponding proteome records retain these fields. Only tumor evidence
+contributes to the candidate's RNA support. An observed zero and an unavailable
+count remain distinct.

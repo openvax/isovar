@@ -52,7 +52,7 @@ class AlleleRead(ValueObject):
         "allele",
         "suffix",
         "name",
-        "sequence",
+        "_sequence",
         "source_read_count",
         "reference_blocks",
         "splice_junctions",
@@ -86,13 +86,13 @@ class AlleleRead(ValueObject):
         self.allele = allele
         self.suffix = suffix
         self.name = name
-        self.sequence = prefix + allele + suffix
+        self._sequence = None
         self.source_read_count = source_read_count
         self.source_alignments = tuple(source_alignments)
         self.source_alignment_paths = tuple(source_alignment_paths)
         self.source_read_views = tuple(source_read_views)
         self.quality_scores = quality_scores
-        if self._quality_scores is not None and len(self._quality_scores) != len(self.sequence):
+        if self._quality_scores is not None and len(self._quality_scores) != len(self):
             raise ValueError("quality_scores must match the allele read sequence length")
         self.source_allele_qualities = tuple(source_allele_qualities)
         self.is_secondary = is_secondary
@@ -127,8 +127,23 @@ class AlleleRead(ValueObject):
     def quality_scores(self):
         del self._quality_scores
 
+    @property
+    def sequence(self):
+        """Assemble the full query on demand instead of storing the flanks twice."""
+        if self._sequence is None:
+            return self.prefix + self.allele + self.suffix
+        return self._sequence
+
+    @sequence.setter
+    def sequence(self, value):
+        # Preserve explicit overrides and the public field in older pickles.
+        self._sequence = value
+        self._hash_cache = None
+
     def __len__(self):
-        return len(self.sequence)
+        if self._sequence is not None:
+            return len(self._sequence)
+        return len(self.prefix) + len(self.allele) + len(self.suffix)
 
     def __hash__(self):
         try:
@@ -180,7 +195,7 @@ class AlleleRead(ValueObject):
             and self.allele == other.allele
             and self.suffix == other.suffix
             and self.name == other.name
-            and self.sequence == other.sequence
+            and ((self._sequence is None and other._sequence is None) or self.sequence == other.sequence)
             and self.source_read_count == other.source_read_count
             and self.source_alignments == other.source_alignments
             and self.source_alignment_paths == other.source_alignment_paths
@@ -203,9 +218,7 @@ class AlleleRead(ValueObject):
             quality_scores=getattr(self, "_quality_scores", None),
             source_allele_qualities=getattr(self, "source_allele_qualities", ()),
             is_secondary=getattr(self, "is_secondary", None))
-        # The classification changes only transcript membership. Share the
-        # immutable sequence across views of the same long read.
-        cloned.sequence = self.sequence
+        cloned._sequence = self._sequence
         cloned._hash_cache = getattr(self, "_hash_cache", None)
         return cloned
 
@@ -357,7 +370,7 @@ class AlleleRead(ValueObject):
 # source_alignments DOES participate in identity: retain competing placements
 # as hypotheses, then deduplicate support by segment rather than object count.
 AlleleRead._fields = tuple(
-    field
+    "sequence" if field == "_sequence" else field
     for field in AlleleRead._fields
     if field not in {
         "reference_blocks",

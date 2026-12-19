@@ -669,6 +669,61 @@ input-scoped segments, fragments and labels, not independent molecules.
 Support-pass completion refers to the supplied alignment file. It cannot recover
 original reads omitted during upstream acquisition, filtering or processing.
 
+### COLO829 stress test with 547,228 original alignments
+
+For [#568](https://github.com/openvax/isovar/issues/568), we nominated SV3 at
+CNIH3 and deliberately included 7 Mb of background. All six runs found 418,584
+eligible evidence groups. Each support pass examined all 547,228 records.
+The [six-row measurement table](sv-groups-568.tsv) includes counts of omitted
+groups and records, the full SHA-256 digests of the sorted candidate sequences
+and full-interval witnesses, and each search limitation.
+
+| Record limit | Group limit | Groups retained | Records retained | Paths | Paths with full witnesses | Seconds | Peak RSS (MiB) | Scratch (MiB) |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 50,000 | none | 42,106 | 50,000 | 98 | 14 | 99.92 | 467.1 | 195.7 |
+| 100,000 | none | 82,712 | 100,000 | 100 | 1 | 122.36 | 628.0 | 206.6 |
+| 250,000 | none | 195,189 | 250,000 | 100 | 0 | 172.18 | 1,096.0 | 237.5 |
+| 50,000 | 5,000 | 5,000 | 7,445 | 22 | 4 | 84.76 | 317.8 | 186.3 |
+| 100,000 | 5,000 | 5,000 | 7,445 | 22 | 4 | 91.58 | 381.1 | 186.3 |
+| 250,000 | 5,000 | 5,000 | 7,445 | 22 | 4 | 88.48 | 312.0 | 186.3 |
+
+The 5,000-group limit bound discovery first in all three runs and both digests
+were identical. Without it each record budget bound discovery and produced a
+different sequence digest. At 100k and 250k, additional groups competed for
+the same 100 path slots and both runs hit the extension segment limit. At
+250k the query limit also bound. Larger record budgets can therefore displace
+previously witnessed candidates. Full-interval support counts only reads that
+span a retained path. Zero such witnesses at 250k leaves support for omitted
+paths unknown and says nothing about absence of the SV3 junction.
+
+#### Reproduction
+
+Use the [SRR8615617 full STAR CRAM](colo829-expanded-sv-audit-587.md) from
+COLO829 tumor RNA, aligned with STAR 2.7.10b (`--chimOutType WithinBAM HardClip`),
+MAPQ ≥30 and `markdup -r`. Extract every alignment overlapping the following
+one-based interval using samtools 1.21 and the GRCh38 Ensembl 115 FASTA.
+The script uses the bundled Ensembl 87 CNIH3 transcripts for the nomination.
+Run each setting in a fresh process from the checkout. These measurements
+used the 2.9.1 dense engine on macOS arm64, Python 3.12.6 and pysam 0.24.1.
+RSS is the process high-water mark and scratch is sampled every half second.
+
+```bash
+samtools view --no-PG -T "$ref" -b -o dense.bam "$cram" chr1:221000001-228000000
+samtools index dense.bam
+for n in 50000 100000 250000
+do
+    python -m examples.benchmark_sv_groups dense.bam --records "$n"
+    python -m examples.benchmark_sv_groups dense.bam --records "$n" --groups 5000
+done
+```
+
+| Input | SHA-256 |
+|---|---|
+| STAR CRAM | `2e08e7a16726e9d8bc322dfe7bbb5d67c38db83b2b1db70d5f8df8674459b682` |
+| GRCh38 FASTA (.gz) | `51fab4e54e7a0bb1120e649f89d482137a902c7251baccfad092d111b4f8da24` |
+| dense.bam | `5682898c48a9d4b27e84fd0c6b6d5b3f3adb6e88cc739965ef4a844afc33f19c` |
+| ensembl87_cnih3_models.json.gz | `0c72b579f7f6ce331c6b354b4b14d06f1c1cbc869c5d23f08c1e211726ff9b5a` |
+
 ## Unified structural-variant reconstruction in `run_isovar` and CLI
 
 Passing a VCF containing structural variants directly to `run_isovar()`,
@@ -698,6 +753,25 @@ Under the default `ReadCollector()` (`soft_clip_policy="screened"`),
 (strictly gated at exact breakpoint distance zero by `OrientedAdjacency.clips()`),
 while always honoring explicit `use_soft_clipped_bases=False` /
 `soft_clip_policy="drop"`.
+
+### Unmapped junction reads and reading frames
+
+For paired breakpoints, Isovar screens unmapped mates near the junction.
+Set `sv_options={"rescue_unmapped_tail": True}` to also scan unplaced reads.
+Both scans count toward the event scan budget. Exact, fully spanning reads
+that pass the wild-type competition check can supply a path even when there
+is no mapped split read. The path must pass the same adjacency classification
+and annotated coding-anchor rules as a mapped path. Approximate hits alone
+cannot establish a translated frame. No missing RNA bases are supplied by a
+transcript. The integrated result keeps these paths in each view's
+`rescued_paths`, separate from mapped observations. A budget stop returns an
+unassessed event without partial protein calls.
+
+The protein limit reserves one representative per supported annotated frame.
+Frames use the oriented adjacency and the coding phase at the departure.
+Multiple transcript IDs in the same frame do not consume extra reserved slots.
+The top protein remains first, even when it is exploratory. The full list can
+exceed the requested limit when several frames are supported.
 
 ### Remaining SV limitations and upstream work
 

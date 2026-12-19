@@ -532,6 +532,8 @@ def _from_protein_hypotheses(result: Mapping[str, Any]) -> RNACandidateSet:
         variant = event.get("variant") or {}
         if variant.get("reference_name"):
             builds.add(variant["reference_name"])
+        # The matched normal describes this locus, never tumor protein support.
+        control = {"normal_rna": event["normal_rna"]} if "normal_rna" in event else {}
         hyps = validate_json_rows(event.get("protein_hypotheses"), "protein_hypotheses")
         if not hyps:
             unresolved.append({
@@ -539,6 +541,7 @@ def _from_protein_hypotheses(result: Mapping[str, Any]) -> RNACandidateSet:
                 "event_id": event["event_id"],
                 "variant": deepcopy(variant),
                 "reason": "no_reconstructed_protein_hypotheses",
+                **control,
                 "allele_support": deepcopy(event.get("allele_support")),
                 "filters": deepcopy(event.get("filters")),
             })
@@ -606,6 +609,7 @@ def _from_protein_hypotheses(result: Mapping[str, Any]) -> RNACandidateSet:
                     reasons=tuple(reasons),
                     origin={
                         "initiator_coerced": False,
+                        **control,
                         "event_id": event["event_id"],
                         "variant": deepcopy(variant),
                         "isovar_rank": row.get("isovar_rank"),
@@ -939,6 +943,7 @@ def _from_sv_native(result: Mapping[str, Any]) -> RNACandidateSet:
         ):
             raise ValueError("SV RNA cell/UMI evidence scope contradicts sample_id or source")
     paths = validate_json_rows(result.get("paths"), "SV RNA paths")
+    paths = [*paths, *validate_json_rows(result.get("rescued_paths", []), "rescued SV RNA paths")]
     index_unique_rows(paths, "path_id")
 
     candidates: list[RNACandidate] = []
@@ -1012,6 +1017,7 @@ def _from_sv_native(result: Mapping[str, Any]) -> RNACandidateSet:
                     transcript_ids=transcripts,
                     origin={
                         "sv_mode": "annotated_frame",
+                        **({"source_kind": path["source_kind"]} if "source_kind" in path else {}),
                         "event_id": event_id,
                         "path_id": path["path_id"],
                         "translation_index": idx,
@@ -1409,6 +1415,48 @@ def _from_antigen_isoforms(result: Mapping[str, Any]) -> RNACandidateSet:
     )
 
 
+def _integrated_sv_sets(item, summary, sample_id, source):
+    """Adapt each oriented native result without treating the envelope as a path."""
+    normal = getattr(item, "normal_rna", None)
+    control = {} if normal is None else {"normal_rna": normal.to_record()}
+    limits = tuple(summary.get("limitations") or ())
+    if summary.get("resolution_mode") == "literal_alt_assembly":
+        # This branch uses the ordinary literal translation pipeline. Recover
+        # the exact variant it translated, including its normalized contig.
+        literal = item.top_protein_sequence.translations[0].reference_context.variant
+        export = export_protein_hypotheses(
+            [item.clone_with_updates(variant=literal)], sample_id=sample_id, source=source,
+        )
+        native = _from_protein_hypotheses(export)
+        yield replace(
+            native, limitations=native.limitations + limits,
+            candidates=tuple(replace(
+                c, kind="sv", origin={**c.origin, "sv_mode": "literal_alt_assembly",
+                                      "sv_event_id": summary["event_id"]},
+            ) for c in native),
+        )
+        return
+    if not summary["views"]:
+        yield RNACandidateSet(
+            candidates=(), sample_id=sample_id, source=source, limitations=limits,
+            unresolved=({
+                "kind": "sv", "event_id": summary["event_id"],
+                "status": summary.get("status", "unresolved"),
+                "reason": summary.get("budget_exceeded") or summary.get("resolution_mode") or "no_sv_views",
+                **control,
+            },),
+        )
+    for view in summary["views"]:
+        native = candidates_from_result(view)
+        if control:
+            native = replace(
+                native,
+                candidates=tuple(replace(c, origin={**c.origin, **control}) for c in native),
+                unresolved=tuple({**row, **control} for row in native.unresolved),
+            )
+        yield replace(native, limitations=native.limitations + limits)
+
+
 def _from_isovar_results(
     results: Sequence[IsovarResult],
     *,
@@ -1434,10 +1482,13 @@ def _from_isovar_results(
             attached_library_counts.append(item_counts)
         sv_res = getattr(item, "sv_rna_result", None)
         if isinstance(sv_res, Mapping):
-            sv_raw = dict(sv_res)
-            sv_raw.setdefault("sample_id", effective_sample)
-            sv_raw.setdefault("source", effective_source)
-            attached_sets.append(candidates_from_result(sv_raw))
+            if "views" in sv_res and "schema" not in sv_res:
+                attached_sets.extend(_integrated_sv_sets(item, sv_res, effective_sample, effective_source))
+            else:
+                sv_raw = dict(sv_res)
+                sv_raw.setdefault("sample_id", effective_sample)
+                sv_raw.setdefault("source", effective_source)
+                attached_sets.append(candidates_from_result(sv_raw))
         else:
             small_variant_results.append(item)
         nc_res = getattr(item, "nc_orf_result", None)

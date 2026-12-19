@@ -224,6 +224,21 @@ def _run_phase1_for_variants(
 ):
     effective_sample_id = resolved_sample_id or "sample"
     chunk_variants = [v for _, v in indexed_variants]
+    # Table exports need every DNA effect, including zero-ALT loci. With a
+    # matched normal, long-transcript haplotype enumeration has a large
+    # transient working set. Finish it before retaining the cohort's RNA.
+    table_effects = {}
+    if germline_context is not None and not retain_rna_assessment:
+        import gc
+
+        table_effects = {
+            i: top_varcode_effect(
+                variant=v, transcript_id_whitelist=transcript_id_whitelist, germline=germline_context,
+            )
+            for i, v in indexed_variants
+        }
+        # Release cycles in discarded alternative effects at the phase boundary.
+        gc.collect()
     read_evidence_gen = read_collector.read_evidence_generator(
         variants=chunk_variants,
         alignment_file=alignment_file,
@@ -266,22 +281,15 @@ def _run_phase1_for_variants(
                     enriched_cands.append(cand_copy)
                 nc_inner["protein_candidates"] = enriched_cands
                 nc_orf_result = dict(nc_orf_result, result=nc_inner)
-        if read_evidence.alt_reads:
-            predicted_effect_kwargs = dict(
-                variant=variant,
-                transcript_id_whitelist=transcript_id_whitelist,
-            )
-            if germline_context is not None:
-                predicted_effect_kwargs["germline"] = germline_context
-            predicted_effect = top_varcode_effect(**predicted_effect_kwargs)
-            predicted_effect_loader = None
+        predicted_effect_loader = None
+        if orig_idx in table_effects:
+            predicted_effect = table_effects.pop(orig_idx)
         else:
+            predicted_effect_loader = _LazyPredictedEffect(variant, transcript_id_whitelist, germline_context)
             predicted_effect = None
-            predicted_effect_loader = _LazyPredictedEffect(
-                variant=variant,
-                transcript_id_whitelist=transcript_id_whitelist,
-                germline=germline_context,
-            )
+            if read_evidence.alt_reads:
+                predicted_effect = predicted_effect_loader()
+                predicted_effect_loader = None
         isovar_result = IsovarResult(
             variant=variant,
             predicted_effect=predicted_effect,
@@ -518,6 +526,8 @@ def run_isovar(
         Keep the full assembly and pre-selection frame candidates on each
         result for detailed evidence exchange (default True). Set False for
         table output. Selected proteins, read evidence and phasing remain available.
+        With matched-normal DNA the table path resolves all baseline effects
+        before collecting RNA, including at variants without ALT reads.
     germline_window_bp : int or None
         For normal VCF paths load somatic spans and breakend mates with
         this many flanking bases (default 10,000). Use None for all loci,

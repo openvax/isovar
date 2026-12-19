@@ -266,3 +266,29 @@ def test_corrupt_candidate_rejected_on_load():
             ambiguous=False,
             rna_support=RNASupport(),
         )
+
+
+def test_variant_normal_rna_preserved_in_candidate_and_unresolved_proteome_records():
+    from isovar.normal_rna import NormalRNAEvidence
+
+    export = exported_hypotheses()
+    original = candidates_from_result(export)
+    assert "normal_rna" not in original[0].origin
+    observed = NormalRNAEvidence("control.bam", "ref_observed", 0, 12, 0).to_record()
+    missing = NormalRNAEvidence("control.bam", "unresolved_contig").to_record()
+    event = export["events"][0]
+    event["normal_rna"] = deepcopy(observed)
+    export["events"].append(dict(
+        event, event_id="unresolved", normal_rna=missing, protein_hypotheses=[]))
+    candidates = candidates_from_result(export)
+    event["normal_rna"]["num_normal_alt_reads"] = 10
+    assert candidates.evidence_sets == original.evidence_sets
+    assert [c.rna_support for c in candidates] == [c.rna_support for c in original]
+    assert all(c.origin["normal_rna"] == observed for c in candidates)
+    assert candidates.unresolved[0]["normal_rna"] == missing
+    restored = RNACandidateSet.from_dict(candidates.to_dict())
+    records = restored.to_proteome(reference=REFERENCE).records
+    hypotheses = [r.to_dict()["payload"] for r in records if r.kind == "hypothesis"]
+    assert len(hypotheses) == len(original)
+    assert all(h["origin"]["normal_rna"] == observed for h in hypotheses)
+    assert [r.to_dict()["payload"]["normal_rna"] for r in records if r.kind == "unresolved"] == [missing]
