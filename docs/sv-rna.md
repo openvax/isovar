@@ -853,3 +853,50 @@ Missing flanks or contigs and hard search limits produce `unassessed`.
 Check `limitations` for truncated searches. A sample without eligible reads,
 a region without coverage and a search without a spanning path have separate
 statuses. None establishes absence of expression.
+
+### Compare complex paths with ordinary transcripts
+
+Isovar 2.12.0, 2026-12-19
+
+The Python result and the TSV keep one row per path. `transcript_ids`
+lists the models whose flanking exons anchored reconstruction. Isovar
+separately compares the observed interval with **every same-strand model**
+returned by [Varcode](https://github.com/openvax/varcode) at the locus.
+Several models may agree over this interval and differ elsewhere.
+
+Isovar maps both observed ends to the model's
+[spliced cDNA](https://rest.ensembl.org/documentation/info/sequence_id)
+using [PyEnsembl](https://github.com/openvax/pyensembl). For a sequence
+match, it also checks that every base has a placement and both ends of
+every contiguous block project to the expected cDNA offsets in strand
+order. The comparison never adds bases to the observed path.
+
+| Path field | What the listed transcripts explain |
+| --- | --- |
+| `reference_match_ids` | The bases and all placements agree. |
+| `sequence_only_match_ids` | The bases agree, but some placements differ or are missing. |
+| `sequence_difference_ids` | The anchored cDNA interval differs in length or bases. |
+| `unassessed_reference_ids` | An endpoint is unavailable, sequence is missing, inconsistent or ambiguous, or comparison ran out of time. |
+
+`reference_status` reports `exact_match` if any model agrees on both bases
+and placements, then `sequence_only_match` if only the bases agree. With
+neither kind of match, `no_sequence_match` requires a difference from every
+model. Otherwise the status is `unassessed`. A status row with no RNA path
+also has an unassessed comparison.
+
+A match can explain the local RNA by ordinary splicing. A difference may
+reflect sequencing error, an alternative alignment or another allele.
+Neither outcome establishes a link to the DNA event. Compare
+`spanning_fragments` separately and count each path's support only once,
+even if multiple transcripts match.
+
+The first cDNA lookup can load the annotation's transcript sequence cache
+([#875](https://github.com/openvax/isovar/issues/875)). If the shared deadline
+expires during comparison, `reference_comparison_timeout` preserves completed
+RNA paths and marks unfinished models unassessed.
+
+The [public STAR control](https://github.com/openvax/isovar/tree/master/tests/data/real_rna)
+uses an intronic test interval in ZNF141 with Ensembl release 87. Five
+fragments span the same 36 bases, which match four annotated transcripts.
+A fifth model lacks one endpoint. This test nominates a location only and
+makes no claim of a complex variant in the sample.

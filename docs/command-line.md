@@ -32,7 +32,7 @@ options and defaults, which match the Python API. `isovar --vcf ... --bam ...`
 | `isovar protein-sequences` | Ranked candidate protein sequences (`--max-protein-sequences-per-variant 0` keeps all) |
 | `isovar translations` | Every translation of each assembled cDNA in each compatible reading frame, before grouping |
 | `isovar variant-sequences` | Assembled cDNA sequences supporting each variant |
-| `isovar cpx-rna` | Observed RNA between flanking exons of complex SVs ([guide](sv-rna.md)) |
+| `isovar cpx-rna` | Compare observed RNA across a complex SV with [annotated transcripts](sv-rna.md#assemble-rna-across-a-complex-interval) |
 | `isovar variant-reads` | Reads supporting each variant's alt allele |
 | `isovar allele-reads` | All reads overlapping each variant |
 | `isovar allele-counts` | Read and fragment counts for the ref, alt and other alleles; with `--cell-umi-labels`, cells and cell/UMI labels too |

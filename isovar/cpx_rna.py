@@ -19,6 +19,96 @@ from .rna_path_geometry import merge_intervals, position_runs
 from .sv_rna_collection import SVBudgetExceeded, SVSearchBudget
 
 
+def compare_cpx_transcript(sequence, blocks, transcript, contig):
+    """Compare a placed RNA interval to one ordinary, same-strand transcript.
+
+    Parameters
+    ----------
+    sequence : str
+        Observed RNA bases in transcript order.
+    blocks : list
+        Zero-based, half-open placement runs from `position_runs`.
+    transcript : pyensembl.Transcript
+        An annotated model at the reported locus.
+    contig : str
+        Alignment name resolved for this locus.
+
+    Returns
+    -------
+    str
+        One of exact_match, sequence_only_match, sequence_difference
+        or unassessed. These concern only the interval between the observed
+        endpoints, never the expression of the entire transcript.
+    """
+    if (not blocks or blocks[0][0] != 0 or blocks[-1][1] != len(sequence)
+            or set(sequence) - set("ACGT") or not hasattr(transcript, "spliced_offset")):
+        return "unassessed"
+    # PyEnsembl accepts one-based genomic positions and returns offsets
+    # into the strand-oriented spliced sequence. Require both outer bases.
+    reverse = transcript.strand == "-"
+    _, _, _, first_low, first_high, _ = blocks[0]
+    _, _, _, last_low, last_high, _ = blocks[-1]
+    try:
+        start = transcript.spliced_offset(first_high if reverse else first_low + 1)
+        last = transcript.spliced_offset(last_low + 1 if reverse else last_high)
+        if last < start:
+            return "unassessed"
+        cdna = getattr(transcript, "sequence", None)
+    except (ValueError, FileNotFoundError):
+        # An endpoint may be intronic in this isoform, or the annotation
+        # may have no local transcript FASTA.
+        return "unassessed"
+    if not cdna or len(cdna) != len(transcript):
+        return "unassessed"
+    reference = cdna[start:last + 1].upper()
+    if set(reference) - set("ACGT"):
+        return "unassessed"
+    if reference != sequence:
+        return "sequence_difference"
+    # Equal strings can use different internal exons. Check both ends
+    # of every contiguous block and account for every observed base.
+    covered = 0
+    for a, b, chrom, low, high, strand in blocks:
+        if a != covered or chrom != contig or strand != transcript.strand:
+            return "sequence_only_match"
+        try:
+            first_offset = transcript.spliced_offset(high if reverse else low + 1)
+            last_offset = transcript.spliced_offset(low + 1 if reverse else high)
+        except ValueError:
+            return "sequence_only_match"
+        if (first_offset, last_offset) != (start + a, start + b - 1):
+            return "sequence_only_match"
+        covered = b
+    return "exact_match"
+
+
+def compare_cpx_paths(paths, transcripts, contig, budget):
+    """Annotate paths and report a timeout without losing reconstructed RNA."""
+    timed_out = False
+    by_strand = {strand: sorted(models.items()) for strand, models in transcripts.items()}
+    for path in paths:
+        groups = defaultdict(list)
+        strand = path["blocks"][0][-1]
+        for tid, tx in by_strand[strand]:
+            status = "unassessed"
+            if not timed_out:
+                try:
+                    budget.check()
+                    status = compare_cpx_transcript(path["sequence"], path["blocks"], tx, contig)
+                    budget.check()
+                except SVBudgetExceeded:
+                    timed_out = True
+                    status = "unassessed"
+            groups[status].append(tid)
+        best = next((s for s in ("exact_match", "sequence_only_match", "unassessed") if groups[s]),
+                    "no_sequence_match")
+        path.update(reference_status=best, reference_match_ids=groups["exact_match"],
+                    sequence_only_match_ids=groups["sequence_only_match"],
+                    sequence_difference_ids=groups["sequence_difference"],
+                    unassessed_reference_ids=groups["unassessed"])
+    return timed_out
+
+
 def exon_anchor(runs, exon, contig, strand, minimum, upstream):
     """Return the query start of a contiguous exonic anchor nearest the span."""
     for q, _, chrom, low, high, orientation in (reversed(runs) if upstream else runs):
@@ -55,7 +145,12 @@ def reconstruct_cpx_rna(
     -------
     dict
         Strand-oriented observed sequences with zero-based half-open placement
-        runs and exact full-span fragment counts. A path may be ordinary splicing.
+        runs and exact full-span fragment counts. Each path records local
+        agreement with ordinary transcripts separately from the flanking
+        transcript IDs used in reconstruction. `reference_status` prefers
+        `exact_match` over `sequence_only_match`. It is `no_sequence_match`
+        only if every model differs, otherwise `unassessed`. The four ID
+        lists preserve each model's outcome, including tied local matches.
         Neither a DNA adjacency nor a coding consequence is inferred.
     """
     if getattr(variant, "sv_type", None) != "CPX" or variant.junctions:
@@ -73,15 +168,17 @@ def reconstruct_cpx_rna(
         contig = require_resolved_contig(collector.resolve_variant_contig(variant, bam), bam)
         # Share collection and assembly when isoforms have the same outer exons.
         pairs = defaultdict(list)
+        models = defaultdict(dict)
         regions = set()
         for context in variant.exon_contexts():
             budget.check()
+            tx = context.transcript
+            models[tx.strand][tx.id] = tx
             if len(context.flanking_exons) != 2:
                 limits.add("missing_flanking_exon")
                 continue
             left, right = context.flanking_exons
-            strand = context.transcript.strand
-            pairs[strand, left, right].append(context.transcript.id)
+            pairs[tx.strand, left, right].append(tx.id)
             for exon in (left, *context.overlapping_exons, right):
                 low, high = exon.start - 1, exon.end
                 regions.add((low, min(high, low + budget.flank)))
@@ -153,6 +250,8 @@ def reconstruct_cpx_rna(
         result["paths"] = products
         result["status"] = ("flanks_connected" if paths else "no_spanning_path" if store.observations
                             else "no_eligible_reads" if records else "no_coverage")
+        if compare_cpx_paths(products, models, contig, budget):
+            limits.add("reference_comparison_timeout")
     except SVBudgetExceeded as exc:
         limits.add(str(exc))
     except (InvalidContigError, UnresolvedContigError):

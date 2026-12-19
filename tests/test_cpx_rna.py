@@ -1,11 +1,13 @@
 """A reported CPX interval supplies a search location, never a splice hypothesis."""
 
 from collections import namedtuple
+from pathlib import Path
 from types import SimpleNamespace
 
 import pandas as pd
 import pysam
 import pytest
+from pyensembl import Transcript, cached_release
 from varcode import StructuralVariant
 
 from isovar import reconstruct_cpx_rna
@@ -21,13 +23,27 @@ B = "CATCCTGAGCCGTGTCAA"
 INTERNAL = "CGCGAGGATCGGCTTGACTGCTGCGGAGTA"
 
 
-def call(strand="+", flanks=(LEFT, RIGHT)):
+def transcript(tid, strand="+", *, internal_start=None, upstream=A):
+    tx = Transcript(tid, tid, "1", 101, 540, strand, "lncRNA", "gene", None)
+    intervals = [LEFT, RIGHT]
+    middle = ""
+    if internal_start is not None:
+        intervals.insert(1, Exon(internal_start, internal_start + len(INTERNAL) - 1))
+        middle = INTERNAL
+    sequence = "C" * 22 + upstream + middle + B + "G" * 22
+    tx.exon_intervals = intervals if strand == "+" else intervals[::-1]
+    tx.sequence = sequence if strand == "+" else reverse_complement_dna(sequence)
+    return tx
+
+
+def call(strand="+", flanks=(LEFT, RIGHT), models=None):
+    if models is None:
+        models = [transcript("tx1", strand), transcript("tx2", strand)]
     contexts = [
         SimpleNamespace(
-            flanking_exons=flanks if strand == "+" else flanks[::-1],
-            overlapping_exons=(),
-            transcript=SimpleNamespace(id=tid, strand=strand))
-        for tid in ("tx1", "tx2")]
+            flanking_exons=flanks if tx.strand == "+" else flanks[::-1],
+            overlapping_exons=tuple(tx.exon_intervals[1:-1]), transcript=tx)
+        for tx in models]
     return SimpleNamespace(sv_type="CPX", contig="1", junctions=(), exon_contexts=lambda: contexts)
 
 
@@ -42,6 +58,8 @@ def test_observed_sequence_is_oriented_and_counted_once_per_fragment(tmp_path, s
     product, = result["paths"]
     assert product["transcript_ids"] == ["tx1", "tx2"]
     assert product["sequence"] == (A+B if strand == "+" else reverse_complement_dna(A+B))
+    assert product["reference_status"] == "exact_match"
+    assert product["reference_match_ids"] == ["tx1", "tx2"]
     assert product["spanning_fragments"] == 2
     assert product["blocks"][0][3] == (122 if strand == "+" else 500)
 
@@ -54,6 +72,8 @@ def test_overlapping_reads_can_connect_flanks_without_a_spanning_fragment(tmp_pa
         product, = result["paths"]
         assert product["sequence"] == A+INTERNAL+B
         assert product["spanning_fragments"] == 0
+        assert product["reference_status"] == "no_sequence_match"
+        assert product["sequence_difference_ids"] == ["tx1", "tx2"]
         assert result["event_linkage"] == "unresolved"
         assert reconstruct_cpx_rna(bam, call(), min_overlap=31)["status"] == "no_spanning_path"
         for options, reason in [({"max_query_bases": 47}, "query_base_limit"),
@@ -103,3 +123,101 @@ def test_complex_vcf_cli_uses_varcode_outside_exons(tmp_path, monkeypatch):
     assert row.sequence == A+B
     assert row.event_linkage == "unresolved"
     assert row.spanning_fragments == 1
+    assert row.reference_status == "exact_match"
+    assert row.reference_match_ids == "tx1;tx2"
+    assert pd.isna(row.unassessed_reference_ids)
+
+
+@pytest.mark.parametrize("strand", ["+", "-"])
+def test_same_flanks_compete_by_sequence_and_placement(tmp_path, strand):
+    models = [
+        transcript("included", strand, internal_start=301),
+        transcript("shifted", strand, internal_start=351),
+        transcript("skipped", strand),
+        transcript("opposite", "-" if strand == "+" else "+")]
+    reads = [record("skip", "1", 122, "18M360N18M", A+B),
+             record("include", "1", 122, "18M160N30M170N18M", A+INTERNAL+B)]
+    with pysam.AlignmentFile(write_bam(tmp_path / "isoforms.bam", reads)) as bam:
+        result = reconstruct_cpx_rna(bam, call(strand, models=models))
+        forward = [p for p in result["paths"] if p["blocks"][0][-1] == strand]
+        opposite = [p for p in result["paths"] if p["blocks"][0][-1] != strand]
+        assert len(opposite) == 2
+        assert all(p["transcript_ids"] == ["opposite"] for p in opposite)
+        skipped, included = sorted(forward, key=lambda p: len(p["sequence"]))
+        assert skipped["transcript_ids"] == included["transcript_ids"] == ["included", "shifted", "skipped"]
+        assert skipped["reference_match_ids"] == ["skipped"]
+        assert skipped["sequence_difference_ids"] == ["included", "shifted"]
+        assert included["reference_match_ids"] == ["included"]
+        assert included["sequence_only_match_ids"] == ["shifted"]
+        assert included["sequence_difference_ids"] == ["skipped"]
+        assert included["reference_status"] == "exact_match"
+        assert result["event_linkage"] == "unresolved"
+
+
+def test_unplaced_insert_can_only_match_sequence(tmp_path):
+    read = record("insert", "1", 122, "18M30I360N18M", A+INTERNAL+B)
+    with pysam.AlignmentFile(write_bam(tmp_path / "insert.bam", [read])) as bam:
+        result = reconstruct_cpx_rna(bam, call(models=[transcript("included", internal_start=301)]))
+    product, = result["paths"]
+    assert product["reference_status"] == "sequence_only_match"
+    assert product["sequence_only_match_ids"] == ["included"]
+    assert not product["reference_match_ids"]
+    assert product["spanning_fragments"] == 1
+
+
+def test_missing_or_ambiguous_reference_keeps_negative_comparison_open(tmp_path):
+    models = [transcript("different", upstream="C"+A[1:]), transcript("missing"),
+              transcript("uncertain", upstream="N"+A[1:]), transcript("truncated")]
+    models[1].sequence = None
+    models[-1].sequence = models[-1].sequence[:-1]
+    read = record("ordinary", "1", 122, "18M360N18M", A+B)
+    with pysam.AlignmentFile(write_bam(tmp_path / "partial.bam", [read])) as bam:
+        path, = reconstruct_cpx_rna(bam, call(models=models))["paths"]
+    assert path["reference_status"] == "unassessed"
+    assert path["unassessed_reference_ids"] == ["missing", "truncated", "uncertain"]
+    assert path["sequence_difference_ids"] == ["different"]
+    assert not path["reference_match_ids"]
+
+
+def test_ordinary_znf141_splice_in_public_star_reads(tmp_path):
+    # Nominate an intronic span for this control. No CPX is asserted in NA12878.
+    variant = StructuralVariant("4", 340000, "CPX", end=340010, genome=cached_release(87))
+    source = Path(__file__).parent / "data/real_rna/illumina_star.sam.gz"
+    with pysam.AlignmentFile(str(source), "r") as reads:
+        path = write_bam(tmp_path / "star.bam", list(reads), reads.header)
+    with pysam.AlignmentFile(path) as bam:
+        result = reconstruct_cpx_rna(bam, variant)
+    product, = result["paths"]
+    assert product["blocks"][0][2] == "chr4"
+    assert product["spanning_fragments"] == 5
+    assert product["reference_status"] == "exact_match"
+    assert product["reference_match_ids"] == [
+        "ENST00000240499", "ENST00000503699", "ENST00000505939", "ENST00000512994"]
+    assert product["unassessed_reference_ids"] == ["ENST00000366506"]
+    assert result["event_linkage"] == "unresolved"
+
+
+def test_comparison_timeout_preserves_completed_rna(tmp_path, monkeypatch):
+    # Simulate an expensive first access to the local cDNA reference.
+    from isovar import sv_rna_collection
+
+    now = 0
+
+    def load_sequence(tx):
+        nonlocal now
+        now += 2
+        return "C" * 22 + A + B + "G" * 22
+
+    variant = call()
+    monkeypatch.setattr(sv_rna_collection, "monotonic", lambda: now)
+    monkeypatch.setattr(Transcript, "sequence", property(load_sequence))
+    read = record("ordinary", "1", 122, "18M360N18M", A+B)
+    with pysam.AlignmentFile(write_bam(tmp_path / "timeout.bam", [read])) as bam:
+        result = reconstruct_cpx_rna(bam, variant, timeout_seconds=1)
+    assert now == 2
+    assert result["status"] == "flanks_connected"
+    assert "reference_comparison_timeout" in result["limitations"]
+    path, = result["paths"]
+    assert path["sequence"] == A+B and path["spanning_fragments"] == 1
+    assert path["reference_status"] == "unassessed"
+    assert path["unassessed_reference_ids"] == ["tx1", "tx2"]
