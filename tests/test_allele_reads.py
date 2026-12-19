@@ -155,3 +155,21 @@ def test_allele_read_insertion():
 if __name__ == "__main__":
     test_allele_read_from_single_read_at_locus_trim_N_nucleotides()
     test_allele_read_insertion()
+
+
+def test_long_read_sequence_is_derived_once_per_access_and_legacy_state_round_trips():
+    import pickle
+    from isovar.allele_read import AlleleRead
+
+    read = AlleleRead("AC" * 1000, "G", "T" * 2000, "one", quality_scores=bytes([27]) * 4001)
+    assert len(read) == 4001
+    assert read.sequence == read.prefix + read.allele + read.suffix
+    state = read.__getstate__()
+    assert read.sequence not in state.values()
+    assert pickle.loads(pickle.dumps(read)) == read
+    state.pop("_sequence")
+    state["sequence"] = read.sequence
+    restored = AlleleRead.__new__(AlleleRead)
+    restored.__setstate__(state)
+    assert restored == read and hash(restored) == hash(read)
+    assert restored.with_compatible_transcript_ids({"T"}).sequence == read.sequence

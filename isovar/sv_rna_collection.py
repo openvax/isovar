@@ -78,14 +78,18 @@ class SVSearchBudget:
         self.scanned_records += 1
 
     def build_group(self, records):
-        self.check()
-        if self.read_groups >= self.max_read_groups:
-            raise SVBudgetExceeded("read_group_limit")
         # A single multiply placed segment can exhaust pairwise linkage
         # work before the next group. Never truncate its alternatives.
         if len(records) > SV_MAX_SEGMENT_PLACEMENTS:
             raise SVBudgetExceeded("segment_placement_limit")
         bases = sum(r.query_length or r.infer_query_length() or 0 for r in records)
+        self.account_group(bases)
+
+    def account_group(self, bases):
+        """Charge one unique mapped or rescued segment before using it in a path."""
+        self.check()
+        if self.read_groups >= self.max_read_groups:
+            raise SVBudgetExceeded("read_group_limit")
         if self.query_bases + bases > self.max_query_bases:
             raise SVBudgetExceeded("query_base_limit")
         self.read_groups += 1

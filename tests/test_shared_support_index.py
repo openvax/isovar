@@ -211,3 +211,23 @@ def test_repeated_transcript_assignments_preserve_exact_support_intersection():
     supported, = index.trim_and_support_no_conflicts([candidate], 1)
     assert supported.compatible_transcript_ids == frozenset({"b"})
     assert supported.reads == frozenset(reads)
+
+
+@pytest.mark.parametrize("alt", ["", "C"])
+def test_dense_masks_retain_exact_support_and_share_pool_across_candidates(alt):
+    import pickle
+
+    reads = [AlleleRead("T", alt, "G", name=str(i)) for i in range(600)]
+    reads.extend(AlleleRead(p, alt, "G", name=p) for p in ("AT", "CT"))
+    candidates = [VariantSequence(r.prefix, alt, r.suffix, [r]) for r in reads[-2:]]
+    groups = group_unique_sequences(reads)
+    result = helpers._variant_sequences_with_shared_read_support(candidates, groups)
+    expected = exhaustive_support(candidates, groups)
+    assert signature(result) == signature(expected)
+    assert result[0].read_support.pool is result[1].read_support.pool
+    assert isinstance(result[0].reads, frozenset)
+    assert result[0].reads - result[1].reads == {reads[-2]}
+    assert {id(r) for r in result[0].reads} == {id(r) for r in expected[0].reads}
+    restored = pickle.loads(pickle.dumps(result))
+    assert signature(restored) == signature(expected)
+    assert hash(restored[0]) == hash(expected[0])

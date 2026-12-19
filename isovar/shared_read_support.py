@@ -22,7 +22,7 @@ from collections import defaultdict
 import numpy as np
 
 from .read_identity import observation_groups, read_sort_key
-from .variant_sequence import VariantSequence
+from .variant_sequence import ReadSupportMask, VariantSequence
 
 __all__ = ["SharedReadSupportIndex"]
 
@@ -219,9 +219,7 @@ class SharedReadSupportIndex:
 
     @staticmethod
     def _build_allele_bitmask_state(groups):
-        read_bit = {}
-        next_bit = 0
-        group_read_masks = []
+        read_index = {}
         group_multi = []
         prefix_len_masks = defaultdict(int)
         suffix_len_masks = defaultdict(int)
@@ -238,7 +236,6 @@ class SharedReadSupportIndex:
         tx_to_mask = defaultdict(int)
         tx_to_reads = defaultdict(set)
         tx_to_multi_mask = defaultdict(int)
-        all_unique_reads = set()
 
         for _g_idx, (
             prefix,
@@ -254,12 +251,10 @@ class SharedReadSupportIndex:
             g_mask = 0
             if unique_tuple:
                 for read in unique_tuple:
-                    bit = read_bit.get(read)
-                    if bit is None:
-                        bit = 1 << next_bit
-                        read_bit[read] = bit
-                        next_bit += 1
-                    g_mask |= bit
+                    # Keeping a separate one-hot integer per read costs quadratic
+                    # space. Store its index and construct one temporary bit.
+                    index = read_index.setdefault(read, len(read_index))
+                    g_mask |= 1 << index
                 prefix_len_masks[prefix_len] |= g_mask
                 suffix_len_masks[suffix_len] |= g_mask
                 if prefix_len:
@@ -272,8 +267,6 @@ class SharedReadSupportIndex:
                 suffix_to_reads[suffix].update(unique_tuple)
                 tx_to_mask[transcript_ids] |= g_mask
                 tx_to_reads[transcript_ids].update(unique_tuple)
-                all_unique_reads.update(unique_tuple)
-            group_read_masks.append(g_mask)
             if multi_tuple:
                 m_bit = 1 << len(group_multi)
                 group_multi.append((multi_tuple, transcript_ids))
@@ -295,6 +288,7 @@ class SharedReadSupportIndex:
             [("", s, (), None) for s in distinct_suffixes], False
         )
         return {
+            "read_pool": tuple(read_index),
             "distinct_prefixes": distinct_prefixes,
             "distinct_suffixes": distinct_suffixes,
             "prefix_index": prefix_index,
@@ -322,7 +316,6 @@ class SharedReadSupportIndex:
             "nonempty_suffix_reads": frozenset(
                 r for s, rs in suffix_to_reads.items() if s for r in rs
             ),
-            "all_unique_reads": frozenset(all_unique_reads),
             # Per-query caches (amortized across all candidates & tx groups)
             "prefix_mask_cache": {},
             "suffix_mask_cache": {},
@@ -527,7 +520,7 @@ class SharedReadSupportIndex:
             *,
             preserve_candidate_transcript_ids=False,
             frozenset_cache=None):
-        """Materialize (reads_frozenset, final_tx_ids) via C-level frozenset intersection."""
+        """Return exact support and transcript IDs, sharing dense read memberships."""
         if seq_alt not in self._bitmask_state:
             return frozenset(), (seq_tx_ids if preserve_candidate_transcript_ids else None)
         state = self._bitmask_state[seq_alt]
@@ -539,6 +532,20 @@ class SharedReadSupportIndex:
         )
         if frozenset_cache is not None and cache_key in frozenset_cache:
             return frozenset_cache[cache_key]
+
+        # A deep locus can retain thousands of slightly different, largely
+        # overlapping support sets. Coverage already computed exact membership.
+        # Reuse it for dense, single-placement groups. Sparse sets and shared
+        # segments keep the usual materialized path.
+        count = unique_mask.bit_count()
+        if not multi_mask and count >= 256 and count * 32 >= len(state["read_pool"]):
+            support = ReadSupportMask(state["read_pool"], unique_mask)
+            final_tx_ids = seq_tx_ids if preserve_candidate_transcript_ids else None
+            if not preserve_candidate_transcript_ids:
+                for ids, mask in state["tx_to_mask"].items():
+                    if mask & unique_mask:
+                        final_tx_ids = self._intersect_transcript_ids(final_tx_ids, ids)
+            return support, final_tx_ids
 
         if unique_mask:
             p_reads = self._prefix_compat_reads(state, seq_prefix)
@@ -739,6 +746,11 @@ class SharedReadSupportIndex:
 
     @staticmethod
     def _materialize_supported_sequence(sequence, supporting_reads, final_tx_ids, coverage_array):
+        if isinstance(supporting_reads, ReadSupportMask):
+            return VariantSequence._from_validated(
+                sequence.prefix, sequence.alt, sequence.suffix, supporting_reads,
+                final_tx_ids, coverage_cache=coverage_array,
+            )
         if (
             len(supporting_reads) == len(sequence.reads)
             and final_tx_ids == sequence.compatible_transcript_ids

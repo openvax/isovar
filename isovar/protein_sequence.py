@@ -175,7 +175,13 @@ class ProteinSequence(TranslationKey):
         collections = []
         seen_ids = set()
         for translation in self.translations:
-            reads = translation.reads
+            # Keep dense masks compressed until their turn in the union.
+            # Materializing every alternative at once recreates the memory
+            # spike avoided by the shared support index.
+            seq = getattr(translation, "untrimmed_variant_sequence", None)
+            reads = getattr(seq, "read_support", None)
+            if reads is None:
+                reads = translation.reads
             rid = id(reads)
             if rid not in seen_ids:
                 seen_ids.add(rid)

@@ -31,6 +31,9 @@ from .common import normalize_base0_range_indices
 from .contig_resolution import resolve_reference_contig
 from .default_parameters import (
     SV_BREAKPOINT_WINDOW,
+    SV_ANNOTATED_JUNCTION_TOLERANCE,
+    SV_MAX_BREAKPOINT_SHIFT,
+    SV_MIN_ANCHOR_BASES,
     SV_MAX_PATHS,
     SV_MAX_QUERIES,
     SV_MAX_RECORDS,
@@ -47,9 +50,13 @@ from .fusion import FusionBreakpoint, FusionReference
 from .isovar_result import IsovarResult
 from .logging import get_logger
 from .protein_sequence import ProteinSequence
+from .protein_sequence_helpers import distinct_reading_frame_protein_sequences
+from .sv_rna_event import OrientedAdjacency
+from .transcript_path_frames import TranscriptPathModel, sv_frame_evidence
 from .protein_sequence_creator import ProteinSequenceCreator
 from .read_collector import ReadCollector
 from .read_evidence import ReadEvidence
+from .rna_path_geometry import reverse_position
 from .sv_rna import reconstruct_sv_rna
 from .sv_rna_collection import SVBudgetExceeded, SVSearchBudget
 from .sv_rna_orf_export import export_sv_rna_orfs
@@ -105,6 +112,7 @@ class SVTranslation(TranslationKey):
         "departure_relations",
         "source_kind",
         "is_sv_translation",
+        "reading_frame_keys",
     ]
 
     def __init__(
@@ -124,6 +132,7 @@ class SVTranslation(TranslationKey):
         path_id,
         departure_relations=(),
         source_kind="sv_rna_annotated",
+        reading_frame_keys=(),
     ):
         mutation_start_idx, mutation_end_idx = normalize_base0_range_indices(
             mutation_start_idx, mutation_end_idx, len(amino_acids)
@@ -147,6 +156,7 @@ class SVTranslation(TranslationKey):
             departure_relations=tuple(departure_relations),
             source_kind=source_kind,
             is_sv_translation=True,
+            reading_frame_keys=tuple(sorted(set(reading_frame_keys))),
         )
 
 
@@ -732,44 +742,28 @@ def _reference_flank_at_breakpoint(
     *,
     keep_side: str,
     flank: int = 150,
-) -> tuple[str, str] | None:
-    """Extract ``(kept_seq, wild_type_span)`` in breakpoint orientation from transcript models."""
-    pos = int(breakpoint.position)
+):
+    """Return the retained sequence, wild-type competitor and exact placements."""
+    donor = keep_side == "donor"
+    base = breakpoint.position - int(donor == (breakpoint.strand == "+"))
     for ref in refs:
         if ref.contig != breakpoint.contig:
             continue
-        seq = ref.sequence.upper()
-        # Build genomic 0-based -> transcript offset index across exons.
-        positions: list[int] = []
-        for ex_start, ex_end in ref.exons:
-            positions.extend(range(ex_start, ex_end))
-        if ref.strand == "-":
-            positions.reverse()
-        if len(positions) != len(seq):
+        idx = ref.spliced_offset(base)
+        if idx is None:
             continue
-        # Find nearest exonic base at or adjacent to breakpoint.
-        try:
-            idx = positions.index(pos)
-        except ValueError:
-            # Allow 1-bp exon-boundary offset (0-based exclusive end).
-            try:
-                idx = positions.index(pos - 1) + 1
-            except ValueError:
-                continue
-        # Orient sequence into breakpoint.strand direction.
+        seq = ref.sequence.upper()
+        positions = TranscriptPathModel(ref).positions
         if ref.strand != breakpoint.strand:
-            oriented_seq = reverse_complement_dna(seq)
-            oriented_idx = len(seq) - idx
-        else:
-            oriented_seq = seq
-            oriented_idx = idx
-        wt_span = oriented_seq[max(0, oriented_idx - flank) : min(len(oriented_seq), oriented_idx + flank)]
-        if keep_side == "donor":
-            kept = oriented_seq[max(0, oriented_idx - flank) : oriented_idx]
-        else:
-            kept = oriented_seq[oriented_idx : min(len(oriented_seq), oriented_idx + flank)]
-        if len(kept) >= 12:
-            return kept, wt_span
+            seq = reverse_complement_dna(seq)
+            positions = positions[::-1]
+            idx = len(seq) - 1 - idx
+        boundary = idx + int(donor)
+        lo, hi = max(0, boundary - flank), boundary + flank
+        kept = slice(lo, boundary) if donor else slice(boundary, hi)
+        if len(seq[kept]) >= 12:
+            placed = tuple((contig, pos, breakpoint.strand) for contig, pos, _ in positions[kept])
+            return seq[kept], seq[lo:hi], placed
     return None
 
 
@@ -788,34 +782,111 @@ def _sv_junction_rescue_targets(
     acceptor_info = _reference_flank_at_breakpoint(refs, acceptor, keep_side="acceptor")
     if donor_info is None or acceptor_info is None:
         return []
-    donor_seq, wt_donor = donor_info
-    acceptor_seq, wt_acceptor = acceptor_info
-    targets = [
-        sv_junction_rescue_target(
-            target_id=f"{record_id}:{view_id}:junction",
-            donor_sequence=donor_seq,
-            acceptor_sequence=acceptor_seq,
-            wild_type_donor=wt_donor,
-            wild_type_acceptor=wt_acceptor,
-            contig=donor.contig,
-            breakpoint=donor.position,
-            metadata={"view_id": view_id, "anchor": "donor"},
-        )
-    ]
+    donor_seq, wt_donor, left = donor_info
+    acceptor_seq, wt_acceptor, right = acceptor_info
+    target = sv_junction_rescue_target(
+        target_id=f"{record_id}:{view_id}:junction",
+        donor_sequence=donor_seq,
+        acceptor_sequence=acceptor_seq,
+        wild_type_donor=wt_donor,
+        wild_type_acceptor=wt_acceptor,
+        contig=donor.contig,
+        breakpoint=donor.position,
+        metadata=dict(view_id=view_id, positions=left + right, donor=donor, acceptor=acceptor),
+    )
+    targets = [target]
     if acceptor.contig != donor.contig or abs(acceptor.position - donor.position) > 500:
-        targets.append(
-            sv_junction_rescue_target(
-                target_id=f"{record_id}:{view_id}:junction:acceptor_anchor",
-                donor_sequence=donor_seq,
-                acceptor_sequence=acceptor_seq,
-                wild_type_donor=wt_donor,
-                wild_type_acceptor=wt_acceptor,
-                contig=acceptor.contig,
-                breakpoint=acceptor.position,
-                metadata={"view_id": view_id, "anchor": "acceptor"},
-            )
-        )
+        targets.append(replace(
+            target, target_id=target.target_id + ":acceptor_anchor",
+            contig=acceptor.contig, breakpoint=acceptor.position,
+        ))
     return targets
+
+
+def _rescued_junction_paths(rescued, targets, refs, event_reads, budget, max_paths):
+    """Assess exact, observed junction spans without fabricating mapped observations."""
+    if not rescued:
+        return
+    models = [TranscriptPathModel(ref) for ref in refs]
+    annotated = set().union(*(m.junctions() for m in models))
+    by_id = {target.target_id: target for target in targets}
+    by_view = {target.metadata["view_id"]: target for target in targets}
+    relations = {}
+    reciprocal = {}
+    for view_id, target in by_view.items():
+        budget.check()
+        info = target.metadata
+        event = OrientedAdjacency(
+            info["donor"], info["acceptor"], SV_MAX_BREAKPOINT_SHIFT,
+            annotated, SV_ANNOTATED_JUNCTION_TOLERANCE,
+        )
+        positions = info["positions"]
+        join = target.required_interval[0]
+        relation, _ = event.relation(positions[join - 1], positions[join], 0)
+        if relation not in EVENT_LINKED_RELATIONS:
+            continue
+        relations[view_id] = relation
+        # Screening picks a single target on ties. Accept the reciprocal
+        # orientation only if its placements, join and bases agree exactly.
+        opposite = tuple(reverse_position(p) for p in reversed(positions))
+        for other, candidate in by_view.items():
+            if (other != view_id and candidate.required_interval[0] == len(positions) - join
+                    and candidate.metadata["positions"] == opposite
+                    and candidate.sequence == reverse_complement_dna(target.sequence)):
+                reciprocal[view_id] = other
+                break
+
+    existing = {key for rd in event_reads.values() for key, _ in rd.source_alignments}
+    grouped = {}
+    for rr in rescued:
+        budget.check()
+        target = by_id[rr.target_id]
+        view_id = target.metadata["view_id"]
+        if rr.segment_identity in existing or view_id not in relations:
+            continue
+        existing.add(rr.segment_identity)
+        budget.account_group(rr.original_length)
+        rd = AlleleRead(
+            prefix="", allele=rr.screened_sequence, suffix="", name=rr.segment_identity[1],
+            source_alignments=((rr.segment_identity, not bool(rr.sam_flag & 256)),),
+        )
+        event_reads[rd.source_alignments] = rd
+        # Approximate matches remain RNA evidence. Edits alone cannot tell
+        # us where each base lies relative to the reading frame.
+        if rr.edit_distance or rr.span_mode != "full_interval":
+            continue
+        seq = rr.screened_sequence if rr.strand == "+" else reverse_complement_dna(rr.screened_sequence)
+        if seq != target.sequence[rr.target_start:rr.target_end]:
+            continue
+        grouped.setdefault((view_id, rr.target_start, seq), []).append(rd)
+        other = reciprocal.get(view_id)
+        if other in relations:
+            key = (other, len(target.sequence) - rr.target_end, reverse_complement_dna(seq))
+            grouped.setdefault(key, []).append(rd)
+
+    counts = {}
+    for (view_id, start, sequence), reads in sorted(grouped.items()):
+        budget.check()
+        end = start + len(sequence)
+        target = by_view[view_id]
+        positions = target.metadata["positions"][start:end]
+        departure = target.required_interval[0] - start
+        relation = relations[view_id]
+        counts[view_id] = counts.get(view_id, 0) + 1
+        if counts[view_id] > max_paths:
+            raise SVBudgetExceeded("rescued_path_limit")
+        evidence = sv_frame_evidence(
+            sequence, positions, {departure: relation}, models, SV_MIN_ANCHOR_BASES, set(), (),
+        )
+        path = dict(
+            path_id=f"rescue-{start}-{end}", sequence=sequence, source_kind="sv_rna_unmapped_rescue",
+            junctions=[dict(
+                relation=relation, query_interval=[departure, departure], annotated=False,
+                direct_support=dict(reads=len(reads), fragments=len({r.source_alignments[0][0][:2] for r in reads})),
+            )], **evidence,
+        )
+        yield view_id, path, reads
+    budget.check()
 
 
 def _run_unmapped_rescue_for_targets(
@@ -849,15 +920,86 @@ def _run_unmapped_rescue_for_targets(
             logger.debug("Tier 1 OEA unmapped rescue skipped: %s", error)
     if rescue_unmapped_tail:
         try:
-            tail_report: UnmappedRescueReport = _rescue_unmapped_tail(alignment_file, targets)
+            tail_report: UnmappedRescueReport = _rescue_unmapped_tail(
+                alignment_file, targets, on_scan=budget.scan if budget is not None else None,
+            )
             reports["unmapped_tail"] = tail_report.to_dict()
             for r in tail_report.rescued_reads:
                 if r.segment_identity not in seen_seg:
                     seen_seg.add(r.segment_identity)
                     rescued.append(r)
+        except SVBudgetExceeded:
+            raise
         except Exception as error:
             logger.debug("Tier 2 unmapped-tail rescue skipped: %s", error)
     return rescued, (reports if reports else None)
+
+
+def _annotated_sv_translations(path, path_reads, event_id, view_id, genome, include_retained_introns):
+    """Apply the same event and CDS requirements to mapped and rescued paths."""
+    admitted_relations = (
+        set(EVENT_LINKED_RELATIONS) | set(RETAINED_INTRON_RELATIONS)
+        if include_retained_introns
+        else set(EVENT_LINKED_RELATIONS)
+    )
+    for tr in path.get("translations") or ():
+        dep_rels = tr.get("departure_relations") or ()
+        is_event_linked = any(rel in EVENT_LINKED_RELATIONS for rel in dep_rels)
+        is_retained_intron = include_retained_introns and any(
+            rel in RETAINED_INTRON_RELATIONS for rel in dep_rels
+        )
+        if not (is_event_linked or is_retained_intron):
+            continue
+        aa = (tr.get("amino_acids") or "").strip().upper().rstrip("*")
+        if not aa:
+            continue
+        t_start = int(tr.get("translation_start", 0))
+        t_end = int(tr.get("translation_end", t_start + 3 * len(aa)))
+        cdna = (path.get("sequence") or "")[t_start:t_end]
+        departures = [
+            int(fe["departure"])
+            for fe in (tr.get("frame_evidence") or ())
+            if fe.get("departure") is not None and fe.get("departure_relation") in admitted_relations
+        ]
+        mut_start = max(0, (min(departures) - t_start) // 3) if departures else 0
+        mut_start = min(mut_start, max(0, len(aa) - 1))
+        transcripts = _resolve_transcripts(tr.get("transcript_ids"), genome)
+        yield SVTranslation(
+            amino_acids=aa,
+            contains_mutation=True,
+            mutation_start_idx=mut_start,
+            mutation_end_idx=len(aa),
+            ends_with_stop_codon=bool(tr.get("ends_with_stop_codon", False)),
+            frameshift=True,
+            cdna_sequence=cdna,
+            reads=path_reads,
+            reference_context=SVReferenceContext(transcripts=transcripts),
+            event_id=event_id,
+            view_id=view_id,
+            path_id=path.get("path_id", ""),
+            departure_relations=dep_rels,
+            reading_frame_keys=[
+                (view_id, (fe["departure"] - t_start) % 3, 1)
+                for fe in tr.get("frame_evidence") or ()
+                if fe.get("departure_relation") in EVENT_LINKED_RELATIONS
+                and fe.get("departure") is not None and path_reads
+            ],
+            source_kind=path.get("source_kind") or (
+                "sv_rna_annotated" if is_event_linked else "sv_rna_retained_intron"
+            ),
+        )
+
+
+def _limit_sv_proteins(ranked, limit):
+    """Reserve the leader and distinct supported frames, then fill in rank order."""
+    if not limit or limit < 0 or len(ranked) <= limit:
+        return ranked
+    keep = {id(p) for p in distinct_reading_frame_protein_sequences(ranked)}
+    for p in ranked:
+        if len(keep) >= limit:
+            break
+        keep.add(id(p))
+    return [p for p in ranked if id(p) in keep]
 
 
 def reconstruct_sv_protein_sequences(
@@ -895,7 +1037,7 @@ def reconstruct_sv_protein_sequences(
     more broadly. All orientations share a scan limit, a limit on segment
     groups and their query bases, and a cooperative wall-clock deadline.
     Budget exhaustion returns an explicitly unassessed event with no partial
-    translations. Literal insertion assembly and opt-in tail scans are separate.
+    translations. Symbolic SV rescue shares these limits, including opt-in tail scans.
 
     Returns
     -------
@@ -1035,7 +1177,7 @@ def reconstruct_sv_protein_sequences(
     # Ensure SV read collector tolerates clipped/long-read alignments cleanly while honoring caller config.
     use_exon_clips = bool(exon_anchored_clips and getattr(sv_read_collector, "use_soft_clipped_bases", False))
 
-    view_results = []
+    results_by_view = {}
     exploratory_exports = []
     sv_translations: list[SVTranslation] = []
     all_event_reads: OrderedDict[tuple, AlleleRead] = OrderedDict()
@@ -1114,7 +1256,7 @@ def reconstruct_sv_protein_sequences(
             )
         except SVBudgetExceeded as error:
             return unassessed(error)
-        view_results.append(res)
+        results_by_view[view.view_id] = res
         if rescue_unmapped_oea or rescue_unmapped_tail:
             sv_rescue_targets.extend(
                 _sv_junction_rescue_targets(
@@ -1143,51 +1285,9 @@ def reconstruct_sv_protein_sequences(
                 for rd in path_reads:
                     all_event_reads.setdefault(rd.source_alignments, rd)
 
-            admitted_relations = (
-                set(EVENT_LINKED_RELATIONS) | set(RETAINED_INTRON_RELATIONS)
-                if include_retained_introns
-                else set(EVENT_LINKED_RELATIONS)
-            )
-            for tr in path.get("translations") or ():
-                dep_rels = tr.get("departure_relations") or ()
-                is_event_linked = any(rel in EVENT_LINKED_RELATIONS for rel in dep_rels)
-                is_retained_intron = include_retained_introns and any(
-                    rel in RETAINED_INTRON_RELATIONS for rel in dep_rels
-                )
-                if not (is_event_linked or is_retained_intron):
-                    continue
-                aa = (tr.get("amino_acids") or "").strip().upper().rstrip("*")
-                if not aa:
-                    continue
-                t_start = int(tr.get("translation_start", 0))
-                t_end = int(tr.get("translation_end", t_start + 3 * len(aa)))
-                cdna = (path.get("sequence") or "")[t_start:t_end]
-                departures = [
-                    int(fe["departure"])
-                    for fe in (tr.get("frame_evidence") or ())
-                    if fe.get("departure") is not None and fe.get("departure_relation") in admitted_relations
-                ]
-                mut_start = max(0, (min(departures) - t_start) // 3) if departures else 0
-                mut_start = min(mut_start, max(0, len(aa) - 1))
-                transcripts = _resolve_transcripts(tr.get("transcript_ids"), genome)
-                sv_translations.append(
-                    SVTranslation(
-                        amino_acids=aa,
-                        contains_mutation=True,
-                        mutation_start_idx=mut_start,
-                        mutation_end_idx=len(aa),
-                        ends_with_stop_codon=bool(tr.get("ends_with_stop_codon", False)),
-                        frameshift=True,
-                        cdna_sequence=cdna,
-                        reads=path_reads,
-                        reference_context=SVReferenceContext(transcripts=transcripts),
-                        event_id=record.record_id,
-                        view_id=view.view_id,
-                        path_id=path.get("path_id", ""),
-                        departure_relations=dep_rels,
-                        source_kind="sv_rna_annotated" if is_event_linked else "sv_rna_retained_intron",
-                    )
-                )
+            sv_translations.extend(_annotated_sv_translations(
+                path, path_reads, record.record_id, view.view_id, genome, include_retained_introns,
+            ))
 
         if include_exploratory_orfs:
             exp = export_sv_rna_orfs(res)
@@ -1223,6 +1323,31 @@ def reconstruct_sv_protein_sequences(
                     )
                 )
 
+    sv_rescue_reports = literal_rescue_reports
+    if sv_rescue_targets and (rescue_unmapped_oea or rescue_unmapped_tail):
+        try:
+            rescued_sv, junction_reports = _run_unmapped_rescue_for_targets(
+                alignment_file,
+                sv_rescue_targets,
+                rescue_unmapped_oea=rescue_unmapped_oea,
+                rescue_unmapped_tail=rescue_unmapped_tail,
+                budget=budget,
+            )
+        except SVBudgetExceeded as error:
+            return unassessed(error)
+        if junction_reports is not None:
+            sv_rescue_reports = junction_reports
+        try:
+            for view_id, path, reads in _rescued_junction_paths(
+                rescued_sv, sv_rescue_targets, refs, all_event_reads, budget, max_paths,
+            ):
+                results_by_view[view_id].setdefault("rescued_paths", []).append(path)
+                sv_translations.extend(_annotated_sv_translations(
+                    path, reads, record.record_id, view_id, genome, False,
+                ))
+        except SVBudgetExceeded as error:
+            return unassessed(error)
+
     # Group equivalent SV translations into ProteinSequence objects
     grouped: OrderedDict[tuple, list[SVTranslation]] = OrderedDict()
     for tr in sv_translations:
@@ -1249,40 +1374,7 @@ def reconstruct_sv_protein_sequences(
         )
     )
     max_prots = getattr(protein_sequence_creator, "max_protein_sequences_per_variant", 0)
-    if max_prots and max_prots > 0:
-        protein_sequences = protein_sequences[:max_prots]
-
-    sv_rescue_reports = literal_rescue_reports
-    if sv_rescue_targets and (rescue_unmapped_oea or rescue_unmapped_tail):
-        try:
-            rescued_sv, junction_reports = _run_unmapped_rescue_for_targets(
-                alignment_file,
-                sv_rescue_targets,
-                rescue_unmapped_oea=rescue_unmapped_oea,
-                rescue_unmapped_tail=rescue_unmapped_tail,
-                budget=budget,
-            )
-        except SVBudgetExceeded as error:
-            return unassessed(error)
-        if junction_reports is not None:
-            sv_rescue_reports = junction_reports
-        existing_event_segs = {
-            sa[0]
-            for rd in all_event_reads.values()
-            for sa in (getattr(rd, "source_alignments", ()) or ())
-        }
-        for rr in rescued_sv:
-            if rr.segment_identity in existing_event_segs:
-                continue
-            existing_event_segs.add(rr.segment_identity)
-            rescued_ar = AlleleRead(
-                prefix="",
-                allele=rr.screened_sequence,
-                suffix="",
-                name=rr.segment_identity[1],
-                source_alignments=((rr.segment_identity, not bool(rr.sam_flag & 256)),),
-            )
-            all_event_reads.setdefault(rescued_ar.source_alignments, rescued_ar)
+    protein_sequences = _limit_sv_proteins(protein_sequences, max_prots)
 
     if not all_event_reads and not protein_sequences and literal_read_evidence is not None:
         read_evidence = literal_read_evidence
@@ -1300,7 +1392,7 @@ def reconstruct_sv_protein_sequences(
         sv_type=getattr(variant, "sv_type", None),
         gene_names=list(prepared.gene_names),
         limitations=list(prepared.limitations),
-        views=view_results,
+        views=list(results_by_view.values()),
         budget=budget.summary(),
         exploratory_orfs=exploratory_exports if include_exploratory_orfs else None,
     )

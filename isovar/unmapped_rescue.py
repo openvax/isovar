@@ -761,6 +761,7 @@ def rescue_unmapped_tail(
     library_counts: VariantLibraryCounts | None = None,
     reference_filename: str | os.PathLike | None = None,
     max_unmapped_records: int | None = None,
+    on_scan=None,
 ) -> UnmappedRescueReport:
     """Tier 2: O(1)-seek ``bam.fetch('*')`` single-pass k-mer rescue across all ``targets``.
 
@@ -812,6 +813,8 @@ def rescue_unmapped_tail(
             )
 
         for read in iterator:
+            if on_scan is not None:
+                on_scan()
             if not read.is_unmapped or read.is_qcfail:
                 continue
             scanned += 1

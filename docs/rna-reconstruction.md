@@ -144,6 +144,28 @@ input. Existing native path measurements retain their original predicates.
   `RnaLibraryIndex` remains owned by its caller and is validated for source,
   reference and eligibility compatibility before reuse.
 
+## Memory at high-depth loci
+
+For dense, single-placement support, Isovar keeps one shared pool of reads
+and a bit per read for each candidate. `VariantSequence.reads` still returns
+a frozenset of original reads. Keeping many such expanded sets alive in a
+caller can undo the memory savings. Competing placements still follow the
+explicit alignment checks. Base-quality scores and read identities are
+unchanged.
+
+A COLO829 Kinnex replay with 1,854 and 16,143 ALT reads at two loci reduced
+peak process RSS from 2,973 to 1,987 MiB on Linux arm64 with Python 3.12.
+The before and after TSVs had identical SHA-256 digests. These two loci
+measure high-depth reconstruction only. Phasing, transcript annotation,
+and the number of retained results also affect whole-cohort memory.
+
+For table consumers, `run_isovar(..., retain_rna_assessment=False)` drops
+unselected assembly details. With a matched-normal DNA baseline, this mode
+computes the required DNA predictions before retaining the RNA evidence.
+The default API retains the full assessment and defers predictions for
+variants without ALT reads. Linux worker counts are estimates based on
+available memory. They do not impose a hard per-locus allocation limit.
+
 ## Related contracts
 
 - [Read collection and RNA support records](read-collection.md)

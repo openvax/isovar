@@ -223,6 +223,9 @@ def test_run_isovar_with_sv_vcf_produces_unified_isovar_result(tmp_path, monkeyp
     assert res.top_protein_sequence.mutation_end_idx == len(EXPECTED_CHIMERIC_AA)
     assert res.top_protein_sequence.gene_names == ["DONOR1"]
     assert res.top_protein_sequence.transcript_ids == ["ENST_DONOR1"]
+    from isovar import candidates_from_result
+    native = candidates_from_result(res, sample_id="sample", source=bam_path.name)
+    assert any(c.amino_acids == EXPECTED_CHIMERIC_AA for c in native)
 
     df = isovar_results_to_dataframe(results)
     assert len(df) == 1
@@ -1062,6 +1065,24 @@ def test_retained_unannotated_sv_does_not_block_mixed_export(tmp_path, monkeypat
     def broken_lookup(*args, **kwargs):
         raise ValueError("annotation database error")
 
-    monkeypatch.setattr(type(results[0]), "overlapping_gene_names", broken_lookup)
+    monkeypatch.setattr(type(results[0]), "overlapping_genes", broken_lookup)
     with pytest.raises(ValueError, match="annotation database error"):
         results[0].to_record()
+
+
+def test_sv_cap_preserves_annotated_departure_phases_in_rank_order():
+    from isovar.protein_sequence_helpers import distinct_reading_frame_protein_sequences
+    from isovar.sv_integration import _limit_sv_proteins
+
+    def protein(*phases):
+        translation = SimpleNamespace(
+            is_sv_translation=True, reading_frame_keys=[("1-forward", phase, 1) for phase in phases])
+        return SimpleNamespace(contains_mutation=True, translations=[translation])
+
+    first, redundant, second = protein(0), protein(0), protein(1)
+    ranked = [first, redundant, second]
+    assert _limit_sv_proteins(ranked, 1) == [first, second]
+    assert _limit_sv_proteins(ranked, 2) == [first, second]
+    assert _limit_sv_proteins(ranked, 0) == ranked
+    unknown, both = protein(), protein(0, 1)
+    assert distinct_reading_frame_protein_sequences([unknown, both, *ranked]) == [unknown, both]

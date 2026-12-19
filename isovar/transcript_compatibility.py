@@ -92,6 +92,9 @@ def annotate_reads_with_transcript_compatibility(
         paths.append((transcript.id, exons, junctions))
 
     all_transcript_ids = frozenset(transcript_id for transcript_id, _, _ in paths)
+    # Long-read loci commonly have thousands of identical transcript sets.
+    # Keep canonical sets local to the classification call.
+    assignments = {all_transcript_ids: all_transcript_ids}
     result = []
     for read in reads:
         blocks, observed_junctions = _local_path(
@@ -104,5 +107,6 @@ def annotate_reads_with_transcript_compatibility(
                 for transcript_id, exons, junctions in paths
                 if _compatible_with_path(
                     blocks, observed_junctions, exons, junctions))
+            compatible_ids = assignments.setdefault(compatible_ids, compatible_ids)
         result.append(read.with_compatible_transcript_ids(compatible_ids))
     return result

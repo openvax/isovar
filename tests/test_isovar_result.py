@@ -114,3 +114,23 @@ def test_isovar_result_str():
         assert len(s) > 0
         assert s.startswith("IsovarResult(")
         assert s.endswith(")")
+
+
+def test_table_pairs_gene_ids_with_names_in_annotation_order(monkeypatch):
+    from types import SimpleNamespace
+    from .test_protein_hypotheses import synthetic_result
+
+    result = synthetic_result()
+    genes = [
+        SimpleNamespace(name="A", id="G3", is_protein_coding=True),
+        SimpleNamespace(name="B", id="G2", is_protein_coding=False),
+        SimpleNamespace(name="C", id="G1", is_protein_coding=True),
+    ]
+    monkeypatch.setattr(result, "overlapping_genes", lambda only_coding: [
+        g for g in genes if not only_coding or g.is_protein_coding
+    ])
+    row = result.to_record()
+    assert row["overlapping_gene_names"] == "A;B;C"
+    assert row["overlapping_gene_ids"] == "G3;G2;G1"
+    assert row["overlapping_coding_gene_names"] == "A;C"
+    assert row["overlapping_coding_gene_ids"] == "G3;G1"

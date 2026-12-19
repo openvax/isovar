@@ -565,3 +565,173 @@ def test_long_insertion_boundary_spans_and_tier2_sv_options_in_run_isovar(tmp_pa
     assert "AWDAWDAWDAWD" in res_tail[0].top_protein_sequence.amino_acids
     assert res_tail[0].num_alt_fragments == 3
     assert res_tail[0].sv_rna_result["unmapped_rescue"]["unmapped_tail"]["rescued_fragment_count"] == 3
+    from isovar import candidates_from_result
+    candidate = candidates_from_result(res_tail, sample_id="sample", source=bam_tail.name)[0]
+    assert candidate.origin["sv_mode"] == "literal_alt_assembly"
+    assert candidate.amino_acids == res_tail[0].top_protein_sequence.amino_acids
+
+
+@pytest.mark.parametrize("oea,tail,expected", [(True, False, 1), (False, True, 1),
+                                               (True, True, 2), (False, False, 0)])
+def test_integrated_unmapped_only_sv_translation(tmp_path, monkeypatch, oea, tail, expected):
+    from tests.test_sv_integration import (
+        DONOR_DNA, ACCEPTOR_DNA, EXPECTED_CHIMERIC_AA, _make_fake_genome, _write_sv_vcf,
+    )
+
+    seq = DONOR_DNA + ACCEPTOR_DNA
+
+    def records(header):
+        return [
+            _mapped(header, "oea", "1", 980, DONOR_DNA, 65 | 8, mate_contig="1", mate_start=980),
+            _oea_unmapped_mate(header, "oea", "1", 980, seq, is_read2=True),
+            _tail_unmapped(header, "tail", reverse_complement_dna(seq), flag=4),
+            _tail_unmapped(header, "wt", DONOR_DNA + "GCCGCTTAA", flag=4),
+        ]
+
+    monkeypatch.setattr(StructuralVariant, "effects", lambda self: [])
+    path = _write_bam_from_segments(tmp_path, "only_unmapped", ["1", "2"], records)
+    result, = run_isovar(
+        variants=(), alignment_file=str(path), sv_variants=str(_write_sv_vcf(tmp_path)),
+        sv_genome=_make_fake_genome(), nc_orf_catalog=None,
+        sv_options={"rescue_unmapped_oea": oea, "rescue_unmapped_tail": tail},
+    )
+    assert result.num_alt_fragments == result.num_alt_reads == expected
+    if not expected:
+        assert result.top_protein_sequence is None
+        return
+    protein = result.top_protein_sequence
+    assert protein.amino_acids == EXPECTED_CHIMERIC_AA
+    assert protein.mutation_start_idx == 10
+    assert protein.num_supporting_fragments == protein.num_supporting_reads == expected
+    assert {tr.source_kind for tr in protein.translations} == {"sv_rna_unmapped_rescue"}
+    assert protein.translations[0].reading_frame_keys == (("1-forward", 0, 1),)
+    assert not any(v["paths"] for v in result.sv_rna_result["views"])
+    from isovar import candidates_from_result
+    candidates = candidates_from_result(result, sample_id="sample", source=path.name)
+    candidate, = candidates
+    assert candidate.origin["source_kind"] == "sv_rna_unmapped_rescue"
+    assert candidate.amino_acids == EXPECTED_CHIMERIC_AA
+    assert candidate.rna_support.fragments == expected
+    assert candidate.target_intervals == ((10, 10),)
+
+
+def test_rescued_and_mapped_sv_reads_share_protein_and_deduplicate_segments(tmp_path, monkeypatch):
+    from tests.test_sv_integration import (
+        DONOR_DNA, ACCEPTOR_DNA, _make_fake_genome, _write_chimeric_bam, _write_sv_vcf,
+    )
+
+    seq = DONOR_DNA + ACCEPTOR_DNA
+    mapped = _write_chimeric_bam(tmp_path, n_reads=1)
+
+    def records(header):
+        with pysam.AlignmentFile(mapped) as bam:
+            mapped_reads = list(bam)
+        mate = mapped_reads[0].flag & 192
+        return [*mapped_reads,
+                _tail_unmapped(header, "new", seq, flag=4),
+                _tail_unmapped(header, mapped_reads[0].query_name, seq, flag=4 | mate)]
+
+    monkeypatch.setattr(StructuralVariant, "effects", lambda self: [])
+    path = _write_bam_from_segments(tmp_path, "mixed", ["1", "2"], records)
+    result, = run_isovar(
+        variants=(), alignment_file=str(path), sv_variants=str(_write_sv_vcf(tmp_path)),
+        sv_genome=_make_fake_genome(), nc_orf_catalog=None,
+        sv_options={"rescue_unmapped_tail": True},
+    )
+    assert result.num_alt_fragments == result.num_alt_reads == 2
+    protein = result.top_protein_sequence
+    assert protein.num_supporting_fragments == protein.num_supporting_reads == 2
+    assert {tr.source_kind for tr in protein.translations} == {
+        "sv_rna_annotated", "sv_rna_unmapped_rescue",
+    }
+
+
+@pytest.mark.parametrize("limit,reason", [
+    ("max_scanned_records", "scanned_record_limit"),
+    ("max_read_groups", "read_group_limit"),
+    ("max_query_bases", "query_base_limit"),
+])
+def test_sv_tail_scan_budget_rejects_partial_result(tmp_path, monkeypatch, limit, reason):
+    from isovar import candidates_from_result
+    from tests.test_sv_integration import (
+        DONOR_DNA, ACCEPTOR_DNA, _make_fake_genome, _write_sv_vcf,
+    )
+
+    def records(header):
+        return [_tail_unmapped(header, name, DONOR_DNA + ACCEPTOR_DNA, flag=4)
+                for name in ("first", "second")]
+
+    monkeypatch.setattr(StructuralVariant, "effects", lambda self: [])
+    path = _write_bam_from_segments(tmp_path, "limited", ["1", "2"], records)
+    result, = run_isovar(
+        variants=(), alignment_file=str(path), sv_variants=str(_write_sv_vcf(tmp_path)),
+        sv_genome=_make_fake_genome(), nc_orf_catalog=None,
+        sv_options={"rescue_unmapped_tail": True, limit: 1},
+    )
+    assert result.sv_rna_result["budget_exceeded"] == reason
+    assert not result.sorted_protein_sequences
+    assert not result.passes_all_filters
+    candidates = candidates_from_result(result, sample_id="sample", source=path.name)
+    assert not candidates
+    assert candidates.unresolved[0]["status"] == "unassessed"
+    assert candidates.unresolved[0]["reason"] == reason
+
+
+def test_rescued_sv_keeps_two_supported_coding_frames_under_cap(tmp_path, monkeypatch):
+    from copy import copy
+    from types import SimpleNamespace
+    from tests.test_sv_integration import (
+        DONOR_DNA, ACCEPTOR_DNA, _make_fake_genome, _write_sv_vcf,
+    )
+
+    genome = _make_fake_genome()
+    lookup = genome.transcript_by_id
+    first = lookup("ENST_DONOR1")
+    second = copy(first)
+    second.id = "ENST_DONOR2"
+    second.exons = [SimpleNamespace(start=996, end=1031), SimpleNamespace(start=1201, end=1203)]
+    second.sequence = "ATGCC" + DONOR_DNA + "GTAA"
+    second.last_stop_codon_spliced_offset = len(second.sequence) - 1
+    first.gene.transcripts.append(second)
+    monkeypatch.setattr(genome, "transcript_by_id", lambda tid: second if tid == second.id else lookup(tid))
+    monkeypatch.setattr(StructuralVariant, "effects", lambda self: [])
+
+    def records(header):
+        return [_tail_unmapped(header, "both", DONOR_DNA + ACCEPTOR_DNA, flag=4)]
+
+    path = _write_bam_from_segments(tmp_path, "frames", ["1", "2"], records)
+    result, = run_isovar(
+        variants=(), alignment_file=str(path), sv_variants=str(_write_sv_vcf(tmp_path)),
+        sv_genome=genome, nc_orf_catalog=None,
+        protein_sequence_creator=ProteinSequenceCreator(max_protein_sequences_per_variant=1),
+        sv_options={"rescue_unmapped_tail": True},
+    )
+    proteins = result.distinct_reading_frame_protein_sequences
+    assert len(proteins) == 2
+    assert {tuple(p.transcript_ids) for p in proteins} == {(first.id,), (second.id,)}
+    assert {t.reading_frame_keys for p in proteins for t in p.translations} == {
+        (("1-forward", 0, 1),), (("1-forward", 2, 1),),
+    }
+    assert result.num_alt_fragments == 1
+
+
+def test_unmapped_junction_support_does_not_imply_a_coding_anchor(tmp_path, monkeypatch):
+    from tests.test_sv_integration import (
+        DONOR_DNA, ACCEPTOR_DNA, _make_fake_genome, _write_sv_vcf,
+    )
+
+    genome = _make_fake_genome()
+    genome.transcript_by_id("ENST_DONOR1").contains_start_codon = False
+    monkeypatch.setattr(StructuralVariant, "effects", lambda self: [])
+
+    def records(header):
+        return [_tail_unmapped(header, "noncoding", DONOR_DNA + ACCEPTOR_DNA, flag=4)]
+
+    path = _write_bam_from_segments(tmp_path, "noncoding", ["1", "2"], records)
+    result, = run_isovar(
+        variants=(), alignment_file=str(path), sv_variants=str(_write_sv_vcf(tmp_path)),
+        sv_genome=genome, nc_orf_catalog=None, sv_options={"rescue_unmapped_tail": True},
+    )
+    assert result.num_alt_reads == 1
+    assert result.top_protein_sequence is None
+    assert not result.passes_all_filters
