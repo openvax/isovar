@@ -370,9 +370,11 @@ def _load_sv_source_records_with_info(
             item_info = merged_record_info.get(item)
             if not _has_resolved_sv_adjacencies(item, vcf_info=item_info):
                 logger.warning(
-                    "Skipping unresolved structural variant %s (%s)",
+                    "Skipping unresolved structural variant %s (%s)%s",
                     getattr(item, "short_description", item),
                     getattr(item, "sv_type", "SV"),
+                    ". Use isovar cpx-rna to inspect flanking exons"
+                    if getattr(item, "sv_type", None) == "CPX" else "",
                 )
                 continue
             if resolved_genome is None and getattr(item, "genome", None) is not None:
@@ -1472,6 +1474,11 @@ def run_sv_variants(
             transcript_id_whitelist=transcript_id_whitelist,
             literal_fallback=literal_fallback,
         )
+        # Retain the actual per-run minima for optional junction-level review.
+        sv_rna_summary["junction_thresholds"] = {
+            key: value for key, value in (filter_thresholds or {}).items()
+            if key in ("min_num_alt_reads", "min_num_alt_fragments")
+        }
         isovar_result = IsovarResult(
             variant=variant,
             predicted_effect=predicted_effect,

@@ -762,3 +762,44 @@ def test_dense_exon_clips_replay_original_hcc1395_reads():
                if j['relation'] == 'breakpoint_junction') == 3
     clips = [seed for seed in dense['seeds'] if seed['relation'] == 'exon_anchored_clip_partner_unplaced']
     assert clips and all(seed['complete_input_support']['fragments'] >= 1 for seed in clips if seed['paths'])
+
+
+@pytest.mark.parametrize("evidence", ["extensions", "coding", "spanning"])
+def test_dense_breadth_preserves_coding_and_natural_path_ends(tmp_path, evidence):
+    s = Scenario()
+    # Two independently supported extensions of a single junction fill both
+    # slots before a second, unconnected splice is considered.
+    anchor = s.donor_ref.sequence[20:45] if evidence == "coding" else "A" * 25
+    reads = [record(f"strong-{i}", "1", 1020, "25M1000N25M", anchor + "A" * 25) for i in range(6)]
+    reads += [record(f"extend-{base}-{i}", "1", 2045, "50M", "A" * 25 + base * 25)
+              for base in "CG" for i in range(3)]
+    if evidence == "spanning":
+        reads += [record(f"whole-{base}", "1", 1020, "25M1000N50M", "A" * 50 + base * 25)
+                  for base in "CG"]
+    alternative = "G" * 25 + "T" * 25
+    reads += [record(f"other-{i}", "1", 3010, "25M120N25M", alternative) for i in range(3)]
+    bam = write_bam(tmp_path / "fork.bam", reads)
+    ordinary = s.run(bam, max_paths=2, min_overlap=20)
+    assert [len(p["sequence"]) for p in ordinary["paths"]] == [75, 75]
+    assert ordinary["seeds"][-1]["unexplored"]
+    dense = s.run(bam, max_paths=2, min_overlap=20, dense_support=True)
+    assert "path_limit" in dense["limitations"]
+    paths = {p["path_id"]: p for p in dense["paths"]}
+    assert len(paths) == 2
+    assert set(paths) == {pid for seed in dense["seeds"] for pid in seed["paths"]}
+    assert ordinary["seeds"][0]["paths"][0] in paths
+    assert dense["support_acquisition"]["records_scanned"] == len(reads)
+    if evidence != "extensions":
+        if evidence == "coding":
+            assert all(p["translations"] for p in paths.values())
+        else:
+            assert all(p["full_interval_support"]["fragments"] == 1 for p in paths.values())
+        assert dense["seeds"][-1]["unexplored"]
+        assert "regional_alternatives_limited" not in dense["limitations"]
+    else:
+        assert "regional_alternatives_limited" in dense["limitations"]
+        pid, = dense["seeds"][-1]["paths"]
+        assert paths[pid]["sequence"] == alternative
+        assert paths[pid]["reconstruction_scopes"] == ["seed_spanning"]
+        assert paths[pid]["full_interval_support"]["fragments"] == 3
+        assert all(end == ["observations_end"] for end in paths[pid]["end_reasons"].values())

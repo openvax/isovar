@@ -310,3 +310,27 @@ def isovar_results_to_dataframe(isovar_results):
         sub = frame.iloc[[idx]]
         rows.append(counts.add_to_dataframe(sub) if counts is not None else sub)
     return pd.concat(rows, ignore_index=True)
+
+
+def sv_review_dataframe(results):
+    """Report review paths and account for SV events with no qualifying path."""
+    from .rna_candidates import sv_candidates_for_review
+
+    columns = ("sample_id", "sv_event_id", "status", "budget_stop", "failed_filters",
+               "candidate_id", "amino_acids", "transcript_ids", "ambiguous", "direct_reads", "direct_fragments")
+    rows = []
+    for result in results:
+        summary = result.sv_rna_result
+        if not summary:
+            continue
+        stop = summary.get("budget_exceeded")
+        event = dict(sample_id=result.sample_id, sv_event_id=summary["event_id"], budget_stop=stop,
+                     failed_filters=";".join(k for k, passed in result.filter_values.items() if not passed))
+        candidates = sv_candidates_for_review(result)
+        if not candidates:
+            rows.append(dict(event, status="unassessed" if stop else "no_review_candidate"))
+        for c in candidates:
+            rows.append(dict(event, status="review", candidate_id=c.candidate_id, amino_acids=c.amino_acids,
+                             transcript_ids=";".join(c.transcript_ids), ambiguous=c.ambiguous,
+                             direct_reads=c.rna_support.reads, direct_fragments=c.rna_support.fragments))
+    return pd.DataFrame(rows, columns=columns)

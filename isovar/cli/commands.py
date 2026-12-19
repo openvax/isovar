@@ -50,6 +50,7 @@ COMMANDS = {
     "antigen-report": ("isovar_antigen_report",
                        "Combine small-variant, SV, fusion, viral and antigen-isoform evidence"),
     "fusion-rna": ("isovar_fusion", "Validate and translate supplied fusion RNA with junction evidence"),
+    "cpx-rna": ("isovar_cpx_rna", "Assemble RNA between exons flanking complex SV spans"),
     "sv-rna": ("isovar_sv_rna", "Reconstruct exploratory RNA paths around one nominated SV"),
     "sv-audit": ("isovar_sv_audit", "Reconstruct and reconcile all nominated SVs in a source-pinned manifest"),
     "allele-interpretations": ("isovar_allele_interpretations",
@@ -60,7 +61,7 @@ COMMANDS = {
 COMMAND_GROUPS = (
     ("Pipeline", ("run",)),
     ("Table exports", (
-        "protein-sequences", "translations", "variant-sequences", "variant-reads",
+        "protein-sequences", "translations", "variant-sequences", "cpx-rna", "variant-reads",
         "allele-reads", "allele-counts", "reference-contexts")),
     ("RNA hypotheses and interpretation", (
         "rna-candidates", "protein-hypotheses", "variant-rna-paths", "allele-interpretations", "rna-features", "rna-origin")),

@@ -594,6 +594,16 @@ first priority, followed by breakpoint and exon-anchored clips, and representati
 reserved for distinct full-sequence/placement groups. A late event need not
 fall within the first `--max-records` records.
 
+When dense assembly fills `--max-paths`, Isovar checks up to that many
+deferred splice junctions using only observations spanning each junction.
+It can replace a secondary regional assembly with a naturally ended path for
+an unrepresented junction. It keeps the first assembly of each seed, all
+event-linked paths, annotated translations, exploratory ORFs and paths short
+enough to be spanned by an original read. The report retains `path_limit`
+and adds `regional_alternatives_limited` when a replacement occurs.
+Complete-input support is recounted for the retained set. A regional splice
+alone provides no evidence of somatic causation.
+
 Grouping is automatic. Different names, qualities and cell/UMI labels do not
 consume another group, but even a single sequence difference, another placement
 or partial coverage remains distinct. Each group contributes original
@@ -670,6 +680,10 @@ Support-pass completion refers to the supplied alignment file. It cannot recover
 original reads omitted during upstream acquisition, filtering or processing.
 
 ### COLO829 stress test with 547,228 original alignments
+
+Use Isovar 2.10.1 to reproduce the historical candidate and witness digests
+below. Starting in 2.11.0, dense assembly can redistribute slots when the
+path cap is reached. See [which records discovery uses](#which-records-discovery-uses).
 
 For [#568](https://github.com/openvax/isovar/issues/568), we nominated SV3 at
 CNIH3 and deliberately included 7 Mb of background. All six runs found 418,584
@@ -790,3 +804,52 @@ exceed the requested limit when several frames are supported.
   and `STRANDS` directly in `StructuralVariant.junctions` and classifying
   coding effects on sequence-resolved `INS` (`alt_assembly`) are tracked
   upstream in [openvax/varcode#879](https://github.com/openvax/varcode/issues/879).
+
+## Review a coding join when the DNA effect is unknown
+
+In Isovar 2.11.0, `isovar.sv_candidates_for_review(result)` returns a tuple
+of RNA candidates, one per qualifying path. Use `isovar run --sv-review`
+with the usual VCF and alignment arguments to write that view as a table.
+Each SV with no qualifying path gets a status row. A budget stop is
+`unassessed`. Use the native RNA results to inspect partial products.
+
+Only the protein-changing DNA filter may fail, and its prediction must be
+unresolved. A missing prediction or an unchanged product does not qualify.
+The RNA must have an annotated start, a stop and one fully placed coding
+departure without inserted bases. The configured read and fragment minima
+apply directly at that join, with at least one of each required. Varcode
+compares the complete product with every compatible coding anchor. All
+comparisons must show a change. Noncoding alternatives can still make a
+candidate ambiguous. Paths can share fragments, so never add counts across
+paths. The review leaves the DNA prediction, event filters and ranking
+unchanged. RNA alone cannot demonstrate translation or SV causation.
+
+## Assemble RNA across a complex interval
+
+A complex SV (CPX) may report a span without specifying which ends join.
+Use `isovar cpx-rna` with an indexed RNA alignment and a VCF. The command
+selects complex records and writes a TSV by default.
+
+```bash
+isovar cpx-rna --vcf calls.vcf --genome GRCh38 --bam tumor.bam -o paths.tsv
+```
+
+In Python, pass the open alignment and a genome-bound Varcode call to
+`isovar.reconstruct_cpx_rna(bam, variant)`. Varcode's `exon_contexts()`
+supplies the nearest outside exons in transcript order. Isovar searches
+up to 1,000 bases at either end of each flanking and intersected exon,
+then extends observed sequence through exact placed overlaps. Each path
+includes an anchor in each outside exon. No reference sequence fills gaps.
+
+`blocks` gives zero-based half-open query and genomic intervals with strand.
+The VCF start and end remain one-based. `spanning_fragments` counts distinct
+read-group and query-name pairs with the entire reported sequence and
+placement on one segment. A path assembled across overlaps can have zero.
+The same fragment may support several transcript models or placements.
+Ordinary exon joins can connect the flanks. Event linkage stays unresolved
+and this command makes no protein prediction.
+
+Missing flanks or contigs and hard search limits produce `unassessed`.
+Check `limitations` for truncated searches. A sample without eligible reads,
+a region without coverage and a search without a spanning path have separate
+statuses. None establishes absence of expression.

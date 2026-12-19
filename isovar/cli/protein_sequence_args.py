@@ -71,6 +71,11 @@ def add_sv_args(parser):
         action="store_true",
         default=False,
         help="Also emit exploratory ATG ORFs from SV RNA paths alongside annotated CDS frame transfers.")
+    return add_sv_search_limits(sv_group)
+
+
+def add_sv_search_limits(sv_group):
+    """Share acquisition limits across SV and complex-span searches."""
     for option, description, default in (
         ("max-scanned-records", "indexed alignment records scanned", SV_MAX_SCANNED_RECORDS),
         ("max-read-groups", "sequenced segments built, grouping alternative placements", SV_MAX_READ_GROUPS),
