@@ -1086,3 +1086,78 @@ def test_sv_cap_preserves_annotated_departure_phases_in_rank_order():
     assert _limit_sv_proteins(ranked, 0) == ranked
     unknown, both = protein(), protein(0, 1)
     assert distinct_reading_frame_protein_sequences([unknown, both, *ranked]) == [unknown, both]
+
+
+def test_sv_review_requires_direct_counts_on_changed_coding_path(tmp_path, monkeypatch):
+    from copy import deepcopy
+
+    from varcode.effects import Unresolved
+
+    from isovar import sv_candidates_for_review
+    from isovar.dataframe_helpers import sv_review_dataframe
+
+    genome = _make_fake_genome()
+    tx = genome.transcript_by_id("ENST_DONOR1")
+    tx.protein_sequence = "MAEGSKVLRPAA"
+    monkeypatch.setattr(StructuralVariant, "effects", lambda self: [])
+    result, = run_isovar(
+        variants=(), sv_genome=genome, alignment_file=str(_write_chimeric_bam(tmp_path)),
+        sv_variants=str(_write_sv_vcf(tmp_path)), nc_orf_catalog=None)
+    assert not sv_candidates_for_review(result)  # Missing prediction.
+    assert not sv_candidates_for_review(result.clone_with_updates(
+        predicted_effect=SimpleNamespace(modifies_protein_sequence=False)))
+
+    result = result.clone_with_updates(predicted_effect=Unresolved(
+        result.variant, tx, "structural_transcript", "No complete spliced sequence is available"))
+    view = next(v for v in result.sv_rna_result["views"] if any(p["translations"] for p in v["paths"]))
+    path = next(p for p in view["paths"] if p["translations"])
+    # The same three fragments can occur in multiple paths. A regional
+    # readthrough in front of them cannot inherit the coding join's support.
+    regional = deepcopy(path)
+    regional["path_id"] = "regional"
+    regional["junctions"][0]["relation"] = "regional_retained_intron"
+    regional["translations"][0]["frame_evidence"][0]["departure_relation"] = "regional_retained_intron"
+    repeated = deepcopy(path)
+    repeated["path_id"] = "other-context"
+    view["paths"] = [regional, path, repeated]
+    before = dict(result.filter_values)
+    candidates = sv_candidates_for_review(result)
+    assert [c.origin["path_id"] for c in candidates] == [path["path_id"], "other-context"]
+    assert all(c.rna_support.fragments == 3 and c.amino_acids == EXPECTED_CHIMERIC_AA for c in candidates)
+    assert dict(result.filter_values) == before and not result.passes_all_filters
+    assert result.has_protein_changing_predicted_effect is None
+    tx.protein_sequence = EXPECTED_CHIMERIC_AA
+    assert not sv_candidates_for_review(result)
+    tx.protein_sequence = "MAEGSKVLRPAA"
+    result.sv_rna_result["junction_thresholds"] = {"min_num_alt_reads": 4}
+    assert not sv_candidates_for_review(result)
+    result.sv_rna_result["junction_thresholds"] = {}
+    for p in [path, repeated]:
+        p["junctions"][0]["direct_support"]["fragments"] = 1
+    assert result.num_alt_fragments == 3
+    assert not sv_candidates_for_review(result)
+    result.sv_rna_result["budget_exceeded"] = "timeout"
+    assert sv_review_dataframe([result]).status.tolist() == ["unassessed"]
+
+
+def test_sv_review_cli_reports_direct_support_and_respects_minima(tmp_path, monkeypatch):
+    from varcode.effects import EffectCollection, Unresolved
+
+    genome = _make_fake_genome()
+    tx = genome.transcript_by_id("ENST_DONOR1")
+    tx.protein_sequence = "MAEGSKVLRPAA"
+    monkeypatch.setattr(StructuralVariant, "effects", lambda v: EffectCollection([
+        Unresolved(v, tx, "structural_transcript", "Unresolved join")]))
+    monkeypatch.setattr("varcode.reference.infer_genome", lambda name: (genome, False))
+    monkeypatch.setattr("varcode.vcf.infer_genome", lambda name: (genome, False))
+    table = tmp_path / "review.tsv"
+    args = ["run", "--sv-review", "--genome", "GRCh38", "--vcf", str(_write_sv_vcf(tmp_path)),
+            "--bam", str(_write_chimeric_bam(tmp_path)), "--output", str(table), "--log-level", "ERROR"]
+    commands.run(args)
+    df = pd.read_csv(table, sep="\t")
+    assert df.status.tolist() == ["review"]
+    assert df.direct_fragments.tolist() == [3]
+    assert df.amino_acids.tolist() == [EXPECTED_CHIMERIC_AA]
+    assert df.failed_filters.tolist() == ["has_protein_changing_predicted_effect"]
+    commands.run(args + ["--min-alt-rna-fragments", "4"])
+    assert pd.read_csv(table, sep="\t").status.tolist() == ["no_review_candidate"]

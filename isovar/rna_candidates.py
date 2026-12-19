@@ -1415,6 +1415,83 @@ def _from_antigen_isoforms(result: Mapping[str, Any]) -> RNACandidateSet:
     )
 
 
+def sv_candidates_for_review(result: IsovarResult) -> tuple[RNACandidate, ...]:
+    """Select complete SV coding paths for review when the DNA effect is unknown.
+
+    Parameters
+    ----------
+    result : IsovarResult
+        A result from run_isovar. Only the DNA protein-change filter may fail.
+        The run's read and fragment minima apply again at the coding join.
+
+    Returns
+    -------
+    tuple of RNACandidate
+        One candidate per qualifying path. Paths can share witnesses. Keep
+        ambiguity and do not sum support. Empty for partial, unassessed or
+        unqualified events. The original result and filters are unchanged.
+    """
+    from varcode import MutantTranscript
+    from varcode.effects import StructuralVariantEffect
+
+    from .default_parameters import MIN_NUM_RNA_ALT_FRAGMENTS, MIN_NUM_RNA_ALT_READS
+    from .sv_rna_relations import ADJACENCY_JOIN_RELATIONS
+
+    summary = result.sv_rna_result
+    if not summary or not summary.get("views") or summary.get("budget_exceeded"):
+        return ()
+    failed = {name for name, passed in result.filter_values.items() if not passed}
+    if (failed != {"has_protein_changing_predicted_effect"}
+            or result.filter_values.get("sv_rna_within_budget") is not True
+            or result.predicted_effect is None or result.has_protein_changing_predicted_effect is not None):
+        return ()
+
+    minima = summary.get("junction_thresholds", {})
+    reads = max(1, minima.get("min_num_alt_reads", MIN_NUM_RNA_ALT_READS))
+    fragments = max(1, minima.get("min_num_alt_fragments", MIN_NUM_RNA_ALT_FRAGMENTS))
+    transcripts = {t.id: t for t in result.variant.transcripts}
+    selected = []
+    for view in summary["views"]:
+        for candidate in _from_sv_native(view):
+            if candidate.origin.get("sv_mode") != "annotated_frame" or candidate.completeness != "complete":
+                continue
+            # A single placed join makes its direct counts attributable to
+            # this departure. Inserted sequences require allele-specific counts.
+            joins = candidate.origin["junctions"]
+            if len(joins) != 1:
+                continue
+            join = joins[0]
+            if (join["relation"] not in ADJACENCY_JOIN_RELATIONS
+                    or not join["left"] or not join["right"] or join["unplaced_bases"]
+                    or (candidate.rna_support.reads or 0) < reads
+                    or (candidate.rna_support.fragments or 0) < fragments):
+                continue
+            anchors = {
+                f["transcript_id"] for f in candidate.origin["frame_evidence"]
+                if f["basis"] == "exact_collinear_CDS_anchor" and f["complete_5prime"]
+                and f["departure_relation"] == join["relation"] and f["departure"] in join["query_interval"]
+            }
+            if not anchors or anchors != set(candidate.transcript_ids) or not anchors <= transcripts.keys():
+                continue
+            # Compare the RNA product separately against every coding anchor.
+            # Never attach it to the DNA-only prediction.
+            for tid in candidate.transcript_ids:
+                tx = transcripts[tid]
+                if not tx.protein_sequence:
+                    break
+                model = MutantTranscript.from_sequence(
+                    candidate.nucleotide_sequence, reference_transcript=tx,
+                    mutant_protein_sequence=candidate.amino_acids, annotator_name="isovar",
+                    evidence={"protein_completeness": "start_to_stop", "evidence_kind": "rna",
+                              "translation_observed": False})
+                comparison = StructuralVariantEffect(result.variant, tx, mutant_transcript=model)
+                if comparison.modifies_protein_sequence is not True:
+                    break
+            else:
+                selected.append(candidate)
+    return tuple(selected)
+
+
 def _integrated_sv_sets(item, summary, sample_id, source):
     """Adapt each oriented native result without treating the envelope as a path."""
     normal = getattr(item, "normal_rna", None)

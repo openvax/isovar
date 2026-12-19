@@ -790,3 +790,22 @@ exceed the requested limit when several frames are supported.
   and `STRANDS` directly in `StructuralVariant.junctions` and classifying
   coding effects on sequence-resolved `INS` (`alt_assembly`) are tracked
   upstream in [openvax/varcode#879](https://github.com/openvax/varcode/issues/879).
+
+## Review a coding join when the DNA effect is unknown
+
+In Isovar 2.11.0, `isovar.sv_candidates_for_review(result)` returns a tuple
+of RNA candidates, one per qualifying path. Use `isovar run --sv-review`
+with the usual VCF and alignment arguments to write that view as a table.
+Each SV with no qualifying path gets a status row. A budget stop is
+`unassessed`. Use the native RNA results to inspect partial products.
+
+Only the protein-changing DNA filter may fail, and its prediction must be
+unresolved. A missing prediction or an unchanged product does not qualify.
+The RNA must have an annotated start, a stop and one fully placed coding
+departure without inserted bases. The configured read and fragment minima
+apply directly at that join, with at least one of each required. Varcode
+compares the complete product with every compatible coding anchor. All
+comparisons must show a change. Noncoding alternatives can still make a
+candidate ambiguous. Paths can share fragments, so never add counts across
+paths. The review leaves the DNA prediction, event filters and ranking
+unchanged. RNA alone cannot demonstrate translation or SV causation.

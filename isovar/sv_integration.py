@@ -1472,6 +1472,11 @@ def run_sv_variants(
             transcript_id_whitelist=transcript_id_whitelist,
             literal_fallback=literal_fallback,
         )
+        # Retain the actual per-run minima for optional junction-level review.
+        sv_rna_summary["junction_thresholds"] = {
+            key: value for key, value in (filter_thresholds or {}).items()
+            if key in ("min_num_alt_reads", "min_num_alt_fragments")
+        }
         isovar_result = IsovarResult(
             variant=variant,
             predicted_effect=predicted_effect,

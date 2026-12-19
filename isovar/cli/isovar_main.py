@@ -44,7 +44,12 @@ def isovar_results_dataframe_from_args(args):
         variant_collection_from_args,
     )
 
+    review = getattr(args, "sv_review", False)
+    if review:
+        from ..dataframe_helpers import sv_review_dataframe
     library_cpm = getattr(args, "library_cpm", None)
+    if review and library_cpm is not None:
+        raise CommandInputError("--sv-review reports direct junction counts and cannot use --library-cpm")
     library_cache = getattr(args, "library_cache", None)
     scratch_dir = getattr(args, "scratch_dir", None)
     manifest = sample_manifest_from_args(args)
@@ -82,6 +87,8 @@ def isovar_results_dataframe_from_args(args):
             )
         except (OSError, ValueError) as error:
             raise CommandInputError(str(error)) from error
+        if review:
+            return sv_review_dataframe(r for group in results_by_sample.values() for r in group)
         return sample_results_to_dataframe(results_by_sample)
 
     if library_cpm is None:
@@ -93,7 +100,7 @@ def isovar_results_dataframe_from_args(args):
             results = run_isovar_from_parsed_args(args, retain_rna_assessment=False)
         except (OSError, ValueError) as error:
             raise CommandInputError(str(error)) from error
-        return isovar_results_to_dataframe(results)
+        return sv_review_dataframe(results) if review else isovar_results_to_dataframe(results)
 
     from ..variant_library_counts import VariantLibraryCounts
     from .rna_args import alignment_file_from_args
@@ -130,6 +137,10 @@ def isovar_results_dataframe_from_args(args):
 
 def make_parser(prog=None):
     parser = make_isovar_arg_parser(prog=prog, description=__doc__)
+    parser.add_argument(
+        "--sv-review", action="store_true",
+        help="Report SV paths with an unresolved DNA effect and a directly supported coding change. "
+        "Other SVs get a status row. Shared path counts are not additive.")
     enable_multi_bam_args(parser)
     add_normal_rna_args(parser)
     group = parser.add_argument_group("Library CPM")
