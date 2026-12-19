@@ -216,21 +216,48 @@ def test_spliced_background_keeps_linked_and_unrelated_records_in_order(tmp_path
             search()
 
 
-@pytest.mark.parametrize("limits", [{"max_records": 2}, {"max_queries": 2}])
-def test_partial_queries_never_populate_reciprocal_search(tmp_path, limits):
+@pytest.mark.parametrize("limits, reason, scans", [
+    ({"max_records": 2}, "record_limit", 3),
+    ({"max_queries": 2}, "query_limit", 2),
+])
+def test_reciprocal_search_reuses_exact_capped_selection_only(tmp_path, limits, reason, scans):
     reads = [record(name, "1", pos, "10M", "C" * 10)
              for name, pos in (("primary", 1000), ("a", 1100), ("b", 1200))]
     path = write_bam(tmp_path / "limited.bam", reads)
     budget = SVSearchBudget(flank=500)
     with pysam.AlignmentFile(str(path)) as bam:
-        for attempt in (1, 2):
-            selected, audit = collect_sv_records(
+        def search(**caps):
+            return collect_sv_records(
                 bam, [("1", 1100, 1110), ("1", 1200, 1210)], [],
                 breakpoints=[FusionBreakpoint("1", 1000, "+")], breakpoint_window=10,
-                budget=budget, **limits)
+                budget=budget, **caps)
+
+        for _ in range(2):
+            selected, audit = search(**limits)
             assert {r.query_name for r in selected} == {"primary", "a"}
             assert not audit["region_queries"][-1]["complete"]
-            assert budget.scanned_records == attempt * (2 if "max_queries" in limits else 3)
+            assert audit["limitations"] == [reason]
+            assert budget.scanned_records == scans
+            audit["limitations"].clear()
+            audit["region_queries"][-1]["complete"] = True
+
+        # Even the same intervals require a fresh search with different caps.
+        selected, audit = search()
+        assert {r.query_name for r in selected} == {"primary", "a", "b"}
+        assert audit["limitations"] == []
+        assert all(q["complete"] for q in audit["region_queries"])
+        assert budget.scanned_records == scans + 3
+
+
+def test_interrupted_scan_never_replays_partial_records(tmp_path):
+    reads = [record(str(i), "1", 1000, "10M", "C" * 10) for i in range(3)]
+    path = write_bam(tmp_path / "interrupted.bam", reads)
+    budget = SVSearchBudget(flank=500, max_scanned_records=2)
+    with pysam.AlignmentFile(str(path)) as bam:
+        for _ in range(2):
+            with pytest.raises(SVBudgetExceeded, match="scanned_record_limit"):
+                collect_sv_records(bam, [], [], breakpoints=[FusionBreakpoint("1", 1000, "+")],
+                                   breakpoint_window=10, budget=budget)
 
 
 def test_reuse_requires_same_source_and_search_and_skips_dense_gap(tmp_path):

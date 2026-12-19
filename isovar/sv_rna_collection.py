@@ -27,7 +27,7 @@ class SVBudgetExceeded(Exception):
 
 @dataclass(slots=True)
 class CompletedSearch:
-    """One event's exhausted acquisition and optional intron extension."""
+    """One event's bounded record selection, its audit and optional intron extension."""
 
     bam: object
     plan: tuple
@@ -202,7 +202,8 @@ def collect_sv_records(bam, regions, references, max_records=SV_MAX_RECORDS, max
         Unmodified records, including competing placements, in a stable order.
     acquisition : dict
         Requested intervals, logical regional/hop queries and limitations.
-        Identical completed searches share physical I/O within an event.
+        Identical searches share physical I/O within an event, including
+        the same incomplete query flags when a record or query cap binds.
         Records reachable only through unplaced mates or genome-wide
         realignment are not assessed.
     """
@@ -364,6 +365,10 @@ def collect_sv_records(bam, regions, references, max_records=SV_MAX_RECORDS, max
         **({"breakpoint_windows": [[c, a, b] for c in sorted(windows) for a, b in windows[c]]}
            if budget is not None else {}),
         genome_wide_competing_placements_assessed=False)
-    if budget is not None and not limitations & {"record_limit", "query_limit"}:
+    # The plan includes both caps and the ordered breakpoint queries. Repeating
+    # it selects the same records even at a cap. Replay the audit verbatim,
+    # never infer interval coverage from a truncated query. An interrupted
+    # search (e.g. a scan budget exception) never reaches this point.
+    if budget is not None:
         budget.completed_search = CompletedSearch(bam, plan, selected, deepcopy(audit))
     return list(selected.values()), audit
