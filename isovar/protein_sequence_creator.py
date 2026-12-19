@@ -53,7 +53,7 @@ from .reference_context import ReferenceContext
 from .translation import Translation
 from .translation_helpers import find_mutant_amino_acid_interval
 from .variant_sequence_creator import VariantSequenceCreator
-from .variant_sequence import VariantSequence, _ReadMask
+from .variant_sequence import ReadSupportMask, VariantSequence
 from .variant_sequence_helpers import (
     SharedReadSupportIndex,
     initial_variant_sequences_from_reads,
@@ -477,14 +477,14 @@ class ProteinSequenceCreator:
         retagged = []
         for seq in trimmed:
             group_tx_ids = seq.compatible_transcript_ids
-            support = seq._read_support
+            support = seq.read_support
             clone_map = group_clone_maps[group_tx_ids]
-            if isinstance(support, _ReadMask):
+            if isinstance(support, ReadSupportMask):
                 # The mask already excludes reads incompatible with this group.
                 key = (id(support.pool), group_tx_ids)
                 if key not in tagged_pools:
                     tagged_pools[key] = tuple(map(clone_map.get, support.pool))
-                tagged_fs = _ReadMask(tagged_pools[key], support.mask)
+                tagged_fs = ReadSupportMask(tagged_pools[key], support.mask)
             else:
                 cache_key = (id(support), group_tx_ids)
                 tagged_fs = retagged_reads_cache.get(cache_key)

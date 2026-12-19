@@ -179,7 +179,7 @@ class ProteinSequence(TranslationKey):
             # Materializing every alternative at once recreates the memory
             # spike avoided by the shared support index.
             seq = getattr(translation, "untrimmed_variant_sequence", None)
-            reads = getattr(seq, "_read_support", None)
+            reads = getattr(seq, "read_support", None)
             if reads is None:
                 reads = translation.reads
             rid = id(reads)

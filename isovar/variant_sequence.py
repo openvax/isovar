@@ -57,8 +57,16 @@ def _iter_merged_spans(flat_spans):
 
 
 @dataclass(frozen=True, slots=True)
-class _ReadMask:
-    """Exact support using one bit per read in a shared, locus-local pool."""
+class ReadSupportMask:
+    """Exact support using one bit per read in a shared, locus-local pool.
+
+    Parameters
+    ----------
+    pool : tuple
+        Reads in the order used to assign bits for this allele.
+    mask : int
+        Membership bits for this sequence, with bit zero selecting pool[0].
+    """
 
     pool: tuple
     mask: int
@@ -136,7 +144,7 @@ class VariantSequence(ValueObject):
         instance.alt = alt
         instance.suffix = suffix
         instance.sequence = prefix + alt + suffix
-        if isinstance(reads, _ReadMask):
+        if isinstance(reads, ReadSupportMask):
             instance._read_support = reads
         else:
             instance.reads = reads
@@ -147,6 +155,11 @@ class VariantSequence(ValueObject):
         instance._aligned_position_counts_cache = None
         instance._hash_cache = None
         return instance
+
+    @property
+    def read_support(self):
+        """Iterate or count supporting reads without expanding a dense mask."""
+        return self._read_support
 
     @property
     def reads(self):

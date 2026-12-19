@@ -22,7 +22,7 @@ from collections import defaultdict
 import numpy as np
 
 from .read_identity import observation_groups, read_sort_key
-from .variant_sequence import VariantSequence, _ReadMask
+from .variant_sequence import ReadSupportMask, VariantSequence
 
 __all__ = ["SharedReadSupportIndex"]
 
@@ -539,7 +539,7 @@ class SharedReadSupportIndex:
         # segments keep the usual materialized path.
         count = unique_mask.bit_count()
         if not multi_mask and count >= 256 and count * 32 >= len(state["read_pool"]):
-            support = _ReadMask(state["read_pool"], unique_mask)
+            support = ReadSupportMask(state["read_pool"], unique_mask)
             final_tx_ids = seq_tx_ids if preserve_candidate_transcript_ids else None
             if not preserve_candidate_transcript_ids:
                 for ids, mask in state["tx_to_mask"].items():
@@ -746,7 +746,7 @@ class SharedReadSupportIndex:
 
     @staticmethod
     def _materialize_supported_sequence(sequence, supporting_reads, final_tx_ids, coverage_array):
-        if isinstance(supporting_reads, _ReadMask):
+        if isinstance(supporting_reads, ReadSupportMask):
             return VariantSequence._from_validated(
                 sequence.prefix, sequence.alt, sequence.suffix, supporting_reads,
                 final_tx_ids, coverage_cache=coverage_array,

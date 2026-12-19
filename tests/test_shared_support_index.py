@@ -224,7 +224,7 @@ def test_dense_masks_retain_exact_support_and_share_pool_across_candidates(alt):
     result = helpers._variant_sequences_with_shared_read_support(candidates, groups)
     expected = exhaustive_support(candidates, groups)
     assert signature(result) == signature(expected)
-    assert result[0]._read_support.pool is result[1]._read_support.pool
+    assert result[0].read_support.pool is result[1].read_support.pool
     assert isinstance(result[0].reads, frozenset)
     assert result[0].reads - result[1].reads == {reads[-2]}
     assert {id(r) for r in result[0].reads} == {id(r) for r in expected[0].reads}
