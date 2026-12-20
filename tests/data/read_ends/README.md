@@ -23,3 +23,18 @@ QUAL), tags and read names are unchanged. These are not simulated adapter reads.
 
 See [#302](https://github.com/openvax/isovar/issues/302) for the investigation
 and the broader platform-aware design. Regression tests require no network.
+
+## Replaying the terminal benchmark
+
+From the checkout with Isovar installed, run the following commands.
+
+```sh
+python tests/data/read_ends/benchmark.py > /tmp/isovar-read-ends.tsv
+diff -u tests/data/read_ends/benchmark.tsv /tmp/isovar-read-ends.tsv
+```
+
+The benchmark reads the first 4 MiB from each of four public files and
+the PacBio v2 primer FASTA. A mismatched SHA-256 or short input fails
+the replay. A missing BAM EOF warning is expected for each prefix.
+Only complete records are used. No raw library is bundled or retained.
+See [methods and comparator definitions](../../../docs/read-end-inference.md#independent-terminal-sequence-checks).

@@ -305,3 +305,53 @@ def test_cpx_source_table_and_pdf_resume_with_pinned_inputs(tmp_path):
     result.write_text("unverified replacement")
     with pytest.raises(ValueError, match="artifact digest mismatch"):
         run_cohort(path, output, render_only=True)
+
+
+def test_sv_paths_keep_evidence_bound_to_one_source_and_nomination(tmp_path):
+    import csv
+    from pypdf import PdfReader
+    from .test_sv_rna import aligned, Scenario, write_bam
+
+    s = Scenario("-")
+    reads = aligned("original", s.sequence, s.positions)
+    bam = Path(write_bam(tmp_path / "reads.bam", reads))
+    event = tmp_path / "event.json"
+    nomination = dict(event_id="D--A", reference_name="test", sample_id="sample",
+                      donor=asdict(s.donor), acceptor=asdict(s.acceptor),
+                      references=[asdict(s.donor_ref), asdict(s.acceptor_ref)],
+                      event_provenance={"caller": "synthetic"})
+    write_json(event, nomination)
+    inputs = dict(event=event, bam=bam, bai=Path(str(bam)+".bai"))
+    source = dict(source_id="local", sample_id="sample", library_id="one", bam="bam",
+                  scope="regional", provenance={"assembly": "test"})
+    task = dict(id="join", sample_id="sample", source_id="local", input="event", alignment_index="bai")
+    manifest = dict(schema="isovar.cohort_manifest.v1", samples=[dict(sample_id="sample")],
+                    files={key: dict(path=p.name, sha256=file_sha256(p)) for key, p in inputs.items()},
+                    sources=[source], sv_rna=[task, dict(task, id="limit", budget=dict(max_scanned_records=1))])
+    path = tmp_path / "manifest.json"
+    output = tmp_path / "results"
+    write_json(path, manifest)
+    run_cohort(path, output, render=False)
+    with (output / "sv_rna/join/paths.tsv").open() as stream:
+        rows = list(csv.DictReader(stream, delimiter="\t"))
+    assert {r["source_id"] for r in rows} == {"local"}
+    assert [r["row_type"] for r in rows] == ["path", "junction", "translation"]
+    assert rows[0]["sequence"] == s.sequence
+    assert rows[1]["both_fragments"] == "1" and rows[1]["both_observation"]
+    assert rows[2]["amino_acids"] and rows[2]["transcript_ids"] == "D-201"
+    with (output / "sv_rna/limit/paths.tsv").open() as stream:
+        limited, = csv.DictReader(stream, delimiter="\t")
+    assert limited["status"] == "unassessed" and limited["limitations"] == "scanned_record_limit"
+    assert not limited["junction_fragments"]
+    run_cohort(path, output, resume=True, render=False)
+    for key, value in (("sample_id", "different"), ("reference_name", "other")):
+        write_json(event, dict(nomination, **{key: value}))
+        manifest["files"]["event"]["sha256"] = file_sha256(event)
+        write_json(tmp_path / "changed.json", manifest)
+        with pytest.raises(ValueError, match="sample|reference"):
+            run_cohort(tmp_path / "changed.json", tmp_path / key, render=False)
+    bam.unlink()
+    event.unlink()
+    pdf, = run_cohort(path, output, render_only=True)
+    text = " ".join(page.extract_text() for page in PdfReader(pdf).pages)
+    assert "D--A" in text and "Downstream" in text and "D-201" in text

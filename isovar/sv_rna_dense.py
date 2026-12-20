@@ -24,7 +24,6 @@ from .rna_evidence import rna_support
 from .rna_library import original_library_context
 from .rna_observation import (
     ObservationGeometryCache,
-    alignment_gaps,
     build_segment_observations,
 )
 from .rna_path_assembly import SEQUENCE_BRIDGE_BASES
@@ -88,11 +87,11 @@ def _priority(records, collector, event, annotated, exonic=None):
                 clip |= bool(event.clips(o.positions, len(o.sequence)))
                 exon_clip |= exonic is not None and bool(exon_clip_cores(o, exonic, SEQUENCE_BRIDGE_BASES))
                 if any(classify_join(event, annotated, o.positions[i], o.positions[j], j - i - 1, kind)[0]
-                       in ('event', 'lazy') for i, j, kind in o.breaks):
+                       in ('event', 'lazy') for i, j, kind in event.observation_breaks(o)):
                     return 0
     priority = 3
     for read in records:
-        for left, right, kind, inserted in alignment_gaps(read, collector):
+        for left, right, kind, inserted in event.alignment_joins(read, collector):
             classes = [classify_join(event, annotated, left, right, len(inserted), kind),
                        classify_join(event, annotated, (right[0], right[1], '-'),
                                    (left[0], left[1], '-'), len(inserted), kind)]
@@ -241,9 +240,9 @@ def _may_support(template, joins, collector, event, exonic=None):
             return True
         if exonic is not None and has_exon_clip(read, exonic, SEQUENCE_BRIDGE_BASES):
             return True
-        for left, right, _, inserted in alignment_gaps(read, collector):
+        for left, right, kind, inserted in event.alignment_joins(read, collector):
             for a, b in ((left, right), (reverse_position(right), reverse_position(left))):
-                if (a, b) in joins or event.relation(a, b, len(inserted))[0] == 'breakpoint_junction':
+                if (a, b) in joins or event.relation(a, b, len(inserted), kind=kind)[0] == 'breakpoint_junction':
                     return True
     return False
 
@@ -271,7 +270,8 @@ def _support(groups, result, collector, event, annotated, options, exonic=None):
         for block in path['blocks']:
             placements[block['contig']].append((block['reference_start'], block['reference_end']))
     placements = {contig: merge_intervals(intervals) for contig, intervals in placements.items()}
-    stream = sv_rna_stream.SvSupportStream(result['paths'], [_positions(p) for p in result['paths']], event, annotated)
+    stream = sv_rna_stream.SvSupportStream(result['paths'], [_positions(p) for p in result['paths']], event, annotated,
+                                           options['min_anchor_bases'])
     reasons, geometry_cache, batch, bases, intern = Counter(), ObservationGeometryCache(), [], 0, {}
     clip_matches, clip_records = defaultdict(dict), {}
     regions = [(contig, start, end) for contig, intervals in placements.items() for start, end in intervals]
@@ -303,8 +303,8 @@ def _support(groups, result, collector, event, annotated, options, exonic=None):
                     if record_id in matched:
                         clip_records[record_id] = (read.to_string(), record_evidence(read))
         hit = any((o.positions[i], o.positions[j]) in joins
-                  or event.relation(o.positions[i], o.positions[j], j - i - 1)[0] == 'breakpoint_junction'
-                  for o in observations for i, j, _ in o.breaks)
+                  or event.relation(o.positions[i], o.positions[j], j - i - 1, kind=kind)[0] == 'breakpoint_junction'
+                  for o in observations for i, j, kind in event.observation_breaks(o))
         hit |= any(event.clips(o.positions, len(o.sequence)) for o in observations)
         hit |= bool(matched)
         if hit:
@@ -369,6 +369,10 @@ def _support(groups, result, collector, event, annotated, options, exonic=None):
             )
         else:
             path['junctions'] = reported['junctions']
+        for junction in path['junctions']:
+            support_row = stream.splice_windows[index].get(tuple(junction['query_interval']))
+            if support_row:
+                junction['path_support'] = support_row
         used.update(evidence)
         path['sequence_evidence']['voting_support_scope'] = 'bounded_discovery'
         path['full_interval_support'] = support(stream.interval_witnesses(index, 0, len(positions), path['junctions']))

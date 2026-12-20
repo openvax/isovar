@@ -3,13 +3,15 @@
 from collections import Counter, defaultdict
 from typing import Any
 
-from .rna_path_geometry import PathSpans, path_breaks
+from .rna_path_geometry import PathSpans, path_breaks, path_insertion_breaks
 from .sv_rna_witnesses import (
     PLACEMENT_INDEX_CACHE_KEY,
     SEQUENCE_MATCHES_CACHE_KEY,
     PlacementCompatibility,
     SequenceMatchCache,
     junction_interval_witnesses,
+    count_sv_junction_windows,
+    sv_junction_windows,
 )
 
 # Internal working-set bound, independent of discovery and scientific settings.
@@ -116,6 +118,8 @@ class SvSupportStream:
         Nominated adjacency policy.
     annotated : set of tuple
         Annotated joins retained as context rather than event evidence.
+    anchor : int
+        Placed bases needed on either side of an event or splice window.
 
     Notes
     -----
@@ -124,7 +128,7 @@ class SvSupportStream:
     direct-junction sequence counts, and exact witnesses required by the output.
     """
 
-    def __init__(self, paths, positions, event, annotated):
+    def __init__(self, paths, positions, event, annotated, anchor):
         self.paths, self.positions, self.event = paths, positions, event
         self.queries, self.path_queries = defaultdict(list), []
         self.pairs = defaultdict(set)
@@ -136,7 +140,11 @@ class SvSupportStream:
         self.witnesses = [defaultdict(list) for _ in paths]
         for path_index, (path, pos) in enumerate(zip(paths, positions)):
             queries = []
-            for i, j in path_breaks(pos):
+            breaks = path_breaks(pos)
+            if event.is_insertion:
+                breaks.extend((i, j) for i, j in path_insertion_breaks(pos)
+                              if event.relation(pos[i], pos[j], j - i - 1, kind="I")[0])
+            for i, j in breaks:
                 left, right = pos[i], pos[j]
                 relation, _ = event.relation(left, right, j - i - 1)
                 if relation is None and j == i + 1 and (left, right) in annotated:
@@ -157,18 +165,21 @@ class SvSupportStream:
                 for i, j, key, relation in sorted(queries, key=lambda row: row[:2])])
             for key in {key for _, _, key, _ in queries}:
                 self.queries[key].append(path_index)
+        self.splice_windows = [sv_junction_windows(path, pos, annotated, anchor,
+                                                  scope="complete_input_direct_junction_observations")
+                               for path, pos in zip(paths, positions)]
         self.local_windows = _local_windows(paths, positions, self.path_queries)
 
     def consume(self, observations):
         """Record a batch's contributions, releasing all per-base objects."""
         direct = defaultdict(list)
         for o in observations:
-            for i, j, kind in o.breaks:
+            for i, j, kind in self.event.observation_breaks(o):
                 left, right = o.positions[i], o.positions[j]
                 keys = self.pairs.get((left, right), ())
                 for key in keys:
                     direct[key].append((o, i, j, kind))
-                if 'event' in self.queries and self.event.relation(left, right, j - i - 1)[0] == 'breakpoint_junction':
+                if 'event' in self.queries and self.event.relation(left, right, j - i - 1, kind=kind)[0] == 'breakpoint_junction':
                     direct['event'].append((o, i, j, kind))
             for i, j, assignment in self.event.clips(o.positions, len(o.sequence)):
                 key = ('clip', 'donor' if assignment[0] == 0 else 'acceptor')
@@ -197,6 +208,10 @@ class SvSupportStream:
             path, pos = self.paths[path_index], self.positions[path_index]
             junctions = [dict(q, direct_observations=sorted(by_key[q['key']]))
                          for q in self.path_queries[path_index] if q['key'] in by_key]
+            for q in junctions:
+                support = self.splice_windows[path_index].get(tuple(q['query_interval']))
+                if support:
+                    count_sv_junction_windows(path['sequence'], pos, support, by_key[q['key']].values())
             evidence = {key: o for q in junctions for key, o in by_key[q['key']].items()}
             intervals = {(0, len(pos))} | {tuple(c['query_interval']) for c in path['exploratory_orfs']['candidates']}
             if path_index in self.local_windows:

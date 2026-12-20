@@ -3,7 +3,8 @@
 from bisect import bisect_right
 from itertools import chain, islice
 
-from .rna_path_geometry import position_runs
+from .rna_path_geometry import path_breaks, position_runs
+from .sv_rna_relations import ADJACENCY_JOIN_RELATIONS
 
 PLACEMENT_INDEX_CACHE_KEY = object()
 
@@ -230,3 +231,99 @@ def junction_interval_witnesses(sequence, positions, start, end, junctions, obse
                         if link not in witness["junction_links"]:
                             witness["junction_links"].append(link)
     return [witnesses[key] for key in sorted(witnesses)]
+
+
+def sv_junction_windows(path, positions, annotated, anchor, *, scope):
+    """Locate event and adjacent annotated splice windows in RNA coordinates.
+
+    Parameters
+    ----------
+    path : dict
+        Frozen SV RNA candidate with junctions in transcript order.
+    positions : tuple
+        Path placements, including unplaced insertion bases.
+    annotated : set
+        Oriented exon boundary pairs from the supplied reference models.
+    anchor : int
+        Required placed bases on each outer flank.
+    scope : str
+        Observation set used for the recount.
+
+    Returns
+    -------
+    dict
+        Windows by event interval. An absent splice has no window. An
+        incomplete window has an explicit reason and no fragment count.
+    """
+    events = [j for j in path["junctions"] if not j["annotated"] and j["relation"] in ADJACENCY_JOIN_RELATIONS]
+    if not events:
+        return {}
+    splices = [j for i, j in path_breaks(positions)
+               if i + 1 == j and (positions[i], positions[j]) in annotated]
+    windows = {}
+    for junction in events:
+        left, right = junction["query_interval"]
+        before = max((q for q in splices if q < left), default=None)
+        after = min((q for q in splices if q > right), default=None)
+        spans = {"junction": (left, right)}
+        if before is not None:
+            spans["upstream"] = (before, right)
+        if after is not None:
+            spans["downstream"] = (left, after)
+        if before is not None and after is not None:
+            spans["both"] = (before, after)
+        rows = {}
+        for name, (a, b) in spans.items():
+            start, end = a - anchor, b + anchor
+            if scope == "built_direct_observations" and not junction["direct_observations"]:
+                rows[name] = dict(unassessed="no_direct_observation_built")
+            elif start < 0 or end > len(positions):
+                rows[name] = dict(unassessed="short_flank")
+            elif None in positions[start:a] or None in positions[b:end]:
+                rows[name] = dict(unassessed="unplaced_flank")
+            elif set(path["sequence"][start:end]) - set("ACGT"):
+                rows[name] = dict(unassessed="ambiguous_bases")
+            else:
+                rows[name] = dict(query_interval=[start, end], fragments=0, example_observation=None)
+        windows[left, right] = dict(scope=scope, anchor_bases=anchor, upstream_splice=before,
+                                    downstream_splice=after, windows=rows)
+    return windows
+
+
+def count_sv_junction_windows(sequence, positions, support, observations):
+    """Count exact, continuously observed paths within a template-complete batch.
+
+    Parameters
+    ----------
+    sequence, positions : str, tuple
+        Sequence and genomic placements of the candidate.
+    support : dict
+        One entry from sv_junction_windows, updated in place.
+    observations : collection
+        Eligible direct observations for this junction. All placements and
+        both mates of a fragment must be counted in the same batch.
+    """
+    for row in support["windows"].values():
+        if "unassessed" in row:
+            continue
+        start, end = row["query_interval"]
+        dna, placement = sequence[start:end], positions[start:end]
+        splices = [q for q in (support["upstream_splice"], support["downstream_splice"])
+                   if q is not None and start < q < end]
+        fragments = set()
+        for obs in observations:
+            if len(obs.sequence) < len(dna):
+                continue
+            for offset in _sequence_offsets(obs.sequence, dna):
+                if obs.positions[offset:offset + len(dna)] != placement:
+                    continue
+                # A deletion with the same coordinates as an intron is not
+                # independent splice evidence. Require a skip or a split.
+                if any(not any(i == q + offset - start - 1 and j == i + 1 and kind in ("N", "split")
+                               for i, j, kind in obs.breaks) for q in splices):
+                    continue
+                fragments.add(obs.fragment)
+                if row["example_observation"] is None or obs.key < row["example_observation"]:
+                    row["example_observation"] = obs.key
+                break
+        row["fragments"] += len(fragments)

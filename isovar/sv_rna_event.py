@@ -195,6 +195,18 @@ class OrientedAdjacency:
         """
         return any(r[::2] == right[::2] and abs(r[1] - right[1]) <= self.tolerance for r in self.nearby.get(left, ()))
 
+    def alignment_joins(self, read, collector):
+        """Screen reference gaps and, for insertion nominations, CIGAR insertions."""
+        yield from alignment_gaps(read, collector)
+        if self.is_insertion:
+            yield from alignment_insertions(read, collector)
+
+    def observation_breaks(self, observation):
+        """Retain insertions in the same orientations as the eligible segment."""
+        if not self.is_insertion:
+            return observation.breaks
+        return observation.breaks + tuple((i, j, "I") for i, j in path_insertion_breaks(observation.positions))
+
     def relation(self, left, right, unplaced, kind=None):
         """Relation of one join to the adjacency, and its breakpoint assignment.
 
@@ -479,12 +491,7 @@ def sv_path_seeds(observations, event, annotated, anchored, competing, key=None,
     seeds = {}
     for o in observations:
         cores = []
-        obs_breaks = o.breaks
-        if event.is_insertion:
-            ins_breaks = tuple((i, j, "I") for i, j in path_insertion_breaks(o.positions))
-            if ins_breaks:
-                obs_breaks = obs_breaks + ins_breaks
-        for i, j, kind in obs_breaks:
+        for i, j, kind in event.observation_breaks(o):
             left, right = o.positions[i], o.positions[j]
             use, relation = classify_join(event, annotated, left, right, j - i - 1, kind)
             if use == "annotated":

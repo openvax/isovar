@@ -465,6 +465,8 @@ def test_one_read_is_enough_to_report_an_event_junction(tmp_path):
     assert sorted(p["sequence"] for p in result["paths"]) == sorted([s.sequence[200:300], variant])
     # Both reads make the breakpoint join; a base elsewhere does not split its support.
     assert all(p["junctions"][0]["direct_support"]["fragments"] == 2 for p in result["paths"])
+    assert all(p["junctions"][0]["path_support"]["windows"]["junction"]["fragments"] == 1
+               for p in result["paths"])
     assert not any(seed.get("minor_variant_of_seeded_junction") for seed in result["seeds"])
     # Against twenty reads, the single-read variant of the same join is pruned.
     records += [r for i in range(20) for r in aligned("m%d" % i, s.sequence[200:300], s.positions[200:300])]
@@ -1199,6 +1201,9 @@ def test_pacbio_places_homologous_junction_bases_past_the_catalogue_breakpoint(t
     # pbmm2 assigns all 8 homologous bases to CRCP; ONT reads leave them unplaced.
     assert junction["breakpoint_assignment"] == [3, -3] and junction["unplaced_bases"] == ""
     assert junction["direct_support"]["fragments"] == 20
+    windows = [j["path_support"]["windows"] for j in spanning(result, "breakpoint_junction")]
+    assert {row["junction"]["fragments"] for row in windows} == {18}
+    assert sorted(row["downstream"]["fragments"] for row in windows) == [2, 2, 15]
     assert complete_umis(junction["direct_support"]) is None
     assert junction["direct_support"]["label_statuses"] == {"unresolved_xm": 20}
     assert result["status"] == "event_linked_candidates"
@@ -1263,5 +1268,79 @@ def test_colo829_sv3_bounded_discovery_keeps_placed_join():
     junction, = path["junctions"]
     assert junction["unplaced_bases"] == "CTATAGTAGAACTTCTTTT"
     assert junction["direct_support"]["fragments"] == 3
+    assert set(junction["path_support"]["windows"]) == {"junction"}
     assert path["frame_status"] == "no_gene_anchor"
     assert not path["translations"]
+
+
+@pytest.mark.parametrize("dense", [False, True])
+@pytest.mark.parametrize("strand", ["+", "-"])
+def test_exact_splice_chain_requires_one_observation(tmp_path, monkeypatch, dense, strand):
+    from isovar import sv_rna_stream
+
+    # Force a batch boundary between templates, including in the recount.
+    monkeypatch.setattr(sv_rna_stream, "SUPPORT_BATCH_BASES", 1)
+    s = Scenario(strand)
+    records = (aligned("left", s.sequence[:330], s.positions[:330])
+               + aligned("right", s.sequence[190:], s.positions[190:]))
+    for full in (0, 1):
+        if full:
+            records += aligned("spanning", *antisense(s.sequence, s.positions))
+        result = s.run(write_bam(tmp_path / f"splice-{full}.bam", records), dense_support=dense)
+        path, = result["paths"]
+        junction, = path["junctions"]
+        row = junction["path_support"]
+        assert row["scope"] == ("complete_input_direct_junction_observations" if dense else "built_direct_observations")
+        assert (row["upstream_splice"], row["downstream_splice"]) == (100, 550)
+        windows = row["windows"]
+        assert {k: v["fragments"] for k, v in windows.items()} == dict(
+            junction=2 + full, upstream=1 + full, downstream=1 + full, both=full)
+        assert windows["both"]["query_interval"] == [82, 568]
+        example = windows["both"]["example_observation"]
+        if full:
+            assert example in junction["direct_observations"]
+            assert result["observations"][example]["identity"][1] == "spanning"
+        else:
+            assert example is None
+
+
+@pytest.mark.parametrize("strand", ["+", "-"])
+def test_dense_recount_includes_pure_insertions(tmp_path, strand):
+    s = Scenario()
+    bp = FusionBreakpoint("1", 2100, strand)
+    seq = s.sequence[150:200] + "GACAT" + s.sequence[200:250]
+    records = [record(str(i), "1", 2050, "50M5I50M", seq) for i in range(3)]
+    records += [record("other", "1", 2010, "50M5I50M", seq)]
+    bam = write_bam(tmp_path / "ins.bam", records)
+    for dense in (False, True):
+        result = s.run(bam, bp, bp, dense_support=dense)
+        junction, = spanning(result, "breakpoint_junction")
+        assert junction["kinds"] == ["I"]
+        assert junction["direct_support"]["fragments"] == 3
+        assert junction["path_support"]["windows"]["junction"]["fragments"] == 3
+        assert junction["unplaced_bases"] == ("GACAT" if strand == "+" else "ATGTC")
+
+
+@pytest.mark.parametrize("dense", [False, True])
+def test_mates_and_duplicate_placements_do_not_phase_the_two_splices(tmp_path, dense):
+    s = Scenario()
+    first = aligned("pair", s.sequence[:330], s.positions[:330], flag=65)
+    second = aligned("pair", s.sequence[190:], s.positions[190:], flag=129)
+    bam = write_bam(tmp_path / "pair.bam", second + first + first, header=HEADER)
+    result = s.run(bam, dense_support=dense)
+    junction, = spanning(result, "event_compatible_junction")
+    windows = junction["path_support"]["windows"]
+    assert {k: v["fragments"] for k, v in windows.items()} == dict(junction=1, upstream=1, downstream=1, both=0)
+
+
+def test_deletion_matching_annotated_exons_does_not_supply_splice_evidence(tmp_path):
+    s = Scenario()
+    records = aligned("deletion", s.sequence, s.positions)
+    for read in records:
+        if read.reference_name == "1":
+            read.cigarstring = read.cigarstring.replace("N", "D")
+    result = s.run(write_bam(tmp_path / "deletion.bam", link(records)))
+    junction, = spanning(result, "event_compatible_junction")
+    windows = junction["path_support"]["windows"]
+    assert windows["junction"]["fragments"] == windows["downstream"]["fragments"] == 1
+    assert windows["upstream"]["fragments"] == windows["both"]["fragments"] == 0

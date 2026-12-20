@@ -77,7 +77,7 @@ def _selected_file_keys(manifest, source_ids):
     """A source worker validates its own inputs, without reading other BAMs."""
     sources = {s["source_id"]: s for s in manifest["sources"]}
     keys = set()
-    for family in ("small_variants", "sv_audits", "fusions", "cpx_rna", "viral", "isoforms", "variant_rna_paths", "prior_assessments"):
+    for family in ("small_variants", "sv_audits", "fusions", "sv_rna", "cpx_rna", "viral", "isoforms", "variant_rna_paths", "prior_assessments"):
         for task in manifest.get(family, []):
             if source_ids and task.get("source_id") not in source_ids:
                 continue
@@ -95,9 +95,9 @@ def _selected_file_keys(manifest, source_ids):
                 val = task.get(name)
                 if val and not (name == "nc_orf_catalog" and val in ("bundled", "none", True)):
                     keys.add(val)
-            if family == "cpx_rna":
+            if family in ("sv_rna", "cpx_rna"):
                 keys.add(task["alignment_index"])
-            if family in ("small_variants", "cpx_rna", "viral", "isoforms", "variant_rna_paths"):
+            if family in ("small_variants", "sv_rna", "cpx_rna", "viral", "isoforms", "variant_rna_paths"):
                 keys.add(source["bam"])
     if keys - manifest["files"].keys():
         raise ValueError("Task refers to undeclared input files: " + ", ".join(sorted(keys - manifest["files"].keys())))
@@ -623,8 +623,8 @@ def _antigen_path_task(family, task, source, files, contexts, cache_directory, l
     return result
 
 
-def write_cohort_cpx(task, source, files, target):
-    """Checkpoint one nominated CPX call for one library as a source-qualified TSV."""
+def cohort_cpx_rows(task, source, files, bam, collector):
+    """Compare one nominated CPX span with ordinary transcript models."""
     from varcode import load_vcf
 
     from .cpx_rna import cpx_path_rows, reconstruct_cpx_rna
@@ -637,14 +637,41 @@ def write_cohort_cpx(task, source, files, target):
     calls = [v for v in variants if getattr(v, "sv_type", None) == "CPX" and ids.get(v) == task["record_id"]]
     if len(calls) != 1 or not task["record_id"]:
         raise ValueError("Expected exactly one passing CPX record for " + str(task["record_id"]))
+    result = reconstruct_cpx_rna(bam, calls[0], read_collector=collector, **task.get("parameters", {}))
+    return cpx_path_rows(calls[0], task["record_id"], result, proteins=True)
+
+
+def write_cohort_paths(family, task, source, files, target):
+    """Checkpoint one CPX span or oriented SV nomination for one RNA library."""
+    from .default_parameters import SV_BREAKPOINT_WINDOW
+    from .sv_rna import reconstruct_sv_rna, sv_rna_input_from_dict
+    from .sv_rna_collection import SVBudgetExceeded, SVSearchBudget
+    from .sv_rna_result import sv_path_rows
+
     collector = ReadCollector.from_dict(task.get("read_collection", {}), files=files)
     reference = files[task["genome_fasta"]] if task.get("genome_fasta") else None
     with pysam.AlignmentFile(files[source["bam"]], index_filename=files[task["alignment_index"]],
                              reference_filename=reference, require_index=True) as bam:
         if bam.is_cram and reference is None:
-            raise ValueError("Cohort CPX analysis on CRAM requires a pinned genome_fasta")
-        result = reconstruct_cpx_rna(bam, calls[0], read_collector=collector, **task.get("parameters", {}))
-    rows = cpx_path_rows(calls[0], task["record_id"], result, proteins=True)
+            raise ValueError("Cohort analysis on CRAM requires a pinned genome_fasta")
+        if family == "cpx_rna":
+            rows = cohort_cpx_rows(task, source, files, bam, collector)
+        else:
+            inputs = sv_rna_input_from_dict(read_json(files[task["input"]]))
+            if inputs["sample_id"] != input_sample_id(source):
+                raise ValueError("SV nomination and cohort source refer to different samples")
+            resolve_declared_reference_context(_source_reference_name(source), inputs["reference_name"])
+            parameters = task.get("parameters", {})
+            if parameters.get("dense_support"):
+                raise ValueError("Cohort sv_rna tasks use bounded searches. Use sv_audits for dense support.")
+            bounds = dict(flank=parameters.get("breakpoint_window", SV_BREAKPOINT_WINDOW))
+            bounds.update(task.get("budget", {}))
+            try:
+                result = reconstruct_sv_rna(bam, **inputs, source=source["source_id"], read_collector=collector,
+                                            budget=SVSearchBudget(**bounds), **parameters)
+            except SVBudgetExceeded as exc:
+                result = dict(event_id=inputs["event_id"], paths=[], status="unassessed", limitations=[str(exc)])
+            rows = sv_path_rows(result)
     identifiers = {key: source[key] for key in ("sample_id", "source_id", "library_id", "scope")}
     with target.open("w", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=[*identifiers, *rows[0]], delimiter="\t", lineterminator="\n")
@@ -713,7 +740,7 @@ def _run_cohort(manifest_path, output_dir, *, resume, render_only, source_ids, r
                 raise ValueError("Sample source_ids must name sources belonging to that sample")
     if source_ids and set(source_ids) - set(sources):
         raise ValueError("Requested source is absent from manifest")
-    for family in ("small_variants", "sv_audits", "fusions", "cpx_rna", "viral", "isoforms", "variant_rna_paths", "prior_assessments"):
+    for family in ("small_variants", "sv_audits", "fusions", "sv_rna", "cpx_rna", "viral", "isoforms", "variant_rna_paths", "prior_assessments"):
         tasks = manifest.get(family, [])
         identifiers = [t["id"] for t in tasks] if family != "small_variants" else []
         if len(identifiers) != len(set(identifiers)):
@@ -753,7 +780,7 @@ def _run_cohort(manifest_path, output_dir, *, resume, render_only, source_ids, r
                 small_variants=[item for item in outcomes if item["source_id"] == source["source_id"]]), canonical=True)
     additional = []
     libraries = {}
-    for family in ("sv_audits", "fusions", "cpx_rna", "viral", "isoforms", "variant_rna_paths", "prior_assessments"):
+    for family in ("sv_audits", "fusions", "sv_rna", "cpx_rna", "viral", "isoforms", "variant_rna_paths", "prior_assessments"):
         for task in manifest.get(family, []):
             if source_ids and task.get("source_id") not in source_ids:
                 continue
@@ -771,7 +798,7 @@ def _run_cohort(manifest_path, output_dir, *, resume, render_only, source_ids, r
             target = directory / "result.json.gz"
             if family == "sv_audits":
                 target = directory / "report.json"
-            elif family == "cpx_rna":
+            elif family in ("sv_rna", "cpx_rna"):
                 target = directory / "paths.tsv"
             expected = _report_identity(task, source, manifest, family)
             receipt_path = directory / "receipt.json"
@@ -785,8 +812,8 @@ def _run_cohort(manifest_path, output_dir, *, resume, render_only, source_ids, r
                 if family == "sv_audits":
                     run_sv_rna_audit(files[task["manifest"]], directory, resume=resume,
                                      library_cache_dir=cache_directory)
-                elif family == "cpx_rna":
-                    write_cohort_cpx(task, source, files, target)
+                elif family in ("sv_rna", "cpx_rna"):
+                    write_cohort_paths(family, task, source, files, target)
                 elif family == "fusions":
                     from .fusion import fusion_from_dict, reconstruct_fusion
 

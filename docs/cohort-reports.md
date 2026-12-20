@@ -327,3 +327,55 @@ status-only rows. Resume verifies the task and file identities. PDF rendering
 uses the verified table without reopening the alignments. A fragment count
 belongs to its RNA path even if multiple frames are listed. Neither an
 ordinary splice nor a sequence difference establishes linkage to the CPX call.
+
+## Oriented SV nominations
+
+Use an `sv_rna` task for one nominated adjacency in one library. The
+`input` file is the same [oriented SV input](sv-rna.md) used by
+`isovar sv-rna`. For a complex span with no assigned junction use
+`cpx_rna` instead. A task in a cohort manifest can look like this.
+
+```json
+{
+  "sv_rna": [{
+    "id": "cnih3-star",
+    "sample_id": "COLO829",
+    "source_id": "star",
+    "input": "sv3",
+    "alignment_index": "star-index",
+    "read_collection": {"use_soft_clipped_bases": true},
+    "parameters": {"include_regional_candidates": false},
+    "budget": {"flank": 1000, "timeout_seconds": 180}
+  }]
+}
+```
+
+Declare the alignment under the source's `bam` key. Register its file,
+index and nomination in `files` with their SHA-256 digests. For CRAM,
+supply `genome_fasta` and pin its indexes under `reference_files`.
+Sample and declared assembly must agree with the nomination. Use the same
+`library_id` for alternative alignments of the same RNA. Reprocessing a
+library does not add a replicate.
+
+The bounded search uses the configured breakpoint window as the default
+budget flank. For full input recounts use `sv_audits`. A reached search
+budget yields an `unassessed` status row with the specific limitation.
+A saved task can therefore be recorded in `cohort.tsv` even when the
+event could not be assessed.
+
+The checkpoint is `sv_rna/<id>/paths.tsv`. Each `path` row records the
+full observed sequence and placements. Join the `junction` and
+`translation` rows by path ID within that result. Query coordinates are
+zero-based and half-open. Read direct and exact counts separately using
+the [window definitions](sv-rna.md#which-splices-were-seen-with-the-nominated-join).
+An empty count means unavailable. The TSV includes the reason for a
+window that could not be assessed. Translation rows describe annotated
+reading frames on the path. A regional departure may be unrelated to the
+nominated event.
+
+The PDF shows up to six junctions, prioritizing event joins and longer
+same-read splice links, then up to three annotated translation examples.
+Brackets mark bases between the placed partners. The table retains all
+paths returned within the declared search limits. Use the original
+`sv-rna` workflow when individual alignment records or exploratory ORFs
+are required.
