@@ -16,6 +16,19 @@ def make_parser(prog="isovar cpx-rna"):
     return add_output_args(parser, filename="cpx-rna.tsv", description="Observed paths or unresolved status per CPX")
 
 
+def cpx_transcript_ids(calls):
+    """Yield IDs lazily so runs without RNA paths never open a FASTA."""
+    from varcode.errors import InvalidContigError
+
+    for variant in calls:
+        try:
+            for tx in variant.transcripts:
+                yield tx.id
+        except InvalidContigError:
+            # Reconstruction reports the unresolved contig on its own row.
+            continue
+
+
 def cpx_dataframe(args):
     import pandas as pd
 
@@ -28,6 +41,8 @@ def cpx_dataframe(args):
     if not calls:
         raise CommandInputError("No complex SV records found in input")
     options = sv_kwargs_from_args(args).get("sv_options", {})
+    if len(calls) > 1:
+        options["prefetch_transcript_ids"] = cpx_transcript_ids(calls)
     for name in ("max_paths", "min_anchor_bases", "min_overlap"):
         if getattr(args, name) is not None:
             options[name] = getattr(args, name)

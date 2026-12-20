@@ -1,7 +1,12 @@
 """Observed RNA between annotated exons flanking an unresolved complex SV."""
 
-from collections import defaultdict
+from collections import defaultdict, deque
 
+import pysam
+from pyensembl import EnsemblRelease, Transcript
+from pyensembl.common import file_fingerprint
+from pyensembl.sequence_data import lookup_sequence_with_version_fallback
+from pyensembl.versioned_ids import parse_gencode_fasta_id, split_versioned_id
 from varcode.errors import InvalidContigError
 
 from .contig_resolution import require_resolved_contig, UnresolvedContigError
@@ -19,7 +24,94 @@ from .rna_path_geometry import merge_intervals, position_runs
 from .sv_rna_collection import SVBudgetExceeded, SVSearchBudget
 
 
-def compare_cpx_transcript(sequence, blocks, transcript, contig):
+# Reuse completed local lookups without retaining a transcriptome or writing
+# another index. Entries contain raw records, so each model still gets its
+# own version preference.
+recent_cdna = deque(maxlen=2)
+MAX_PREFETCH_IDS = 2048
+
+
+def selected_cdna_records(paths, transcript_ids, budget, prefetch_transcript_ids=()):
+    """Stream installed transcript FASTAs once for a group of Ensembl IDs."""
+    wanted = {split_versioned_id(tid)[0] for tid in transcript_ids}
+    sources = [(path, file_fingerprint(path)) for path in paths]
+    for files, covered, records, latest in tuple(recent_cdna):
+        if files == sources and wanted <= covered:
+            return records, latest
+    for tid in prefetch_transcript_ids:
+        budget.check()
+        wanted.add(split_versioned_id(tid)[0])
+        if len(wanted) >= MAX_PREFETCH_IDS:
+            break
+    records, latest = {}, {}
+    conflicts = set()
+    for path in paths:
+        budget.check()
+        with pysam.FastxFile(path, persist=False) as fasta:
+            for i, record in enumerate(fasta):
+                if i % 1024 == 0:
+                    budget.check()
+                name = record.name
+                if not name:
+                    continue
+                if "|" in name and parse_gencode_fasta_id(name) is not None:
+                    name = name.partition("|")[0]
+                bare, version = split_versioned_id(name)
+                if bare not in wanted:
+                    continue
+                sequence = record.sequence
+                if not sequence:
+                    continue
+                if records.setdefault(name, sequence) != sequence:
+                    conflicts.add(bare)
+                if version is not None and (bare not in latest or version > latest[bare][0]):
+                    latest[bare] = (version, name)
+    budget.check()
+    if sources != [(path, file_fingerprint(path)) for path in paths]:
+        raise ValueError("Transcript FASTA changed during comparison")
+    # Never resolve a conflicting ID by file order or let a prefetched
+    # conflict prevent comparison of unrelated models.
+    if conflicts:
+        records = {k: v for k, v in records.items() if split_versioned_id(k)[0] not in conflicts}
+        for bare in conflicts:
+            latest.pop(bare, None)
+    if len(wanted) <= MAX_PREFETCH_IDS and sum(map(len, records.values())) <= 8_000_000:
+        recent_cdna.append((sources, wanted, records, latest))
+    return records, latest
+
+
+def cpx_cdna(transcripts, budget, prefetch_transcript_ids=()):
+    """Get uncached Ensembl cDNAs without loading the full sequence dictionary."""
+    pending = [tx for tx in transcripts if type(tx) is Transcript
+               and type(tx.genome) is EnsemblRelease and "sequence" not in vars(tx)]
+    if not pending:
+        return {}
+    # All models come from the same genome-bound variant. Leave custom
+    # accessors and explicitly supplied sequences to the transcript itself.
+    try:
+        budget.check()
+        records, latest = selected_cdna_records(
+            pending[0].genome.transcript_sequences.fasta_paths,
+            (tx.id for tx in pending), budget, prefetch_transcript_ids)
+    except (OSError, ValueError):
+        return {tx.id: None for tx in pending}
+    result = {}
+    for tx in pending:
+        budget.check()
+        try:
+            sequence = lookup_sequence_with_version_fallback(records, tx.id, version=tx.transcript_version)
+        except (ValueError, FileNotFoundError):
+            result[tx.id] = None
+            continue
+        # SequenceData also aliases bare IDs to the newest FASTA version.
+        # An explicitly versioned ID must never borrow a different version.
+        if sequence is None and tx.id in latest:
+            sequence = records[latest[tx.id][1]]
+        result[tx.id] = sequence
+    return result
+
+
+def compare_cpx_transcript(sequence, blocks, transcript, contig, cdna_by_id=None):
     """Compare a placed RNA interval to one ordinary, same-strand transcript.
 
     Parameters
@@ -32,6 +124,8 @@ def compare_cpx_transcript(sequence, blocks, transcript, contig):
         An annotated model at the reported locus.
     contig : str
         Alignment name resolved for this locus.
+    cdna_by_id : dict, optional
+        Preselected cDNAs. A missing record is represented by None.
 
     Returns
     -------
@@ -53,7 +147,10 @@ def compare_cpx_transcript(sequence, blocks, transcript, contig):
         last = transcript.spliced_offset(last_low + 1 if reverse else last_high)
         if last < start:
             return "unassessed"
-        cdna = getattr(transcript, "sequence", None)
+        if cdna_by_id is not None and transcript.id in cdna_by_id:
+            cdna = cdna_by_id[transcript.id]
+        else:
+            cdna = getattr(transcript, "sequence", None)
     except (ValueError, FileNotFoundError):
         # An endpoint may be intronic in this isoform, or the annotation
         # may have no local transcript FASTA.
@@ -82,10 +179,17 @@ def compare_cpx_transcript(sequence, blocks, transcript, contig):
     return "exact_match"
 
 
-def compare_cpx_paths(paths, transcripts, contig, budget):
+def compare_cpx_paths(paths, transcripts, contig, budget, prefetch_transcript_ids=()):
     """Annotate paths and report a timeout without losing reconstructed RNA."""
     timed_out = False
     by_strand = {strand: sorted(models.items()) for strand, models in transcripts.items()}
+    strands = {p["blocks"][0][-1] for p in paths}
+    try:
+        cdna = cpx_cdna((tx for s in strands for tx in transcripts[s].values()),
+                        budget, prefetch_transcript_ids)
+    except SVBudgetExceeded:
+        timed_out = True
+        cdna = {}
     for path in paths:
         groups = defaultdict(list)
         strand = path["blocks"][0][-1]
@@ -94,7 +198,7 @@ def compare_cpx_paths(paths, transcripts, contig, budget):
             if not timed_out:
                 try:
                     budget.check()
-                    status = compare_cpx_transcript(path["sequence"], path["blocks"], tx, contig)
+                    status = compare_cpx_transcript(path["sequence"], path["blocks"], tx, contig, cdna)
                     budget.check()
                 except SVBudgetExceeded:
                     timed_out = True
@@ -125,7 +229,8 @@ def reconstruct_cpx_rna(
         bam, variant, *, read_collector=None, min_anchor_bases=SV_MIN_ANCHOR_BASES,
         min_overlap=SV_MIN_OVERLAP, max_paths=SV_MAX_PATHS,
         max_scanned_records=SV_MAX_SCANNED_RECORDS, max_read_groups=SV_MAX_READ_GROUPS,
-        max_query_bases=SV_MAX_QUERY_BASES, timeout_seconds=SV_TIMEOUT_SECONDS):
+        max_query_bases=SV_MAX_QUERY_BASES, timeout_seconds=SV_TIMEOUT_SECONDS,
+        prefetch_transcript_ids=()):
     """Reconstruct observed RNA between the outside exons of a reported CPX span.
 
     Parameters
@@ -140,6 +245,9 @@ def reconstruct_cpx_rna(
         Contiguous placed bases required on each flank and exact overlap for extension.
     max_paths, max_scanned_records, max_read_groups, max_query_bases, timeout_seconds : int
         Limits shared across the transcript models of one event.
+    prefetch_transcript_ids : iterable of str, optional
+        Additional IDs from the same release to retain during a FASTA scan
+        for subsequent events. These do not participate in this comparison.
 
     Returns
     -------
@@ -250,7 +358,7 @@ def reconstruct_cpx_rna(
         result["paths"] = products
         result["status"] = ("flanks_connected" if paths else "no_spanning_path" if store.observations
                             else "no_eligible_reads" if records else "no_coverage")
-        if compare_cpx_paths(products, models, contig, budget):
+        if compare_cpx_paths(products, models, contig, budget, prefetch_transcript_ids):
             limits.add("reference_comparison_timeout")
     except SVBudgetExceeded as exc:
         limits.add(str(exc))

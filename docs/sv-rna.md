@@ -856,7 +856,7 @@ statuses. None establishes absence of expression.
 
 ### Compare complex paths with ordinary transcripts
 
-Isovar 2.12.0, 2026-12-19
+Isovar 2.12.1, 2026-12-19
 
 The Python result and the TSV keep one row per path. `transcript_ids`
 lists the models whose flanking exons anchored reconstruction. Isovar
@@ -890,10 +890,16 @@ Neither outcome establishes a link to the DNA event. Compare
 `spanning_fragments` separately and count each path's support only once,
 even if multiple transcripts match.
 
-The first cDNA lookup can load the annotation's transcript sequence cache
-([#875](https://github.com/openvax/isovar/issues/875)). If the shared deadline
-expires during comparison, `reference_comparison_timeout` preserves completed
-RNA paths and marks unfinished models unassessed.
+For an installed Ensembl release, Isovar streams the transcript FASTA files
+when the first path needs comparison. It keeps only the requested records
+and uses the annotation's transcript version when available. The CLI batches
+requests in input order. The last two completed selections can be
+reused if the files are unchanged, up to 2,048 IDs and eight million bases
+per selection. A new selection requires another sequential scan. This
+[reduces first-use memory](https://github.com/openvax/isovar/issues/875)
+without creating an index. Missing cDNA stays unassessed. If the shared
+deadline expires, `reference_comparison_timeout` preserves completed RNA
+paths and marks unfinished models unassessed.
 
 The [public STAR control](https://github.com/openvax/isovar/tree/master/tests/data/real_rna)
 uses an intronic test interval in ZNF141 with Ensembl release 87. Five
