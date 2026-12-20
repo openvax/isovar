@@ -22,3 +22,16 @@ links, methods, and SHA-256 values are in
 See [`COLO829_ATLAS.md`](../../../reports/hcc1395_colo829/COLO829_ATLAS.md)
 for the source accession, SRA archive checksum, tool versions, alignment
 commands, evidence definitions, and culture limitations.
+
+## Kinnex SV3 comparison
+
+`SMAFI23EHXSO.sv3.bam` contains six original alignments in coordinate
+order from the [SMaHT COLO829T FLNC BAM](https://smaht-open-data-public.s3.amazonaws.com/smaht-production/wfoutput/3963ee5d-8307-4a4a-ade9-6e0ac4594b9f/SMAFI23EHXSO.bam)
+(source MD5 `bb188fb45d1b307f1378913a77b6928b`). From GRCh38 chr1
+[224585102, 224608323), retain the four exact 319-base matches to the
+selected-site Illumina reconstruction, the first nonmatching record
+sharing an outer 100-base flank and the first record with the annotated
+224734706–224739328 skip. The latter overlaps the query through another
+skip. Both comparison records have annotated splices. The selected
+subset tests counting and geometry. Full regional numbers are in the
+[SV RNA guide](../../../docs/sv-rna.md#colo829-sv3).

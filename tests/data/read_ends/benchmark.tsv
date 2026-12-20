@@ -1,5 +1,7 @@
 library	orientation	positive	detected	boundary	overtrimmed	negative	negative_cut
 SRR29091014	R1	10440	10362	10360	0	18002	1
 SRR29091014	R2	10440	10409	10407	0	18002	2
+SRR29091014	R1+mate	10440	10362	10360	0	18002	0
+SRR29091014	R2+mate	10440	10409	10407	0	18002	0
 Revio-UHRR	forward	151	150	151	0	151	0
 Revio-UHRR	reverse	98	95	95	0	98	0

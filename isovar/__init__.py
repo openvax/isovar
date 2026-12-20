@@ -14,7 +14,7 @@
 
 from importlib import import_module
 
-__version__ = "2.16.0"
+__version__ = "2.17.0"
 
 # Lazily resolved top-level public API so importing ``isovar`` (or its CLI)
 # stays fast and avoids loading heavy runtime dependencies until needed.
@@ -111,6 +111,7 @@ _LAZY_EXPORTS = {
     "ReadEndAnnotation": (".read_end_inference", "ReadEndAnnotation"),
     "ReadSequenceView": (".read_end_inference", "ReadSequenceView"),
     "ReadEndInferenceCache": (".read_end_inference", "ReadEndInferenceCache"),
+    "paired_insert_length": (".read_end_inference", "paired_insert_length"),
     "infer_read_ends": (".read_end_inference", "infer_read_ends"),
     "read_sequence_view_from_alignment": (".read_end_inference", "read_sequence_view_from_alignment"),
     "ReadLibraryProvenance": (".read_end_profiles", "ReadLibraryProvenance"),
@@ -175,6 +176,7 @@ _LAZY_EXPORTS = {
     "export_sv_rna_orfs": (".sv_rna_orf_export", "export_sv_rna_orfs"),
     "write_sv_rna_orfs": (".sv_rna_orf_export", "write_sv_rna_orfs"),
     "compare_sv_rna_predictions": (".sv_rna_comparison", "compare_sv_rna_predictions"),
+    "assess_sv_rna_junction": (".sv_rna_assessment", "assess_sv_rna_junction"),
     "assess_sv_rna_paths": (".sv_rna_assessment", "assess_sv_rna_paths"),
     "hypotheses_from_varcode": (".sv_rna_reconciliation", "hypotheses_from_varcode"),
     "reconcile_sv_rna_hypotheses": (".sv_rna_reconciliation", "reconcile_sv_rna_hypotheses"),

@@ -426,3 +426,36 @@ biases and possible errors.
 Neither assay removed any inferred insert bases on its positive examples.
 These checks cover raw terminal matching with explicit profiles. They do
 not measure internal linker detection, aligned clipping or tail chemistry.
+
+### Protect raw paired inserts
+
+Isovar 2.17.0, 2026-12-20
+
+When you have both untrimmed FASTQ sequences from the same inward-facing
+pair, supply the opposite end in its original sequencing orientation.
+
+```python
+from isovar import infer_read_ends, paired_insert_length
+
+length = paired_insert_length(r1, r2)
+view = infer_read_ends(r1, profile=profile, mate=1, mate_sequence=r2, trim_adapters=True)
+```
+
+For R2, exchange the sequences and pass `mate=2`. The same option is
+available on `ReadCollector.raw_sequence_view`. Keep the mates paired by
+original identity. Isovar does not fetch or infer missing mates.
+
+A unique perfect overlap of at least 50 bases containing A, C, G and T
+supplies an insert length. A proposed 3′ adapter cut inside that insert
+is suppressed. The motif stays visible in the annotations. The overlap
+alone never authorizes a cut. Without a conclusive overlap,
+`paired_insert_length` returns `None` and single-end matching applies.
+This option leaves BAM processing, primers, internal linkers and tail
+inference unchanged.
+
+In SRR29091014 the three affected inserts measured 180, 190 and 251
+bases. Mate evidence prevented all three cuts across 36,004 negative
+ends. Detection and exact-boundary counts on the 10,440 short pairs
+were unchanged for both mates. The benchmark labels and the protection
+rule both use perfect overlap. This checks consistency on those pairs.
+It cannot independently estimate performance on noisy or unpaired reads.

@@ -373,9 +373,42 @@ class ReadEndInferenceCache:
         return result
 
 
+def paired_insert_length(sequence: str, mate_sequence: str) -> int | None:
+    """Infer insert length from a unique perfect inward-facing read overlap.
+
+    Parameters
+    ----------
+    sequence, mate_sequence : str
+        Original, untrimmed paired FASTQ ends in sequencing orientation.
+
+    Returns
+    -------
+    int or None
+        Insert length if exactly one overlap of at least 50 bases exists
+        and it contains all four canonical bases. No adapter motif is used.
+    """
+    first, second = sequence.upper(), reverse_complement_dna(mate_sequence.upper())
+    if min(len(first), len(second)) < 50:
+        return None
+    result = None
+    # Either the reverse-complement starts inside the first read or the
+    # first read starts inside it. Visit coincident starts only once.
+    for text, prefix, sign in ((first, second, 1), (second, first, -1)):
+        seed = prefix[:50]
+        offset = text.find(seed, 0 if sign == 1 else 1)
+        while offset >= 0:
+            overlap = text[offset:offset + len(prefix)]
+            if prefix.startswith(overlap):
+                if result is not None or set(overlap) != set("ACGT"):
+                    return None
+                result = len(second) + sign * offset
+            offset = text.find(seed, offset + 1)
+    return result
+
+
 def infer_read_ends(sequence: str, qualities: Sequence[int] | None = None,
                     profile: ReadEndProfile | None = None, *, reverse: bool = False,
-                    mate: int = 0, hard_clips: tuple[int, int] = (0, 0),
+                    mate: int = 0, mate_sequence: str | None = None, hard_clips: tuple[int, int] = (0, 0),
                     soft_clip_bounds: tuple[int, int] | None = None,
                     trim_adapters: bool = TRIM_ADAPTERS, trim_poly_a: bool = TRIM_POLY_A,
                     upstream_poly_a_length: int | None = None,
@@ -390,6 +423,11 @@ def infer_read_ends(sequence: str, qualities: Sequence[int] | None = None,
         Unchanged available original sequence; SAM SEQ orientation for BAM input.
     profile : ReadEndProfile or None
         Explicit library profile. None allows tail inference, not guessed adapters.
+    mate_sequence : str or None
+        Opposite raw FASTQ end from this same pair, in original sequencing
+        orientation. Requires mate 1 or 2. A unique perfect overlap protects
+        the inferred insert from 3-prime adapter cuts. Missing or inconclusive
+        mate evidence leaves the single-end decision unchanged.
     soft_clip_bounds : (int, int) or None
         For aligned input, original query alignment start/end. No bases between
         these bounds can be trimmed, including CIGAR insertions. None denotes an
@@ -423,6 +461,9 @@ def infer_read_ends(sequence: str, qualities: Sequence[int] | None = None,
         raise ValueError('Read-end inference requires mate 0/1/2 and boolean orientation')
     if len(hard_clips) != 2 or any(type(value) is not int or value < 0 for value in hard_clips):
         raise ValueError('Hard clips must be two nonnegative unavailable-base counts')
+    if mate_sequence is not None and (not isinstance(mate_sequence, str) or not mate or reverse
+                                      or soft_clip_bounds is not None or any(hard_clips)):
+        raise ValueError("Mate sequence requires unaligned, original FASTQ ends and mate 1 or 2")
     if qualities is not None and len(qualities) != len(sequence):
         raise ValueError("Sequence and quality lengths differ")
     if upstream_poly_a_length is not None and type(upstream_poly_a_length) is not int:
@@ -445,6 +486,9 @@ def infer_read_ends(sequence: str, qualities: Sequence[int] | None = None,
             origin_sources=() if origin_evidence is None else origin_evidence.sources) for annotation in annotations)
     start, end = 0, len(sequence)
     barriers = []
+    insert_length = None
+    if mate_sequence and trim_adapters and any(a.kind == "adapter" and a.side == "right" for a in annotations):
+        insert_length = paired_insert_length(sequence, mate_sequence)
     for annotation in annotations:
         if annotation.side == 'internal':
             external = origin_evidence is not None and any(
@@ -458,6 +502,9 @@ def infer_read_ends(sequence: str, qualities: Sequence[int] | None = None,
             if annotation.origin in ('reference_supported', 'alignment_competitor'):
                 continue
             cut = annotation.end if annotation.side == "left" else annotation.start
+            if (insert_length is not None and annotation.kind == "adapter" and annotation.side == "right"
+                    and cut < insert_length):
+                continue
             # An adapter match crossing into aligned evidence is a conflict,
             # not permission to trim that evidence or rewrite its CIGAR.
             if soft_clip_bounds is not None and (

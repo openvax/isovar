@@ -1247,9 +1247,9 @@ def test_long_reads_show_the_atp5mg_kmt2a_join_is_read_through_ambiguous(tmp_pat
     assert result["status"] == "splice_ambiguous_candidates"
 
 
-def test_colo829_sv3_bounded_discovery_keeps_placed_join():
+def test_colo829_sv3_bounded_discovery_keeps_placed_join(tmp_path):
     """The selected-site alignments support the junction but do not supply its frame."""
-    from isovar import SVSearchBudget
+    from isovar import SVSearchBudget, assess_sv_rna_junction
 
     data = Path(__file__).parent / "data" / "colo829_whole_run"
     with gzip.open(data / "ensembl87_cnih3_models.json.gz") as handle:
@@ -1271,6 +1271,30 @@ def test_colo829_sv3_bounded_discovery_keeps_placed_join():
     assert set(junction["path_support"]["windows"]) == {"junction"}
     assert path["frame_status"] == "no_gene_anchor"
     assert not path["translations"]
+
+    # Two of the six original records carry annotated splices, including
+    # one matching only an outer flank. Neither supplies the join.
+    subset = data / "SMAFI23EHXSO.sv3.bam"
+    index = str(tmp_path / "subset.bai")
+    pysam.index("-o", index, str(subset))
+    with pysam.AlignmentFile(subset, index_filename=index) as bam:
+        for flank in (1000, 10000):
+            check = assess_sv_rna_junction(
+                result, bam, references, source="SMAFI23EHXSO", path_id=path["path_id"], junction_index=0,
+                junction_flank=150, anchor_bases=100, budget=SVSearchBudget(flank=flank, max_query_bases=17000))
+            assert check["budget"]["query_bases"] == 16749 < check["scanned_query_bases"]
+            assert len(check["window_sequence"]) == 319
+            assert check["sequence_fragments"] == check["both_anchor_fragments"] == 4
+            assert check["regional_annotated_splice_fragments"] == 2
+            assert check["exact_placement_fragments"] == check["exon_linked_fragments"] == 0
+            assert check["annotated_skip_fragments"] == 0
+            rows = check["witnesses"]
+            assert len(rows) == 4  # The disjoint 1 kb queries can fetch a record twice.
+            assert {r["window_skips"] for r in rows} == {"224595097-224598319"}
+            assert {r["query_name"].split("/")[1] for r in rows} == {
+                "36836605", "133366050", "159716678", "231344363"}
+            assert all(r["source"] == "SMAFI23EHXSO" and r["path_source"] == "SRR8615617" for r in rows)
+    assert junction["direct_support"]["fragments"] == 3 and not path["translations"]
 
 
 @pytest.mark.parametrize("dense", [False, True])

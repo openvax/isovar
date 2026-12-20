@@ -65,15 +65,16 @@ def insert_length(x, y):
 def truseq():
     adapters = tuple(a for a in BUILTIN_ADAPTER_CATALOGUE if a.name.startswith("illumina_truseq_r"))
     profile = ReadEndProfile("TruSeq", adapters=adapters)
-    scores = [Counter(), Counter()]
+    scores = [Counter() for _ in range(4)]
     for (first, x), (second, y) in zip(fastq("R1"), fastq("R2")):
         if first != second:
             raise ValueError("FASTQ names differ")
         n = insert_length(x, y)
         if n is None or len(x) - 12 < n <= len(x):
             continue
-        for mate, (seq, counts) in enumerate(zip((x, y), scores), 1):
-            view = infer_read_ends(seq, profile=profile, mate=mate, trim_adapters=True)
+        for counts, (mate, seq, other) in zip(scores, ((1, x, None), (2, y, None), (1, x, y), (2, y, x)), strict=True):
+            view = infer_read_ends(seq, profile=profile, mate=mate, trim_adapters=True,
+                                   mate_sequence=other)
             if n > len(seq):
                 counts["negative"] += 1
                 counts["negative_cut"] += view.end < len(seq)
@@ -131,7 +132,7 @@ if __name__ == "__main__":
     writer = csv.writer(sys.stdout, delimiter="\t", lineterminator="\n")
     fields = ["positive", "detected", "boundary", "overtrimmed", "negative", "negative_cut"]
     writer.writerow(["library", "orientation", *fields])
-    for library, labels, measure in [("SRR29091014", ("R1", "R2"), truseq),
+    for library, labels, measure in [("SRR29091014", ("R1", "R2", "R1+mate", "R2+mate"), truseq),
                                      ("Revio-UHRR", ("forward", "reverse"), kinnex)]:
         for orientation, row in zip(labels, measure(), strict=True):
             writer.writerow([library, orientation, *(row[k] for k in fields)])

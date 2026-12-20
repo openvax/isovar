@@ -936,9 +936,11 @@ class ReadCollector:
         profile = self.read_end_profile
         return profile.get(group) if isinstance(profile, Mapping) else profile
 
-    def raw_sequence_view(self, sequence: str, *, read_group: str = '', mate: int = 0) -> ReadSequenceView:
+    def raw_sequence_view(self, sequence: str, *, read_group: str = '', mate: int = 0,
+                          mate_sequence: str | None = None) -> ReadSequenceView:
         """Apply the same explicit profile to an original, unaligned FASTQ end."""
         return infer_read_ends(sequence, profile=self.profile_for_read_group(read_group), mate=mate,
+                               mate_sequence=mate_sequence,
                                trim_adapters=self.trim_adapters, trim_poly_a=self.trim_poly_a,
                                cache=self._read_end_cache)
 
