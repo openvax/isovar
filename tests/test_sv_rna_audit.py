@@ -421,3 +421,53 @@ def test_unknown_reconstruction_settings_fail_before_any_work(tmp_path, scope):
     with pytest.raises(ValueError, match='Unknown SV reconstruction setting in .*: max_reccords'):
         run_sv_rna_audit(manifest, tmp_path / 'output')
     assert not (tmp_path / 'output').exists()
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_frozen_junction_witnesses_are_local_and_require_one_placement(tmp_path, reverse):
+    from isovar import SVBudgetExceeded, SVSearchBudget, assess_sv_rna_junction
+    from isovar.dna import reverse_complement_dna
+
+    scenario = Scenario()
+    ref = scenario.donor_ref
+    seq = ref.sequence[80:120]
+    positions = [(0, 20, 1080, 1100), (20, 40, 2000, 2020)]
+    if reverse:
+        seq = reverse_complement_dna(seq)
+        positions = [(40-b, 40-a, lo, hi) for a, b, lo, hi in reversed(positions)]
+    blocks = [dict(contig="1", strand="-" if reverse else "+", query_start=a, query_end=b,
+                   reference_start=lo, reference_end=hi) for a, b, lo, hi in positions]
+    path = dict(sequence=seq, blocks=blocks, path_id="p", junctions=[dict(query_interval=[20, 20])])
+    result = dict(reference_name="test", event_id="alt", source="discovery", paths=[path],
+                  donor=dict(contig="1", position=1100), acceptor=dict(contig="1", position=2000))
+    original = deepcopy(result)
+    seq = ref.sequence[80:120]
+    exact = record("a", "1", 1080, "20M900N20M", seq)
+    records = [exact, exact, record("a", "1", 1080, "20M900D20M", seq, group="b"),
+               record("left", "1", 1080, "40M", seq, flag=65),
+               record("left", "1", 1980, "40M", seq, flag=129),
+               record("clip", "1", 1080, "20M20S", seq),
+               record("fail", "1", 1080, "20M900N20M", seq, flag=512),
+               record("decoy", "1", 1080, "20M900N20M", seq[:-1] + "N")]
+    with pysam.AlignmentFile(write_bam(tmp_path / "target.bam", records)) as bam:
+        def check(**limits):
+            return assess_sv_rna_junction(
+                result, bam, [ref], source="second", path_id="p", junction_index=0,
+                budget=SVSearchBudget(flank=1000, **limits), junction_flank=20, anchor_bases=10)
+        value = check()
+        assert value["sequence_fragments"] == value["exon_linked_fragments"] == 3
+        assert value["both_anchor_fragments"] == value["exact_placement_fragments"] == 2
+        assert value["annotated_skip_fragments"] == 1  # D is not an observed splice.
+        assert value["regional_annotated_splice_fragments"] == 2
+        assert len(value["witnesses"]) == 4
+        assert all(w["reverse_complement"] == reverse for w in value["witnesses"])
+        with pytest.raises(SVBudgetExceeded, match="scanned_record_limit"):
+            check(max_scanned_records=3)
+        with pytest.raises(SVBudgetExceeded, match="query_base_limit"):
+            check(max_query_bases=79)
+        with pytest.raises(SVBudgetExceeded, match="read_group_limit"):
+            check(max_read_groups=1)
+        with pytest.raises(ValueError, match="Incomplete junction"):
+            assess_sv_rna_junction(result, bam, [ref], source="second", path_id="p", junction_index=0,
+                                   budget=SVSearchBudget(flank=1000), junction_flank=21)
+    assert result == original

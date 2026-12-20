@@ -15,10 +15,14 @@ from typing import Any, NotRequired, TypedDict
 
 import pysam
 
+from .default_parameters import SV_MAX_SEGMENT_PLACEMENTS, SV_MIN_ANCHOR_BASES
 from .fusion import FusionReference
 from .read_collector import ReadCollector
 from .read_end_inference import ReadSequenceView
-from .read_identity import read_group
+from .read_identity import read_group, sam_record_id
+from .rna_observation import alignment_gaps
+from .rna_path_geometry import merge_intervals
+from .sv_rna_collection import SVBudgetExceeded, SVSearchBudget
 from .sv_rna_path_support import (
     exact_path_matches,
     interval_spots,
@@ -202,6 +206,18 @@ def _view_record(fragment: Fragment, mate: int, view: ReadSequenceView, alignmen
                 genomic_evidence=None if view.genomic_evidence is None else asdict(view.genomic_evidence))
 
 
+def placement_record(read, fragment, mate, view):
+    """Capture a single original placement in stored query coordinates."""
+    row = dict(fragment_id=list(fragment), mate=mate, contig=read.reference_name,
+               reference_start_0based=read.reference_start, cigar=read.cigartuples,
+               query_sequence=read.query_sequence.upper(), mapq=read.mapping_quality, flag=read.flag,
+               reverse=read.is_reverse, secondary=read.is_secondary,
+               supplementary=read.is_supplementary, unmapped=read.is_unmapped)
+    if view is not None and view.usable_intervals != ((0, len(view.original_sequence)),):
+        row['usable_query_intervals'] = list(view.usable_intervals)
+    return row
+
+
 def evidence_from_records(alignments: Iterable[pysam.AlignedSegment], references: Sequence[FusionReference],
                           raw_reads: Iterable[RawRead] = (), min_exon_overlap: int = 15,
                           *, source_records: int | None = None, source_fragments: int | None = None,
@@ -261,13 +277,7 @@ def evidence_from_records(alignments: Iterable[pysam.AlignedSegment], references
                 coding.add(fragment)
         if read.query_sequence:
             key = (fragment, mate)
-            row = dict(fragment_id=list(fragment), mate=mate, contig=read.reference_name,
-                       reference_start_0based=read.reference_start, cigar=read.cigartuples,
-                       query_sequence=read.query_sequence.upper(), mapq=read.mapping_quality, flag=read.flag,
-                       reverse=read.is_reverse, secondary=read.is_secondary,
-                       supplementary=read.is_supplementary, unmapped=read.is_unmapped)
-            if view is not None and view.usable_intervals != ((0, len(view.original_sequence)),):
-                row['usable_query_intervals'] = list(view.usable_intervals)
+            row = placement_record(read, fragment, mate, view)
             if row not in records[key]:
                 records[key].append(row)
     for group, name, mate, sequence in raw_reads:
@@ -346,6 +356,18 @@ def _placement_positions(record, start, end, reverse):
     return positions[::-1] if reverse else positions
 
 
+def window_occurrences(record, strands):
+    """Yield stored-query offsets, orientation and eligibility for exact window hits."""
+    sequence = record["query_sequence"]
+    usable = record.get("usable_query_intervals", [(0, len(sequence))])
+    for reverse, dna in strands:
+        offset = sequence.find(dna)
+        while offset >= 0:
+            stop = offset + len(dna)
+            yield offset, stop, reverse, any(a <= offset and stop <= b for a, b in usable)
+            offset = sequence.find(dna, offset + 1)
+
+
 def _alternative_placements(window, expected_positions, fragments, placements):
     # These are competing original alignments, not reference transcripts or
     # independent molecules. MAPQ and all provenance are retained for review.
@@ -354,20 +376,16 @@ def _alternative_placements(window, expected_positions, fragments, placements):
             for record in placements.get((fragment, mate), []):
                 if record["unmapped"]:
                     continue
-                for reverse, segment in ((False, window), (True, reverse_complement(window))):
-                    offset = record["query_sequence"].find(segment)
-                    while offset >= 0:
-                        positions = _placement_positions(record, offset, offset + len(window), reverse)
-                        eligible = any(left <= offset and offset + len(window) <= right for left, right in
-                                       record.get('usable_query_intervals', [(0, len(record['query_sequence']))]))
-                        if all(p is not None for p in positions) and positions != expected_positions:
-                            value = dict(sequence=window, positions=positions, original_alignment=record,
-                                         query_interval=[offset, offset + len(window)])
-                            if not eligible:
-                                value['sequence_policy_eligible'] = False
-                            identifier = sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
-                            yield dict(placement_id=identifier, **value)
-                        offset = record["query_sequence"].find(segment, offset + 1)
+                strands = ((False, window), (True, reverse_complement(window)))
+                for offset, stop, reverse, eligible in window_occurrences(record, strands):
+                    positions = _placement_positions(record, offset, stop, reverse)
+                    if all(p is not None for p in positions) and positions != expected_positions:
+                        value = dict(sequence=window, positions=positions, original_alignment=record,
+                                     query_interval=[offset, stop])
+                        if not eligible:
+                            value['sequence_policy_eligible'] = False
+                        identifier = sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+                        yield dict(placement_id=identifier, **value)
 
 
 def assess_sv_rna_paths(result: dict[str, Any], bam: pysam.AlignmentFile | None,
@@ -495,3 +513,147 @@ def assess_sv_rna_paths(result: dict[str, Any], bam: pysam.AlignmentFile | None,
                 sequence_policy_fingerprint=collector.sequence_policy_fingerprint,
                 interpretation="sequence_and_frame_evidence_not_observed_translation",
                 translation_observed=False, somatic_causation_proven=False)
+
+
+def assess_sv_rna_junction(result, bam, references, *, source, path_id, junction_index,
+                           budget: SVSearchBudget, junction_flank=SV_MIN_ANCHOR_BASES,
+                           anchor_bases=SV_MIN_ANCHOR_BASES,
+                           min_exon_overlap=15, read_collector=None):
+    """Compare a frozen RNA junction with original alignments in one library.
+
+    Parameters
+    ----------
+    result : dict
+        Output of reconstruct_sv_rna on the same reference assembly.
+    bam : pysam.AlignmentFile
+        Indexed comparison library. Each alignment must carry the entire
+        window in a single eligible query interval.
+    references : iterable of FusionReference or dict
+        Models for annotated skips and same-record exon overlap.
+    source : str
+        Comparison library identifier, recorded separately from the path source.
+    path_id, junction_index : str, int
+        Observed path ID and zero-based junction index.
+    budget : SVSearchBudget
+        Flank around each nominated DNA breakpoint and scan, time and
+        materialization limits. Exhaustion raises SVBudgetExceeded.
+    junction_flank, anchor_bases : int
+        Bases required on each side and how many outermost bases on each
+        side to check for placement agreement.
+    min_exon_overlap : int
+        Minimum aligned block overlap for a same-record exon link.
+    read_collector : ReadCollector, optional
+        Record filters, clip and sequence-view policy.
+
+    Returns
+    -------
+    dict
+        Fragment counts and flat witness rows. Coordinate agreement includes
+        unplaced bases. No frame or event linkage is transferred to this source.
+    """
+    if not source or type(junction_index) is not int or junction_index < 0:
+        raise ValueError("Expected comparison source and nonnegative junction index")
+    if (any(type(x) is not int or x < 1 for x in (junction_flank, anchor_bases, min_exon_overlap))
+            or anchor_bases > junction_flank):
+        raise ValueError("Expected positive thresholds with anchor_bases <= junction_flank")
+    paths = [p for p in result["paths"] if p["path_id"] == path_id]
+    if len(paths) != 1 or junction_index >= len(paths[0]["junctions"]):
+        raise ValueError("Expected one retained path and an existing junction")
+    path, = paths
+    left, right = path["junctions"][junction_index]["query_interval"]
+    start, end = left - junction_flank, right + junction_flank
+    if not 0 <= start <= left <= right <= end <= len(path["sequence"]):
+        raise ValueError("Incomplete junction flanks")
+    if end - start > budget.max_query_bases:
+        raise SVBudgetExceeded("query_base_limit")
+    window = path["sequence"][start:end]
+    positions = path_positions(path)[start:end]
+    if set(window) - set("ACGT") or None in positions[:anchor_bases] or None in positions[-anchor_bases:]:
+        raise ValueError("Expected unambiguous sequence and placed outer anchors")
+    models = tuple(FusionReference(**r) if isinstance(r, dict) else r for r in references)
+    if any(r.reference_name != result["reference_name"] for r in models):
+        raise ValueError("Assessment reference assembly mismatch")
+    exons, _ = exon_catalog(models)
+    annotated = set().union(*(TranscriptPathModel(r).junctions() for r in models))
+    spans = defaultdict(list)
+    for bp in (result["donor"], result["acceptor"]):
+        if bp is None:
+            continue
+        contig, pos = bp["contig"], bp["position"]
+        if contig not in bam.references or not 0 <= pos <= bam.get_reference_length(contig):
+            raise ValueError("Breakpoint outside comparison reference")
+        spans[contig].append((max(0, pos - budget.flank), min(bam.get_reference_length(contig), pos + budget.flank)))
+    if not spans:
+        raise ValueError("Junction assessment requires a nominated breakpoint")
+    regions = [(c, a, b) for c in sorted(spans) for a, b in merge_intervals(spans[c])]
+    collector = ReadCollector() if read_collector is None else read_collector
+    strands = ((False, window), (True, reverse_complement(window)))
+    witnesses, seen, spliced = [], set(), set()
+    hits: dict[tuple, int] = defaultdict(int)
+    scanned_bases = 0
+    budget.check()
+    for contig, lo, hi in regions:
+        for read in bam.fetch(contig, lo, hi):
+            budget.scan()
+            scanned_bases += read.query_length
+            if read.query_length > budget.max_query_bases:
+                raise SVBudgetExceeded("query_base_limit")
+            if collector.alignment_filter_reason(read) is not None:
+                continue
+            fragment = read_group(read), read.query_name
+            skips = [(a, b) for a, b, kind, ins in alignment_gaps(read, collector) if kind == "N" and not ins]
+            if any(pair in annotated for pair in skips):
+                spliced.add(fragment)
+            # Only materialize original placement evidence for exact hits.
+            # A single alignment may span two disjoint indexed queries.
+            sequence = read.query_sequence.upper()
+            if not any(dna in sequence for _, dna in strands):
+                continue
+            rid = sam_record_id(read)
+            if rid in seen:
+                continue
+            budget.build_group([read])
+            seen.add(rid)
+            mate = 1 if read.is_read1 else 2 if read.is_read2 else 0
+            view = collector.read_sequence_view(read) if collector.sequence_views_enabled else None
+            record = placement_record(read, fragment, mate, view)
+            exon_link = bool(exon_placements(read, exons, min_exon_overlap)) if models else None
+            for offset, stop, reverse, eligible in window_occurrences(record, strands):
+                budget.check()
+                if not eligible or (not collector.use_soft_clipped_bases and
+                                    (offset < read.query_alignment_start or stop > read.query_alignment_end)):
+                    continue
+                hits[fragment, mate] += 1
+                if hits[fragment, mate] > SV_MAX_SEGMENT_PLACEMENTS:
+                    raise SVBudgetExceeded("segment_placement_limit")
+                if len(witnesses) >= budget.max_read_groups:
+                    raise SVBudgetExceeded("witness_limit")
+                observed = _placement_positions(record, offset, stop, reverse)
+                bases = {p[1] for p in observed if p is not None}
+                local = [(a, b) for a, b in skips if a[1] in bases and b[1] in bases]
+                witnesses.append(dict(
+                    source=source, path_source=result["source"], event_id=result["event_id"],
+                    path_id=path_id, junction_index=junction_index, read_group=fragment[0],
+                    query_name=fragment[1], mate=mate, flag=read.flag, mapq=read.mapping_quality,
+                    contig=contig, reference_start=read.reference_start, cigar=read.cigarstring,
+                    query_start=offset, query_end=stop, reverse_complement=reverse,
+                    left_anchor=observed[:anchor_bases] == positions[:anchor_bases],
+                    right_anchor=observed[-anchor_bases:] == positions[-anchor_bases:],
+                    exact_placement=observed == positions, exon_link=exon_link,
+                    window_skips=",".join(f"{a[1]+1}-{b[1]}" for a, b in local),
+                    annotated_skip=any(pair in annotated for pair in local) if models else None))
+    budget.check()
+
+    def count(*fields):
+        return len({(w["read_group"], w["query_name"]) for w in witnesses if all(w[k] for k in fields)})
+
+    return dict(event_id=result["event_id"], path_source=result["source"], source=source, path_id=path_id,
+                reference_name=result["reference_name"], junction_index=junction_index,
+                query_interval=[start, end], window_sequence=window, anchor_bases=anchor_bases,
+                regions=regions, budget=budget.summary(), scanned_query_bases=scanned_bases,
+                sequence_fragments=count(), both_anchor_fragments=count("left_anchor", "right_anchor"),
+                exact_placement_fragments=count("exact_placement"),
+                exon_linked_fragments=count("exon_link") if models else None,
+                annotated_skip_fragments=count("annotated_skip") if models else None,
+                regional_annotated_splice_fragments=len(spliced) if models else None,
+                witnesses=witnesses)

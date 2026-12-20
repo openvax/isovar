@@ -405,3 +405,46 @@ def test_sv_rna_records_the_read_end_profile_fingerprint():
     assert single["read_end_profile_sha256"] == profile.fingerprint and single["trim_adapters"]
     by_group = ReadCollector(read_end_profile={"rg": profile}).collection_parameters()
     assert by_group["read_end_profile_sha256"] == {"rg": profile.fingerprint}
+
+
+def test_truseq_raw_mate_protects_real_insert_ends_and_preserves_readthrough():
+    import csv
+
+    from isovar import paired_insert_length
+    from isovar.adapter_profile_inference import BUILTIN_ADAPTER_CATALOGUE
+
+    adapters = tuple(a for a in BUILTIN_ADAPTER_CATALOGUE if a.name.startswith("illumina_truseq_r"))
+    collector = ReadCollector(read_end_profile=ReadEndProfile("TruSeq", adapters=adapters), trim_adapters=True)
+    with (Path(__file__).parent / "data/read_ends/truseq_pairs.tsv").open() as f:
+        pairs = list(csv.DictReader(f, delimiter="\t"))
+    losses = []
+    for row in pairs:
+        first, second = row["r1"], row["r2"]
+        length = int(row["length"])
+        for mate, (seq, other) in enumerate(((first, second), (second, first)), 1):
+            assert paired_insert_length(seq, other) == length
+            single = collector.raw_sequence_view(seq, mate=mate)
+            paired = collector.raw_sequence_view(seq, mate=mate, mate_sequence=other)
+            assert paired.end == min(length, len(seq))
+            assert paired.annotations == single.annotations
+            assert collector.raw_sequence_view(seq, mate=mate, mate_sequence="N" * len(other)) == single
+            if single.end < paired.end:
+                losses.append((row["spot"], mate, paired.end - single.end))
+    assert losses == [("@SRR29091014.4787", 1, 11), ("@SRR29091014.19680", 2, 11),
+                      ("@SRR29091014.51954", 2, 10)]
+
+
+def test_mate_overlap_is_unique_exact_and_raw_only():
+    from isovar import paired_insert_length
+
+    sequence = BODY * 5
+    assert paired_insert_length(sequence, reverse_complement(sequence)) == 60
+    assert paired_insert_length(sequence * 2, reverse_complement(sequence)) is None
+    assert paired_insert_length("A" * 50, "T" * 50) is None
+    assert paired_insert_length(sequence[:49], reverse_complement(sequence[:49])) is None
+    assert paired_insert_length(sequence, reverse_complement(sequence[10:])) == 60
+    assert paired_insert_length(reverse_complement(sequence[10:]), sequence) == 60
+    for options in (dict(mate=0), dict(mate=1, reverse=True), dict(mate=2, soft_clip_bounds=(0, 10)),
+                    dict(mate=1, hard_clips=(1, 0))):
+        with pytest.raises(ValueError, match="original FASTQ"):
+            infer_read_ends(sequence, mate_sequence=sequence, **options)

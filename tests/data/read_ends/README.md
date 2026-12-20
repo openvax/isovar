@@ -38,3 +38,10 @@ the PacBio v2 primer FASTA. A mismatched SHA-256 or short input fails
 the replay. A missing BAM EOF warning is expected for each prefix.
 Only complete records are used. No raw library is bundled or retained.
 See [methods and comparator definitions](../../../docs/read-end-inference.md#independent-terminal-sequence-checks).
+
+`truseq_pairs.tsv` contains the complete R1 and R2 sequences from the
+four indicated SRR29091014 spots in the pinned prefixes. Spot 15 shows
+read-through on both ends. The others reproduce all three false cuts.
+The length column uses the independent exhaustive overlap calculation
+in `benchmark.py`. The paired rows use that same selection criterion,
+so they test consistency with the assumed overlap model.

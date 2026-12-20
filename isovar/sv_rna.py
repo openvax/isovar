@@ -543,6 +543,21 @@ def _seed_and_extend_paths(collected: _SvCollected, config: _SvConfig) -> _SeedS
              for key, ids in sorted(collected.lazy[relation].items(),
                                     key=lambda item: (-len({i[:2] for i in item[1]}), repr(item[0])))
              if len({i[:2] for i in ids}) >= config.min_alternative_fragments]
+    if config.budget is not None and not collected.event.is_single_breakend:
+        # A frequent distant splice can spend every path slot before a
+        # supported skip beside both breakpoints is even built. Preserve
+        # support order within each tier, without reclassifying any join.
+        def near_splice(row):
+            relation, (left, right), _ = row
+            if relation != "splice_ambiguous_event_junction":
+                return False
+            for a, b in ((left, right), (reverse_position(right), reverse_position(left))):
+                _, offsets = collected.event.relation(a, b, 0, kind="N")
+                if offsets and collected.event.near_breakpoint(*offsets, 0):
+                    return True
+            return False
+
+        queue.sort(key=near_splice, reverse=True)
     state = _SeedSearchState(notes=set(collected.acquisition["limitations"]))
     strongest, seen = {}, set()
     if not config.include_regional_candidates:

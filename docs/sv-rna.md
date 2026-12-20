@@ -975,3 +975,100 @@ has unresolved event linkage.
 Use `isovar.sv_path_rows(result)` for a compact table of retained RNA paths,
 junctions and annotated translations. The [cohort workflow](cohort-reports.md)
 writes these rows directly.
+
+## Compare an observed junction across libraries
+
+Isovar 2.17.0, 2026-12-20
+
+Use `assess_sv_rna_junction` when a first library supplies a retained RNA
+path and a second aligner may place the same bases differently. Select the
+path by ID and the junction by its zero-based index. Use a fresh budget and
+one indexed BAM on the same assembly per comparison.
+
+```python
+import pandas as pd
+from isovar import SVSearchBudget, assess_sv_rna_junction
+
+check = assess_sv_rna_junction(
+    result, target_bam, references, source="SMAFI23EHXSO",
+    path_id=path["path_id"], junction_index=0,
+    budget=SVSearchBudget(flank=10_000),
+    junction_flank=150, anchor_bases=100,
+)
+print(check["sequence_fragments"], check["exact_placement_fragments"])
+if check["witnesses"]:
+    pd.DataFrame(check["witnesses"]).to_csv("witnesses.tsv", sep="\t", index=False)
+```
+
+Isovar scans the union of the two DNA breakpoint windows. A single
+eligible alignment must contain the complete query window in either
+orientation. Only exact sequence hits incur the placement construction
+budget. Every fetched record counts against the scan limit, including
+repeated fetches across disjoint regions. The read group limit also caps
+the number of witness rows. An exhausted budget raises `SVBudgetExceeded`.
+A failed assessment cannot be read as zero support.
+
+Each count uses distinct read group and query name pairs in the comparison
+library. Alternative alignments can produce multiple witness rows. Both
+anchors must agree on the same occurrence. An exact placement also
+requires all central positions, including unplaced bases, to agree.
+`window_skips` lists reference intervals of intron-sized CIGAR skips
+between aligned query bases in the match. A deletion with identical
+coordinates can agree on positions without showing a splice.
+
+`annotated_skip_fragments` counts matches with an annotated skip inside
+the window. `regional_annotated_splice_fragments` includes any such splice
+anywhere on eligible alignments fetched in the region. It can include
+distant exons. `exon_linked_fragments` requires an overlapping aligned
+block on the matching record. These counts can overlap. They are
+unavailable without reference models. No frame is transferred.
+An unaligned read or a remote mate outside the search is unevaluated.
+
+### COLO829 SV3
+
+The selected-site SRR8615617 Illumina reconstruction placed 19 bases
+between two genomic blocks. With 150 bases on either side, four tumor
+Kinnex reads match all 319 bases and both outer 100-base anchors. All four
+use a 3,222-base reference skip from boundary 224595097 to 224598319 on
+GRCh38 chr1, with nearby edits. None matches all placements or aligns
+to a supplied Ensembl 87 CNIH3 exon. This evidence cannot establish
+a CNIH3 protein, a causal DNA event or tumor specificity.
+
+| Kinnex FLNC source | Scans at 10 kb | Exact sequences | Both anchors | Exact placements |
+| --- | ---: | ---: | ---: | ---: |
+| COLO829T SMAFI23EHXSO | 7,306 | 4 | 4 | 0 |
+| COLO829BL SMAFIVHPE43Y | 11 | 0 | 0 | 0 |
+| COLO829BLT50 SMAFIRL5GX2A | 313 | 0 | 0 | 0 |
+
+The tumor scan examined 15,216,731 query bases and built placement
+evidence for 16,749. A 1 kb flank found the same four reads. The controls
+had much lower regional coverage. This targeted comparison requires a
+previously observed sequence. The separate 10 kb de novo search still
+reaches its query-base limit. See [Isovar #885](https://github.com/openvax/isovar/issues/885).
+
+### Discover the SV3 sequence without the Illumina path
+
+For an explicitly budgeted two-breakpoint search, Isovar now tries
+supported, unannotated splice-ambiguous junctions near both breakpoints
+before more distant ambiguous splices. It uses the existing
+`max_breakpoint_shift` on both sides and preserves support order within
+each group. Direct event seeds still run first. Proximity changes search
+order only. It supplies no evidence of a rearrangement.
+
+In a Kinnex-only replay of SV3 the four-read skip previously ranked 43rd
+among 65 deferred ambiguous joins. With `include_regional_candidates=False`,
+soft clips enabled and the default 100-path cap, these settings for
+`reconstruct_sv_rna` recovered two paths containing the 319-base window.
+The Illumina sequence was used only to evaluate the output.
+
+| Search flank | Assembly setting | Query bases built |
+| --- | --- | ---: |
+| 1 kb | Default regional extension | 3,928,157 |
+| 10 kb | `assemble=False` | 1,226,261 |
+| 10 kb | `max_extension_segments=25` | 1,714,535 |
+
+The two paths share four original reads and remain splice-ambiguous.
+No annotated translation was recovered. Each run reached the path cap,
+so some alternatives remain unexplored. The narrower extension setting
+limits the number of reads considered per path end. Its effect on
+other loci has not been established.
