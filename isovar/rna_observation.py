@@ -504,6 +504,49 @@ def _aligned_blocks(read):
             gap, r = (spliced or operation == 3, size + n), r + n
 
 
+def can_extend_alignment(read, sequence, positions, window_runs, start):
+    """Screen an untrimmed single record before allocating per-base observations.
+
+    SAM stores SEQ in alignment orientation. Try both directions regardless of
+    sequencing strand. Require exact sequence and every jointly placed base to
+    agree, leaving insertions and clips unplaced. Surviving reads still pass
+    through the ordinary observation builder and assembly checks.
+    """
+    bases = read.query_sequence
+    if not bases or bases.strip("ACGT"):
+        return True  # Preserve the normal rejection diagnostics.
+    length = len(bases)
+    blocks = [(q, q + n, read.reference_name, r, r + n, "+") for q, r, n, _, _ in _aligned_blocks(read)]
+    if not blocks or blocks[0][0] > read.query_alignment_start or blocks[-1][1] < read.query_alignment_end:
+        return True  # Terminal insertions may independently support a breakpoint.
+
+    def agrees(oriented, offset):
+        for a, b, contig, low, high, strand in oriented:
+            first = a + offset
+            # Compare only the shared span of each aligned block.
+            for i in range(max(0, first), min(len(positions), b + offset)):
+                if positions[i] is None:
+                    continue
+                locus = low + (i - first) if strand == "+" else high - 1 - (i - first)
+                if positions[i] != (contig, locus, strand):
+                    return False
+        return True
+
+    for strand in {run[-1] for run in window_runs}:
+        oriented = blocks if strand == "+" else [
+            (length - b, length - a, c, lo, hi, "-") for a, b, c, lo, hi, _ in blocks]
+        for _, offset in overlap_offsets(window_runs, start, None, oriented):
+            end = len(sequence) - offset
+            if offset > start or end >= length:
+                continue
+            size = min(end, len(sequence))
+            shared = (bases[end - size:end] if strand == "+" else
+                      reverse_complement_dna(bases[length - end:length - end + size]))
+            if sequence.endswith(shared) and agrees(oriented, offset):
+                return True
+    return False
+
+
 def alignment_gaps(read, collector=None):
     """Yield observed CIGAR joins after the configured sequence policy.
 
@@ -630,7 +673,7 @@ class ObservationIndex(PlacementIndex[str]):
         super().__init__({key: o.positions for key, o in self.observations.items()})
         self.windows = {}
 
-    def grouped_overlapping(self, positions, lo, hi):
+    def grouped_overlapping(self, positions, lo, hi, *, sequence=None):
         window = positions[lo:hi]
         if window not in self.windows:
             self.windows[window] = group_observation_choices(
@@ -752,19 +795,27 @@ class RnaObservationStore:
         return {(o.key, offset) for _, offset, members in self.grouped_overlapping(positions, lo, hi)
                 for o in members.values()}
 
-    def grouped_overlapping(self, positions, lo, hi):
+    def grouped_overlapping(self, positions, lo, hi, *, sequence=None):
         window = positions[lo:hi]
         if window not in self.windows:
-            self.windows[window] = group_observation_choices(
-                (self.observations[key], offset) for key, offset in self._overlapping(window))
+            runs = position_runs(window)
+            self.windows[window] = self.build_overlap_groups(runs, self.overlap_candidates(runs))
         return [(o, lo + offset, members) for o, offset, members in self.windows[window]]
 
-    def _overlapping(self, window):
+    def build_overlap_groups(self, runs, candidates):
+        """Group surviving observations by sequence, placement and window-relative offset."""
+        found = set()
+        for identity in candidates:
+            for o in self.build(identity):
+                found |= overlap_offsets(runs, 0, o.key, self.observation_runs(o))
+        return group_observation_choices((self.observations[key], offset) for key, offset in found)
+
+    def overlap_candidates(self, runs):
+        """Rank original segments by placed overlap and reach before any sequence checks."""
         if self.placement_groups is None:
             self._index_placement_groups()
         placement_groups = self.placement_groups
         assert placement_groups is not None
-        runs = position_runs(window)
         coverage = np.zeros(len(placement_groups), dtype=np.int64)
         for _, _, contig, low, high, _ in runs:
             blocks = self.placement_intervals.get(contig)
@@ -809,8 +860,4 @@ class RnaObservationStore:
                     break
         else:
             candidates = [identity for g in covered for identity in placement_groups[g][0]]
-        found = set()
-        for identity in candidates:
-            for o in self.build(identity):
-                found |= overlap_offsets(runs, 0, o.key, self.observation_runs(o))
-        return found
+        return candidates

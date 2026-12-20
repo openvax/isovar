@@ -107,7 +107,7 @@ def build_sv_path_result(sequence, positions, voters, store, event, annotated, a
             if relation == "breakpoint_junction":
                 direct, segments = adjacency, {o.identity for o, *_ in adjacency}
             else:
-                direct, segments = store.joins.get((left, right), []), store.join_segments(left, right)
+                direct, segments = store.join_support(left, right)
             kinds = {kind for *_, kind in direct}
             if segments - {o.identity for o, *_ in direct}:
                 kinds |= store.gap_kinds.get((left, right), set()) | store.gap_kinds.get((reverse_position(right), reverse_position(left)), set())
