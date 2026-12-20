@@ -26,6 +26,7 @@ from .rna_observation import ObservationIndex, alignment_gaps
 from .rna_observation import RnaObservation as RnaObservation
 from .rna_path_assembly import extend_path_both_directions, supported_alternatives
 from .rna_path_geometry import interval_contains, merge_intervals
+from .sv_rna_witnesses import count_sv_junction_windows, sv_junction_windows
 from .sv_rna_collection import SVSearchBudget, collect_sv_records
 from .sv_rna_event import (
     MIN_RETAINED_INTRON_OVERHANG,
@@ -717,6 +718,16 @@ def _build_sv_path_results(
             junction_cache=junction_cache,
             splice_donors=collected.splice_donors,
         )
+        if not config.dense_support:
+            windows = sv_junction_windows(result, positions, collected.annotated, config.min_anchor_bases,
+                                          scope="built_direct_observations")
+            for junction in result["junctions"]:
+                support = windows.get(tuple(junction["query_interval"]))
+                if support:
+                    config.check_budget()
+                    count_sv_junction_windows(sequence, positions, support,
+                                              [evidence[key] for key in junction["direct_observations"]])
+                    junction["path_support"] = support
         results.append(result)
         result["reconstruction_scopes"] = sorted(state.reconstruction_scopes[sequence, positions])
         # One path can be reached from several seeds or scopes, so an end can

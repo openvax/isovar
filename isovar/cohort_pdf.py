@@ -786,6 +786,57 @@ def _sv_audit_section(ctx: _CohortReportContext, task, data, path, heading):
     return story
 
 
+def sv_path_section(ctx, path, task, heading):
+    """Show the strongest junction witnesses, with all alternatives retained in TSV."""
+    p, table = ctx.p, ctx.table
+    with path.open(newline="") as stream:
+        rows = list(csv.DictReader(stream, delimiter="\t"))
+    first = rows[0]
+    note = f"{task['source_id']} / {first['event_id']} / {first['status'].replace('_', ' ')}"
+    if first["limitations"]:
+        note += ". Limits include " + first["limitations"].replace("_", " ").replace(";", ", ")
+    story = [heading, p(escape(note), "Small")]
+    if first["row_type"] == "status":
+        return [KeepTogether(story)]
+    paths = {r["path_number"]: r for r in rows if r["row_type"] == "path"}
+    joins = [r for r in rows if r["row_type"] == "junction"]
+    ranked = sorted(joins, key=lambda r: (
+        not bool(r["support_scope"]), r["relation"] != "splice_ambiguous_event_junction", -int(r["both_fragments"] or 0),
+        -max(int(r[x + "_fragments"] or 0) for x in ("upstream", "downstream")),
+        -int(r["junction_fragments"] or 0), -int(r["direct_fragments"])))
+    shown = ranked[:6]
+    if joins:
+        story.append(p(f"Showing {len(shown)} of {len(joins)} junctions on {len(paths)} retained paths. "
+                       "Direct counts refer to the join. Exact counts require one read to match the local "
+                       "sequence and placement. Upstream, downstream and both include the nearest annotated "
+                       "splices. A dash means unavailable. Counts can overlap.", "Small"))
+        story.append(table(("Path", "Junction", "Direct", "Exact", "Upstream", "Downstream", "Both"),
+            [(r["path_number"], r["relation"].replace("_", " "),
+              *(r[key + "_fragments"] or "—" for key in ("direct", "junction", "upstream", "downstream", "both")))
+             for r in shown], (34, 157, 48, 46, 78, 93, 54), split_rows=True))
+        contexts = []
+        for row in shown:
+            sequence = paths[row["path_number"]]["sequence"]
+            a, b = int(row["query_start"]), int(row["query_end"])
+            middle = sequence[a:b]
+            if len(middle) > 48:
+                middle = middle[:20] + "…" + middle[-20:]
+            region = sequence[max(0, a - 24):a] + "[" + middle + "]" + sequence[b:b + 24]
+            contexts.append((row["path_number"], region, row["frame_status"].replace("_", " ")))
+        story.append(table(("Path", "RNA around the join [unplaced bases]", "Frame"),
+                           contexts, (34, 338, 138), split_rows=True))
+    story = [KeepTogether(story)]
+    products = [r for r in rows if r["row_type"] == "translation"]
+    if products:
+        story.append(p(f"Showing {min(3, len(products))} of {len(products)} annotated translations. "
+                       "Regional changes may occur independently of this event.", "Small"))
+        story.append(table(("Path", "Transcript", "Predicted translation", "Departure"),
+            [(r["path_number"], r["transcript_ids"], r["amino_acids"],
+              r["departure_relations"].replace("_", " ")) for r in products[:3]],
+            (34, 116, 237, 123), split_rows=True))
+    return story
+
+
 def _additional_sections(ctx: _CohortReportContext):
     from .antigen_report import fusion_summary, isoform_summary, viral_summary
 
@@ -804,6 +855,9 @@ def _additional_sections(ctx: _CohortReportContext):
         if file_sha256(path) != entry['sha256']:
             raise ValueError('Additional report input digest mismatch')
         family = entry['family']
+        if family == "sv_rna":
+            story.extend(sv_path_section(ctx, path, task, heading))
+            continue
         if family == "cpx_rna":
             with path.open(newline="") as stream:
                 rows = list(csv.DictReader(stream, delimiter="\t"))
@@ -1082,10 +1136,14 @@ def _reproducibility_and_provenance_sections(ctx: _CohortReportContext, sources,
           "nucleotide path; it is not summed over alternatives."),
         p("Reference ORF translation evidence comes from other experiments and does not establish "
           "translation of this sample's mutant sequence. No unobserved RNA sequence is filled from reference."),
-        p("Every call, alternative, error, original support identity, input hash and parameter is retained "
-          "in the companion source exports and receipts. Reproduce with the same cohort manifest; "
-          "use --render-only to regenerate figures and PDFs from verified results."),
+        p("The cohort TSV lists source results and their checksums. To regenerate reports from verified "
+          "outputs, run cohort-report with the original manifest and --render-only."),
     ]
+    if any(row["family"] == "sv_rna" for row in ctx.summary.get("additional", [])
+           if row["task"].get("sample_id") == ctx.sample_id):
+        story.append(p("Each SV paths table retains the RNA, placements, annotated translations and an example "
+                       "observation for each nonzero exact count. Local RNA matches alone cannot establish "
+                       "somatic causation or protein expression."))
     for index, source in enumerate(sources):
         if index == 0:
             story.extend([

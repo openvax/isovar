@@ -384,3 +384,45 @@ barrier and none lost aligned sequence. These counts are alignment checks.
 The panel lacks independent labels for most kit revisions and technical
 junctions. Per-kit sensitivity and specificity remain open in
 [#838](https://github.com/openvax/isovar/issues/838).
+
+### Independent terminal sequence checks
+
+Isovar 2.16.0, 2026-12-19. The [benchmark](https://github.com/openvax/isovar/blob/master/tests/data/read_ends/benchmark.py)
+compares explicit primer or adapter trimming with boundaries obtained
+independently of the Isovar motif matcher. It uses checksum-pinned prefixes
+of public files. These are selected pairs or segments with usable comparators.
+Their rates cannot be extrapolated to whole libraries or other kits.
+
+| Library and orientation | Positive | Detected | Exact boundary | Negative | Negative trimmed |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| TruSeq stranded mRNA R1 | 10,440 | 10,362 | 10,360 | 18,002 | 1 |
+| TruSeq stranded mRNA R2 | 10,440 | 10,409 | 10,407 | 18,002 | 2 |
+| Kinnex UHRR forward | 151 | 150 | 151 | 151 | 0 |
+| Kinnex UHRR reverse | 98 | 95 | 95 | 98 | 0 |
+
+**Illumina.** [GSM8292297](https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSM8292297)
+identifies the kit and paired 151-base design of SRR29091014. We infer
+insert length from a unique, ungapped, perfect reverse-complement overlap
+of at least 50 bases containing all four nucleotides, using the principle
+of [overlap-based adapter detection](https://pmc.ncbi.nlm.nih.gov/articles/PMC3532080/).
+A short pair leaves at least 12 bases of expected read-through. A negative
+pair has a longer insert than either read. Detection means a terminal cut.
+Exact recovery places the cut at the inferred boundary. Three negative
+ends lost 10 or 11 bases to short one-edit hits. See
+[#883](https://github.com/openvax/isovar/issues/883). The two mate rows
+refer to the same pairs.
+
+**PacBio.** The [Revio UHRR release](https://downloads.pacbcloud.com/public/dataset/Kinnex-full-length-RNA/)
+provides segmented reads and full-length non-concatemer (FLNC) reads
+processed by Lima 2.9.0 and Refine 4.1.0. Match by movie, well and segment,
+then require each retained sequence to occur uniquely on one strand.
+Use all 12 supplied barcoded 5′ primers and the reverse complement of
+the 3′ primer. Detection requires cuts on both ends. Exact boundary
+measures the 5′ end alone because the vendor also removes the poly(A)
+tail at the 3′ end. Each processed FLNC read is a paired preservation
+control. Vendor processing supplies a comparator with its own selection
+biases and possible errors.
+
+Neither assay removed any inferred insert bases on its positive examples.
+These checks cover raw terminal matching with explicit profiles. They do
+not measure internal linker detection, aligned clipping or tail chemistry.

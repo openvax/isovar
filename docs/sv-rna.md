@@ -931,3 +931,47 @@ listed separately in `unchanged_protein_ids`.
 
 These partial sequences are hypotheses. They do not establish protein
 expression, the DNA rearrangement, or the novelty of a peptide.
+
+## Which splices were seen with the nominated join?
+
+Isovar 2.16.0 reports `path_support` on unannotated
+`breakpoint_junction` and `event_compatible_junction` entries. The latter
+connects the retained sides but may omit the precise DNA breakpoint.
+A direct fragment count describes junction geometry, including alternate
+placements at a breakpoint. It can be shared by several RNA sequences.
+
+Each `path_support.windows` entry tests a specific RNA interval.
+
+| Window | Required evidence in one observation |
+| --- | --- |
+| `junction` | The local join and its flanks, including any intervening bases |
+| `upstream` | The join through the nearest preceding annotated splice |
+| `downstream` | The join through the nearest following annotated splice |
+| `both` | Both of those splices and the intervening join |
+
+Each interval adds `min_anchor_bases` placed bases at its outer edges (18 by
+default). Sequence and placement must match across the whole interval.
+An annotated splice must be an observed skip or split alignment.
+A deletion alone cannot establish splicing. The same original read end can
+have several records under the [SAM specification](https://samtools.github.io/hts-specs/SAMv1.pdf).
+Only an eligible observation assembled from actual records qualifies.
+An SA tag, opposite mates or an overlap chain cannot fill a missing span.
+
+The count uses distinct read-group and query-name pairs within a library.
+Each nonzero count includes a reproducible example observation ID. Counts
+can overlap across windows and paths. The scope distinguishes built
+direct observations in bounded discovery from a dense recount of eligible
+direct observations. A zero means no exact witness within that scope. A
+short or unplaced flank or ambiguous sequence gives an unassessed reason.
+A window requiring a splice absent from the path is omitted.
+
+In the Sid T1 PacBio TPST1–CRCP fixture, 20 fragments cross the breakpoint
+and 18 match the local sequence and placement. The three retained paths
+have 2, 15 and 2 exact witnesses through their next splice. These counts
+do not resolve the entire transcript, establish somatic causation or show
+translation. RNA surrounding a CPX span with no nominated adjacency still
+has unresolved event linkage.
+
+Use `isovar.sv_path_rows(result)` for a compact table of retained RNA paths,
+junctions and annotated translations. The [cohort workflow](cohort-reports.md)
+writes these rows directly.
