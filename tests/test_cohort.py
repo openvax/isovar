@@ -1,5 +1,6 @@
 """The cohort runner reuses library reconstruction and preserves failed calls."""
 
+import csv
 import gzip
 import json
 from pathlib import Path
@@ -150,6 +151,11 @@ def test_source_selection_does_not_require_other_library_inputs(tmp_path):
     path = tmp_path / 'manifest.json'
     write_json(path, manifest)
     assert run_cohort(path, tmp_path / 'out', source_ids=['earlier'], render=False) == []
+    table, = (tmp_path / 'out').glob('cohort-*.tsv')
+    with table.open() as stream:
+        row, = csv.DictReader(stream, delimiter="\t")
+    assert row["source_id"] == "earlier" and row["status"] == "recorded"
+    assert row["result"] == "prior_assessments/prior/result.json.gz"
     with pytest.raises(ValueError, match='Requested source'):
         run_cohort(path, tmp_path / 'out', source_ids=['unknown'], render=False)
     earlier.write_text('{}')

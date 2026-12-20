@@ -77,7 +77,7 @@ def _selected_file_keys(manifest, source_ids):
     """A source worker validates its own inputs, without reading other BAMs."""
     sources = {s["source_id"]: s for s in manifest["sources"]}
     keys = set()
-    for family in ("small_variants", "sv_audits", "fusions", "viral", "isoforms", "variant_rna_paths", "prior_assessments"):
+    for family in ("small_variants", "sv_audits", "fusions", "cpx_rna", "viral", "isoforms", "variant_rna_paths", "prior_assessments"):
         for task in manifest.get(family, []):
             if source_ids and task.get("source_id") not in source_ids:
                 continue
@@ -95,7 +95,9 @@ def _selected_file_keys(manifest, source_ids):
                 val = task.get(name)
                 if val and not (name == "nc_orf_catalog" and val in ("bundled", "none", True)):
                     keys.add(val)
-            if family in ("small_variants", "viral", "isoforms", "variant_rna_paths"):
+            if family == "cpx_rna":
+                keys.add(task["alignment_index"])
+            if family in ("small_variants", "cpx_rna", "viral", "isoforms", "variant_rna_paths"):
                 keys.add(source["bam"])
     if keys - manifest["files"].keys():
         raise ValueError("Task refers to undeclared input files: " + ", ".join(sorted(keys - manifest["files"].keys())))
@@ -621,6 +623,62 @@ def _antigen_path_task(family, task, source, files, contexts, cache_directory, l
     return result
 
 
+def write_cohort_cpx(task, source, files, target):
+    """Checkpoint one nominated CPX call for one library as a source-qualified TSV."""
+    from varcode import load_vcf
+
+    from .cpx_rna import cpx_path_rows, reconstruct_cpx_rna
+    from .sv_integration import extract_vcf_record_ids
+
+    genome = EnsemblRelease(task["ensembl_release"])
+    _reference_declaration(source, genome)
+    variants = load_vcf(files[task["variants"]], genome=genome, parse_structural_variants=True, distinct=False)
+    ids = extract_vcf_record_ids(variants)
+    calls = [v for v in variants if getattr(v, "sv_type", None) == "CPX" and ids.get(v) == task["record_id"]]
+    if len(calls) != 1 or not task["record_id"]:
+        raise ValueError("Expected exactly one passing CPX record for " + str(task["record_id"]))
+    collector = ReadCollector.from_dict(task.get("read_collection", {}), files=files)
+    reference = files[task["genome_fasta"]] if task.get("genome_fasta") else None
+    with pysam.AlignmentFile(files[source["bam"]], index_filename=files[task["alignment_index"]],
+                             reference_filename=reference, require_index=True) as bam:
+        if bam.is_cram and reference is None:
+            raise ValueError("Cohort CPX analysis on CRAM requires a pinned genome_fasta")
+        result = reconstruct_cpx_rna(bam, calls[0], read_collector=collector, **task.get("parameters", {}))
+    rows = cpx_path_rows(calls[0], task["record_id"], result, proteins=True)
+    identifiers = {key: source[key] for key in ("sample_id", "source_id", "library_id", "scope")}
+    with target.open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=[*identifiers, *rows[0]], delimiter="\t", lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(dict(identifiers, **row) for row in rows)
+
+
+def write_cohort_table(summary, path, source_ids=None):
+    """List each source, pass and artifact without pooling related RNA libraries."""
+    with path.open("w", newline="") as stream:
+        writer = csv.writer(stream, delimiter="\t", lineterminator="\n")
+        writer.writerow(["sample_id", "source_id", "library_id", "scope", "analysis", "task",
+                         "status", "reason", "result", "sha256"])
+        for source in summary["sources"]:
+            key = source["source_id"]
+            if source_ids and key not in source_ids:
+                continue
+            fields = [source["sample_id"], key, source["library_id"], source["scope"]]
+            tasks = []
+            for row in summary["small_variants"]:
+                if row["source_id"] == key:
+                    result = Path(row["output"]) / row["results"] if row.get("results") else None
+                    tasks.append(("small_variants", row["pass_id"], row, result, row.get("result_sha256")))
+            for row in summary["additional"]:
+                if row["task"]["source_id"] == key:
+                    tasks.append((row["family"], row["task"]["id"], row, row["path"], row["sha256"]))
+            if not tasks:
+                reason = source.get("unavailable_reason")
+                writer.writerow([*fields, "", "", "unavailable" if reason else "not_run", reason, "", ""])
+            for family, task_id, row, result, digest in tasks:
+                location = Path(result).relative_to(path.parent) if result and digest else ""
+                writer.writerow([*fields, family, task_id, row["status"], row.get("reason"), location, digest])
+
+
 def _run_cohort(manifest_path, output_dir, *, resume, render_only, source_ids, render, contexts, cache_directory):
     """Run source tasks or render identity-verified recorded results.
 
@@ -655,7 +713,7 @@ def _run_cohort(manifest_path, output_dir, *, resume, render_only, source_ids, r
                 raise ValueError("Sample source_ids must name sources belonging to that sample")
     if source_ids and set(source_ids) - set(sources):
         raise ValueError("Requested source is absent from manifest")
-    for family in ("small_variants", "sv_audits", "fusions", "viral", "isoforms", "variant_rna_paths", "prior_assessments"):
+    for family in ("small_variants", "sv_audits", "fusions", "cpx_rna", "viral", "isoforms", "variant_rna_paths", "prior_assessments"):
         tasks = manifest.get(family, [])
         identifiers = [t["id"] for t in tasks] if family != "small_variants" else []
         if len(identifiers) != len(set(identifiers)):
@@ -691,10 +749,11 @@ def _run_cohort(manifest_path, output_dir, *, resume, render_only, source_ids, r
         outcomes.append(dict(source_id=source["source_id"], sample_id=source["sample_id"],
                              pass_id=task.get("pass_id", "default"), output=str(directory), **row))
         if not render_only:
-            write_json(output / ("progress-" + source["source_id"] + ".json"), dict(small_variants=outcomes), canonical=True)
+            write_json(output / ("progress-" + source["source_id"] + ".json"), dict(
+                small_variants=[item for item in outcomes if item["source_id"] == source["source_id"]]), canonical=True)
     additional = []
     libraries = {}
-    for family in ("sv_audits", "fusions", "viral", "isoforms", "variant_rna_paths", "prior_assessments"):
+    for family in ("sv_audits", "fusions", "cpx_rna", "viral", "isoforms", "variant_rna_paths", "prior_assessments"):
         for task in manifest.get(family, []):
             if source_ids and task.get("source_id") not in source_ids:
                 continue
@@ -712,6 +771,8 @@ def _run_cohort(manifest_path, output_dir, *, resume, render_only, source_ids, r
             target = directory / "result.json.gz"
             if family == "sv_audits":
                 target = directory / "report.json"
+            elif family == "cpx_rna":
+                target = directory / "paths.tsv"
             expected = _report_identity(task, source, manifest, family)
             receipt_path = directory / "receipt.json"
             receipt: dict[str, Any] | None = None
@@ -724,6 +785,8 @@ def _run_cohort(manifest_path, output_dir, *, resume, render_only, source_ids, r
                 if family == "sv_audits":
                     run_sv_rna_audit(files[task["manifest"]], directory, resume=resume,
                                      library_cache_dir=cache_directory)
+                elif family == "cpx_rna":
+                    write_cohort_cpx(task, source, files, target)
                 elif family == "fusions":
                     from .fusion import fusion_from_dict, reconstruct_fusion
 
@@ -767,6 +830,7 @@ def _run_cohort(manifest_path, output_dir, *, resume, render_only, source_ids, r
                     if source_ids else "cohort.json")
     write_json(output / "manifest.json", manifest, canonical=True)
     write_json(output / summary_name, summary, canonical=True)
+    write_cohort_table(summary, (output / summary_name).with_suffix(".tsv"), source_ids)
     if not render:
         return []
     from .cohort_pdf import write_cohort_reports
