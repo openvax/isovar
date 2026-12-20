@@ -1368,3 +1368,28 @@ def test_deletion_matching_annotated_exons_does_not_supply_splice_evidence(tmp_p
     windows = junction["path_support"]["windows"]
     assert windows["junction"]["fragments"] == windows["downstream"]["fragments"] == 1
     assert windows["upstream"]["fragments"] == windows["both"]["fragments"] == 0
+
+
+@pytest.mark.parametrize("strand", ["+", "-"])
+def test_bounded_splice_priority_keeps_nearby_skip_ambiguous(tmp_path, strand):
+    from isovar import SVSearchBudget
+
+    # Position shifts of +5 and -4 mimic SV3. Both sites are near the
+    # nomination but cannot place the literal adjacency on its diagonal.
+    nearby = [record(f"near{i}", "1", 1955, "40M1001N40M", "ACGT" * 20) for i in range(4)]
+    distant = [record(f"far{i}", "1", 1760, "40M1400N40M", "GATC" * 20) for i in range(12)]
+    bam_path = write_bam(tmp_path / "skips.bam", nearby + distant)
+    first, second = (2000, 3000) if strand == "+" else (3000, 2000)
+    with pysam.AlignmentFile(bam_path) as bam:
+        result = reconstruct_sv_rna(
+            bam, event_id="del", reference_name="test", donor=FusionBreakpoint("1", first, strand),
+            acceptor=FusionBreakpoint("1", second, strand), regions=[], references=[], sample_id="test",
+            source="long", event_provenance={"caller": "test"}, max_paths=1,
+            budget=SVSearchBudget(flank=1000), assemble=False)
+    path, = result["paths"]
+    join, = path["junctions"]
+    assert join["relation"] == "splice_ambiguous_event_junction"
+    assert join["direct_support"]["fragments"] == 4
+    assert sorted(join["breakpoint_assignment"]) == [-4, 5]
+    assert not path["translations"]
+    assert any(s.get("unexplored") and s["fragments"] == 12 for s in result["seeds"])
