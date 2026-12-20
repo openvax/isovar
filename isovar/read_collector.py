@@ -485,6 +485,7 @@ class ReadCollector:
         match_mitochondrion_by_length=MATCH_MITOCHONDRION_BY_LENGTH,
         rescue_annotated_splice_clips=RESCUE_ANNOTATED_SPLICE_CLIPS,
         soft_clip_policy=None,
+        clip_reference=None,
     ):
         """
         Parameters
@@ -511,6 +512,8 @@ class ReadCollector:
             qualities remain None, never inferred from MAPQ. Disagreeing mates
             cannot be quality-resolved when either base has unknown quality.
 
+        clip_reference : ClipReference, optional
+            Independently searched reference for the nominated clips.
         infer_read_ends : bool
             Attach original-query adapter/poly-A/T candidates without trimming.
             Supplying a profile or enabling trimming also enables annotation.
@@ -579,6 +582,7 @@ class ReadCollector:
                 raise TypeError("read_end_profile must contain ReadEndProfile objects")
         if trim_adapters and read_end_profile is None:
             raise ValueError("Adapter trimming requires an explicit read_end_profile")
+        self.clip_reference = clip_reference
         self.infer_read_ends = infer_read_ends
         self.read_end_profile = read_end_profile
         self.trim_adapters = trim_adapters
@@ -657,7 +661,7 @@ class ReadCollector:
     def sequence_views_enabled(self) -> bool:
         """Whether the caller requested any read-end annotation or exclusion."""
         return bool(self.infer_read_ends or self.read_end_profile is not None
-                    or self.trim_adapters or self.trim_poly_a)
+                    or self.trim_adapters or self.trim_poly_a or self.clip_reference is not None)
 
     @property
     def read_end_profile_fingerprint(self):
@@ -672,7 +676,8 @@ class ReadCollector:
     @property
     def sequence_policy_fingerprint(self) -> str:
         """Identify derived sequence eligibility, independently of read filtering."""
-        return sha256(json.dumps(dict(profiles=self.read_end_profile_fingerprint, annotation=self.sequence_views_enabled,
+        extra = {} if self.clip_reference is None else {"clip_reference": self.clip_reference.identity}
+        return sha256(json.dumps(dict(**extra, profiles=self.read_end_profile_fingerprint, annotation=self.sequence_views_enabled,
                                       trim_adapters=self.trim_adapters, trim_poly_a=self.trim_poly_a),
                                  sort_keys=True).encode()).hexdigest()
 
@@ -694,6 +699,8 @@ class ReadCollector:
             trim_poly_a=self.trim_poly_a,
             read_end_profile_sha256=self.read_end_profile_fingerprint,
             custom_read_filter=self.read_filter is not None)
+        if self.clip_reference is not None:
+            parameters["clip_reference"] = self.clip_reference.identity
         if self.match_mitochondrion_by_length:
             # Recorded only when set, so existing results and their provenance are unchanged.
             parameters["match_mitochondrion_by_length"] = True
@@ -744,6 +751,7 @@ class ReadCollector:
             view_start=view_start,
             view_end=view_end,
             target=variant_clip_target,
+            clip_reference=self.clip_reference,
             extra_adapters=self._extra_adapter_sequences(pysam_aligned_segment),
         )
 
@@ -782,7 +790,7 @@ class ReadCollector:
                 view_start,
                 retained_start,
                 side="left",
-                extra_adapters=extra_adapters,
+                extra_adapters=extra_adapters, clip_reference=self.clip_reference,
             )
             if s_hi - s_lo >= MIN_CLIP_CONSENSUS_BASES:
                 pending_clips.append(
@@ -805,7 +813,7 @@ class ReadCollector:
                 retained_end,
                 view_end,
                 side="right",
-                extra_adapters=extra_adapters,
+                extra_adapters=extra_adapters, clip_reference=self.clip_reference,
             )
             if s_hi - s_lo >= MIN_CLIP_CONSENSUS_BASES:
                 pending_clips.append(
@@ -939,7 +947,7 @@ class ReadCollector:
         return read_sequence_view_from_alignment(
             read, self.profile_for_read_group(read_group(read)),
             trim_adapters=self.trim_adapters, trim_poly_a=self.trim_poly_a,
-            cache=self._read_end_cache)
+            cache=self._read_end_cache, clip_reference=self.clip_reference)
 
     @staticmethod
     def _iter_left_aligned_indel_events(
@@ -1225,8 +1233,7 @@ class ReadCollector:
         """Return ``(retained_start, retained_end, view, view_start, view_end)`` or ``None``."""
         view = None
         view_start, view_end = 0, sequence_length
-        if (self.infer_read_ends or self.read_end_profile is not None
-                or self.trim_adapters or self.trim_poly_a):
+        if self.sequence_views_enabled:
             view = self.read_sequence_view(pysam_aligned_segment)
             view_start, view_end = view.start, view.end
             if view.barrier_intervals:
