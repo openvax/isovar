@@ -319,3 +319,68 @@ profile map remain unknown.
 entry point for these serialized settings. The normal constructor continues to
 accept typed profiles and mappings of RG to typed profile. Neither loader mutates
 the caller's settings.
+
+## Independent clip competition
+
+Isovar 2.14.0, 2026-12-19
+
+Use one batch of nominated reads for a regional audit. Supply a local indexed
+FASTA, its expected SHA-256 and its release name. Reopen the BAM or repeat
+the region fetch before collecting evidence if the input was an iterator.
+
+```python
+from isovar import ClipReference, ReadCollector, clip_queries
+
+baseline = ReadCollector(read_end_profile=profile)
+reference = ClipReference(
+    fasta_path, clip_queries(reads, baseline), name="GRCh38.115",
+    sha256sum=expected_sha256, genome=genome,
+)
+collector = ReadCollector(read_end_profile=profile, clip_reference=reference,
+                          trim_adapters=True, trim_poly_a=True)
+view = collector.read_sequence_view(read)
+```
+
+The provider scans reference chunks with overlapping ends once per batch.
+It searches both strands for unambiguous clips and candidate motifs of
+12–512 bases, excluding homopolymers. At 20 bases or longer a single
+substitution is allowed. An exact half seeds each near match and the full
+interval is checked. The search does not cover gapped matches. A transcriptome
+FASTA can supply spliced competitors. Omit `genome` for that search.
+
+`view.genomic_evidence.external_matches` retains one best witness per
+matched interval with query start/end, target name, target start, strand
+and substitution count. Coordinates are zero-based and half-open.
+`no_reference_match` applies only to a searched interval without another
+alignment explanation. Unsearched sequence remains unresolved. The reference
+digest and query-set identity participate in the collection policy. Sequence
+matches can be reused, while each placement gets its own genomic context.
+
+### Candidate tails
+
+For a genome FASTA, pass the matching PyEnsembl annotation. The annotation's
+`tail_context` distinguishes a templated tract, internal priming risk and
+a polyadenylation candidate. It preserves `unassessed` for ambiguous geometry
+and `reference_unavailable` for missing context. A matching local genomic tract
+protects the clip. A homopolymer elsewhere in the genome cannot do that.
+
+For a right A tail or left T tail adjacent to an alignment, examine the
+downstream 20 genomic bases in transcript order. Six consecutive A bases
+or at least 14 A bases suggest [internal priming](https://doi.org/10.1093/nargab/lqac035)
+inside a transcript. With a non-A-rich flank, an annotated transcript end
+or an upstream AATAAA or ATTAAA motif supports a polyadenylation candidate.
+These are review flags. They cannot establish the library's priming chemistry
+or validate a cleavage site. An upstream `pt` length or failed estimate is
+kept separately.
+
+### Real-read checks
+
+The [regression panel](https://github.com/openvax/isovar/blob/master/tests/data/read_ends/regression.tsv)
+pins six existing Illumina, ONT and PacBio alignment subsets. Running
+`tests/test_clip_reference.py` challenges the original sequences with the
+built-in adapter catalogue and checks for cuts overlapping aligned bases.
+Of 5,264 mapped records with sequence, 54 had a terminal cut or internal
+barrier and none lost aligned sequence. These counts are alignment checks.
+The panel lacks independent labels for most kit revisions and technical
+junctions. Per-kit sensitivity and specificity remain open in
+[#838](https://github.com/openvax/isovar/issues/838).

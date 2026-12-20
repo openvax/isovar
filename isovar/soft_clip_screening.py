@@ -274,6 +274,7 @@ def screen_terminal_soft_clip(
     side: str,
     extra_adapters: Sequence[str] = (),
     min_base_quality: int = MIN_CLIP_BASE_QUALITY,
+    clip_reference=None,
 ) -> tuple[int, int]:
     """Screen a single terminal soft clip, stripping technical artifacts.
 
@@ -312,6 +313,13 @@ def screen_terminal_soft_clip(
 
     if hi <= lo:
         return anchor, anchor
+
+    # Preserve independently placed clips after base-quality filtering.
+    # Anchor, allele and fragment support checks still apply downstream.
+    if clip_reference is not None:
+        clip_reference.verify_files()
+        if sequence[lo:hi].upper() in clip_reference.matches:
+            return lo, hi
 
     # 2. Strip outer poly-A / poly-T tail.
     clip_seq = sequence[lo:hi].upper()
@@ -468,6 +476,7 @@ def resolve_soft_clipped_variant_interval(
     target: VariantClipTarget,
     extra_adapters: Sequence[str] = (),
     min_base_quality: int = MIN_CLIP_BASE_QUALITY,
+    clip_reference=None,
 ) -> SoftClipVariantRescue | None:
     """Rescue a one-sided soft-clipped read whose screened clip matches ``target.trimmed_alt``.
 
@@ -504,7 +513,7 @@ def resolve_soft_clipped_variant_interval(
                 right_clip_end,
                 side="right",
                 extra_adapters=extra_adapters,
-                min_base_quality=min_base_quality,
+                min_base_quality=min_base_quality, clip_reference=clip_reference,
             )
             if s_hi > s_lo:
                 q_var_start = q_left + 1
@@ -567,7 +576,7 @@ def resolve_soft_clipped_variant_interval(
                 query_alignment_start,
                 side="left",
                 extra_adapters=extra_adapters,
-                min_base_quality=min_base_quality,
+                min_base_quality=min_base_quality, clip_reference=clip_reference,
             )
             if s_hi > s_lo:
                 q_var_end = q_right

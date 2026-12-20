@@ -45,6 +45,7 @@ class ReadEndAnnotation(NamedTuple):
     origin: OriginState = 'unassessed'
     origin_sources: tuple[str, ...] = ()
     orientation: Literal['+', '-'] = '+'
+    tail_context: str = 'unassessed'
 
 
 class ReadSequenceView(NamedTuple):
@@ -265,7 +266,8 @@ def poly_a_matches(sequence: str, profile: ReadEndProfile, start: int = 0,
                 # Window saturation is a lower bound, not a resolved boundary.
                 saturated = length == profile.end_window and end - start > length
                 matches.append(ReadEndAnnotation(left, right, "poly_a", "poly-" + base,
-                                                  side, errors, length, saturated, saturated))
+                                                  side, errors, length, saturated, saturated,
+                                                  tail_context="reference_unavailable"))
     return tuple(matches)
 
 
@@ -445,7 +447,9 @@ def infer_read_ends(sequence: str, qualities: Sequence[int] | None = None,
     barriers = []
     for annotation in annotations:
         if annotation.side == 'internal':
-            if trim_adapters and annotation.origin != 'reference_supported':
+            external = origin_evidence is not None and any(
+                lo <= annotation.start < annotation.end <= hi for lo, hi, *_ in origin_evidence.external_matches)
+            if trim_adapters and annotation.origin != 'reference_supported' and not external:
                 barriers.append((annotation.start, annotation.end))
             continue
         if annotation.ambiguous:
@@ -495,7 +499,8 @@ def infer_read_ends(sequence: str, qualities: Sequence[int] | None = None,
 def read_sequence_view_from_alignment(read: pysam.AlignedSegment, profile: ReadEndProfile | None = None, *,
                                       trim_adapters: bool = TRIM_ADAPTERS,
                                       trim_poly_a: bool = TRIM_POLY_A,
-                                      cache: ReadEndInferenceCache | None = None) -> ReadSequenceView:
+                                      cache: ReadEndInferenceCache | None = None,
+                                      clip_reference=None) -> ReadSequenceView:
     """Build an original-query view without altering the pysam record or tags."""
     cigar = read.cigartuples or ()
     hard_clips = (cigar[0][1] if cigar and cigar[0][0] == 5 else 0,
@@ -504,14 +509,32 @@ def read_sequence_view_from_alignment(read: pysam.AlignedSegment, profile: ReadE
         raise ValueError("Cannot annotate unavailable SEQ")
     reported_tail = read.get_tag('pt') if read.has_tag('pt') else None
     tail_length = reported_tail if isinstance(reported_tail, int) else None
+    mate = 1 if read.is_read1 else 2 if read.is_read2 else 0
+    evidence = None
+    contexts = {}
+    if clip_reference is not None:
+        # Only sequence-only motif matches can be shared between placements.
+        if cache is None:
+            cache = ReadEndInferenceCache()
+        annotations = cache.structure(read.query_sequence.upper(), profile or UNKNOWN_PROFILE, read.is_reverse, mate).annotations
+        if annotations or read.query_alignment_length < len(read.query_sequence):
+            evidence = clip_reference.evidence(read, annotations, genomic_query_evidence_from_alignment(read))
+            contexts = {(a.start, a.end): clip_reference.tail_context(read, a)
+                        for a in annotations if a.kind == "poly_a"}
+            templated = tuple(interval for interval, state in contexts.items() if state == "templated")
+            if templated:
+                evidence = replace(evidence, exact_intervals=evidence.exact_intervals + templated)
     view = infer_read_ends(
-        read.query_sequence, read.query_qualities, profile,
-        reverse=read.is_reverse, mate=1 if read.is_read1 else 2 if read.is_read2 else 0,
+        read.query_sequence, read.query_qualities, profile, reverse=read.is_reverse, mate=mate,
         hard_clips=hard_clips,
         soft_clip_bounds=None if read.is_unmapped else (read.query_alignment_start, read.query_alignment_end),
         trim_adapters=trim_adapters, trim_poly_a=trim_poly_a,
         upstream_poly_a_length=tail_length, cache=cache,
-        genomic_evidence=lambda: genomic_query_evidence_from_alignment(read))
+        genomic_evidence=evidence or (lambda: genomic_query_evidence_from_alignment(read)))
+    if evidence is not None:
+        view = view._replace(genomic_evidence=evidence, annotations=tuple(
+            a._replace(tail_context=contexts[a.start, a.end]) if a.kind == "poly_a" else a
+            for a in view.annotations))
     if reported_tail is not None and tail_length is None:
         view = view._replace(upstream_poly_a_status='invalid_tag')
     return view
