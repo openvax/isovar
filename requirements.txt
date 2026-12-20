@@ -1,5 +1,5 @@
 datacache>=1.38.0,<3
-pyensembl>=2.36.0,<3
+pyensembl>=2.47.0,<3
 # Scoped matched normals, exact-allele overlap policies and VCF genotype preservation.
 varcode>=15.4.0,<16
 pandas>=3,<4

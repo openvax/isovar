@@ -1,5 +1,6 @@
 """A reported CPX interval supplies a search location, never a splice hypothesis."""
 
+import gzip
 from collections import namedtuple
 from pathlib import Path
 from types import SimpleNamespace
@@ -7,12 +8,15 @@ from types import SimpleNamespace
 import pandas as pd
 import pysam
 import pytest
-from pyensembl import Transcript, cached_release
+from pyensembl import EnsemblRelease, Transcript
+from pyensembl.sequence_data import SequenceData
 from varcode import StructuralVariant
 
 from isovar import reconstruct_cpx_rna
 from isovar.cli import commands
+from isovar.cpx_rna import cpx_cdna
 from isovar.dna import reverse_complement_dna
+from isovar.sv_rna_collection import SVSearchBudget
 from tests.test_sv_rna import record, write_bam
 
 Exon = namedtuple("Exon", ["start", "end"])
@@ -179,14 +183,18 @@ def test_missing_or_ambiguous_reference_keeps_negative_comparison_open(tmp_path)
     assert not path["reference_match_ids"]
 
 
-def test_ordinary_znf141_splice_in_public_star_reads(tmp_path):
+def test_ordinary_znf141_splice_in_public_star_reads(tmp_path, monkeypatch):
     # Nominate an intronic span for this control. No CPX is asserted in NA12878.
-    variant = StructuralVariant("4", 340000, "CPX", end=340010, genome=cached_release(87))
+    variant = StructuralVariant("4", 340000, "CPX", end=340010, genome=EnsemblRelease(87))
+    monkeypatch.setattr(SequenceData, "load_or_create_fasta_dictionary",
+                        lambda *a, **kw: pytest.fail("loaded the entire transcriptome"))
     source = Path(__file__).parent / "data/real_rna/illumina_star.sam.gz"
     with pysam.AlignmentFile(str(source), "r") as reads:
         path = write_bam(tmp_path / "star.bam", list(reads), reads.header)
     with pysam.AlignmentFile(path) as bam:
         result = reconstruct_cpx_rna(bam, variant)
+        monkeypatch.setattr(pysam, "FastxFile", lambda *a, **kw: pytest.fail("rescanned FASTA"))
+        assert reconstruct_cpx_rna(bam, variant) == result
     product, = result["paths"]
     assert product["blocks"][0][2] == "chr4"
     assert product["spanning_fragments"] == 5
@@ -221,3 +229,81 @@ def test_comparison_timeout_preserves_completed_rna(tmp_path, monkeypatch):
     assert path["sequence"] == A+B and path["spanning_fragments"] == 1
     assert path["reference_status"] == "unassessed"
     assert path["unassessed_reference_ids"] == ["tx1", "tx2"]
+
+
+def fasta_model(genome, tid, version=None, strand="+"):
+    tx = transcript(tid, strand)
+    tx.genome = genome
+    tx.transcript_version = version
+    del tx.sequence
+    return tx
+
+
+def test_sparse_lookup_agrees_with_transcript_sequence(tmp_path, monkeypatch):
+    coding = tmp_path / "cdna.fa.gz"
+    with gzip.open(coding, "wt") as f:
+        f.write(">ENST1.2 description\nAAC\nC\n>ENST1.10\nTTTT\n>ENST1\nGGGG\n"
+                ">ENST2.10\nAAAA\n>ENST2.3\nCCCC\n>ENST3\nGAGA\n"
+                ">ENST4.5_PAR_Y|ENSG4.1_PAR_Y|x\nACAC\n>ENST4.5\nCACA\n")
+    other = tmp_path / "ncrna.fa"
+    other.write_text(">ENST5.3\nGTGT\n>NM_1.2\nCTCT\n")
+    data = SequenceData([coding, other])
+    monkeypatch.setattr(EnsemblRelease, "transcript_sequences", data)
+    genome = EnsemblRelease(87)
+    models = [fasta_model(genome, tid, version) for tid, version in [
+        ("ENST1", 2), ("ENST2", 4), ("ENST3.7", None), ("ENST4_PAR_Y", 5),
+        ("ENST4", None), ("ENST5.2", None), ("ENST5", None), ("NM_1", None),
+        ("NM_1.2", None), ("ENST6", None)]]
+    found = cpx_cdna(models, SVSearchBudget(100))
+    assert found == {tx.id: tx.sequence for tx in models}
+    assert list(found.values()) == [
+        "AACC", "AAAA", "GAGA", "ACAC", "CACA", None, "GTGT", None, "CTCT", None]
+    # A second annotation preference must still resolve against the raw records.
+    assert cpx_cdna([fasta_model(genome, "ENST1")], SVSearchBudget(100)) == {"ENST1": "GGGG"}
+
+
+def test_prefetched_model_is_separate_and_file_changes_invalidate_selection(tmp_path, monkeypatch):
+    fasta = tmp_path / "cdna.fa"
+    fasta.write_text(">ENST1.1\nAAAA\n>ENST2.1\nCCCC\n")
+    monkeypatch.setattr(EnsemblRelease, "transcript_sequences", SequenceData([fasta]))
+    genome = EnsemblRelease(87)
+    first, second = [fasta_model(genome, tid) for tid in ("ENST1", "ENST2")]
+    budget = SVSearchBudget(100)
+    assert cpx_cdna([first], budget, iter(["ENST2"])) == {"ENST1": "AAAA"}
+    with monkeypatch.context() as m:
+        m.setattr(pysam, "FastxFile", lambda *a, **kw: pytest.fail("rescanned FASTA"))
+        assert cpx_cdna([second], budget) == {"ENST2": "CCCC"}
+    fasta.write_text(">ENST2.1\nGGGG\n")
+    assert cpx_cdna([first, second], budget) == {"ENST1": None, "ENST2": "GGGG"}
+    fasta.write_text(">ENST1.1\nAAAA\n>ENST1.1\nGGGG\n>ENST2.1\nCCCC\n")
+    assert cpx_cdna([first, second], budget) == {"ENST1": None, "ENST2": "CCCC"}
+
+
+def test_timeout_during_fasta_scan_keeps_reverse_path_and_allows_retry(tmp_path, monkeypatch):
+    from isovar import sv_rna_collection
+
+    fasta = tmp_path / "cdna.fa"
+    fasta.write_text(">ENST1.1\n" + transcript("ENST1", "-").sequence + "\n")
+    monkeypatch.setattr(EnsemblRelease, "transcript_sequences", SequenceData([fasta]))
+    model = fasta_model(EnsemblRelease(87), "ENST1", 1, "-")
+    variant = call(models=[model])
+    read = record("ordinary", "1", 122, "18M360N18M", A+B)
+    now = 0
+    original = pysam.FastxFile
+
+    def slow_open(*args, **kwargs):
+        nonlocal now
+        now += 2
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(sv_rna_collection, "monotonic", lambda: now)
+    monkeypatch.setattr(pysam, "FastxFile", slow_open)
+    with pysam.AlignmentFile(write_bam(tmp_path / "retry.bam", [read])) as bam:
+        result = reconstruct_cpx_rna(bam, variant, timeout_seconds=1)
+        assert "reference_comparison_timeout" in result["limitations"]
+        path, = result["paths"]
+        assert path["unassessed_reference_ids"] == ["ENST1"]
+        assert path["sequence"] == reverse_complement_dna(A+B)
+        retry, = reconstruct_cpx_rna(bam, variant, timeout_seconds=5)["paths"]
+        assert retry["reference_match_ids"] == ["ENST1"]
+        assert now == 4
