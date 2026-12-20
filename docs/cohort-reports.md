@@ -330,6 +330,8 @@ ordinary splice nor a sequence difference establishes linkage to the CPX call.
 
 ## Oriented SV nominations
 
+Isovar 2.17.2, 2026-12-20
+
 Use an `sv_rna` task for one nominated adjacency in one library. The
 `input` file is the same [oriented SV input](sv-rna.md) used by
 `isovar sv-rna`. For a complex span with no assigned junction use
@@ -368,14 +370,24 @@ full observed sequence and placements. Join the `junction` and
 `translation` rows by path ID within that result. Query coordinates are
 zero-based and half-open. Read direct and exact counts separately using
 the [window definitions](sv-rna.md#which-splices-were-seen-with-the-nominated-join).
-An empty count means unavailable. The TSV includes the reason for a
-window that could not be assessed. Translation rows describe annotated
+For each reported window, a zero means no exact match within the stated
+`support_scope`. An empty count with a reason such as `unplaced_flank` in
+`junction_unassessed` means the window could not be assessed. With a scope
+but no upstream splice, both `upstream_fragments` and `upstream_unassessed`
+are empty. The same rule applies to downstream and combined windows.
+
+The PDF shows counts and reasons directly. A dash marks a missing required
+splice. N/A means no window assessment was reported, as in older tables
+for splice-ambiguous joins. An RNA match leaves that ambiguity intact.
+Translation rows describe annotated
 reading frames on the path. A regional departure may be unrelated to the
 nominated event.
 
 The PDF shows up to six junctions, prioritizing event joins and longer
 same-read splice links, then up to three annotated translation examples.
-Brackets mark bases between the placed partners. The table retains all
+When the preview omits junctions, the summary counts local windows with
+reported outcomes across all paths. Multiple windows can share the same
+fragments. Brackets mark bases between the placed partners. The table retains all
 paths returned within the declared search limits. Use the original
 `sv-rna` workflow when individual alignment records or exploratory ORFs
 are required.

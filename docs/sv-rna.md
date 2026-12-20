@@ -942,11 +942,14 @@ expression, the DNA rearrangement, or the novelty of a peptide.
 
 ## Which splices were seen with the nominated join?
 
-Isovar 2.16.0 reports `path_support` on unannotated
-`breakpoint_junction` and `event_compatible_junction` entries. The latter
-connects the retained sides but may omit the precise DNA breakpoint.
-A direct fragment count describes junction geometry, including alternate
-placements at a breakpoint. It can be shared by several RNA sequences.
+Isovar 2.17.2, 2026-12-20
+
+Isovar reports `path_support` on unannotated `breakpoint_junction`,
+`event_compatible_junction` and `splice_ambiguous_event_junction` entries.
+An exact match describes the observed RNA. Ordinary splicing can produce
+a splice-ambiguous join, so even a positive count leaves its link to the
+DNA event unresolved. Direct counts describe the join, including alternate
+placements at a breakpoint. Several RNA paths can share the same fragments.
 
 Each `path_support.windows` entry tests a specific RNA interval.
 
@@ -1082,8 +1085,16 @@ discovery did we compare each path to the 319-base Illumina window.
 The 10 kb replay retained all 100 paths from the diagnostic run, with the
 same original observations, competing splice evidence and limits. The 22
 matching paths share **four original reads**. All remain splice-ambiguous
-and none has an annotated translation. The path and segment limits still
-leave alternatives unexplored. An exhausted search remains unassessed.
+and none has an annotated translation.
+
+In 2.17.2 all 22 local junction windows report `unplaced_flank`. At least
+one base in the required flanks lacks a placement, so the exact count
+is unknown. The same limitation applies to 21 upstream windows. One path
+lacks an upstream splice, and none of the 22 has a downstream splice.
+The four sequence matches remain separate evidence.
+
+The path and segment limits still leave alternatives unexplored.
+An exhausted search remains unassessed.
 
 In 2.17.1, budgeted extension can check a single untrimmed alignment
 against the current path before building a per-base observation. The
