@@ -13,6 +13,9 @@ def make_parser(prog="isovar cpx-rna"):
     group.add_argument("--max-paths", type=positive_int, help="Maximum retained RNA paths per span")
     group.add_argument("--min-anchor-bases", type=positive_int, help="Minimum placed bases on each outside exon")
     group.add_argument("--min-overlap", type=positive_int, help="Minimum exact extension overlap")
+    parser.add_argument("--proteins", action="store_true",
+                        help="Show each partial translation and its reference on a separate row. "
+                             "Keep one row for paths without a candidate. Fragment counts belong to the path.")
     return add_output_args(parser, filename="cpx-rna.tsv", description="Observed paths or unresolved status per CPX")
 
 
@@ -51,8 +54,8 @@ def cpx_dataframe(args):
     with alignment_file_from_args(args) as bam:
         for v in calls:
             result = reconstruct_cpx_rna(bam, v, read_collector=collector, **options)
-            for path in result["paths"] or [{}]:
-                rows.append(dict(
+            for number, path in enumerate(result["paths"] or [{}], 1):
+                row = dict(
                     record_id=ids.get(v, ""), contig=v.contig, start=v.start, end=v.end,
                     status=result["status"], event_linkage=result["event_linkage"],
                     transcript_ids=";".join(path.get("transcript_ids", ())),
@@ -64,7 +67,19 @@ def cpx_dataframe(args):
                     reference_match_ids=";".join(path.get("reference_match_ids", ())),
                     sequence_only_match_ids=";".join(path.get("sequence_only_match_ids", ())),
                     sequence_difference_ids=";".join(path.get("sequence_difference_ids", ())),
-                    unassessed_reference_ids=";".join(path.get("unassessed_reference_ids", ()))))
+                    unassessed_reference_ids=";".join(path.get("unassessed_reference_ids", ())))
+                if not args.proteins:
+                    rows.append(row)
+                    continue
+                row.update(path_number=number if path else None,
+                           protein_status=path.get("protein_status", "unassessed"),
+                           unresolved_frame_ids=";".join(path.get("unresolved_frame_ids", ())),
+                           unchanged_protein_ids=";".join(path.get("unchanged_protein_ids", ())))
+                empty = dict.fromkeys(("transcript_id", "translation_table", "coding_start", "coding_end",
+                                       "amino_acids", "reference_amino_acids", "ends_with_stop_codon",
+                                       "reference_ends_with_stop_codon"))
+                for candidate in path.get("protein_candidates") or [empty]:
+                    rows.append(dict(row, **candidate))
     return pd.DataFrame(rows)
 
 

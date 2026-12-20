@@ -847,7 +847,7 @@ read-group and query-name pairs with the entire reported sequence and
 placement on one segment. A path assembled across overlaps can have zero.
 The same fragment may support several transcript models or placements.
 Ordinary exon joins can connect the flanks. Event linkage stays unresolved
-and this command makes no protein prediction.
+even if an observed RNA interval has an annotated reading frame.
 
 Missing flanks or contigs and hard search limits produce `unassessed`.
 Check `limitations` for truncated searches. A sample without eligible reads,
@@ -906,3 +906,28 @@ uses an intronic test interval in ZNF141 with Ensembl release 87. Five
 fragments span the same 36 bases, which match four annotated transcripts.
 A fifth model lacks one endpoint. This test nominates a location only and
 makes no claim of a complex variant in the sample.
+
+### Partial translations of differing CPX paths
+
+Isovar 2.13.0, 2026-12-19
+
+`isovar cpx-rna --proteins` writes one row per candidate transcript and
+retains a status row for each path without a candidate. The default table
+keeps one row per path. In Python, read `protein_candidates` and
+`protein_status` on each path. Count `spanning_fragments` once per path,
+even when several models or frames explain it.
+
+An ordinary cDNA sequence match takes precedence. A differing path needs
+two distinct fragments spanning the entire interval and a model contributing
+both flanks. Its first placed block must match the spliced record exactly
+and contain a complete coding triplet. Isovar uses the annotated start,
+stop and [genetic code](https://www.ncbi.nlm.nih.gov/Taxonomy/Utils/wprintgc.cgi)
+to set the frame, then decodes complete observed codons to the first stop
+or the end of coverage. The reference uses the same outer endpoints.
+`coding_start` and `coding_end` are zero-based, half-open offsets on the
+observed RNA and exclude the stop. A frame can remain unresolved for one
+transcript while another yields a candidate. Identical translations are
+listed separately in `unchanged_protein_ids`.
+
+These partial sequences are hypotheses. They do not establish protein
+expression, the DNA rearrangement, or the novelty of a peptide.
