@@ -281,3 +281,49 @@ For intronic or other literal alleles needing extended original-read context,
 use [literal RNA path tasks](variant-rna-paths.md). They share the CLI/API input
 and one original-library index per source and policy; conditional RNA frames
 remain separate from verified mutant-protein funnels.
+
+## Inspect results by source and analysis
+
+Isovar 2.15.0, 2026-12-19
+
+Open `cohort.tsv` first. Each row identifies the sample, RNA source,
+library, scope, analysis, pass or task, completion status, any reason for
+unavailability, and the path and digest of the recorded result. Paths are
+relative to the output directory. A selection run writes a selection-specific
+TSV beside its machine-readable summary. Reprocessing one library can add
+rows without adding independent RNA evidence.
+
+A sample's `source_ids` controls its PDF, including additional analyses and
+the input digest table. Previously computed tasks remain available in the
+TSV. Use `--render-only` after changing the display selection. An unavailable
+library, an analysis that has not run, and a completed analysis with no
+coverage are distinct states.
+
+### Include an unresolved complex span
+
+Add a `cpx_rna` list to the same cohort manifest. One task selects one
+passing complex VCF record by ID in one indexed RNA source. For example,
+this entry nominates the synthetic ZNF141 control.
+
+```json
+{
+  "cpx_rna": [{
+    "id": "star-znf", "sample_id": "control", "source_id": "star",
+    "variants": "events", "record_id": "znf", "alignment_index": "star-bai",
+    "ensembl_release": 87, "parameters": {"max_paths": 100}
+  }]
+}
+```
+
+The source's `bam`, the VCF and the alignment index identify checksum-pinned
+files. For CRAM, specify the task's `genome_fasta` and list the reference
+indexes in `reference_files`. Read collection uses the same `read_collection`
+settings as the other tasks. The optional `parameters` object supplies the
+[CPX reconstruction limits](sv-rna.md#partial-translations-of-differing-cpx-paths).
+
+Each task records `cpx_rna/<id>/paths.tsv` with the source, library,
+observed RNA, placed blocks, all model comparisons, partial translations and
+status-only rows. Resume verifies the task and file identities. PDF rendering
+uses the verified table without reopening the alignments. A fragment count
+belongs to its RNA path even if multiple frames are listed. Neither an
+ordinary splice nor a sequence difference establishes linkage to the CPX call.

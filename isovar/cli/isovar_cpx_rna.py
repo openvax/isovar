@@ -35,7 +35,7 @@ def cpx_transcript_ids(calls):
 def cpx_dataframe(args):
     import pandas as pd
 
-    from ..cpx_rna import reconstruct_cpx_rna
+    from ..cpx_rna import cpx_path_rows, reconstruct_cpx_rna
     from ..sv_integration import extract_vcf_record_ids
 
     variants = variant_collection_from_args(args, allow_structural=True)
@@ -54,32 +54,7 @@ def cpx_dataframe(args):
     with alignment_file_from_args(args) as bam:
         for v in calls:
             result = reconstruct_cpx_rna(bam, v, read_collector=collector, **options)
-            for number, path in enumerate(result["paths"] or [{}], 1):
-                row = dict(
-                    record_id=ids.get(v, ""), contig=v.contig, start=v.start, end=v.end,
-                    status=result["status"], event_linkage=result["event_linkage"],
-                    transcript_ids=";".join(path.get("transcript_ids", ())),
-                    sequence=path.get("sequence", ""), spanning_fragments=path.get("spanning_fragments"),
-                    blocks=";".join(f"{i}-{j}={c}:{a}-{b}{strand}"
-                                    for i, j, c, a, b, strand in path.get("blocks", ())),
-                    limitations=";".join(result["limitations"]),
-                    reference_status=path.get("reference_status", "unassessed"),
-                    reference_match_ids=";".join(path.get("reference_match_ids", ())),
-                    sequence_only_match_ids=";".join(path.get("sequence_only_match_ids", ())),
-                    sequence_difference_ids=";".join(path.get("sequence_difference_ids", ())),
-                    unassessed_reference_ids=";".join(path.get("unassessed_reference_ids", ())))
-                if not args.proteins:
-                    rows.append(row)
-                    continue
-                row.update(path_number=number if path else None,
-                           protein_status=path.get("protein_status", "unassessed"),
-                           unresolved_frame_ids=";".join(path.get("unresolved_frame_ids", ())),
-                           unchanged_protein_ids=";".join(path.get("unchanged_protein_ids", ())))
-                empty = dict.fromkeys(("transcript_id", "translation_table", "coding_start", "coding_end",
-                                       "amino_acids", "reference_amino_acids", "ends_with_stop_codon",
-                                       "reference_ends_with_stop_codon"))
-                for candidate in path.get("protein_candidates") or [empty]:
-                    rows.append(dict(row, **candidate))
+            rows.extend(cpx_path_rows(v, ids.get(v, ""), result, proteins=args.proteins))
     return pd.DataFrame(rows)
 
 

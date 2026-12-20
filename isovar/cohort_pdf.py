@@ -1,5 +1,6 @@
 """Source-separated landscapes and sequence exemplars from cohort results."""
 
+import csv
 import gzip
 import json
 import math
@@ -802,8 +803,36 @@ def _additional_sections(ctx: _CohortReportContext):
         path = Path(entry['path'])
         if file_sha256(path) != entry['sha256']:
             raise ValueError('Additional report input digest mismatch')
-        data = read_json(path)
         family = entry['family']
+        if family == "cpx_rna":
+            with path.open(newline="") as stream:
+                rows = list(csv.DictReader(stream, delimiter="\t"))
+            paths = {row["path_number"]: row for row in rows}
+            note = p(escape(f"{task['source_id']} / {task['record_id']}") +
+                     ". Count fragments once per path. DNA linkage remains unresolved.", "Small")
+            status = table(("Path", "RNA status", "Fragments", "Reference", "Protein status"),
+                [(key or "—", row["status"].replace("_", " "), row["spanning_fragments"] or "—",
+                  row["reference_status"].replace("_", " "), row["protein_status"].replace("_", " "))
+                 for key, row in paths.items()], (42, 105, 55, 128, 180))
+            story.append(KeepTogether([heading, note, status]))
+            if any(row["limitations"] for row in rows):
+                story.append(p(escape(rows[0]["limitations"].replace(";", ", ").replace("_", " ")), "Small"))
+            products = [row for row in rows if row["amino_acids"]]
+            if products:
+                story.append(table(("Path / model", "RNA interval", "Partial translation", "Reference"),
+                    [(row["path_number"] + " / " + row["transcript_id"],
+                      f"{row['coding_start']}–{row['coding_end']}", row["amino_acids"], row["reference_amino_acids"])
+                     for row in products], (115, 65, 165, 165), split_rows=True))
+            if any(row["sequence"] for row in rows):
+                story.append(table(("Path", "Observed RNA in transcript order"),
+                    [(key, row["sequence"]) for key, row in paths.items()], (42, 468), split_rows=True))
+            continue
+        if family == "prior_assessments":
+            story.append(KeepTogether([heading,
+                p('Prior assessment retained with its original source scope; this is not a new whole-library screen.'),
+                p(escape(task.get('summary') or 'See the source artifact listed in the cohort table.'))]))
+            continue
+        data = read_json(path)
         if family == 'fusions':
             story.extend(_fusion_section(ctx, task, data, heading, fusion_summary))
         elif family == 'sv_audits':
@@ -814,11 +843,9 @@ def _additional_sections(ctx: _CohortReportContext):
             story.extend(variant_path_sections(data, task, ctx.figures, p, table, styles))
         elif family in ('viral', 'isoforms'):
             counts = viral_summary(data) if family == 'viral' else isoform_summary(data)
-            story.append(KeepTogether([heading, p(escape(json.dumps(counts, sort_keys=True)))]))
-        else:
-            story.append(KeepTogether([heading,
-                p('Prior assessment retained with its original source scope; this is not a new whole-library screen.'),
-                p(escape(task.get('summary', json.dumps(data, sort_keys=True)[:1200])))]))
+            metrics = [(key.replace("_", " ").capitalize(), value) for key, value in counts.items()
+                       if isinstance(value, (int, float))]
+            story.extend([heading, table(("Measure", "Count or status"), metrics, (340, 170))])
     return story
 
 
@@ -841,15 +868,16 @@ def _source_coverage_section(ctx: _CohortReportContext, sources, results):
     source_rows = []
     for source in sources:
         matching = [r for r in results if r["source_id"] == source["source_id"]]
-        status = "; ".join(r["pass_id"] + ": " + r["status"] for r in matching)
-        if not status:
-            status = '; '.join(entry['family'] + ': artifact available'
-                for entry in ctx.summary.get('additional', [])
-                if entry['task'].get('source_id') == source['source_id'] and entry['status'] == 'recorded')
-        source_rows.append((source.get("label", source["source_id"]), source["sample_id"],
-                            status or source.get("unavailable_reason", "Not yet run"), source["scope"]))
-    story.append(table(("RNA source", "Sample / timepoint", "Analysis state", "Input scope"),
-                       source_rows, (130, 100, 130, 150)))
+        states = [r["pass_id"] + " / " + r["status"] for r in matching]
+        states.extend(entry["family"].replace("_", " ") + " / " + entry["task"]["id"] + " / " + entry["status"]
+                      for entry in ctx.summary.get("additional", [])
+                      if entry["task"]["source_id"] == source["source_id"])
+        if source.get("unavailable_reason"):
+            states.append(source["unavailable_reason"])
+        source_rows.append((source.get("label", source["source_id"]), source["library_id"],
+                            ", ".join(states) or "Not yet run", source["scope"]))
+    story.append(table(("RNA source", "Library", "Analysis state", "Input scope"),
+                       source_rows, (130, 90, 170, 120), split_rows=True))
     return story
 
 
@@ -1065,7 +1093,9 @@ def _reproducibility_and_provenance_sections(ctx: _CohortReportContext, sources,
                 p("Source fields are listed below. Full provenance and complete checksums remain in the "
                   "cohort manifest and recorded receipts.", "Small"),
             ])
-        story.append(p("<b>" + escape(source.get("label", source["source_id"])) + "</b>", "Small"))
+        source_label = p("<b>" + escape(source.get("label", source["source_id"])) + "</b>", "Small")
+        source_label.keepWithNext = True
+        story.append(source_label)
         story.append(table(("Field", "Recorded value"), _provenance_rows(source["provenance"]),
                            (170, 340), split_rows=True))
     story.extend(_matched_normal_sections(ctx, results))
@@ -1174,7 +1204,8 @@ def write_cohort_reports(manifest, summary, output):
         report = directory / (sample_id + "_RNA_evidence.pdf")
         ctx = _CohortReportContext(
             manifest=manifest,
-            summary=summary,
+            summary=dict(summary, additional=[entry for entry in summary.get("additional", [])
+                                              if entry["task"]["source_id"] in source_ids]),
             sample=sample,
             sample_id=sample_id,
             figures=figures,

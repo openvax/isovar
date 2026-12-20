@@ -466,3 +466,35 @@ def reconstruct_cpx_rna(
         limits.add("unresolved_contig")
     result.update(budget=budget.summary(), limitations=sorted(limits))
     return result
+
+
+def cpx_path_rows(variant, record_id, result, *, proteins=False):
+    """Tabulate paths from one reconstructed CPX call, retaining status-only rows."""
+    rows = []
+    for number, path in enumerate(result["paths"] or [{}], 1):
+        row = dict(
+            record_id=record_id, contig=variant.contig, start=variant.start, end=variant.end,
+            status=result["status"], event_linkage=result["event_linkage"],
+            transcript_ids=";".join(path.get("transcript_ids", ())),
+            sequence=path.get("sequence", ""), spanning_fragments=path.get("spanning_fragments"),
+            blocks=";".join(f"{i}-{j}={c}:{a}-{b}{strand}"
+                            for i, j, c, a, b, strand in path.get("blocks", ())),
+            limitations=";".join(result["limitations"]),
+            reference_status=path.get("reference_status", "unassessed"),
+            reference_match_ids=";".join(path.get("reference_match_ids", ())),
+            sequence_only_match_ids=";".join(path.get("sequence_only_match_ids", ())),
+            sequence_difference_ids=";".join(path.get("sequence_difference_ids", ())),
+            unassessed_reference_ids=";".join(path.get("unassessed_reference_ids", ())))
+        if not proteins:
+            rows.append(row)
+            continue
+        row.update(path_number=number if path else None,
+                   protein_status=path.get("protein_status", "unassessed"),
+                   unresolved_frame_ids=";".join(path.get("unresolved_frame_ids", ())),
+                   unchanged_protein_ids=";".join(path.get("unchanged_protein_ids", ())))
+        empty = dict.fromkeys(("transcript_id", "translation_table", "coding_start", "coding_end",
+                               "amino_acids", "reference_amino_acids", "ends_with_stop_codon",
+                               "reference_ends_with_stop_codon"))
+        for candidate in path.get("protein_candidates") or [empty]:
+            rows.append(dict(row, **candidate))
+    return rows

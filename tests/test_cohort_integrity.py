@@ -232,3 +232,76 @@ def test_additional_input_table_uses_all_recorded_input_digests(tmp_path):
     for name in names:
         assert name in text
         assert manifest["files"][name]["sha256"][:16] in text
+
+
+def test_sample_source_selection_controls_fusion_and_digest_in_pdf(tmp_path):
+    from pypdf import PdfReader
+
+    manifest = fusion_manifest(tmp_path)
+    manifest["fusions"][0]["title"] = "Excluded fusion example"
+    manifest["sources"].append(dict(manifest["sources"][0], source_id="visible",
+                                    label="Selected library", scope="regional"))
+    manifest["samples"][0]["source_ids"] = ["visible"]
+    path = tmp_path / "manifest.json"
+    output = tmp_path / "results"
+    write_json(path, manifest)
+    pdf, = run_cohort(path, output)
+    text = " ".join(page.extract_text() for page in PdfReader(pdf).pages)
+    assert "Selected library" in text and "Excluded fusion example" not in text
+    assert manifest["files"]["fusion"]["sha256"][:16] not in text
+    # Display selection does not delete the independently recorded source.
+    manifest["samples"][0]["source_ids"].append("original")
+    write_json(path, manifest)
+    pdf, = run_cohort(path, output, render_only=True)
+    text = " ".join(page.extract_text() for page in PdfReader(pdf).pages)
+    assert "Excluded fusion example" in text and manifest["files"]["fusion"]["sha256"][:16] in text
+
+
+def test_cpx_source_table_and_pdf_resume_with_pinned_inputs(tmp_path):
+    import csv
+    import pysam
+    from pypdf import PdfReader
+    from .test_sv_rna import write_bam
+
+    # Synthetic intronic nomination on unchanged public STAR alignments.
+    with pysam.AlignmentFile(data_path("data/real_rna/illumina_star.sam.gz")) as bam:
+        original = Path(write_bam(tmp_path / "reads.bam", list(bam), bam.header))
+    vcf = tmp_path / "events.vcf"
+    vcf.write_text(
+        "##fileformat=VCFv4.2\n"
+        '##INFO=<ID=SVTYPE,Number=1,Type=String,Description="Type">\n'
+        '##INFO=<ID=END,Number=1,Type=Integer,Description="End">\n'
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        "4\t340000\tznf\tN\t<DEL/INV>\t.\tPASS\tSVTYPE=DEL/INV;END=340010\n")
+    inputs = dict(events=vcf, bam=original, bai=Path(str(original)+".bai"))
+    source = dict(source_id="star", sample_id="control", library_id="same", bam="bam",
+                  scope="regional", provenance={"source": "STAR control"})
+    task = dict(id="first", sample_id="control", source_id="star", record_id="znf",
+                ensembl_release=87, variants="events", alignment_index="bai")
+    manifest = dict(schema="isovar.cohort_manifest.v1", samples=[dict(sample_id="control")],
+                    files={key: dict(path=p.name, sha256=file_sha256(p)) for key, p in inputs.items()},
+                    sources=[source, dict(source, source_id="missing", unavailable_reason="missing original RNA")],
+                    cpx_rna=[task, dict(task, id="second", source_id="missing")])
+    path = tmp_path / "manifest.json"
+    output = tmp_path / "results"
+    write_json(path, manifest)
+    run_cohort(path, output, render=False)
+    run_cohort(path, output, resume=True, render=False)
+    with (output / "cohort.tsv").open() as stream:
+        first, second = csv.DictReader(stream, delimiter="\t")
+    assert first["status"] == "recorded" and first["analysis"] == "cpx_rna"
+    assert second["status"] == "unavailable" and second["reason"] == "missing original RNA"
+    assert not second["result"] and first["library_id"] == second["library_id"] == "same"
+    result = output / first["result"]
+    assert file_sha256(result) == first["sha256"]
+    with result.open() as stream:
+        row, = csv.DictReader(stream, delimiter="\t")
+    assert row["source_id"] == "star" and row["spanning_fragments"] == "5"
+    assert row["protein_status"] == "ordinary_sequence" and not row["amino_acids"]
+    original.rename(tmp_path / "offline.bam")
+    pdf, = run_cohort(path, output, render_only=True)
+    text = " ".join(page.extract_text() for page in PdfReader(pdf).pages)
+    assert row["sequence"] in text and "missing original RNA" in text
+    result.write_text("unverified replacement")
+    with pytest.raises(ValueError, match="artifact digest mismatch"):
+        run_cohort(path, output, render_only=True)
