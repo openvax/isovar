@@ -179,6 +179,101 @@ def compare_cpx_transcript(sequence, blocks, transcript, contig, cdna_by_id=None
     return "exact_match"
 
 
+def cpx_translation(path, transcript, cdna):
+    """Translate a differing interval from its exact upstream coding anchor.
+
+    Parameters
+    ----------
+    path : dict
+        Strand-oriented CPX path that differs from this transcript.
+    transcript : pyensembl.Transcript
+        Model contributing both flanking exons.
+    cdna : str
+        The same spliced record used for the nucleotide comparison.
+
+    Returns
+    -------
+    dict or None
+        Observed and reference local translations, or None for an unresolved
+        frame. Offsets count bases from the start of the observed RNA.
+    """
+    from varcode.effects.codon_tables import codon_table_for_transcript
+
+    from .genetic_code import translate_cdna_with_initiator
+    from .reference_coding_sequence_key import reading_frame_to_offset
+
+    first, last = path["blocks"][0], path["blocks"][-1]
+    sequence = path["sequence"]
+    reverse = transcript.strand == "-"
+    try:
+        starts = transcript.start_codon_spliced_offsets
+        stops = transcript.stop_codon_spliced_offsets
+        if len(starts) != 3 or len(stops) != 3:
+            return None
+        start = transcript.spliced_offset(first[4] if reverse else first[3] + 1)
+        end = transcript.spliced_offset(last[3] + 1 if reverse else last[4]) + 1
+        anchor_end = transcript.spliced_offset(first[3] + 1 if reverse else first[4]) + 1
+        if (not start < anchor_end <= stops[0]
+                or (stops[0] - starts[0]) % 3 or anchor_end - start != first[1]
+                or cdna[start:anchor_end].upper() != sequence[:first[1]]):
+            return None
+        offset = (starts[0] - start if start <= starts[0]
+                  else reading_frame_to_offset((start - starts[0]) % 3))
+        if offset + 3 > first[1]:
+            return None
+        table = codon_table_for_transcript(transcript)
+        if (cdna[starts[0]:starts[0]+3].upper() not in table.start_codons
+                or cdna[stops[0]:stops[0]+3].upper() not in table.stop_codons):
+            return None
+        options = dict(translation_table=table.ncbi_id, starts_at_reference_start=start + offset == starts[0])
+        amino, stop = translate_cdna_with_initiator(sequence[offset:], **options)
+        reference, ref_stop = translate_cdna_with_initiator(cdna[start+offset:end].upper(), **options)
+    except (AttributeError, ValueError, FileNotFoundError):
+        # Models without annotated boundaries or a usable genetic code cannot vote.
+        return None
+    if not amino or not reference or (ref_stop and start + offset + 3 * len(reference) != stops[0]):
+        return None
+    return dict(transcript_id=transcript.id, translation_table=table.ncbi_id,
+                coding_start=offset, coding_end=offset + len(amino) * 3,
+                amino_acids=amino, reference_amino_acids=reference,
+                ends_with_stop_codon=stop, reference_ends_with_stop_codon=ref_stop)
+
+
+def annotate_cpx_proteins(path, models, cdna, budget):
+    """Keep per-model translations separate from evidence linking RNA to DNA."""
+    path.update(protein_status="unassessed", protein_candidates=[],
+                unresolved_frame_ids=[], unchanged_protein_ids=[])
+    if path["reference_match_ids"] or path["sequence_only_match_ids"]:
+        path["protein_status"] = "ordinary_sequence"
+        return
+    if not path["sequence_difference_ids"]:
+        return
+    if path["spanning_fragments"] < SV_MIN_ALTERNATIVE_FRAGMENTS:
+        path["protein_status"] = "insufficient_spanning_fragments"
+        return
+    candidates, unresolved, unchanged = [], [], []
+    for tid in path["sequence_difference_ids"]:
+        budget.check()
+        tx = models[tid]
+        if tid not in path["transcript_ids"]:
+            unresolved.append(tid)
+            continue
+        record = cdna[tid] if tid in cdna else tx.sequence
+        product = cpx_translation(path, tx, record)
+        if product is None:
+            unresolved.append(tid)
+        elif (product["amino_acids"] == product["reference_amino_acids"]
+              and product["ends_with_stop_codon"] == product["reference_ends_with_stop_codon"]):
+            unchanged.append(tid)
+        else:
+            candidates.append(product)
+    budget.check()
+    path.update(protein_candidates=candidates, unresolved_frame_ids=unresolved,
+                unchanged_protein_ids=unchanged,
+                protein_status=("partial_candidate" if candidates else "unresolved_frame"
+                                if unresolved or path["unassessed_reference_ids"] else "unchanged"))
+
+
 def compare_cpx_paths(paths, transcripts, contig, budget, prefetch_transcript_ids=()):
     """Annotate paths and report a timeout without losing reconstructed RNA."""
     timed_out = False
@@ -210,6 +305,10 @@ def compare_cpx_paths(paths, transcripts, contig, budget, prefetch_transcript_id
                     sequence_only_match_ids=groups["sequence_only_match"],
                     sequence_difference_ids=groups["sequence_difference"],
                     unassessed_reference_ids=groups["unassessed"])
+        try:
+            annotate_cpx_proteins(path, transcripts[strand], cdna, budget)
+        except SVBudgetExceeded:
+            timed_out = True
     return timed_out
 
 
@@ -259,7 +358,8 @@ def reconstruct_cpx_rna(
         `exact_match` over `sequence_only_match`. It is `no_sequence_match`
         only if every model differs, otherwise `unassessed`. The four ID
         lists preserve each model's outcome, including tied local matches.
-        Neither a DNA adjacency nor a coding consequence is inferred.
+        `protein_candidates` contains partial, model-specific translations
+        of directly supported altered intervals. DNA linkage stays unresolved.
     """
     if getattr(variant, "sv_type", None) != "CPX" or variant.junctions:
         raise ValueError("Expected a complex SV without a resolved adjacency")

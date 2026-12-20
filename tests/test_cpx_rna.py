@@ -307,3 +307,92 @@ def test_timeout_during_fasta_scan_keeps_reverse_path_and_allows_retry(tmp_path,
         retry, = reconstruct_cpx_rna(bam, variant, timeout_seconds=5)["paths"]
         assert retry["reference_match_ids"] == ["ENST1"]
         assert now == 4
+
+
+def coding_model(tid, strand="+", start=1):
+    tx = transcript(tid, strand)
+    stop = start + 72
+    tx.start_codon_spliced_offsets = list(range(start, start+3))
+    tx.stop_codon_spliced_offsets = list(range(stop, stop+3))
+    tx.sequence = tx.sequence[:start] + "ATG" + tx.sequence[start+3:stop] + "TAA" + tx.sequence[stop+3:]
+    if start == 3 and strand == "+":
+        # Keep the alternative reference frame open at codon 15 (TGA -> TGC).
+        tx.sequence = tx.sequence[:47] + "C" + tx.sequence[48:]
+    return tx
+
+
+@pytest.mark.parametrize("strand, expected, reference", [
+    ("+", "VVQLTSAHPEPCQ", "VVQLTSHPEPCQ"), ("-", "LTRLRMGRGQLDH", "LTRLRMRGQLDH")])
+def test_anchored_partial_proteins_keep_alternatives_and_direct_support(tmp_path, strand, expected, reference):
+    models = [transcript("no_cds", strand), coding_model("coding", strand), coding_model("other", strand, 3)]
+    reads = [record(name, "1", 122, "18M3I360N18M", A+"GCC"+B) for name in ["one", "two"]]
+    with pysam.AlignmentFile(write_bam(tmp_path / "frames.bam", reads)) as bam:
+        result = reconstruct_cpx_rna(bam, call(models=models))
+    path, = result["paths"]
+    assert result["event_linkage"] == "unresolved"
+    assert path["protein_status"] == "partial_candidate"
+    assert path["unresolved_frame_ids"] == ["no_cds"]
+    first, other = path["protein_candidates"]
+    assert (first["amino_acids"], first["reference_amino_acids"]) == (expected, reference)
+    assert first["coding_start"] == 0 and first["coding_end"] == 39
+    assert other["coding_start"] == 2 and other["amino_acids"] != expected
+    assert path["spanning_fragments"] == 2
+
+
+def test_ordinary_match_single_fragment_and_changed_anchor_do_not_yield_protein(tmp_path):
+    model = coding_model("coding")
+    for i, (seq, cigar, n, status) in enumerate([
+            (A+B, "18M360N18M", 2, "ordinary_sequence"),
+            (A+"GCC"+B, "18M3I360N18M", 1, "insufficient_spanning_fragments"),
+            ("A"+A[1:]+B, "18M360N18M", 2, "unresolved_frame"),
+            (A+"CAC"+B[3:], "18M360N18M", 2, "unchanged")]):
+        reads = [record(str(j), "1", 122, cigar, seq) for j in range(n)]
+        with pysam.AlignmentFile(write_bam(tmp_path / f"case{i}.bam", reads)) as bam:
+            path, = reconstruct_cpx_rna(bam, call(models=[model]))["paths"]
+        assert path["protein_status"] == status
+        assert not path["protein_candidates"]
+
+
+def test_cpx_protein_table_keeps_stop_and_source_path(tmp_path, monkeypatch):
+    vcf = tmp_path / "calls.vcf"
+    vcf.write_text(
+        "##fileformat=VCFv4.2\n"
+        '##INFO=<ID=SVTYPE,Number=1,Type=String,Description="Type">\n'
+        '##INFO=<ID=END,Number=1,Type=Integer,Description="End">\n'
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        "1\t205\tcomplex1\tN\t<DEL/INV>\t.\tPASS\tSVTYPE=DEL/INV;END=254\n")
+    models = [coding_model("coding"), coding_model("other", start=3)]
+    monkeypatch.setattr(StructuralVariant, "exon_contexts", lambda self: call(models=models).exon_contexts())
+    reads = [record(name, "1", 122, "18M3I360N18M", A+"TAA"+B) for name in ["one", "two"]]
+    bam = write_bam(tmp_path / "stop.bam", reads)
+    table = tmp_path / "out.tsv"
+    commands.run(["cpx-rna", "--proteins", "--genome", "GRCh38", "--vcf", str(vcf),
+                  "--bam", str(bam), "--output", str(table)])
+    rows = pd.read_csv(table, sep="\t")
+    assert list(rows.transcript_id) == ["coding", "other"]
+    assert list(rows.path_number) == [1, 1]
+    assert list(rows.spanning_fragments) == [2, 2]
+    assert rows.iloc[0].amino_acids == "VVQLTS"
+    assert rows.iloc[0].ends_with_stop_codon and rows.iloc[0].coding_end == 18
+
+
+def test_synthetic_change_after_real_znf141_start(tmp_path, monkeypatch):
+    # The last three bases of the left anchor are the real ATG. Insert an
+    # alanine codon into synthetic reads at the following splice junction.
+    genome = EnsemblRelease(87)
+    variant = StructuralVariant("4", 340000, "CPX", end=340010, genome=genome)
+    monkeypatch.setattr(SequenceData, "load_or_create_fasta_dictionary",
+                        lambda *a, **kw: pytest.fail("translation loaded the entire transcriptome"))
+    sequence = "TTCAGAAGTGGGGAAATG" + "GCC" + "GAACTCTTAACATTCAGG"
+    header = pysam.AlignmentHeader.from_references(["4"], [190214555])
+    reads = [pysam.AlignedSegment.fromstring(
+        f"{name}\t0\t4\t337969\t60\t18M3I5795N18M\t*\t0\t0\t{sequence}\t{'I' * len(sequence)}", header)
+        for name in ("a", "b")]
+    with pysam.AlignmentFile(write_bam(tmp_path / "change.bam", reads, header)) as bam:
+        path, = reconstruct_cpx_rna(bam, variant)["paths"]
+    assert {c["transcript_id"] for c in path["protein_candidates"]} == {
+        "ENST00000240499", "ENST00000505939", "ENST00000512994"}
+    for product in path["protein_candidates"]:
+        assert product["coding_start"] == 15
+        assert product["amino_acids"] == "MAELLTFR"
+        assert product["reference_amino_acids"] == "MELLTFR"
