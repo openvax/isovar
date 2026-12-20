@@ -800,20 +800,42 @@ def sv_path_section(ctx, path, task, heading):
         return [KeepTogether(story)]
     paths = {r["path_number"]: r for r in rows if r["row_type"] == "path"}
     joins = [r for r in rows if r["row_type"] == "junction"]
+
+    def window_cell(row, name):
+        count = row[name + "_fragments"]
+        reason = row[name + "_unassessed"]
+        if count or reason:
+            return count or reason.replace("_", " ")
+        return "—" if row["support_scope"] else "N/A"
+
     ranked = sorted(joins, key=lambda r: (
-        not bool(r["support_scope"]), r["relation"] != "splice_ambiguous_event_junction", -int(r["both_fragments"] or 0),
+        not (r["support_scope"] and r["relation"] in ADJACENCY_JOIN_RELATIONS),
+        r["relation"] != "splice_ambiguous_event_junction", not bool(r["support_scope"]),
+        -int(r["both_fragments"] or 0),
         -max(int(r[x + "_fragments"] or 0) for x in ("upstream", "downstream")),
         -int(r["junction_fragments"] or 0), -int(r["direct_fragments"])))
     shown = ranked[:6]
     if joins:
-        story.append(p(f"Showing {len(shown)} of {len(joins)} junctions on {len(paths)} retained paths. "
-                       "Direct counts refer to the join. Exact counts require one read to match the local "
-                       "sequence and placement. Upstream, downstream and both include the nearest annotated "
-                       "splices. A dash means unavailable. Counts can overlap.", "Small"))
+        caption = f"Showing {len(shown)} of {len(joins)} junctions on {len(paths)} retained paths. "
+        if len(joins) > len(shown):
+            # Count windows, never add overlapping fragment counts across paths.
+            outcomes = Counter()
+            for row in joins:
+                if row["junction_fragments"]:
+                    outcomes["Exact match" if int(row["junction_fragments"]) else "No match"] += 1
+                elif row["junction_unassessed"]:
+                    outcomes[row["junction_unassessed"].replace("_", " ").capitalize()] += 1
+            if outcomes:
+                summary = " · ".join(f"{reason} {n}" for reason, n in outcomes.most_common())
+                caption += f"<b>Local windows across all paths</b> &nbsp; {escape(summary)}.<br/>"
+        story.append(p(caption + "Direct counts cover the join. Exact counts require one read matching sequence "
+                       "and placement. Upstream, downstream and both include the nearest annotated splices. "
+                       "Zero means no match in scope. A dash marks a missing splice. N/A means no assessment "
+                       "was reported. Counts can overlap.", "Small"))
         story.append(table(("Path", "Junction", "Direct", "Exact", "Upstream", "Downstream", "Both"),
-            [(r["path_number"], r["relation"].replace("_", " "),
-              *(r[key + "_fragments"] or "—" for key in ("direct", "junction", "upstream", "downstream", "both")))
-             for r in shown], (34, 157, 48, 46, 78, 93, 54), split_rows=True))
+            [(r["path_number"], r["relation"].replace("_", " "), r["direct_fragments"],
+              *(window_cell(r, key) for key in ("junction", "upstream", "downstream", "both")))
+             for r in shown], (34, 131, 41, 76, 76, 76, 76), split_rows=True))
         contexts = []
         for row in shown:
             sequence = paths[row["path_number"]]["sequence"]

@@ -255,7 +255,10 @@ def sv_junction_windows(path, positions, annotated, anchor, *, scope):
         Windows by event interval. An absent splice has no window. An
         incomplete window has an explicit reason and no fragment count.
     """
-    events = [j for j in path["junctions"] if not j["annotated"] and j["relation"] in ADJACENCY_JOIN_RELATIONS]
+    # An exact RNA match can also support ordinary splicing. Keep this
+    # reporting rule separate from evidence for the DNA adjacency.
+    relations = (*ADJACENCY_JOIN_RELATIONS, "splice_ambiguous_event_junction")
+    events = [j for j in path["junctions"] if not j["annotated"] and j["relation"] in relations]
     if not events:
         return {}
     splices = [j for i, j in path_breaks(positions)

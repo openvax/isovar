@@ -365,3 +365,44 @@ def test_same_event_in_two_libraries_keeps_distinct_figures_and_fastas(tmp_path,
     directories = [tmp_path / 'out/figures/sample/fusions' / task for task in ('fusion', 'second')]
     assert all((directory / 'proteins.fasta').exists() for directory in directories)
     assert file_sha256(directories[0] / 'coverage.png') != file_sha256(directories[1] / 'coverage.png')
+
+
+def test_sv_path_pdf_distinguishes_zero_unassessed_and_absent_splices(tmp_path):
+    import csv
+    from types import SimpleNamespace
+
+    from pypdf import PdfReader
+    from reportlab.platypus import SimpleDocTemplate
+
+    from isovar.cohort_pdf import _build_cohort_styles, sv_path_section
+
+    # A high direct count on an ambiguous join must not displace a linked join.
+    base = dict(path_number="1", event_id="sv", status="event_linked_candidates", limitations="",
+                frame_status="unresolved", query_start="20", query_end="20", support_scope="built_direct_observations",
+                row_type="junction", sequence="", relation="", direct_fragments="", junction_fragments="",
+                junction_unassessed="", upstream_fragments="", upstream_unassessed="",
+                downstream_fragments="", downstream_unassessed="", both_fragments="", both_unassessed="")
+    rows = [dict(base, row_type="path", sequence="ACGT" * 10),
+            dict(base, relation="splice_ambiguous_event_junction", direct_fragments="4",
+                 junction_unassessed="unplaced_flank"),
+            dict(base, relation="breakpoint_junction", direct_fragments="2", junction_fragments="0"),
+            dict(base, relation="regional_novel_junction", direct_fragments="7", support_scope="")]
+    # Older regional rows have no window assessment. Include enough to
+    # exercise the six-row preview without inventing any exact counts.
+    for i in range(1, 5):
+        rows.append(dict(rows[3], query_start=str(i), query_end=str(i)))
+    tsv = tmp_path / "paths.tsv"
+    with tsv.open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(base), delimiter="\t")
+        writer.writeheader()
+        writer.writerows(rows)
+    _, p, table, _ = _build_cohort_styles()
+    story = sv_path_section(SimpleNamespace(p=p, table=table), tsv, {"source_id": "sample"}, p("Joins"))
+    pdf = tmp_path / "joins.pdf"
+    SimpleDocTemplate(str(pdf)).build(story)
+    text = " ".join(PdfReader(pdf).pages[0].extract_text().split())
+    assert text.index("breakpoint junction") < text.index("splice ambiguous event junction")
+    assert "breakpoint junction 2 0 — — —" in text
+    assert "splice ambiguous event junction 4 unplaced flank — — —" in text
+    assert "regional novel junction 7 N/A N/A N/A N/A" in text
+    assert "Unplaced flank 1" in text and "No match 1" in text
