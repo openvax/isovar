@@ -22,7 +22,7 @@ def coverage(manifest, sources, outcomes, headers):
             gid = target["geometry_id"]
             row = dict(source_id=sid, nomination=name, geometry_id=gid)
             if gid is None:
-                row.update(status="unresolved_geometry", views={})
+                row.update(status="no_reconstruction_target", views={})
             elif sid not in headers:
                 row.update(status="pending_header", views={})
             elif headers[sid]["status"] != "ready":

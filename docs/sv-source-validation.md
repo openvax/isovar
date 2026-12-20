@@ -18,6 +18,15 @@ adjacency. `sv_source_report` creates the same JSON returned by the CLI. States
 are `resolved_adjacency`, `unresolved` and `invalid`. They describe the input
 definition, not RNA coverage, translation or tumor specificity.
 
+A **breakpoint position** locates a boundary on the reference. A **breakend**
+also specifies which side of the boundary is retained. A **genomic adjacency**
+specifies which two oriented DNA ends join, as defined in
+[VCF 4.5 §5.4](https://samtools.github.io/hts-specs/VCFv4.5.pdf).
+The **reconstruction target** is the input to an RNA search. Isovar can use
+a single breakend when its partner is unknown. A splice junction joins RNA
+segments and by itself cannot establish a genomic adjacency.
+See [SV RNA reconstruction](sv-rna.md) for the evidence reported per path.
+
 `pcr_validation` is true, false or null. Null means no recorded PCR result. The
 source filename and number of callers never change that value. Supplied sample
 genotypes remain intact, including a benchmark nomination with genotype `0/0`.

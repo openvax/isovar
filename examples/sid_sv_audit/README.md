@@ -6,7 +6,7 @@ restore original regional inputs and compare completed SV reconstructions from
 any directory, without depending on this example runner's original paths.
 
 This runner freezes all shared SV nominations and the broader fusion survey,
-then reconstructs each retained-flank geometry in both directions for each RNA
+then reconstructs each reconstruction target in both directions for each RNA
 processing product. It calls Isovar's existing reconstruction and ORF exporter.
 No caller-support, gene-expression or protein-coding filter removes targets.
 The audit seeds event-related paths, including compatible junctions and
@@ -16,16 +16,18 @@ the same context reads and overlap assembly. Skipped seeds are still reported.
 
 The pinned October 2, 2026 inventory in `data/` contains:
 
-- 637 shared SV nominations, including 120 unresolved geometries;
-- 1,621 fusion calls representing the website's 1,271 surveyed junctions;
-- 1,493 distinct retained-flank geometries across both inputs;
-- 913 alignment products, each with a scope decision and original metadata;
+- 637 shared SV nominations, including 120 without a reconstruction target,
+- 1,621 fusion calls representing the website's 1,271 surveyed junctions,
+- 1,493 distinct reconstruction targets across both inputs,
+- 913 alignment products, each with a scope decision and original metadata,
 - 77 candidate tumor RNA products, including unavailable and reprocessed files.
 
-The tumor matrix has **173,866 nomination/product pairs**. These are not
-independent mutations or libraries. Geometry grouping shares a query, not an
-allele verdict: inserted-sequence and caller differences remain in each original
-nomination. RNA-only calls are not promoted to DNA-confirmed SVs.
+The tumor matrix has **173,866 nomination/product pairs**. This runner groups
+nominations by two breakpoint positions and the side retained at each. Each
+such pair defines a reconstruction target (`geometry_id`) for both RNA views.
+Nominations sharing a target keep their original IDs, callers and inserted
+sequences. RNA-only calls remain RNA hypotheses. Isovar can also search from
+one breakend with an unknown partner outside this paired audit.
 
 ## Reproduce
 
@@ -94,9 +96,13 @@ acquisition or wall-time limit is an explicit outcome, not a negative RNA call.
 ## Read the results
 
 `coverage.json.gz` includes every intended nomination/product pair. A missing
-reconstruction keeps the audit incomplete. Unresolved geometry, incompatible
-reference builds and missing indexes are recorded as unassessable. Acquisition
-limitations remain separate from the reconstruction status.
+reconstruction keeps the audit incomplete. Since Isovar 2.17.1, a nomination
+with no assigned target has status and count key `no_reconstruction_target`
+(`unresolved_geometry` in earlier reports). It has no RNA views. Incompatible
+reference builds and missing indexes yield `not_assessable`. For a target
+with views, check each view separately. A `reconstruction_timeout` interrupted
+the search. A completed search with `no_candidate_paths` found no qualifying
+path within its limits. Acquisition limitations are recorded separately.
 `all_pairs_accounted` means every pair has a terminal outcome, including
 unassessable or limited outcomes; it does not certify unrestricted read recovery
 or biological absence. Reports reject mixed reference snapshots, engine versions

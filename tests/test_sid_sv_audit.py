@@ -118,6 +118,7 @@ def test_frozen_full_catalogue_and_source_denominator():
     sources = {n: s for n, s in manifest["sources"].items() if s["selection"]["cohort"] == "tumor_candidate"}
     ledger = coverage(manifest, sources, {}, {})
     assert ledger["expected_pairs"] == 173866
+    assert ledger["counts"]["no_reconstruction_target"] == 120 * 77
     assert len(ledger["rows"]) == ledger["expected_pairs"]
     assert not ledger["all_pairs_accounted"]
 
@@ -148,7 +149,7 @@ def test_source_scope_keeps_blood_separate_and_does_not_turn_a_path_into_metadat
     assert classify_source(blood)["cohort"] == "blood_control"
 
 
-def test_coverage_distinguishes_missing_work_from_unresolved_and_unavailable():
+def test_coverage_separates_missing_targets_pending_work_and_view_outcomes():
     manifest = dict(nominations={"a": dict(geometry_id="g"), "alias": dict(geometry_id="g"),
                                  "single": dict(geometry_id=None)}, geometries={"g": {}})
     sources = {"one": {}, "two": {}}
@@ -157,11 +158,20 @@ def test_coverage_distinguishes_missing_work_from_unresolved_and_unavailable():
     result = coverage(manifest, sources, outcomes, headers)
     assert result["expected_pairs"] == 6
     assert not result["all_pairs_accounted"]
-    assert result["counts"] == dict(pending_reconstruction=2, unresolved_geometry=2, not_assessable=2)
-    outcomes["one", "g", "reverse"] = dict(status="event_linked_candidates")
+    assert result["counts"] == dict(pending_reconstruction=2, no_reconstruction_target=2, not_assessable=2)
+    outcomes["one", "g", "reverse"] = dict(status="reconstruction_timeout")
     result = coverage(manifest, sources, outcomes, headers)
     assert result["all_pairs_accounted"]
     assert result["observed_geometry_views"] == 2  # Never count the alias again.
+    assert result["counts"] == dict(accounted=2, no_reconstruction_target=2, not_assessable=2)
+    rows = {(row["source_id"], row["nomination"]): row for row in result["rows"]}
+    for name in ("a", "alias"):
+        row = rows["one", name]
+        assert row["geometry_id"] == "g"
+        assert row["views"] == dict(forward="no_candidate_paths", reverse="reconstruction_timeout")
+    for source in sources:
+        assert rows[source, "single"] == dict(source_id=source, nomination="single", geometry_id=None,
+                                               status="no_reconstruction_target", views={})
     outcomes["extraneous", "g", "forward"] = dict(status="no_candidate_paths")
     with pytest.raises(ValueError, match="outside"):
         coverage(manifest, sources, outcomes, headers)

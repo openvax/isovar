@@ -94,7 +94,7 @@ def _gather_extenders(sequence, positions, index, need, used, carried, conflicts
     n = len(sequence)
     found = {(o.comparison_key, offset): (o, offset, members) for o, offset, members in carried
              if offset <= n - need and offset + len(o.sequence) > n}
-    grouped = index.grouped_overlapping(positions, n - need, n)
+    grouped = index.grouped_overlapping(positions, n - need, n, sequence=sequence)
     if getattr(index, 'sequence_overlaps', False):
         grouped += _sequence_overlapping(index, sequence, positions, need)
     for o, offset, members in grouped:

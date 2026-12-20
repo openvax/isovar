@@ -5,9 +5,12 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 
 from .read_identity import sam_record_id
-from .rna_observation import RnaObservationStore, alignment_gaps, alignment_insertions, build_segment_observations
+from .rna_observation import (
+    RnaObservationStore, alignment_gaps, alignment_insertions, build_segment_observations,
+    can_extend_alignment,
+)
 from .rna_path_assembly import SEQUENCE_BRIDGE_BASES
-from .rna_path_geometry import next_position, path_insertion_breaks, reverse_position
+from .rna_path_geometry import next_position, path_insertion_breaks, position_runs, reverse_position
 from .sv_rna_relations import LINKAGE_STATUSES
 
 MIN_RETAINED_INTRON_OVERHANG = 10
@@ -571,12 +574,39 @@ class SvObservationStore(RnaObservationStore):
 
     def __init__(self, *args, budget=None, **kwargs):
         self.budget = budget
-        super().__init__(*args, **kwargs)
         self.gaps = defaultdict(dict)
         self.gap_kinds = defaultdict(set)
         self.exon_clipped = set()
         self.retained_introns = defaultdict(set)
         self.track_insertions = False
+        self.deferred = set()
+        self.adjacency_segments = set()
+        self.ranked_windows = {}
+        super().__init__(*args, **kwargs)
+
+    def grouped_overlapping(self, positions, lo, hi, *, sequence=None):
+        """Defer impossible extenders without admitting lower-ranked replacements."""
+        if (sequence is None or self.budget is None or not self.collector.use_soft_clipped_bases
+                or self.collector.sequence_views_enabled or self.sequence_overlaps
+                or self.track_insertions or self.retained_introns):
+            return super().grouped_overlapping(positions, lo, hi)
+        window = positions[lo:hi]
+        if window not in self.ranked_windows:
+            runs = position_runs(window)
+            self.ranked_windows[window] = runs, self.overlap_candidates(runs)
+        runs, candidates = self.ranked_windows[window]
+        # Branches can share this terminal window but differ upstream. Only the
+        # ranking is reusable. Always retest a deferred record on a new branch.
+        possible = []
+        for identity in candidates:
+            records = self.groups[identity]
+            if len(records) == 1 and identity not in self.built and identity not in self.adjacency_segments:
+                self.budget.check()
+                if not can_extend_alignment(records[0], sequence, positions, runs, lo):
+                    self.deferred.add(identity)
+                    continue
+            possible.append(identity)
+        return [(o, lo + offset, members) for o, offset, members in self.build_overlap_groups(runs, possible)]
 
     def build(self, identity):
         if self.budget is None or identity in self.built:
@@ -607,6 +637,7 @@ class SvObservationStore(RnaObservationStore):
         return observations
 
     def _register(self, identity, observations):
+        self.deferred.discard(identity)
         super()._register(identity, observations)
         if self.track_insertions:
             for o in observations:
@@ -646,6 +677,10 @@ class SvObservationStore(RnaObservationStore):
                 classes = [classify_join(event, annotated, *join, len(inserted), kind) for join in oriented]
                 uses = [use for use, _ in classes]
                 if "annotated" in uses:
+                    # An annotated join can also support the nominated adjacency.
+                    # Its evidence is pooled across different breakpoint assignments.
+                    if any(relation == "breakpoint_junction" for _, relation in classes):
+                        self.adjacency_segments.add(identity)
                     for (use, relation), join in zip(classes, oriented):
                         if use == "annotated" and relation:
                             competing[join].add(identity[:2])
@@ -675,11 +710,17 @@ class SvObservationStore(RnaObservationStore):
                 self.exon_clipped.add(identity)
         return now, lazy, competing
 
-    def join_segments(self, left, right):
-        """Segments whose own path makes this join: built ones plus never-built single records.
+    def join_support(self, left, right):
+        """Return direct observations and all original segments making this join.
 
-        A built segment without the join (a failed build, or a trimmed read
-        end) does not count.
+        A failed extension can still witness a junction despite noise elsewhere.
+        Build its observations once, under the same budget, when citing this join.
+        Other unbuilt single records contribute CIGAR counts as before. Failed
+        builds and trimmed ends without the join do not count.
         """
-        unbuilt = set(self.gaps.get((left, right), ())) | set(self.gaps.get((reverse_position(right), reverse_position(left)), ()))
-        return {o.identity for o, *_ in self.joins.get((left, right), ())} | {i for i in unbuilt if i not in self.built}
+        opposite = reverse_position(right), reverse_position(left)
+        segments = set(self.gaps.get((left, right), ())) | set(self.gaps.get(opposite, ()))
+        for identity in sorted(segments & self.deferred):
+            self.build(identity)
+        direct = self.joins.get((left, right), [])
+        return direct, {o.identity for o, *_ in direct} | (segments - self.built.keys())

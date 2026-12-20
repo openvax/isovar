@@ -1247,6 +1247,35 @@ def test_long_reads_show_the_atp5mg_kmt2a_join_is_read_through_ambiguous(tmp_pat
     assert result["status"] == "splice_ambiguous_candidates"
 
 
+def test_colo829_kinnex_discovers_four_sv3_witnesses_within_their_build_budget(tmp_path):
+    """Six original FLNC records, including two non-extending annotated splices."""
+    from isovar import SVSearchBudget
+
+    data = Path(__file__).parent / "data" / "colo829_whole_run"
+    with gzip.open(data / "ensembl87_cnih3_models.json.gz") as handle:
+        references = [FusionReference(**model) for model in json.load(handle)["models"]]
+    subset = data / "SMAFI23EHXSO.sv3.bam"
+    index = str(tmp_path / "subset.bai")
+    pysam.index("-o", index, str(subset))
+    budget = SVSearchBudget(flank=10000, max_query_bases=16749)
+    with pysam.AlignmentFile(subset, index_filename=index) as bam:
+        result = reconstruct_sv_rna(
+            bam, event_id="COLO829_SOMATIC_SV3_DEL", reference_name="GRCh38",
+            donor=FusionBreakpoint("chr1", 224595102, "+"), acceptor=FusionBreakpoint("chr1", 224598323, "+"),
+            regions=[], references=references, sample_id="COLO829", source="SMAFI23EHXSO",
+            event_provenance={"vcf": "colo829-sv-grch38.vcf"}, include_regional_candidates=False,
+            read_collector=ReadCollector(use_soft_clipped_bases=True), budget=budget)
+    assert result["status"] == "splice_ambiguous_candidates"
+    assert budget.query_bases == 16749 and budget.read_groups == 4
+    assert len(result["paths"]) == 2
+    for path in result["paths"]:
+        assert not path["translations"]
+        join, = path["junctions"]
+        assert join["breakpoint_assignment"] == [5, -4]
+        assert {result["observations"][key]["identity"][1].split("/")[1]
+                for key in join["direct_observations"]} == {"36836605", "133366050", "159716678", "231344363"}
+
+
 def test_colo829_sv3_bounded_discovery_keeps_placed_join(tmp_path):
     """The selected-site alignments support the junction but do not supply its frame."""
     from isovar import SVSearchBudget, assess_sv_rna_junction

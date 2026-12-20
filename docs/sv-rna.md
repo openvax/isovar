@@ -2,9 +2,17 @@
 
 `isovar sv-rna` asks: *given a structural variant called from DNA, what RNA
 sequences do the reads actually show around it, and could any of them encode a
-new protein?* It searches an indexed RNA BAM around the two breakpoints,
+new protein?* It searches an indexed RNA BAM around the supplied breakpoints,
 assembles the RNA paths the reads support, and reports each path's junctions,
 reading frames and candidate proteins, together with the evidence behind them.
+
+A reconstruction target can be a single breakend, even if the partner is
+unknown. Each breakend specifies a breakpoint position and which side is
+retained. A [genomic adjacency](sv-source-validation.md) identifies the two
+DNA ends that join. In an RNA alignment, a reference skip (CIGAR `N`, see
+[SAM §1.4](https://samtools.github.io/hts-specs/SAMv1.pdf)) can represent a
+splice junction. Ordinary splicing can explain such a skip even when its
+endpoints lie close to both DNA breakpoints.
 
 Use it when you have an SV call but not a fusion transcript. If you already have
 a sequence-resolved fusion transcript from another tool, validate it with
@@ -978,7 +986,7 @@ writes these rows directly.
 
 ## Compare an observed junction across libraries
 
-Isovar 2.17.0, 2026-12-20
+Isovar 2.17.1, 2026-12-20
 
 Use `assess_sv_rna_junction` when a first library supplies a retained RNA
 path and a second aligner may place the same bases differently. Select the
@@ -1043,32 +1051,44 @@ a CNIH3 protein, a causal DNA event or tumor specificity.
 The tumor scan examined 15,216,731 query bases and built placement
 evidence for 16,749. A 1 kb flank found the same four reads. The controls
 had much lower regional coverage. This targeted comparison requires a
-previously observed sequence. The separate 10 kb de novo search still
-reaches its query-base limit. See [Isovar #885](https://github.com/openvax/isovar/issues/885).
+previously observed sequence. For discovery from Kinnex reads alone,
+see the next section. The targeted comparison is described in [Isovar #885](https://github.com/openvax/isovar/issues/885).
 
 ### Discover the SV3 sequence without the Illumina path
 
-For an explicitly budgeted two-breakpoint search, Isovar now tries
+For an explicitly budgeted two-breakpoint search, Isovar tries
 supported, unannotated splice-ambiguous junctions near both breakpoints
 before more distant ambiguous splices. It uses the existing
 `max_breakpoint_shift` on both sides and preserves support order within
 each group. Direct event seeds still run first. Proximity changes search
 order only. It supplies no evidence of a rearrangement.
 
-In a Kinnex-only replay of SV3 the four-read skip previously ranked 43rd
-among 65 deferred ambiguous joins. With `include_regional_candidates=False`,
-soft clips enabled and the default 100-path cap, these settings for
-`reconstruct_sv_rna` recovered two paths containing the 319-base window.
-The Illumina sequence was used only to evaluate the output.
+In the COLO829T Kinnex FLNC replay (SMAFI23EHXSO), the four-read skip
+previously ranked 43rd among 65 deferred ambiguous joins. The search used
+CNIH3 Ensembl 87 models, GRCh38 chr1 boundaries 224595102 and 224598323,
+`include_regional_candidates=False`, `ReadCollector(use_soft_clipped_bases=True)`,
+and `SVSearchBudget(flank=10000)`. The default limits of 100 paths, 200
+extension segments and 5,000,000 query bases remained in effect. Only after
+discovery did we compare each path to the 319-base Illumina window.
 
-| Search flank | Assembly setting | Query bases built |
-| --- | --- | ---: |
-| 1 kb | Default regional extension | 3,928,157 |
-| 10 kb | `assemble=False` | 1,226,261 |
-| 10 kb | `max_extension_segments=25` | 1,714,535 |
+| Isovar | Flank | Record scans | Query bases built | Matching paths |
+| --- | ---: | ---: | ---: | ---: |
+| 2.17.0 | 10 kb | 25,692 | 4,999,550 | Unassessed |
+| 2.17.0, diagnostic 9 million base limit | 10 kb | 25,692 | 6,135,856 | 22 |
+| 2.17.1 | 10 kb | 25,692 | 4,175,357 | 22 |
+| 2.17.0 | 1 kb | 6,099 | 3,928,157 | 2 |
+| 2.17.1 | 1 kb | 6,099 | 2,414,262 | 2 |
 
-The two paths share four original reads and remain splice-ambiguous.
-No annotated translation was recovered. Each run reached the path cap,
-so some alternatives remain unexplored. The narrower extension setting
-limits the number of reads considered per path end. Its effect on
-other loci has not been established.
+The 10 kb replay retained all 100 paths from the diagnostic run, with the
+same original observations, competing splice evidence and limits. The 22
+matching paths share **four original reads**. All remain splice-ambiguous
+and none has an annotated translation. The path and segment limits still
+leave alternatives unexplored. An exhausted search remains unassessed.
+
+In 2.17.1, budgeted extension can check a single untrimmed alignment
+against the current path before building a per-base observation. The
+search ranks and caps segments first. A mismatch leaves its slot unused
+and another branch can reconsider the read. A read with a mismatch can
+still directly support a retained junction. Building that evidence counts
+against the same budget. The optimization reduces observation construction,
+while the BAM scan count stays the same. See [Isovar #888](https://github.com/openvax/isovar/issues/888).

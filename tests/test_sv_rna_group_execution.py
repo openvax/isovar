@@ -7,6 +7,7 @@ from hashlib import sha256
 import pysam
 import pytest
 
+from isovar.fusion import FusionBreakpoint
 from isovar.read_collector import ReadCollector
 from isovar.read_identity import segment_identity
 from isovar.read_lineage import ReadLineage
@@ -14,7 +15,7 @@ from isovar.rna_library import original_library_context
 from isovar.rna_observation import ObservationGeometryCache, _segment_path
 from isovar.rna_path_geometry import overlap_offsets, position_runs
 from isovar.sv_rna_collection import SVBudgetExceeded, SVSearchBudget
-from isovar.sv_rna_event import SvObservationStore
+from isovar.sv_rna_event import OrientedAdjacency, SvObservationStore
 from isovar.sv_rna_witnesses import junction_interval_witnesses
 from tests.test_sv_rna import HEADER, record, write_bam
 from tests.test_sv_rna_orfs import inputs
@@ -76,6 +77,51 @@ def test_grouped_geometry_keeps_the_original_overlap_cap_and_ties():
     reverse = tuple(('1', q, '-') for q in range(109, 99, -1))
     found = store.overlapping(reverse, 0, len(reverse))
     assert {store.observations[key].identity[1] for key, _ in found} == {'a-long', 'b-long', 'terminal-gap'}
+
+
+@pytest.mark.parametrize("strand", ["+", "-"])
+def test_capped_extension_reconsiders_same_window_on_a_different_branch(strand):
+    # The top-ranked segment agrees only on the second branch. Its competitor
+    # would extend the first branch if filtering incorrectly freed a cap slot.
+    competitor = "A" * 14 + "C" + "A" * 25 if strand == "+" else "A" * 25 + "G" + "A" * 14
+    reads = [record("first", "1", 100, "40M", "A" * 40, flag=16),
+             record("second", "1", 100, "40M", competitor)]
+    budget = SVSearchBudget(flank=1000, max_query_bases=40)
+    store = SvObservationStore(reads, ReadCollector(use_soft_clipped_bases=True), 1,
+                               HEADER.to_dict(), "sample", "source", budget=budget)
+    order = range(110, 130) if strand == "+" else range(129, 109, -1)
+    positions = tuple(("1", q, strand) for q in order)
+    bases = ("A" if strand == "+" else "T") * 20
+    other = bases[:4] + "C" + bases[5:]
+    assert not store.grouped_overlapping(positions, 10, 20, sequence=other)
+    misplaced = (("1", 50, strand),) + positions[1:]
+    assert not store.grouped_overlapping(misplaced, 10, 20, sequence=bases)
+    assert store.limited and budget.query_bases == 0
+    (observation, offset, _), = store.grouped_overlapping(positions, 10, 20, sequence=bases)
+    assert observation.identity[1] == "first" and offset == -10
+    assert budget.query_bases == 40
+
+
+def test_deferred_noisy_read_still_witnesses_retained_join_under_budget():
+    read = record("noisy", "1", 100, "10M30N10M", "C" + "A" * 19)
+    event = OrientedAdjacency(FusionBreakpoint("2", 100, "+"), None, 5, set(), 0)
+    positions = tuple(("1", q, "+") for q in [*range(100, 110), *range(140, 145)])
+    for limit in (20, 19):
+        budget = SVSearchBudget(flank=1000, max_query_bases=limit)
+        store = SvObservationStore([read], ReadCollector(use_soft_clipped_bases=True), 1,
+                                   HEADER.to_dict(), "sample", "source", budget=budget)
+        store.classify(event, set(), lambda _: False)
+        assert not store.grouped_overlapping(positions, 10, 15, sequence="A" * 15)
+        assert budget.query_bases == 0
+        if limit == 19:
+            with pytest.raises(SVBudgetExceeded, match="query_base_limit"):
+                store.join_support(positions[9], positions[10])
+            continue
+        for join in ((positions[9], positions[10]), (("1", 140, "-"), ("1", 109, "-"))):
+            direct, segments = store.join_support(*join)
+            assert segments == {segment_identity(read)}
+            assert [(o.identity, kind) for o, _, _, kind in direct] == [(segment_identity(read), "N")]
+            assert budget.query_bases == 20
 
 
 def test_array_coverage_matches_original_segment_ranking_across_spliced_windows():
