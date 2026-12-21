@@ -330,3 +330,102 @@ def count_sv_junction_windows(sequence, positions, support, observations):
                     row["example_observation"] = obs.key
                 break
         row["fragments"] += len(fragments)
+
+
+def _placed_flank(positions, boundary, step, anchor):
+    """Extend past local insertions until the outer anchor is fully placed."""
+    run = 0
+    indices = range(boundary, len(positions)) if step == 1 else range(boundary - 1, -1, -1)
+    for q in indices:
+        run = run + 1 if positions[q] is not None else 0
+        boundary += step
+        if run == anchor:
+            return boundary
+    return None
+
+
+def _best_extensions(sequence, positions, joins, interval, window, stop, step, *, splice):
+    """Keep the two furthest exact extensions from distinct fragments."""
+    left, right = interval
+    start, end = window
+    best = {}
+    for obs, i, j, kind in joins.get((positions[left - 1], positions[right]), ()):
+        if j - i - 1 != right - left or (splice and kind not in ("N", "split")):
+            continue
+        shift = i + 1 - left
+        if (start + shift < 0 or end + shift > len(obs.sequence)
+                or obs.sequence[start + shift:end + shift] != sequence[start:end]
+                or obs.positions[start + shift:end + shift] != positions[start:end]):
+            continue
+        reach = end if step == 1 else start
+        while step * (stop - reach) > 0:
+            q = reach if step == 1 else reach - 1
+            k = q + shift
+            if (not 0 <= k < len(obs.sequence) or sequence[q] not in "ACGT"
+                    or sequence[q] != obs.sequence[k] or positions[q] != obs.positions[k]):
+                break
+            reach += step
+        # The opposite witness can rule out at most one fragment. Avoid
+        # storing or pairing all the reads spanning a high-depth splice.
+        rank = (step * reach, obs.key)
+        if obs.fragment not in best or rank > best[obs.fragment]:
+            best[obs.fragment] = rank
+            if len(best) > 2:
+                del best[min(best, key=best.__getitem__)]
+    return [(fragment, step * rank, key) for fragment, (rank, key) in best.items()]
+
+
+def _splice_transcripts(sequence, positions, models, start, end):
+    """Require the entire splice anchor in one supplied transcript orientation."""
+    bases = sequence[start:end]
+    placement = positions[start:end]
+    for model in models:
+        offset = model.offsets.get(positions[start])
+        if (offset is not None and model.positions[offset:offset + len(bases)] == placement
+                and model.reference.sequence[offset:offset + len(bases)] == bases):
+            yield model.reference.transcript_id
+
+
+def splice_overlaps(sequence, positions, windows, models, joins, min_overlap):
+    """Find two-fragment paths from a model splice to a placed RNA join.
+
+    Only already built discovery observations are eligible. Each endpoint
+    must have its own exact witness. The overlap lies strictly between the
+    two joins. These examples never enter single-read counts or frame calls.
+    """
+    for (left, right), support in windows.items():
+        anchor = support["anchor_bases"]
+        for side in ("upstream", "downstream"):
+            splice = support[side + "_splice"]
+            if splice is None or splice < anchor or splice + anchor > len(sequence):
+                continue
+            a, b = splice - anchor, splice + anchor
+            transcripts = sorted(_splice_transcripts(sequence, positions, models, a, b))
+            if not transcripts:
+                continue
+            start = _placed_flank(positions, left, -1, anchor)
+            end = _placed_flank(positions, right, 1, anchor)
+            if start is None or end is None or set(sequence[a:b] + sequence[start:end]) - set("ACGT"):
+                continue
+            upstream = side == "upstream"
+            # Each observation must independently cover its own anchor.
+            # Overlapping anchor windows are outside this two-tile search.
+            if (upstream and b > start) or (not upstream and end > a):
+                continue
+            step = 1 if upstream else -1
+            spliced = _best_extensions(sequence, positions, joins, (splice, splice), (a, b),
+                                       left if upstream else right, step, splice=True)
+            if not spliced:
+                continue
+            direct = _best_extensions(sequence, positions, joins, (left, right), (start, end),
+                                      splice, -step, splice=False)
+            pairs = [(step * (s - d), sk, dk, min(s, d), max(s, d))
+                     for sf, s, sk in spliced for df, d, dk in direct if sf != df]
+            for overlap, sk, dk, lo, hi in sorted(pairs, reverse=True):
+                if overlap < min_overlap or sum(p is not None for p in positions[lo:hi]) < min_overlap:
+                    continue
+                yield dict(scope="bounded_discovery", side=side, junction_interval=[left, right],
+                           splice=splice, transcript_ids=transcripts,
+                           query_interval=[min(a, start), max(b, end)], overlap_interval=[lo, hi],
+                           splice_observation=sk, junction_observation=dk)
+                break

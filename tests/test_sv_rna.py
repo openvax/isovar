@@ -1247,18 +1247,16 @@ def test_long_reads_show_the_atp5mg_kmt2a_join_is_read_through_ambiguous(tmp_pat
     assert result["status"] == "splice_ambiguous_candidates"
 
 
-@pytest.mark.parametrize("dense", [False, True])
-def test_colo829_kinnex_discovers_four_sv3_witnesses(tmp_path, dense):
-    """Six original FLNC records, including two non-extending annotated splices."""
+def kinnex_sv3(tmp_path, dense, name, query_bases):
     from isovar import SVSearchBudget
 
     data = Path(__file__).parent / "data" / "colo829_whole_run"
     with gzip.open(data / "ensembl87_cnih3_models.json.gz") as handle:
         references = [FusionReference(**model) for model in json.load(handle)["models"]]
-    subset = data / "SMAFI23EHXSO.sv3.bam"
+    subset = data / name
     index = str(tmp_path / "subset.bai")
     pysam.index("-o", index, str(subset))
-    budget = None if dense else SVSearchBudget(flank=10000, max_query_bases=16749)
+    budget = None if dense else SVSearchBudget(flank=10000, max_query_bases=query_bases)
     with pysam.AlignmentFile(subset, index_filename=index) as bam:
         result = reconstruct_sv_rna(
             bam, event_id="COLO829_SOMATIC_SV3_DEL", reference_name="GRCh38",
@@ -1266,9 +1264,19 @@ def test_colo829_kinnex_discovers_four_sv3_witnesses(tmp_path, dense):
             regions=[], references=references, sample_id="COLO829", source="SMAFI23EHXSO",
             event_provenance={"vcf": "colo829-sv-grch38.vcf"}, include_regional_candidates=False,
             read_collector=ReadCollector(use_soft_clipped_bases=True), budget=budget, dense_support=dense)
-    assert result["status"] == "splice_ambiguous_candidates"
     if budget is not None:
-        assert budget.query_bases == 16749 and budget.read_groups == 4
+        assert budget.query_bases == query_bases
+        assert budget.read_groups == result["observation_counts"]["built_reads"]
+    return result
+
+
+@pytest.mark.parametrize("dense", [False, True])
+def test_colo829_kinnex_discovers_four_sv3_witnesses(tmp_path, dense):
+    """Six original FLNC records, including two non-extending annotated splices."""
+    result = kinnex_sv3(tmp_path, dense, "SMAFI23EHXSO.sv3.bam", 16749)
+    assert result["status"] == "splice_ambiguous_candidates"
+    if not dense:
+        assert result["observation_counts"]["built_reads"] == 4
     assert len(result["paths"]) == 2
     for path in result["paths"]:
         assert not path["translations"]
@@ -1279,6 +1287,75 @@ def test_colo829_kinnex_discovers_four_sv3_witnesses(tmp_path, dense):
         assert "event_local_support" not in path
         assert {result["observations"][key]["identity"][1].split("/")[1]
                 for key in join["direct_observations"]} == {"36836605", "133366050", "159716678", "231344363"}
+
+
+@pytest.mark.parametrize("dense", [False, True])
+def test_colo829_sv3_links_two_original_fragments_without_transferring_a_frame(tmp_path, dense):
+    from isovar import sv_path_rows
+
+    name = "SMAFI23EHXSO.sv3-splice.bam"
+    with pysam.AlignmentFile(Path(__file__).parent / "data" / "colo829_whole_run" / name) as subset:
+        records = list(subset)
+    result = kinnex_sv3(tmp_path, dense, name, sum(r.query_length for r in records))
+    path, = [p for p in result["paths"] if p["sequence_evidence"].get("splice_overlaps")]
+    link, = path["sequence_evidence"]["splice_overlaps"]
+    assert link["scope"] == "bounded_discovery"
+    assert link["side"] == "upstream" and link["splice"] == 227
+    assert link["overlap_interval"] == [1198, 2285]
+    assert link["junction_interval"] == [7103, 7103]
+    assert "ENST00000471578" in link["transcript_ids"]
+    upstream, direct = [next(r for r in records if r.query_name == result["observations"][link[k]]["identity"][1])
+                        for k in ("splice_observation", "junction_observation")]
+    assert upstream.query_sequence[-1087:] == direct.query_sequence[:1087]
+    assert path["sequence"][:7551] == upstream.query_sequence + direct.query_sequence[1087:]
+    assert "TTTGCCCTGTTGTCAGGCCTATAGTAGAACTTCTTTTGGAGTTGCTTCTTATGGA" in direct.query_sequence
+    row, = [r for r in sv_path_rows(result) if r["upstream_overlap_bases"]]
+    assert row["upstream_splice_read"] == upstream.query_name
+    assert row["upstream_junction_read"] == direct.query_name
+    assert row["upstream_overlap_bases"] == 1087 and row["direct_fragments"] == 4
+    assert row["upstream_unassessed"] == "unplaced_flank" and row["upstream_fragments"] is None
+    assert row["relation"] == "splice_ambiguous_event_junction"
+    assert path["frame_status"] == "unresolved" and not path["translations"]
+
+
+@pytest.mark.parametrize("strand", ["+", "-"])
+def test_two_fragment_splice_overlap_is_distinct_from_single_read_support(tmp_path, strand):
+    s = Scenario(strand)
+    records = (aligned("first", s.sequence[:185], s.positions[:185])
+               + aligned("middle", s.sequence[150:450], s.positions[150:450])
+               + aligned("last", *antisense(s.sequence[400:], s.positions[400:])))
+    result = s.run(write_bam(tmp_path / "tiles.bam", records))
+    path, = result["paths"]
+    up, down = path["sequence_evidence"]["splice_overlaps"]
+    assert up["overlap_interval"] == [150, 185] and down["overlap_interval"] == [400, 450]
+    assert up["transcript_ids"] == ["D-201"] and down["transcript_ids"] == ["A-201"]
+    assert up["junction_observation"] == down["junction_observation"]
+    junction, = path["junctions"]
+    assert all(junction["path_support"]["windows"][name]["fragments"] == 0
+               for name in ("upstream", "downstream", "both"))
+    assert path["translations"]
+
+
+@pytest.mark.parametrize("case", ["mates", "deletion", "model_mismatch", "third_read_needed"])
+def test_splice_overlap_rejects_unsupported_links(tmp_path, case):
+    s = Scenario()
+    first = aligned("first", s.sequence[:185], s.positions[:185], flag=65 if case == "mates" else 0)
+    second = aligned("first" if case == "mates" else "second", s.sequence[150:450], s.positions[150:450],
+                     flag=129 if case == "mates" else 0)
+    donor = s.donor_ref
+    if case == "deletion":
+        first[0].cigarstring = first[0].cigarstring.replace("N", "D")
+    if case == "model_mismatch":
+        dna = donor.sequence
+        donor = replace(donor, sequence=dna[:100] + ("C" if dna[100] == "A" else "A") + dna[101:])
+    if case == "third_read_needed":
+        # A third read permits assembly, but only 29 bases link the endpoints.
+        first = aligned("first", s.sequence[:179], s.positions[:179])
+        first += aligned("bridge", s.sequence[120:220], s.positions[120:220])
+    result = s.run(write_bam(tmp_path / "negative.bam", first + second), references=[donor, s.acceptor_ref])
+    path, = result["paths"]
+    assert path["sequence"] == s.sequence[:450]
+    assert "splice_overlaps" not in path["sequence_evidence"]
 
 
 @pytest.mark.parametrize("dense", [False, True])

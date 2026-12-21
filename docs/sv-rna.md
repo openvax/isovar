@@ -1103,3 +1103,79 @@ and another branch can reconsider the read. A read with a mismatch can
 still directly support a retained junction. Building that evidence counts
 against the same budget. The optimization reduces observation construction,
 while the BAM scan count stays the same. See [Isovar #888](https://github.com/openvax/isovar/issues/888).
+
+## Trace an RNA junction to an annotated splice on two reads
+
+Isovar 2.18.0, 2026-12-20
+
+A single read may cover the SV junction and stop before reaching the
+nearest annotated splice. Look for two different fragments that overlap
+between those joins. The junction rows from `sv_path_rows(result)` and
+the cohort TSV give one example per side when available.
+
+| Upstream column | Meaning |
+| --- | --- |
+| `upstream_overlap_bases` | Length of the exact overlap on this path |
+| `upstream_splice_read` | Query name of the original read crossing the annotated splice |
+| `upstream_junction_read` | Query name of the original read crossing the event junction |
+| `upstream_splice_transcripts` | Supplied transcript IDs matching the splice anchor |
+
+The corresponding `downstream_` columns describe the other side. A blank
+means no example was reported. For precise identities, use the observation
+keys in the path's `sequence_evidence["splice_overlaps"]` to look up
+`result["observations"]`. Each link records the side, splice offset, event
+interval, covered interval and shared interval in zero-based, half-open
+RNA coordinates. The path row contains the sequence once.
+
+Both anchor windows must fit on the path without overlapping. The splice
+read must show a reference skip or split alignment. Its anchor must match
+a supplied transcript in sequence, placement and orientation for
+`min_anchor_bases` on both sides. The junction read must match the
+observed join including any unplaced bases. To find placed outer anchors
+around nearby insertions, this check extends the window until it has
+`min_anchor_bases` consecutive placed bases on each side. Every base and
+placement in the covered interval must agree with the path. The overlap
+between joins must include at least `min_overlap` placed bases.
+
+Isovar checks observations already built during discovery, including
+when dense support is enabled. It keeps the two furthest extensions from
+distinct fragments at each end. One fragment can exclude at most one
+partner at the other end. This bounds the comparison to four pairs per
+side without fetching more reads. Mates and alternative placements of one
+fragment cannot supply both ends. An example supports an assembled
+sequence hypothesis. It leaves single-read counts, phase, event linkage
+and reading-frame decisions unchanged.
+
+### COLO829 SV3 splice evidence
+
+In the 10 kb tumor Kinnex replay, 21 of the 22 paths containing the
+319-base Illumina sequence have an upstream two-fragment example.
+All 21 use **the same junction read** and together use nine different
+splice reads. The examples are alternatives. Their counts cannot be
+added as independent support.
+
+| GRCh38 chr1 skip boundaries | Paths | Exact overlap in bases |
+| --- | ---: | ---: |
+| 224566264 to 224583163 | 2 | 1,084 or 1,087 |
+| 224583267 to 224588360 | 3 | 1,082 or 1,084 |
+| 224587420 to 224588360 | 16 | 1,082 or 1,084 |
+
+On path `5f2942ced710590cb69c78af`, the last 1,087 bases of Kinnex
+read `95753954` match the first 1,087 bases of read `36836605` at
+RNA offsets [1198, 2285). The first read crosses the annotated splice
+at offset 227. The second contains the entire 319-base window including
+`CTATAGTAGAACTTCTTTT`. Together they reconstruct the first 7,551
+bases of this path. The [original records](https://github.com/openvax/isovar/tree/master/tests/data/colo829_whole_run)
+retain the full query names and alternative junction sequences.
+
+The splice matches Ensembl 87 CNIH3 transcripts ENST00000471578,
+ENST00000481095, ENST00000489556 and ENST00000492470. None supplies a
+CDS at that splice. The same splice occurs in the noncoding RefSeq
+[NR_136294.2](https://www.ncbi.nlm.nih.gov/nuccore/NR_136294.2).
+The five [CNIH3 coding RefSeq models](https://www.ncbi.nlm.nih.gov/gene/149111)
+and [GENCODE v49](https://www.gencodegenes.org/human/release_49.html)
+supply no overlapping coding exon for these paths. All four junction
+reads lack a direct CNIH3 exon anchor in the supplied models. Neither
+the 37- nor the 162-amino-acid exploratory ORF has an established frame.
+An intact mature transcript and translation remain unresolved
+in [Isovar #563](https://github.com/openvax/isovar/issues/563).

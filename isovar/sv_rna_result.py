@@ -243,6 +243,9 @@ def sv_path_rows(result):
         base[name + "_fragments"] = ""
         base[name + "_unassessed"] = ""
         base[name + "_observation"] = ""
+    for side in ("upstream", "downstream"):
+        for field in ("overlap_bases", "splice_read", "junction_read", "splice_transcripts"):
+            base[side + "_" + field] = ""
     rows = []
     for number, path in enumerate(result["paths"], 1):
         common = dict(base, row_type="path", path_number=number, path_id=path["path_id"],
@@ -263,6 +266,16 @@ def sv_path_rows(result):
                 row[name + "_fragments"] = window.get("fragments")
                 row[name + "_unassessed"] = window.get("unassessed")
                 row[name + "_observation"] = window.get("example_observation")
+            for link in path.get("sequence_evidence", {}).get("splice_overlaps", ()):
+                if link["junction_interval"] != junction["query_interval"]:
+                    continue
+                prefix = link["side"] + "_"
+                lo, hi = link["overlap_interval"]
+                row[prefix + "overlap_bases"] = hi - lo
+                for role in ("splice", "junction"):
+                    observation = result["observations"][link[role + "_observation"]]
+                    row[prefix + role + "_read"] = observation["identity"][1]
+                row[prefix + "splice_transcripts"] = ";".join(link["transcript_ids"])
             rows.append(row)
         for product in path["translations"]:
             rows.append(dict(common, row_type="translation", query_start=product["translation_start"],

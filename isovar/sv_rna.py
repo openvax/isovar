@@ -26,7 +26,7 @@ from .rna_observation import ObservationIndex, alignment_gaps
 from .rna_observation import RnaObservation as RnaObservation
 from .rna_path_assembly import extend_path_both_directions, supported_alternatives
 from .rna_path_geometry import interval_contains, merge_intervals
-from .sv_rna_witnesses import count_sv_junction_windows, sv_junction_windows
+from .sv_rna_witnesses import count_sv_junction_windows, splice_overlaps, sv_junction_windows
 from .sv_rna_collection import SVSearchBudget, collect_sv_records
 from .sv_rna_event import (
     MIN_RETAINED_INTRON_OVERHANG,
@@ -733,9 +733,15 @@ def _build_sv_path_results(
             junction_cache=junction_cache,
             splice_donors=collected.splice_donors,
         )
+        windows = sv_junction_windows(result, positions, collected.annotated, config.min_anchor_bases,
+                                      scope="built_direct_observations")
+        links = list(splice_overlaps(sequence, positions, windows, collected.models, store.joins, config.min_overlap))
+        if links:
+            result["sequence_evidence"]["splice_overlaps"] = links
+            for link in links:
+                for key in (link["splice_observation"], link["junction_observation"]):
+                    evidence[key] = store.observations[key]
         if not config.dense_support:
-            windows = sv_junction_windows(result, positions, collected.annotated, config.min_anchor_bases,
-                                          scope="built_direct_observations")
             for junction in result["junctions"]:
                 support = windows.get(tuple(junction["query_interval"]))
                 if support:
@@ -954,6 +960,8 @@ def reconstruct_sv_rna(bam, *, event_id, reference_name, donor, acceptor, region
     dict
         JSON-serializable exploratory candidates with independent sequence,
         frame and event-linkage evidence, original records and limitations.
+        When present, sequence_evidence["splice_overlaps"] gives two-fragment
+        examples from discovery, separate from single-observation counts.
         This is not the validated supplied-fusion result consumed by Vaxrank.
     """
     config = _validate_sv_rna_inputs(_SvConfig(
