@@ -35,6 +35,7 @@ from .protein_differences import (
 from .protein_sequence_helpers import distinct_reading_frame_protein_sequences
 from .read_identity import count_reads, fragment_ids
 from .variant_helpers import interbase_range_affected_by_variant_on_transcript
+from .variant_initiation import INITIATION_COLUMNS, initiation_columns, protein_initiation
 
 
 def _equivalent_indel_placements(reference, mutant):
@@ -527,6 +528,7 @@ class IsovarResult:
         d["top_protein_differences"] = (
             format_protein_differences(diff_summary) if diff_summary is not None else None
         )
+        d.update(initiation_columns(protein_initiation(self.top_protein_sequence)))
 
         ########################################################################
         # filters
@@ -581,7 +583,7 @@ class IsovarResult:
                "protein_sequence_contains_mutation", "protein_sequence_contains_deletion",
                "protein_sequence_matches_predicted_mutation_effect",
                "top_protein_difference_causes", "top_protein_difference_interactions",
-               "top_protein_differences", "passes_all_filters"])
+               "top_protein_differences", *INITIATION_COLUMNS, "passes_all_filters"])
         # A repeated key keeps its first position, as in to_record's dictionary.
         return list(dict.fromkeys(columns))
 

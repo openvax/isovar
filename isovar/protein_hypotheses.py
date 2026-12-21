@@ -40,6 +40,7 @@ from .transcript_edit_helpers import (
     categorize_transcript_assembly_edits_from_translation,
 )
 from .translation_helpers import starts_at_annotated_start_codon
+from .variant_initiation import INITIATION_COLUMNS, initiation_columns, translation_initiation
 
 SCHEMA = "isovar.protein_hypotheses.v2"
 COMPACT_SCHEMA = "isovar.protein_hypotheses.compact.v1"
@@ -165,6 +166,7 @@ def _translation(translation, event_id, evidence, known_variants, labels):
         translated_interval=[offset, offset + translated],
         variant_cdna_interval=[orf.variant_cdna_interval_start, orf.variant_cdna_interval_end],
         starts_at_annotated_start_codon=starts_at_annotated_start_codon(translation),
+        **translation_initiation(translation),
         reference_context=dict(
             strand=context.strand, transcript_ids=[t.id for t in transcripts],
             transcript_names=[getattr(t, "name", None) for t in transcripts],
@@ -576,7 +578,7 @@ _TSV_COLUMNS = (
     "single_read_span_evidence_set_id", "paired_template_span_fragments", "paired_template_span_evidence_set_id",
     "minimum_coding_fragment_depth", "coding_fully_tiled",
     "protein_hypotheses_complete",
-    *EVENT_SUPPORT_TSV_COLUMNS)
+    *EVENT_SUPPORT_TSV_COLUMNS, *INITIATION_COLUMNS)
 
 
 _SCORE_TSV_COLUMNS = ("protein_fractional_fragments", "protein_unique_support_fragments",
@@ -699,6 +701,7 @@ def protein_hypotheses_tsv_rows(export):
                     translated_end=translation["translated_interval"][1],
                     starts_at_annotated_start_codon=translation["starts_at_annotated_start_codon"],
                     context_transcript_ids=";".join(translation["reference_context"]["transcript_ids"]),
+                    **initiation_columns(translation),
                     **support_columns(translation["rna_support"], "translation_"),
                     translation_evidence_set_id=translation["rna_support"]["evidence_set_id"] or "",
                     annotation_comparison_status=annotation.get("status", "unresolved"),

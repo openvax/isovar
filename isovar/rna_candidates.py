@@ -48,6 +48,7 @@ from .rna_validation import (
     validate_translation,
 )
 from .sv_rna_orf_export import export_sv_rna_orfs
+from .variant_initiation import INITIATION_COLUMNS, consensus_initiation, initiation_columns
 from .variant_library_counts import VariantLibraryCounts
 from .variant_rna_orfs import variant_orf_translation_table
 
@@ -621,6 +622,7 @@ def _from_protein_hypotheses(result: Mapping[str, Any]) -> RNACandidateSet:
                         "observed_edits": deepcopy(primary_tr.get("observed_edits", [])),
                         "difference_summary": deepcopy(row.get("difference_summary")),
                         "translation_count": len(translations),
+                        **deepcopy(consensus_initiation(translations)),
                     },
                 )
             )
@@ -768,6 +770,7 @@ def _from_variant_rna_orfs(result: Mapping[str, Any]) -> RNACandidateSet:
                     "translation_table_source": row.get("translation_table_source"),
                     "annotation_comparison": deepcopy(row.get("annotation_comparison")),
                     "focal_allele_comparison": deepcopy(row.get("focal_allele_comparison")),
+                    **deepcopy(consensus_initiation([row])),
                 },
             )
         )
@@ -779,6 +782,7 @@ def _from_variant_rna_orfs(result: Mapping[str, Any]) -> RNACandidateSet:
             "orf_id": m["reference"].get("orf_id"),
             "state": m.get("state"),
             "reason": m.get("reason"),
+            **({"dna_initiation": deepcopy(m["dna_initiation"])} if "dna_initiation" in m else {}),
             "variant": deepcopy(result.get("variant")),
         }
         for m in models_list
@@ -1897,6 +1901,7 @@ RNA_CANDIDATES_TSV_COLUMNS: tuple[str, ...] = (
     "species",
     "translation_table",
     "reasons",
+    *INITIATION_COLUMNS,
 )
 
 
@@ -1987,6 +1992,7 @@ def rna_candidates_tsv_rows(candidate_set: RNACandidateSet) -> list[dict[str, An
             "species": cand.species or "",
             "translation_table": cand.translation_table,
             "reasons": ";".join(cand.reasons),
+            **initiation_columns(cand.origin),
         })
     return rows
 
@@ -2000,7 +2006,7 @@ def write_rna_candidates(
     source: str | None = None,
     library_counts: VariantLibraryCounts | None = None,
 ) -> dict[str, Path]:
-    """Write a serialized :class:`RNACandidateSet` JSON/JSON.gz (and optional TSV)."""
+    """Write CSV or TSV directly, or exchange JSON/JSON.gz with an optional TSV."""
     candidate_set = candidates_from_result(
         candidates_or_result,
         sample_id=sample_id,
@@ -2009,18 +2015,25 @@ def write_rna_candidates(
     )
     out_path = Path(path).expanduser()
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    write_json(out_path, candidate_set.to_dict())
-    written: dict[str, Path] = {"json": out_path}
-    if write_tsv:
-        tsv_path = rna_candidates_tsv_path(out_path)
-        with tsv_path.open("w", newline="") as handle:
-            writer = csv.DictWriter(
-                handle,
-                fieldnames=RNA_CANDIDATES_TSV_COLUMNS,
-                delimiter="\t",
-                lineterminator="\n",
-            )
-            writer.writeheader()
-            writer.writerows(rna_candidates_tsv_rows(candidate_set))
-        written["tsv"] = tsv_path
+    written = {}
+    extension = out_path.suffix.lower()
+    if extension in (".csv", ".tsv"):
+        table_path = out_path
+    else:
+        write_json(out_path, candidate_set.to_dict())
+        written["json"] = out_path
+        if not write_tsv:
+            return written
+        table_path = rna_candidates_tsv_path(out_path)
+        extension = ".tsv"
+    with table_path.open("w", newline="") as handle:
+        writer = csv.DictWriter(
+            handle,
+            fieldnames=RNA_CANDIDATES_TSV_COLUMNS,
+            delimiter="," if extension == ".csv" else "\t",
+            lineterminator="\n",
+        )
+        writer.writeheader()
+        writer.writerows(rna_candidates_tsv_rows(candidate_set))
+    written[extension[1:]] = table_path
     return written

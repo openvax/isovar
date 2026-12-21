@@ -59,7 +59,59 @@ antigen-isoform reconstructors and merges their normalized outputs into one
   contigs, or isoforms with zero candidates or search limitations are preserved
   in `candidate_set.unresolved` and `candidate_set.limitations`.
 
+## Interpret AUG predictions
+
+For small variants, Isovar scores the 11 RNA bases from −6 through +5 around
+the annotated or supplied start. The A of AUG is +1.
+[ORFdata](https://github.com/openvax/orfdata) looks up that sequence in
+[Noderer et al. (2014), Table S2](https://doi.org/10.15252/msb.20145136).
+The units describe relative mammalian reporter activity. Values can exceed
+100 and do not establish initiation or protein expression in the sample.
+
+| Column | Meaning |
+|---|---|
+| `initiation_efficiency` | Prediction for the reconstructed RNA |
+| `reference_initiation_efficiency` | Prediction after restoring only the focal reference allele on that RNA |
+| `initiation_efficiency_delta` | Observed sequence score minus restored sequence score |
+| `initiation_model` | `noderer2014` for scored contexts |
+
+An edit beyond +5 normally gives a delta of zero. A blank means the prediction
+is unavailable. Isovar requires the complete, unambiguous AUG window and
+standard nuclear code in a recognized mammal (human, mouse, rat, dog, cat,
+cattle, rhesus macaque or chimpanzee). A local coding window that starts
+with an internal AUG does not qualify. No missing RNA bases are filled in.
+
+`isovar run` reports the top protein. `isovar rna-candidates` reports each
+protein and `isovar protein-hypotheses` reports each contributing translation.
+A protein needs agreement across all its translations, including the exact
+windows. Use `protein_initiation(protein)` or `translation_initiation(translation)`
+in Python for the predictions with their sequence windows and 95% bounds.
+The same records are in `candidate.origin`. A higher observed score breaks
+ties after support, context and transcript consensus. Unscored proteins
+follow scored ones on such ties. Scoring adds no filter or extra cap.
+
+For supplied ORFs, `reconstruct_variant_orfs` also uses
+[Varcode](https://github.com/openvax/varcode) to report a separate
+`dna_initiation` comparison on the reference transcript for variants in the
+start window. This can describe a 5′ UTR change or start loss in an unresolved
+model without creating a protein. It never substitutes for RNA evidence.
+[Exploratory SV ORFs](sv-rna.md) retain their single sequence prediction in
+the table and leave the reference and delta blank.
+
 ## Serialization & CLI
+
+For a table alone, choose a `.tsv` or `.csv` output. This writes one row per
+candidate and skips the exchange file. The input must already contain the
+predictions. Older results without these annotations have blank cells.
+
+```sh
+isovar rna-candidates --input variants.json.gz --output candidates.tsv
+```
+
+Use `write_rna_candidates(result, "candidates.csv")` to write the table
+directly from Python. Choose the exchange format to retain unresolved
+models, evidence identities and the full structured annotations.
+
 
 `RNACandidateSet` serializes directly as plain typed JSON / JSON.gz (with no
 versioned `"schema"` string dispatch) plus an optional flat companion TSV across
