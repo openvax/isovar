@@ -27,7 +27,7 @@ from .rna_observation import (
     build_segment_observations,
 )
 from .rna_path_assembly import SEQUENCE_BRIDGE_BASES
-from .rna_path_geometry import interval_contains, merge_intervals, reverse_position
+from .rna_path_geometry import interval_contains, merge_intervals, path_positions, reverse_position
 from .sv_rna import discover_sv_rna
 from .sv_rna_event import (
     OrientedAdjacency,
@@ -212,17 +212,6 @@ def _select_group_representatives(groups, db, options):
         initial_representatives_per_group=options['min_alternative_fragments'])
 
 
-def _positions(path):
-    positions = [None] * len(path['sequence'])
-    for block in path['blocks']:
-        bases = range(block['reference_start'], block['reference_end'])
-        if block['strand'] == '-':
-            bases = reversed(bases)
-        for q, base in zip(range(block['query_start'], block['query_end']), bases):
-            positions[q] = (block['contig'], base, block['strand'])
-    return tuple(positions)
-
-
 def _may_support(template, joins, collector, event, exonic=None):
     """Conservative CIGAR screen: false positives are built and checked normally.
 
@@ -270,7 +259,7 @@ def _support(groups, result, collector, event, annotated, options, exonic=None):
         for block in path['blocks']:
             placements[block['contig']].append((block['reference_start'], block['reference_end']))
     placements = {contig: merge_intervals(intervals) for contig, intervals in placements.items()}
-    stream = sv_rna_stream.SvSupportStream(result['paths'], [_positions(p) for p in result['paths']], event, annotated,
+    stream = sv_rna_stream.SvSupportStream(result['paths'], [tuple(path_positions(p)) for p in result['paths']], event, annotated,
                                            options['min_anchor_bases'])
     reasons, geometry_cache, batch, bases, intern = Counter(), ObservationGeometryCache(), [], 0, {}
     clip_matches, clip_records = defaultdict(dict), {}

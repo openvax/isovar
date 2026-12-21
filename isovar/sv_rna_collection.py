@@ -37,40 +37,53 @@ class _LibraryRead:
         return getattr(self.read, name)
 
 
-class PooledDeletionAlignments:
-    """Merge one indexed deletion query across compatible technical libraries.
+class PooledIndexedAlignments:
+    """Merge one indexed query across compatible technical libraries.
 
     Keep one lookahead per library. The SV search owns the shared scan,
     assembly and time limits, including both orientations and rescue.
     """
 
     def __init__(self, pool, variant, collector):
-        self.libraries = []
+        self.libraries = pool.libraries
         self.headers_by_library = pool.headers_by_library
-        lengths = set()
-        for library_id, bam in pool.libraries:
-            name = require_resolved_contig(collector.resolve_variant_contig(variant, bam), bam)
+        self.collector = collector
+        self.names = {}
+        if variant is None:
+            # Use the first header as the vocabulary for multi-contig paths.
+            first = pool.libraries[0][1]
+            self.references, self.lengths = first.references, first.lengths
+        else:
+            self.references = (variant.contig,)
+            self.lengths = (self.resolve(variant.contig, variant),)
+
+    def resolve(self, contig, variant=None):
+        names, lengths = [], set()
+        for _, bam in self.libraries:
+            resolution = (self.collector.resolve_variant_contig(variant, bam) if variant is not None
+                          else self.collector.resolve_contig(bam, contig))
+            name = require_resolved_contig(resolution, bam)
             lengths.add(bam.get_reference_length(name))
-            self.libraries.append((library_id, bam, name))
+            names.append(name)
         if len(lengths) != 1:
-            raise ValueError("Incompatible lengths for pooled deletion contig")
-        self.references = (variant.contig,)
-        self.lengths = tuple(lengths)
+            raise ValueError("Incompatible lengths for pooled contig")
+        self.names[contig] = names
+        return lengths.pop()
 
     def has_index(self):
-        return all(bam.has_index() for _, bam, _ in self.libraries)
+        return all(bam.has_index() for _, bam in self.libraries)
 
     def fetch(self, contig, *args, **kwargs):
         def stream(library_id, bam, name):
-            target = "*" if contig == "*" else name
-            for read in bam.fetch(target, *args, **kwargs):
+            for read in bam.fetch(name, *args, **kwargs):
                 yield _LibraryRead(read, library_id, contig if contig != "*" else None)
 
-        streams = [stream(*entry) for entry in self.libraries]
+        if contig != "*" and contig not in self.names:
+            self.resolve(contig)
+        names = self.names.get(contig, ["*"] * len(self.libraries))
+        streams = [stream(*entry, name) for entry, name in zip(self.libraries, names)]
         if contig == "*":
             return chain.from_iterable(streams)
-        if contig not in self.references:
-            raise ValueError("Unexpected contig in deletion search")
         return merge(*streams, key=lambda r: r.reference_start)
 
 
@@ -254,8 +267,9 @@ def collect_sv_records(bam, regions, references, max_records=SV_MAX_RECORDS, max
         windows take turns admitting records, then their observed SA/mate
         links are recovered before other regional/reference-exon queries.
     budget : SVSearchBudget, optional
-        Restrict all indexed queries to the flanks of these breakpoints.
-        Without a budget the standalone regional audit retains its full scope.
+        Charge all scans. With breakpoints, restrict acquisition to their
+        flanks. Explicit exon regions without breakpoints use the same
+        scan limits and can follow bounded, fragment-specific SA/mate links.
 
     Returns
     -------
@@ -269,6 +283,7 @@ def collect_sv_records(bam, regions, references, max_records=SV_MAX_RECORDS, max
         realignment are not assessed.
     """
     lengths = dict(zip(bam.references, bam.lengths))
+    restricted = budget is not None and bool(breakpoints)
     spans, priority = defaultdict(list), set()
     windows = defaultdict(list)
     if budget is not None:
@@ -294,7 +309,7 @@ def collect_sv_records(bam, regions, references, max_records=SV_MAX_RECORDS, max
                 or not 0 <= start < end or start >= lengths[contig]
                 or (budget is None and end > lengths[contig])):
             raise ValueError("Invalid or unavailable SV search interval: %r" % ((contig, start, end),))
-        if budget is None:
+        if not restricted:
             spans[contig].append((start, end))
         else:
             for lo, hi in windows.get(contig, ()):
@@ -364,7 +379,7 @@ def collect_sv_records(bam, regions, references, max_records=SV_MAX_RECORDS, max
                 for target_contig, position in hop_targets:
                     if target_contig not in lengths or not 0 <= position < lengths[target_contig]:
                         limitations.add("unavailable_SA_or_mate_contig")
-                    elif budget is not None and not interval_contains(windows.get(target_contig, ()), position):
+                    elif restricted and not interval_contains(windows.get(target_contig, ()), position):
                         limitations.add("link_outside_breakpoint_windows")
                     elif (target_contig, position, fragment) not in requested:
                         requested.add((target_contig, position, fragment))
@@ -398,7 +413,7 @@ def collect_sv_records(bam, regions, references, max_records=SV_MAX_RECORDS, max
                 if interval_contains(covered[contig], position):
                     continue
                 if (pending and pending[-1][0] == contig and position - pending[-1][2] < _HOP_WINDOW
-                        and (budget is None or any(lo <= pending[-1][1] and position < hi
+                        and (not restricted or any(lo <= pending[-1][1] and position < hi
                                                   for lo, hi in windows[contig]))):
                     previous = pending[-1]
                     pending[-1] = (contig, previous[1], position + 1, previous[3] | targets[contig, position])
@@ -413,7 +428,7 @@ def collect_sv_records(bam, regions, references, max_records=SV_MAX_RECORDS, max
         background = [(c, a, b, None) for c in sorted(searched) for a, b in searched[c]
                       if not any(start <= a and b <= end for start, end in covered[c])]
         streams = None
-        if budget is not None:
+        if restricted:
             streams = background_streams(
                 bam, budget, background[:max_queries - queries], windows, covered)
         recover(collect(background, streams=streams))
@@ -422,9 +437,9 @@ def collect_sv_records(bam, regions, references, max_records=SV_MAX_RECORDS, max
         searched_regions=[[c, a, b] for c in sorted(searched) for a, b in searched[c]],
         region_queries=region_queries, hop_queries=hops, queries=queries, records=len(records),
         limitations=sorted(limitations),
-        scope=("breakpoint_windows" if budget is not None else "indexed_regions_and_observed_SA_or_mate_locations"),
+        scope=("breakpoint_windows" if restricted else "indexed_regions_and_observed_SA_or_mate_locations"),
         **({"breakpoint_windows": [[c, a, b] for c in sorted(windows) for a, b in windows[c]]}
-           if budget is not None else {}),
+           if restricted else {}),
         genome_wide_competing_placements_assessed=False)
     # The plan includes both caps and the ordered breakpoint queries. Repeating
     # it selects the same records even at a cap. Replay the audit verbatim,

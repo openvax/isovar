@@ -58,7 +58,7 @@ from .read_collector import ReadCollector
 from .read_evidence import ReadEvidence
 from .rna_path_geometry import reverse_position
 from .sv_rna import reconstruct_sv_rna
-from .sv_rna_collection import PooledDeletionAlignments, SVBudgetExceeded, SVSearchBudget
+from .sv_rna_collection import PooledIndexedAlignments, SVBudgetExceeded, SVSearchBudget
 from .sv_rna_orf_export import export_sv_rna_orfs
 from .sv_rna_relations import EVENT_LINKED_RELATIONS, RETAINED_INTRON_RELATIONS
 from .sv_source_preparation import prepare_sv_source_record, resolve_sv_adjacencies
@@ -1203,7 +1203,7 @@ def reconstruct_sv_protein_sequences(
             return variant, literal_read_evidence, literal_proteins, sv_rna_summary
 
     if pooled:
-        alignment_file = PooledDeletionAlignments(alignment_file, record.variant, read_collector)
+        alignment_file = PooledIndexedAlignments(alignment_file, record.variant, read_collector)
     budget = SVSearchBudget(
         flank=max(annotation_flank, region_flank, SV_BREAKPOINT_WINDOW),
         max_scanned_records=max_scanned_records, max_read_groups=max_read_groups,

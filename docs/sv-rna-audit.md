@@ -22,6 +22,48 @@ original FASTQ ends through `raw_reads=(read_group, query_name, mate, sequence)`
 these add sequence evidence, never genomic placements. Thresholds and budgets
 are recorded in every result.
 
+## Compare observed paths with predictions
+
+Isovar 2.23.0, 2026-12-21
+
+Pass a saved structural assessment or a freshly reconstructed result to
+the same function. For the [hypothetical VPS13B skip](https://github.com/openvax/varcode/blob/v15.10.0/docs/structural_variants.md#compare-transcript-products),
+`bam` is the open indexed RNA alignment, `call` is record 7619 and `tx`
+is transcript ENST00000357162 from the same release.
+
+```python
+from isovar import reconstruct_cpx_rna, reconcile_sv_rna_hypotheses
+from varcode import transcript_product
+
+rna = reconstruct_cpx_rna(bam, call, record_id="7619", min_anchor_bases=24)
+report = reconcile_sv_rna_hypotheses(
+    rna, products=[transcript_product(tx, skip_exons=[3])], normals=[tx]
+)
+comparison = report["product_comparison"]
+```
+
+`observed_paths` and `evidence` keep the original placements and witnesses.
+Count a fragment once per path, even if several hypotheses match it.
+`comparison["paths"]` retains tied product offsets, partial matches and
+sequence matches with conflicting placements. Its zero-based half-open
+intervals refer to the observed RNA or the indicated product. Only a
+reading frame supported independently on the observed interval can
+supply its partial translation. `comparison["predictions"]` contains
+differences for modeled products, including sequence beyond that interval.
+
+With synthetic exon 2 to 4 reads and a single reference transcript, the
+join creates seven new spanning nine-mers despite no new individual
+residues. Supplying a normal isoform with the same join removes that
+novelty. This example does not establish that the sample expresses the skip.
+
+Supply Varcode `ClassifiedOutcome` objects for paired baselines, or pass a
+`GermlineContext` as `germline=` to model the normal transcripts on patient
+haplotypes. Already materialized normal products are used as supplied.
+`normal_products` records the panel and phase assumptions. Missing
+sequence or sparse coverage can leave novelty uncertain. Matched-normal
+RNA evidence remains separate. Absence of a normal RNA observation
+cannot establish tumor specificity.
+
 ## Evidence and interpretation
 
 Each path has separate junction witnesses, local branch support, exon/CDS links,

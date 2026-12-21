@@ -637,7 +637,8 @@ def cohort_cpx_rows(task, source, files, bam, collector):
     calls = [v for v in variants if getattr(v, "sv_type", None) == "CPX" and ids.get(v) == task["record_id"]]
     if len(calls) != 1 or not task["record_id"]:
         raise ValueError("Expected exactly one passing CPX record for " + str(task["record_id"]))
-    result = reconstruct_cpx_rna(bam, calls[0], read_collector=collector, **task.get("parameters", {}))
+    result = reconstruct_cpx_rna(bam, calls[0], record_id=task["record_id"], read_collector=collector,
+                                 **task.get("parameters", {}))
     return cpx_path_rows(calls[0], task["record_id"], result, proteins=True)
 
 

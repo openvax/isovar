@@ -1,6 +1,7 @@
-"""Observed RNA between annotated exons flanking an unresolved complex SV."""
+"""Observed RNA paths anchored by retained exons or oriented DNA ends."""
 
 from collections import defaultdict, deque
+from hashlib import sha256
 
 import pysam
 from pyensembl import EnsemblRelease, Transcript
@@ -17,25 +18,24 @@ from .default_parameters import (
     SV_MIN_OVERLAP, SV_TIMEOUT_SECONDS,
 )
 from .read_collector import ReadCollector
-from .read_identity import sam_record_id
-from .rna_observation import RnaObservationStore
+from .rna_observation import RnaObservation, RnaObservationStore
 from .rna_path_assembly import extend_path_both_directions
-from .rna_path_geometry import merge_intervals, position_runs
-from .sv_rna_collection import SVBudgetExceeded, SVSearchBudget
+from .rna_path_geometry import path_breaks, path_insertion_breaks, position_runs
+from .sv_rna_collection import PooledIndexedAlignments, SVBudgetExceeded, SVSearchBudget, collect_sv_records
 
 
 # Reuse completed local lookups without retaining a transcriptome or writing
 # another index. Entries contain raw records, so each model still gets its
 # own version preference.
-recent_cdna = deque(maxlen=2)
+recent_fasta = deque(maxlen=2)
 MAX_PREFETCH_IDS = 2048
 
 
-def selected_cdna_records(paths, transcript_ids, budget, prefetch_transcript_ids=()):
-    """Stream installed transcript FASTAs once for a group of Ensembl IDs."""
+def selected_fasta_records(paths, transcript_ids, budget, prefetch_transcript_ids=()):
+    """Stream installed FASTAs once for a group of Ensembl IDs."""
     wanted = {split_versioned_id(tid)[0] for tid in transcript_ids}
     sources = [(path, file_fingerprint(path)) for path in paths]
-    for files, covered, records, latest in tuple(recent_cdna):
+    for files, covered, records, latest in tuple(recent_fasta):
         if files == sources and wanted <= covered:
             return records, latest
     for tid in prefetch_transcript_ids:
@@ -68,7 +68,7 @@ def selected_cdna_records(paths, transcript_ids, budget, prefetch_transcript_ids
                     latest[bare] = (version, name)
     budget.check()
     if sources != [(path, file_fingerprint(path)) for path in paths]:
-        raise ValueError("Transcript FASTA changed during comparison")
+        raise ValueError("Reference FASTA changed during comparison")
     # Never resolve a conflicting ID by file order or let a prefetched
     # conflict prevent comparison of unrelated models.
     if conflicts:
@@ -76,7 +76,7 @@ def selected_cdna_records(paths, transcript_ids, budget, prefetch_transcript_ids
         for bare in conflicts:
             latest.pop(bare, None)
     if len(wanted) <= MAX_PREFETCH_IDS and sum(map(len, records.values())) <= 8_000_000:
-        recent_cdna.append((sources, wanted, records, latest))
+        recent_fasta.append((sources, wanted, records, latest))
     return records, latest
 
 
@@ -90,7 +90,7 @@ def cpx_cdna(transcripts, budget, prefetch_transcript_ids=()):
     # accessors and explicitly supplied sequences to the transcript itself.
     try:
         budget.check()
-        records, latest = selected_cdna_records(
+        records, latest = selected_fasta_records(
             pending[0].genome.transcript_sequences.fasta_paths,
             (tx.id for tx in pending), budget, prefetch_transcript_ids)
     except (OSError, ValueError):
@@ -140,6 +140,8 @@ def compare_cpx_transcript(sequence, blocks, transcript, contig, cdna_by_id=None
     # PyEnsembl accepts one-based genomic positions and returns offsets
     # into the strand-oriented spliced sequence. Require both outer bases.
     reverse = transcript.strand == "-"
+    if any(block[2] != contig or block[5] != transcript.strand for block in blocks):
+        return "unassessed"
     _, _, _, first_low, first_high, _ = blocks[0]
     _, _, _, last_low, last_high, _ = blocks[-1]
     try:
@@ -155,7 +157,7 @@ def compare_cpx_transcript(sequence, blocks, transcript, contig, cdna_by_id=None
         # An endpoint may be intronic in this isoform, or the annotation
         # may have no local transcript FASTA.
         return "unassessed"
-    if not cdna or len(cdna) != len(transcript):
+    if not cdna or len(cdna) != sum(b - a + 1 for a, b in transcript.exon_intervals):
         return "unassessed"
     reference = cdna[start:last + 1].upper()
     if set(reference) - set("ACGT"):
@@ -274,9 +276,60 @@ def annotate_cpx_proteins(path, models, cdna, budget):
                                 if unresolved or path["unassessed_reference_ids"] else "unchanged"))
 
 
+def local_reference_panel(models, cdna, budget):
+    """Use preselected cDNA for comparison without loading a transcriptome."""
+    from copy import copy
+    from varcode import RealizedTranscriptProduct, transcript_product
+    from varcode.product_comparison import NormalPanel
+
+    # Varcode consults annotated protein sequences for selenocysteine.
+    # Select just those records, using the same sparse lookup as the RNA.
+    pending = [tx for _, tx in models if type(tx) is Transcript and type(tx.genome) is EnsemblRelease
+               and "protein_sequence" not in vars(tx) and tx.protein_id]
+    pending_ids = {tx.id for tx in pending}
+    proteins = {}
+    if pending:
+        try:
+            records, latest = selected_fasta_records(
+                pending[0].genome.protein_sequences.fasta_paths, (tx.protein_id for tx in pending), budget)
+            for tx in pending:
+                seq = lookup_sequence_with_version_fallback(
+                    records, tx.protein_id, version=tx.protein.protein_version)
+                if seq is None and tx.protein_id in latest:
+                    seq = records[latest[tx.protein_id][1]]
+                proteins[tx.id] = seq
+        except (OSError, ValueError):
+            pass  # Missing records below leave this comparison open.
+    products = []
+    for tid, tx in models:
+        budget.check()
+        try:
+            if tid in cdna or tid in pending_ids:
+                tx = copy(tx)
+                if tid in cdna:
+                    tx.sequence = cdna[tid]
+                if tid in pending_ids:
+                    tx.protein_sequence = proteins.get(tid)
+                    if not tx.protein_sequence:
+                        products.append(RealizedTranscriptProduct(tx, None, None))
+                        continue
+            if getattr(tx, "genome", None) is not None and tx.sequence:
+                products.append(transcript_product(tx))
+                continue
+        except (ValueError, FileNotFoundError):
+            # A partial model cannot establish absence from this isoform.
+            pass
+        products.append(RealizedTranscriptProduct(tx, None, None))
+    return NormalPanel(tuple(products))
+
+
 def compare_cpx_paths(paths, transcripts, contig, budget, prefetch_transcript_ids=()):
     """Annotate paths and report a timeout without losing reconstructed RNA."""
+    from .rna_path_geometry import path_positions
+    from .sv_rna_reconciliation import peptide_report
+
     timed_out = False
+    panels = {}
     by_strand = {strand: sorted(models.items()) for strand, models in transcripts.items()}
     strands = {p["blocks"][0][-1] for p in paths}
     try:
@@ -288,7 +341,7 @@ def compare_cpx_paths(paths, transcripts, contig, budget, prefetch_transcript_id
     for path in paths:
         groups = defaultdict(list)
         strand = path["blocks"][0][-1]
-        for tid, tx in by_strand[strand]:
+        for tid, tx in by_strand.get(strand, ()):
             status = "unassessed"
             if not timed_out:
                 try:
@@ -307,21 +360,164 @@ def compare_cpx_paths(paths, transcripts, contig, budget, prefetch_transcript_id
                     unassessed_reference_ids=groups["unassessed"])
         try:
             annotate_cpx_proteins(path, transcripts[strand], cdna, budget)
+            if path["protein_candidates"]:
+                if strand not in panels:
+                    panels[strand] = local_reference_panel(by_strand[strand], cdna, budget)
+                panel = panels[strand]
+                path["normal_transcript_ids"] = [tid for tid, _ in by_strand[strand]]
+                path["incomplete_normal_proteins"] = list(panel.incomplete)
+                positions = path_positions(path)
+                # Only same-contig, same-strand transcripts pass the anchor check.
+                name = next(iter(transcripts[strand].values())).contig
+                positions = [(name, p[1], p[2]) if p else None for p in positions]
+                for candidate in path["protein_candidates"]:
+                    budget.check()
+                    candidate.update(peptide_report(panel, path["sequence"], positions, candidate, (9,)))
+                budget.check()
         except SVBudgetExceeded:
             timed_out = True
     return timed_out
 
 
-def exon_anchor(runs, exon, contig, strand, minimum, upstream):
-    """Return the query start of a contiguous exonic anchor nearest the span."""
-    for q, _, chrom, low, high, orientation in (reversed(runs) if upstream else runs):
-        if chrom != contig or orientation != strand:
-            continue
-        a, b = max(low, exon.start - 1), min(high, exon.end)
-        if b - a >= minimum:
-            start = q + (a - low if strand == "+" else high - b)
-            return start + (b - a - minimum if upstream else 0)
+def retained_intervals(boundaries, contig, strand):
+    """Retained parts in transcript order, nearest the edit first."""
+    return tuple((contig, strand,
+                  edge.exon.start - 1 if edge.keeps == "left" else edge.position - 1,
+                  edge.position if edge.keeps == "left" else edge.exon.end, edge.exon_number)
+                 for edge in boundaries)
+
+
+def exon_anchor(runs, boundaries, minimum, upstream):
+    """Find the first retained piece supported by contiguous observed bases."""
+    for contig, strand, low, high, number in boundaries:
+        for q, _, chrom, start, end, orientation in (reversed(runs) if upstream else runs):
+            if chrom != contig or orientation != strand:
+                continue
+            a, b = max(low, start), min(high, end)
+            if b - a >= minimum:
+                first = q + (a - start if strand == "+" else end - b)
+                return first + (b - a - minimum if upstream else 0), number
     return None
+
+
+def path_anchors(runs, upstream, downstream, minimum):
+    """Select anchors identically for direct observations and overlap paths."""
+    left = exon_anchor(runs, upstream, minimum, True)
+    right = exon_anchor(runs, downstream, minimum, False)
+    # A different placed partner can be observed even without a matching
+    # transcript model. A clip, mate position or SA tag alone is insufficient.
+    def external(run, known, other, after):
+        _, _, chrom, lo, hi, strand = run
+        if (chrom, strand) != known[0][:2]:
+            return True
+        # Require a distinct run beyond the outer annotated boundary.
+        if not other or other[-1][4] is None:
+            return False
+        return lo >= other[-1][3] if after == (strand == "+") else hi <= other[-1][2]
+
+    if left and not right:
+        for run in runs:
+            a, b = run[:2]
+            if a >= left[0] + minimum and b - a >= minimum and external(run, upstream, downstream, True):
+                right = a, None
+                break
+    if right and not left:
+        for run in reversed(runs):
+            a, b = run[:2]
+            if b <= right[0] and b - a >= minimum and external(run, downstream, upstream, False):
+                left = b - minimum, None
+                break
+    return left, right
+
+
+def collect_anchored_paths(paths, store, chains, budget, minimum, min_overlap, max_paths, limits):
+    """Share each seed extension across models and retain original witnesses."""
+    seeds: dict[tuple, RnaObservation] = {}
+    thresholds = (SV_MIN_ALTERNATIVE_FRAGMENTS, SV_MIN_ALTERNATIVE_FRACTION, SV_MIN_LOCAL_VARIANT_FRACTION)
+
+    def admit(sequence, positions, runs, direct=None, voters=()):
+        anchored = connected = False
+        for (upstream, downstream), tids in chains.items():
+            budget.check()
+            left, right = path_anchors(runs, upstream, downstream, minimum)
+            anchored |= bool(left or right)
+            if not (left and right and left[0] + minimum <= right[0]):
+                continue
+            connected = True
+            a, b = left[0], right[0] + minimum
+            key = sequence[a:b], positions[a:b]
+            if key not in paths and len(paths) >= max_paths:
+                limits.add("path_limit")
+                continue
+            row = paths.setdefault(key, dict(anchors=set(), direct=set(), contributors=set(), kinds=defaultdict(set)))
+            row["anchors"].update((tid, left[1], right[1]) for tid in tids)
+            if direct is not None:
+                row["direct"].add(direct.fragment)
+                for i, j, kind in direct.breaks:
+                    if a <= i and j < b:
+                        row["kinds"][i-a, j-a].add(kind)
+            else:
+                row["contributors"].update(store.observations[k].fragment for k in voters)
+        return anchored and not connected
+
+    for observation in store.observations.values():
+        budget.check()
+        if admit(observation.sequence, observation.positions, store.observation_runs(observation), observation):
+            # Preserve distinct placements of a segment, but do not assemble
+            # the same seed again for each isoform or identical read.
+            key = observation.comparison_key
+            if len(store.built[observation.identity]) > 2:
+                # An alternative placement of this segment cannot extend itself.
+                key = (key, observation.identity)
+            if len(seeds) < SV_MAX_EXTENSION_SEGMENTS:
+                seeds.setdefault(key, observation)
+            elif key not in seeds:
+                limits.add("seed_segment_limit")
+    # Terminal overlap branches consume the same event allowance even if
+    # they fail to reach a second anchor. Do not reset it for each read.
+    remaining = max_paths - len(paths)
+    for seed in seeds.values():
+        budget.check()
+        if remaining <= 0:
+            limits.add("path_limit")
+            break
+        for sequence, placements, voters, _ in extend_path_both_directions(
+                seed.sequence, seed.positions, store, min_overlap, thresholds,
+                remaining, [], limits, check_budget=budget.check, seed_observation=seed):
+            if (sequence, placements) == seed.comparison_key:
+                continue
+            remaining -= 1
+            admit(sequence, placements, position_runs(placements), voters=voters | {seed.key})
+    if store.limited:
+        limits.add("extension_segment_limit")
+
+
+def anchored_path(sequence, positions, evidence, flank, complex_span):
+    """Record a local interval once, independently of the number of nominations."""
+    from varcode.product_comparison import intervals
+
+    fragments = [list(f) for f in sorted(evidence["direct"])]
+    anchors = sorted(evidence["anchors"], key=lambda item: repr(item))
+    junctions = []
+    for i, j in sorted(path_breaks(positions) + path_insertion_breaks(positions)):
+        kinds = sorted(evidence["kinds"][i, j])
+        splice = "observed_splice" if complex_span else "splice_ambiguous_event_junction"
+        relation = (splice if kinds == ["N"] else
+                    "observed_junction" if kinds else "assembled_junction")
+        junctions.append(dict(
+            relation=relation, kinds=kinds, query_interval=[i + 1, j],
+            window_sequence=sequence[max(0, i+1-flank):j+flank],
+            exact_sequence_support=dict(complete_fragments=fragments)))
+    blocks = position_runs(positions)
+    return dict(
+        path_id=sha256(repr((sequence, blocks)).encode()).hexdigest()[:24],
+        sequence=sequence, blocks=blocks, junctions=junctions,
+        unplaced_intervals=list(intervals(i for i, p in enumerate(positions) if p is None)),
+        transcript_ids=sorted({tid for tid, _, _ in anchors if tid is not None}),
+        anchors=[dict(transcript_id=tid, upstream_exon=a, downstream_exon=b) for tid, a, b in anchors],
+        spanning_fragments=len(fragments), spanning_fragment_ids=fragments,
+        assembly_fragment_ids=[list(f) for f in sorted(evidence["contributors"])],
+        event_linkage="unresolved")
 
 
 def reconstruct_cpx_rna(
@@ -329,20 +525,23 @@ def reconstruct_cpx_rna(
         min_overlap=SV_MIN_OVERLAP, max_paths=SV_MAX_PATHS,
         max_scanned_records=SV_MAX_SCANNED_RECORDS, max_read_groups=SV_MAX_READ_GROUPS,
         max_query_bases=SV_MAX_QUERY_BASES, timeout_seconds=SV_TIMEOUT_SECONDS,
-        prefetch_transcript_ids=()):
-    """Reconstruct observed RNA between the outside exons of a reported CPX span.
+        max_records=SV_MAX_RECORDS, max_queries=SV_MAX_QUERIES,
+        prefetch_transcript_ids=(), record_id=None, sample_id="sample", source="rna"):
+    """Reconstruct observed RNA between supported anchors around a nominated edit.
 
     Parameters
     ----------
     bam : pysam.AlignmentFile
-        Indexed RNA alignments for one library.
-    variant : varcode.StructuralVariant
-        Genome-bound CPX record with a reported span and no resolved adjacency.
+        Indexed alignment or a technical library pool.
+    variant : varcode.Variant or varcode.StructuralVariant
+        Genome-bound allele, oriented junction or reported complex span.
+    record_id, sample_id, source : str, optional
+        Nomination and alignment provenance retained for reconciliation.
     read_collector : ReadCollector, optional
         Alignment and base eligibility settings.
     min_anchor_bases, min_overlap : int
         Contiguous placed bases required on each flank and exact overlap for extension.
-    max_paths, max_scanned_records, max_read_groups, max_query_bases, timeout_seconds : int
+    max_paths, max_scanned_records, max_read_groups, max_query_bases, timeout_seconds, max_queries, max_records : int
         Limits shared across the transcript models of one event.
     prefetch_transcript_ids : iterable of str, optional
         Additional IDs from the same release to retain during a FASTA scan
@@ -361,103 +560,114 @@ def reconstruct_cpx_rna(
         `protein_candidates` contains partial, model-specific translations
         of directly supported altered intervals. DNA linkage stays unresolved.
     """
-    if getattr(variant, "sv_type", None) != "CPX" or variant.junctions:
-        raise ValueError("Expected a complex SV without a resolved adjacency")
-    for value in (min_anchor_bases, min_overlap, max_paths):
+    from varcode import allele_junctions
+    from .sample_manifest import PooledAlignmentFiles
+
+    for value in (min_anchor_bases, min_overlap, max_paths, max_queries, max_records):
         if type(value) is not int or value < 1:
             raise ValueError("Anchor, overlap and path limits must be positive integers")
     budget = SVSearchBudget(SV_BREAKPOINT_WINDOW, max_scanned_records, max_read_groups,
                             max_query_bases, timeout_seconds)
     collector = read_collector or ReadCollector()
     limits = set()
-    paths = {}
-    result = dict(status="unassessed", paths=[], limitations=[], event_linkage="unresolved")
+    if isinstance(bam, PooledAlignmentFiles):
+        sample_id = bam.sample_id
+        reference_bam = bam.libraries[0][1]
+        header = {"headers_by_library": bam.headers_by_library}
+        bam = PooledIndexedAlignments(bam, None, collector)
+    else:
+        reference_bam = bam
+        header = bam.header.to_dict()
+    result = dict(status="unassessed", search_status="unassessed", paths=[], limitations=[], event_linkage="unresolved",
+                  event_id=record_id or "local", event_provenance=dict(
+                      record_id=record_id, contig=variant.contig, start=getattr(variant, "start", None),
+                      end=getattr(variant, "end", None), sv_type=getattr(variant, "sv_type", None)),
+                  reference_name=getattr(getattr(variant, "genome", None), "reference_name", None),
+                  sample_id=sample_id, source=source,
+                  parameters=dict(junction_flank=min_anchor_bases, min_overlap=min_overlap,
+                                  max_records=max_records, max_paths=max_paths, max_queries=max_queries),
+                  reference_models=[])
     try:
-        contig = require_resolved_contig(collector.resolve_variant_contig(variant, bam), bam)
-        # Share collection and assembly when isoforms have the same outer exons.
-        pairs = defaultdict(list)
+        def resolve(name):
+            resolution = (collector.resolve_variant_contig(variant, reference_bam) if name == variant.contig
+                          else collector.resolve_contig(reference_bam, name))
+            return require_resolved_contig(resolution, reference_bam)
+
+        contig = resolve(variant.contig)
         models = defaultdict(dict)
+        chains = defaultdict(set)
         regions = set()
         for context in variant.exon_contexts():
             budget.check()
             tx = context.transcript
+            chrom = resolve(tx.contig)
             models[tx.strand][tx.id] = tx
-            if len(context.flanking_exons) != 2:
+            sides = (retained_intervals(context.upstream_boundaries, chrom, tx.strand),
+                     retained_intervals(context.downstream_boundaries, chrom, tx.strand))
+            if not all(sides):
                 limits.add("missing_flanking_exon")
-                continue
-            left, right = context.flanking_exons
-            pairs[tx.strand, left, right].append(tx.id)
-            for exon in (left, *context.overlapping_exons, right):
-                low, high = exon.start - 1, exon.end
-                regions.add((low, min(high, low + budget.flank)))
-                regions.add((max(low, high - budget.flank), high))
-        if not pairs:
+                if not getattr(variant, "junctions", ()):
+                    continue
+            chains[sides].add(tx.id)
+            # Query retained ends, never the interior of a deleted exon.
+            # A long exon only needs the edge facing the event.
+            for index, boundaries in enumerate(sides):
+                for _, strand, a, b, _ in boundaries:
+                    if (index == 0) == (strand == "+"):
+                        a = max(a, b - budget.flank)
+                    else:
+                        b = min(b, a + budget.flank)
+                    regions.add((chrom, a, b))
+        # Oriented DNA ends are search hints. Keep either transcript
+        # orientation when annotation permits it, without synthesizing bases.
+        if getattr(variant, "sv_type", None) != "CPX":
+            for join in allele_junctions(variant):
+                for view in (join, join.reversed()):
+                    strand = "+" if view.first.keeps == "left" else "-"
+                    if models and strand not in models:
+                        continue
+                    sides = []
+                    for index, end in enumerate((view.first, view.second)):
+                        chrom = resolve(end.contig)
+                        strand = "+" if (end.keeps == "left") == (index == 0) else "-"
+                        low, high = ((max(0, end.position - budget.flank), end.position)
+                                     if end.keeps == "left" else
+                                     (end.position - 1, end.position - 1 + budget.flank))
+                        regions.add((chrom, low, high))
+                        sides.append(((chrom, strand, low, high, None),))
+                    chains[tuple(sides)].add(None)
+        if not chains:
             return dict(result, limitations=sorted(limits | {"no_flanking_exon_pair"}), budget=budget.summary())
-        records = {}
-        intervals = merge_intervals(regions)
-        if len(intervals) > SV_MAX_QUERIES:
-            raise SVBudgetExceeded("query_limit")
-        for start, end in intervals:
-            budget.check()
-            for read in bam.fetch(contig, start, end):
-                budget.scan()
-                if read.query_name and read.get_overlap(start, end):
-                    records[sam_record_id(read)] = read
-                    if len(records) > SV_MAX_RECORDS:
-                        raise SVBudgetExceeded("record_limit")
-        store = RnaObservationStore(records.values(), collector, SV_MAX_EXTENSION_SEGMENTS,
-                                    bam.header.to_dict(), "sample", "rna")
+        lengths = dict(zip(bam.references, bam.lengths))
+        regions = [(c, a, min(b, lengths[c])) for c, a, b in regions if a < lengths[c]]
+        records, audit = collect_sv_records(bam, regions, [], max_records, max_queries, budget=budget)
+        result["acquisition"] = audit
+        limits.update(audit["limitations"])
+        if limits & {"record_limit", "query_limit"}:
+            return dict(result, limitations=sorted(limits), budget=budget.summary())
+        store = RnaObservationStore(records, collector, SV_MAX_EXTENSION_SEGMENTS, header, sample_id, source)
+        store.sequence_overlaps = True
         for identity in sorted(store.groups):
             budget.build_group(store.groups[identity])
             store.build(identity)
-        # Give direct observations across all exon pairs priority over assembly.
-        seeds = []
-        for (strand, left, right), transcripts in pairs.items():
-            for obs in store.observations.values():
-                budget.check()
-                runs = position_runs(obs.positions)
-                a = exon_anchor(runs, left, contig, strand, min_anchor_bases, True)
-                if a is None:
-                    continue
-                b = exon_anchor(runs, right, contig, strand, min_anchor_bases, False)
-                if b is not None and b >= a + min_anchor_bases:
-                    key = obs.sequence[a:b + min_anchor_bases], obs.positions[a:b + min_anchor_bases]
-                    if key not in paths and len(paths) >= max_paths:
-                        limits.add("path_limit")
-                        continue
-                    entry = paths.setdefault(key, (set(), set()))
-                    entry[0].update(transcripts)
-                    entry[1].add(obs.fragment)
-                elif len(seeds) < SV_MAX_EXTENSION_SEGMENTS:
-                    seeds.append((obs, strand, left, right, transcripts))
-                else:
-                    limits.add("seed_segment_limit")
-        for seed, strand, left, right, transcripts in seeds:
-            budget.check()
-            if len(paths) >= max_paths:
-                limits.add("path_limit")
-                break
-            for sequence, placements, _, _ in extend_path_both_directions(
-                    seed.sequence, seed.positions, store, min_overlap,
-                    (SV_MIN_ALTERNATIVE_FRAGMENTS, SV_MIN_ALTERNATIVE_FRACTION, SV_MIN_LOCAL_VARIANT_FRACTION),
-                    max_paths - len(paths), [], limits, check_budget=budget.check, seed_observation=seed):
-                runs = position_runs(placements)
-                a = exon_anchor(runs, left, contig, strand, min_anchor_bases, True)
-                b = exon_anchor(runs, right, contig, strand, min_anchor_bases, False)
-                if a is not None and b is not None and b >= a + min_anchor_bases:
-                    key = sequence[a:b + min_anchor_bases], placements[a:b + min_anchor_bases]
-                    paths.setdefault(key, (set(), set()))[0].update(transcripts)
-        if store.limited:
-            limits.add("extension_segment_limit")
-        products: list[dict] = [
-            dict(sequence=seq, blocks=position_runs(positions), transcript_ids=sorted(tids),
-                 spanning_fragments=len(fragments))
-            for (seq, positions), (tids, fragments) in paths.items()]
+        paths = {}
+        try:
+            collect_anchored_paths(paths, store, chains, budget, min_anchor_bases, min_overlap, max_paths, limits)
+        except SVBudgetExceeded as exc:
+            # The deadline ends discovery. Retain observations already admitted.
+            limits.add(str(exc))
+        complex_span = getattr(variant, "sv_type", None) == "CPX"
+        products = [anchored_path(seq, positions, evidence, min_anchor_bases, complex_span)
+                    for (seq, positions), evidence in paths.items()]
         products.sort(key=lambda p: (-p["spanning_fragments"], p["sequence"], p["blocks"]))
-        budget.check()
         result["paths"] = products
         result["status"] = ("flanks_connected" if paths else "no_spanning_path" if store.observations
                             else "no_eligible_reads" if records else "no_coverage")
+        if "timeout" in limits or any(reason.endswith("_limit") for reason in limits):
+            if not paths:
+                result["status"] = "unassessed"
+        else:
+            result["search_status"] = "complete"
         if compare_cpx_paths(products, models, contig, budget, prefetch_transcript_ids):
             limits.add("reference_comparison_timeout")
     except SVBudgetExceeded as exc:
@@ -474,7 +684,9 @@ def cpx_path_rows(variant, record_id, result, *, proteins=False):
     for number, path in enumerate(result["paths"] or [{}], 1):
         row = dict(
             record_id=record_id, contig=variant.contig, start=variant.start, end=variant.end,
-            status=result["status"], event_linkage=result["event_linkage"],
+            status=result["status"], search_status=result["search_status"],
+            event_linkage=result["event_linkage"], path_id=path.get("path_id", ""),
+            assembly_fragments=len(path.get("assembly_fragment_ids", ())) if path else None,
             transcript_ids=";".join(path.get("transcript_ids", ())),
             sequence=path.get("sequence", ""), spanning_fragments=path.get("spanning_fragments"),
             blocks=";".join(f"{i}-{j}={c}:{a}-{b}{strand}"
@@ -496,5 +708,10 @@ def cpx_path_rows(variant, record_id, result, *, proteins=False):
                                "amino_acids", "reference_amino_acids", "ends_with_stop_codon",
                                "reference_ends_with_stop_codon"))
         for candidate in path.get("protein_candidates") or [empty]:
-            rows.append(dict(row, **candidate))
+            peptides = candidate.get("candidate_peptides") or ()
+            fields = {key: candidate.get(key) for key in empty}
+            rows.append(dict(row, **fields,
+                             normal_transcript_ids=";".join(path.get("normal_transcript_ids", ())),
+                             novel_ninemers=";".join(p["sequence"] for p in peptides if p["status"] == "novel"),
+                             ambiguous_ninemers=";".join(p["sequence"] for p in peptides if p["status"] == "ambiguous")))
     return rows

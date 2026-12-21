@@ -11,7 +11,7 @@ def make_parser(prog="isovar cpx-rna"):
     parser = make_rna_reads_arg_parser(prog=prog, description=__doc__)
     group = add_sv_search_limits(parser.add_argument_group("Complex SV reconstruction"))
     group.add_argument("--max-paths", type=positive_int, help="Maximum retained RNA paths per span")
-    group.add_argument("--min-anchor-bases", type=positive_int, help="Minimum placed bases on each outside exon")
+    group.add_argument("--min-anchor-bases", type=positive_int, help="Minimum placed bases at each observed anchor")
     group.add_argument("--min-overlap", type=positive_int, help="Minimum exact extension overlap")
     parser.add_argument("--proteins", action="store_true",
                         help="Show each partial translation and its reference on a separate row. "
@@ -53,7 +53,7 @@ def cpx_dataframe(args):
     collector = read_collector_from_args(args)
     with alignment_file_from_args(args) as bam:
         for v in calls:
-            result = reconstruct_cpx_rna(bam, v, read_collector=collector, **options)
+            result = reconstruct_cpx_rna(bam, v, record_id=ids.get(v), read_collector=collector, **options)
             rows.extend(cpx_path_rows(v, ids.get(v, ""), result, proteins=args.proteins))
     return pd.DataFrame(rows)
 

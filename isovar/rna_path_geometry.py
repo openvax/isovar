@@ -99,6 +99,25 @@ def reverse_path(sequence, positions):
     return reverse_complement_dna(sequence), tuple(None if p is None else reverse_position(p) for p in reversed(positions))
 
 
+def path_positions(path):
+    """Expand ordered local runs or structural blocks, leaving gaps unplaced."""
+    from .fusion import FusionBlock
+
+    positions = [None] * len(path["sequence"])
+    previous = 0
+    for raw in path.get("blocks", ()):
+        block = FusionBlock(**raw) if isinstance(raw, dict) else FusionBlock(*raw)
+        if block.query_start < previous or block.query_end > len(positions):
+            raise ValueError("Overlapping, unordered or out-of-range RNA blocks")
+        previous = block.query_end
+        bases = range(block.reference_start, block.reference_end)
+        if block.strand == "-":
+            bases = reversed(bases)
+        for q, p in enumerate(bases, block.query_start):
+            positions[q] = (block.contig, p, block.strand)
+    return positions
+
+
 def position_runs(positions):
     """Encode placed query bases as maximal collinear runs.
 

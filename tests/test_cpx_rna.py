@@ -10,7 +10,7 @@ import pysam
 import pytest
 from pyensembl import EnsemblRelease, Transcript
 from pyensembl.sequence_data import SequenceData
-from varcode import StructuralVariant
+from varcode import ExonBoundary, StructuralVariant
 
 from isovar import reconstruct_cpx_rna
 from isovar.cli import commands
@@ -45,7 +45,11 @@ def call(strand="+", flanks=(LEFT, RIGHT), models=None):
         models = [transcript("tx1", strand), transcript("tx2", strand)]
     contexts = [
         SimpleNamespace(
-            flanking_exons=flanks if tx.strand == "+" else flanks[::-1],
+            upstream_boundaries=(ExonBoundary(LEFT, 1, LEFT.end, "left") if tx.strand == "+" else
+                                 ExonBoundary(RIGHT, 1, RIGHT.start, "right"),),
+            downstream_boundaries=(() if len(flanks) < 2 else (
+                ExonBoundary(RIGHT, 2, RIGHT.start, "right") if tx.strand == "+" else
+                ExonBoundary(LEFT, 2, LEFT.end, "left"),)),
             overlapping_exons=tuple(tx.exon_intervals[1:-1]), transcript=tx)
         for tx in models]
     return SimpleNamespace(sv_type="CPX", contig="1", junctions=(), exon_contexts=lambda: contexts)

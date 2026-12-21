@@ -18,6 +18,7 @@ placement exists (insertions, soft clips, junction homology).
 
 from collections import defaultdict
 from dataclasses import asdict, dataclass, field, fields, replace
+from functools import cache
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any
 
@@ -71,7 +72,7 @@ from .rna_path_geometry import reverse_position
 from .sv_rna_orfs import exploratory_orfs
 from .sv_rna_relations import EVENT_LINKED_RELATIONS, LINKAGE_STATUSES
 from .transcript_path_frames import TranscriptPathModel as TranscriptPathModel
-from .transcript_path_frames import sv_frame_evidence as sv_frame_evidence
+from .transcript_path_frames import reference_panel, sv_frame_evidence
 
 
 @dataclass(slots=True)
@@ -175,7 +176,6 @@ class _SvCollected:
 
     models: list[Any]
     annotated: set[Any]
-    reference_peptides: set[str]
     event: OrientedAdjacency
     anchored: Any
     exonic: Any
@@ -388,8 +388,6 @@ def _collect_sv_observations(bam, config: _SvConfig) -> _SvCollected:
     """Acquire regional alignments, build the observation store, and classify junctions."""
     models = [TranscriptPathModel(r) for r in config.references]
     annotated = set().union(*(m.junctions() for m in models))
-    reference_peptides = {m.protein[i:i + k] for m in models if m.protein
-                          for k in config.peptide_lengths for i in range(len(m.protein) - k + 1)}
     event = OrientedAdjacency(
         config.donor, config.acceptor, config.max_breakpoint_shift,
         annotated, config.annotated_junction_tolerance,
@@ -459,7 +457,7 @@ def _collect_sv_observations(bam, config: _SvConfig) -> _SvCollected:
             )
     inclusion_splices, mapq_255_excluded = _collect_inclusion_splices(store, config)
     return _SvCollected(
-        models=models, annotated=annotated, reference_peptides=reference_peptides, event=event,
+        models=models, annotated=annotated, event=event,
         anchored=anchored, exonic=exonic, splice_donors=splice_donors, acquisition=acquisition,
         header=header, store=store, inclusion_splices=inclusion_splices,
         mapq_255_excluded=mapq_255_excluded, now=now, lazy=lazy, competing=competing,
@@ -713,6 +711,10 @@ def _build_sv_path_results(
     for o in store.observations.values():
         for i, j, assignment in event.clips(o.positions, len(o.sequence)):
             clip_support["donor" if assignment[0] == 0 else "acceptor"].append((o, i, j, "clip"))
+    @cache
+    def normal_panel():
+        return reference_panel(collected.models)
+
     results, used, junction_cache, witness_groups = [], {}, {}, {}
     for (sequence, positions), (rows, voters) in state.paths.items():
         config.check_budget()
@@ -720,7 +722,7 @@ def _build_sv_path_results(
             sequence, positions, voters, store, event, collected.annotated, adjacency, clip_support,
             lambda *path: sv_frame_evidence(
                 *path, collected.models, config.min_anchor_bases,
-                collected.reference_peptides, config.peptide_lengths,
+                set(), config.peptide_lengths, normal_panel=normal_panel,
                 allow_retained_introns=bool(collected.splice_donors),
             ),
             lambda *path: exploratory_orfs(
