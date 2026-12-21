@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.19.0
+
+- Score exploratory SV AUGs with ORFdata and order the deduplicated ORF export by RNA support, start tier and predicted initiation efficiency. Keep unscored and conflicting starts, original candidate IDs and reconstruction limits (#563).
+
 ## 2.9.1
 
 - Include matched-normal RNA counts and coverage status in `isovar protein-hypotheses` tables when `--normal-bam` is supplied (#851).

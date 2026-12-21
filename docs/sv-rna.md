@@ -260,8 +260,12 @@ For each candidate:
   join. `termination_only` is set when only the stop codon crosses; such an ORF
   may add no new amino acids. Unplaced bases can be an insertion, homology or
   clipped sequence.
-- `start_context` shows the bases around the ATG, including −3 and +4. This is
-  not a Kozak score.
+- `start_context` shows the bases around the ATG, including −3 and +4.
+  `start_evidence.initiation_efficiency` gives the [Noderer 2014](https://doi.org/10.15252/msb.20145136)
+  prediction from ORFdata for six upstream bases, AUG and two downstream
+  bases. Values are relative mammalian reporter units with 95% bounds and
+  can exceed 100. Ambiguity or missing bases leave this field null.
+  The model supplies no evidence of sample-specific translation.
 - `reference_comparisons` translates from the same ATG in each supplied
   model and reports the shared amino-acid prefix. A partial RNA ORF can differ
   from a complete reference ORF simply because it is truncated.
@@ -406,6 +410,18 @@ ORFs without a full witness:
 - The nucleotide FASTA includes an observed stop codon; the protein FASTA does not.
 - `start_evidence_summary` agrees with every occurrence's start tier, or reports
   `ambiguous` with no priority.
+- The deduplicated export orders candidates by descending full-interval
+  fragment count, then ascending start priority, then descending predicted
+  initiation efficiency. Missing values sort last within a tie. Candidate
+  ID breaks remaining ties. A longer ORF requires a longer RNA witness,
+  so fragment counts alone cannot identify the start used by a ribosome.
+  Path discovery, per-path order, limits and candidate IDs are unchanged.
+- A candidate has a prediction only when every occurrence agrees on the
+  full 11-base sequence. Check each occurrence when flanks differ. The TSV
+  includes `initiation_context`, `initiation_model`, `initiation_efficiency`,
+  `initiation_lower_bound` and `initiation_upper_bound` with blanks for
+  unavailable results. The per-occurrence prediction is also available
+  in the exploratory RNA candidate's `origin` dictionary.
 
 `uncertainty_flags` lists what to check before using a candidate:
 

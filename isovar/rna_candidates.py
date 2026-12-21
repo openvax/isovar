@@ -923,6 +923,7 @@ def _sv_export_candidates(
                         "junctions": deepcopy(occ.get("junctions", [])),
                         "reference_comparisons": deepcopy(occ.get("reference_comparisons", [])),
                         "start_evidence_summary": deepcopy(row.get("start_evidence_summary")),
+                        "initiation_efficiency": deepcopy(occ["start_evidence"]["initiation_efficiency"]),
                     },
                 )
             )
