@@ -1,7 +1,7 @@
 datacache>=1.38.0,<3
 pyensembl>=2.47.0,<3
-# Normalized local_edit coordinates for large literal alleles.
-varcode>=15.9.0,<16
+# Ordered retained exon boundaries and coordinate-aware product comparisons.
+varcode>=15.10.0,<16
 pandas>=3,<4
 pysam>=0.15.2
 edlib>=1.3.9.post1,<2

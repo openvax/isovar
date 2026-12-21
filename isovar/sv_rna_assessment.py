@@ -21,7 +21,7 @@ from .read_collector import ReadCollector
 from .read_end_inference import ReadSequenceView
 from .read_identity import read_group, sam_record_id
 from .rna_observation import alignment_gaps
-from .rna_path_geometry import merge_intervals
+from .rna_path_geometry import merge_intervals, path_positions
 from .sv_rna_collection import SVBudgetExceeded, SVSearchBudget
 from .sv_rna_path_support import (
     exact_path_matches,
@@ -31,18 +31,6 @@ from .sv_rna_path_support import (
 )
 from .sv_rna_relations import EVENT_LINKED_RELATIONS
 from .transcript_path_frames import TranscriptPathModel, exact_anchor_runs
-
-
-def path_positions(path):
-    """Expand observed blocks without filling unplaced RNA from reference."""
-    positions = [None] * len(path["sequence"])
-    for block in path["blocks"]:
-        bases = range(block["reference_start"], block["reference_end"])
-        if block["strand"] == "-":
-            bases = reversed(bases)
-        for q, p in zip(range(block["query_start"], block["query_end"]), bases):
-            positions[q] = (block["contig"], p, block["strand"])
-    return positions
 
 
 def coding_intervals(reference):
@@ -488,6 +476,8 @@ def assess_sv_rna_paths(result: dict[str, Any], bam: pysam.AlignmentFile | None,
                                     sequence_support=_support(matches, a, b, min_overlap, max_chain_reads),
                                     initiation_observed=False, translation_observed=False))
         rows.append(dict(path_id=path["path_id"], sequence=sequence, blocks=deepcopy(path["blocks"]),
+                         event_linkage=deepcopy(path.get("event_linkage")),
+                         unplaced_intervals=deepcopy(path.get("unplaced_intervals", [])),
                          junctions=joins, exon_links=list(links.values()), exact_exon_anchors=anchors,
                          frame_status=path["frame_status"], proteins=proteins, exploratory_orfs=exploratory,
                          local_branch_support=deepcopy(path.get("event_local_support")),

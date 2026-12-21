@@ -884,22 +884,37 @@ selects complex records and writes a TSV by default.
 isovar cpx-rna --vcf calls.vcf --genome GRCh38 --bam tumor.bam -o paths.tsv
 ```
 
-In Python, pass the open alignment and a genome-bound Varcode call to
-`isovar.reconstruct_cpx_rna(bam, variant)`. Varcode's `exon_contexts()`
-supplies the nearest outside exons in transcript order. Isovar searches
-up to 1,000 bases at either end of each flanking and intersected exon,
-then extends observed sequence through exact placed overlaps. Each path
-includes an anchor in each outside exon. No reference sequence fills gaps.
+### Follow observed exon boundaries
+
+Isovar 2.23.0, 2026-12-21
+
+In Python, pass an open alignment or a technical library pool and a
+genome-bound Varcode call to `isovar.reconstruct_cpx_rna(bam, variant)`.
+The same function accepts literal edits and structural calls. Varcode
+15.10 supplies ordered retained exon boundaries and oriented junctions.
+Isovar searches up to 1,000 bases at each retained edge, merging overlapping
+queries across transcript models. The window size does not limit allele length.
+
+Direct reads and paths extended by exact placed overlaps use the nearest
+supported anchor on each side. A read can skip the nearest exon, include
+a cryptic exon or reach a different partner by a split alignment. A mate
+location or supplementary alignment tag prompts a bounded lookup. Only
+observations supply bases and placements. `anchors` records the exon
+numbers for each nomination. `unplaced_intervals` keeps bases without
+a genomic placement explicit.
 
 `blocks` gives zero-based half-open query and genomic intervals with strand.
 The VCF start and end remain one-based. `spanning_fragments` counts distinct
-read-group and query-name pairs with the entire reported sequence and
-placement on one segment. A path assembled across overlaps can have zero.
+read-group and query-name pairs within a library with the entire reported
+sequence and placement on one segment. A path assembled across overlaps
+can have zero. Inspect `spanning_fragment_ids` and `assembly_fragment_ids`
+separately. A fragment can participate in both.
 The same fragment may support several transcript models or placements.
 Ordinary exon joins can connect the flanks. Event linkage stays unresolved
 even if an observed RNA interval has an annotated reading frame.
 
 Missing flanks or contigs and hard search limits produce `unassessed`.
+A path cap preserves recovered paths with `search_status=unassessed`.
 Check `limitations` for truncated searches. A sample without eligible reads,
 a region without coverage and a search without a spanning path have separate
 statuses. None establishes absence of expression.
@@ -956,6 +971,11 @@ uses an intronic test interval in ZNF141 with Ensembl release 87. Five
 fragments span the same 36 bases, which match four annotated transcripts.
 A fifth model lacks one endpoint. This test nominates a location only and
 makes no claim of a complex variant in the sample.
+
+The `--proteins` table includes `normal_transcript_ids`, `novel_ninemers`
+and `ambiguous_ninemers`. These labels apply only to the assessed panel.
+Use [product comparison](sv-rna-audit.md#compare-observed-paths-with-predictions)
+to include patient haplotypes and alternative isoforms.
 
 ### Partial translations of differing CPX paths
 

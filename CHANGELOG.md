@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.23.0
+
+- Follow observed RNA across skipped exons, inserted sequence, cryptic exons and split partners with Varcode 15.10's ordered boundaries. Share the search budget across models and keep direct fragment support separate from overlap assembly (#902).
+- Compare observed paths with Varcode predictions, paired baselines and supplied normal products in `reconcile_sv_rna_hypotheses`. Retain ambiguous placements and missing normal coverage. Local and structural protein reports now share Varcode's origin-aware peptide comparison (#903).
+
 ## 2.22.0
 
 - Recover deletion junctions across pooled tumor RNA libraries, including literal and symbolic deletions longer than 1,000 bases. Keep library identities distinct and share search limits across the pool (#900).

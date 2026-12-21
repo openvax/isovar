@@ -349,12 +349,31 @@ def _legacy_readings(assessment: TranscriptFrameAssessment) -> dict | None:
         other_departures=assessment.other_departures, anchors=anchors)
 
 
+def reference_panel(models):
+    """Index the declared mRNAs and coding intervals once for translated SV paths."""
+    from varcode import RealizedTranscriptProduct
+    from varcode.product_comparison import NormalPanel
+
+    products = []
+    for model in models:
+        ref = model.reference
+        products.append(RealizedTranscriptProduct(
+            ref, ref.sequence, model.protein,
+            evidence=dict(base_origins=tuple((c, p + 1, strand) for c, p, strand in model.positions),
+                          start_codon_offset=ref.cds_start,
+                          protein_completeness="start_to_stop" if model.protein else None)))
+    return NormalPanel(tuple(products))
+
+
 def sv_frame_evidence(sequence: str, positions: PathPositions, departures: Mapping[int, str],
                       models: Sequence[TranscriptPathModel], min_anchor: int,
                       reference_peptides: set[str], lengths: Sequence[int],
-                      *, allow_retained_introns: bool = False) -> dict:
+                      *, allow_retained_introns: bool = False, normal_panel=None) -> dict:
     """Group translations across all anchored models; keep every alternative."""
+    from .sv_rna_reconciliation import peptide_report
+
     groups, unresolved, reference_readings, other_departures = {}, [], [], 0
+    panel = None
     for assessment in _assess_models(sequence, positions, models, min_anchor, departures,
                                      allow_retained_introns, None):
         result = _legacy_readings(assessment)
@@ -376,10 +395,16 @@ def sv_frame_evidence(sequence: str, positions: PathPositions, departures: Mappi
                     translation_start=reading["translation_start"], translation_end=reading["translation_end"],
                     amino_acids=protein, ends_with_stop_codon=reading["ends_with_stop_codon"],
                     transcript_ids=[], frame_evidence=[], competing_noncoding_models=[],
-                    candidate_peptides=[dict(sequence=protein[i:i + k], protein_interval=[i, i + k])
-                                        for k in lengths for i in range(len(protein) - k + 1)
-                                        if protein[i:i + k] not in reference_peptides],
-                    peptide_novelty="absent_from_supplied_reference_proteins", translation_observed=False)
+                    candidate_peptides=[], peptide_novelty="absent_from_supplied_reference_proteins",
+                    translation_observed=False)
+                if lengths:
+                    if panel is None:
+                        panel = normal_panel() if normal_panel is not None else reference_panel(models)
+                    report = peptide_report(panel, sequence, positions, reading, lengths)
+                    if reference_peptides:
+                        report["candidate_peptides"] = [p for p in report["candidate_peptides"]
+                                                        if p["sequence"] not in reference_peptides]
+                    groups[key].update(report)
             groups[key]["transcript_ids"].append(reference.transcript_id)
             groups[key]["frame_evidence"].append(dict(
                 transcript_id=reference.transcript_id, annotation=reference.annotation,
