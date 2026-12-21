@@ -1291,7 +1291,7 @@ def test_colo829_kinnex_discovers_four_sv3_witnesses(tmp_path, dense):
 
 @pytest.mark.parametrize("dense", [False, True])
 def test_colo829_sv3_links_two_original_fragments_without_transferring_a_frame(tmp_path, dense):
-    from isovar import sv_path_rows
+    from isovar import RNACandidateSet, candidates_from_result, sv_path_rows
 
     name = "SMAFI23EHXSO.sv3-splice.bam"
     with pysam.AlignmentFile(Path(__file__).parent / "data" / "colo829_whole_run" / name) as subset:
@@ -1313,6 +1313,9 @@ def test_colo829_sv3_links_two_original_fragments_without_transferring_a_frame(t
     assert row["upstream_splice_read"] == upstream.query_name
     assert row["upstream_junction_read"] == direct.query_name
     assert row["upstream_overlap_bases"] == 1087 and row["direct_fragments"] == 4
+    saved = candidates_from_result(result).to_dict()
+    replay = RNACandidateSet.from_dict(json.loads(json.dumps(saved)))
+    assert row in replay.sv_path_rows
     assert row["upstream_unassessed"] == "unplaced_flank" and row["upstream_fragments"] is None
     assert row["relation"] == "splice_ambiguous_event_junction"
     assert path["frame_status"] == "unresolved" and not path["translations"]

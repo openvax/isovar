@@ -20,13 +20,14 @@ from isovar import (
     from_rna_result,
     load_rna_candidates,
     reconstruct_fusion,
+    sv_path_rows,
     write_rna_candidates,
 )
 from isovar.cli import commands
 from tests.test_antigen_isoforms import reconstruct as isoform_reconstruct, target_models
 from tests.test_fusion import example as fusion_example
 from tests.test_proteome_adapter import REFERENCE, exported as exported_hypotheses
-from tests.test_sv_rna import Scenario as SVScenario, aligned, write_bam
+from tests.test_sv_rna import Scenario as SVScenario, aligned, antisense, write_bam
 from tests.test_variant_rna_orfs import assess as assess_variant_orfs, noncoding_rna as noncoding_rna
 from tests.test_viral_sequences import read as viral_read, reconstruct as viral_reconstruct
 
@@ -125,6 +126,61 @@ def test_sv_unified_representation_uses_native_v5_and_retires_v4(tmp_path):
     assert exploratory_from_native
     with pytest.raises(ValueError, match="Unsupported.*isovar.sv_rna_orfs.v4"):
         candidates_from_result(compact)
+
+
+def test_splice_witnesses_are_shared_by_annotated_and_exploratory_candidates(tmp_path):
+    from isovar.variant_library_counts import VariantLibraryCounts
+
+    s = SVScenario()
+    reads = (aligned("first", s.sequence[:185], s.positions[:185])
+             + aligned("middle", s.sequence[150:450], s.positions[150:450])
+             + aligned("last", *antisense(s.sequence[400:], s.positions[400:])))
+    bam = write_bam(tmp_path / "tiles.bam", reads)
+    view = s.run(bam)
+    expected, = [r for r in sv_path_rows(view) if r["row_type"] == "junction"]
+    counts = VariantLibraryCounts.from_flagstat(str(bam), "sample")
+    original = candidates_from_result(view)
+    saved = tmp_path / "tiles.json.gz"
+    write_rna_candidates(original.with_library_counts(counts), saved, write_tsv=False)
+    replay = load_rna_candidates(saved)
+    assert replay.sv_path_rows == (expected,)
+    assert replay.to_dict()["sv_path_rows"] == [expected]
+    assert len(replay) == 6
+    assert {c.origin["sv_mode"] for c in replay} == {"annotated_frame", "exploratory_orf"}
+    assert {(c.origin["event_id"], c.origin["path_id"]) for c in replay} == {
+        (expected["event_id"], expected["path_id"])}
+    assert [(c.candidate_id, c.rna_support.fragments) for c in replay] == [
+        (c.candidate_id, c.rna_support.fragments) for c in original]
+    assert expected["direct_fragments"] == 1
+    assert expected["upstream_fragments"] == expected["downstream_fragments"] == expected["both_fragments"] == 0
+    for side, bases, read, tx in (("upstream", 35, "first", "D-201"), ("downstream", 50, "last", "A-201")):
+        assert expected[side + "_overlap_bases"] == bases
+        assert expected[side + "_splice_read"] == read
+        assert expected[side + "_junction_read"] == "middle"
+        assert expected[side + "_splice_transcripts"] == tx
+
+    legacy = replay.to_dict()
+    del legacy["sv_path_rows"]
+    assert not RNACandidateSet.from_dict(legacy).sv_path_rows
+
+
+def test_junction_merge_keys_on_oriented_event_path_and_interval(tmp_path):
+    s = SVScenario()
+    view = s.run(write_bam(tmp_path / "sv.bam", s.reads()))
+    first = candidates_from_result(dict(view, event_id="sv:forward"))
+    second = candidates_from_result(dict(view, event_id="sv:reverse"))
+    merged = first.merge(second).merge(first)
+    assert merged.sv_path_rows == first.sv_path_rows + second.sv_path_rows
+    assert {r["event_id"] for r in merged.sv_path_rows} == {"sv:forward", "sv:reverse"}
+    assert len(merged) == len(first) + len(second)
+
+    changed = first.to_dict()
+    changed["sv_path_rows"][0]["direct_fragments"] += 1
+    with pytest.raises(ValueError, match="Conflicting SV junction"):
+        first.merge(RNACandidateSet.from_dict(changed))
+    changed["sv_path_rows"][0]["row_type"] = "translation"
+    with pytest.raises(ValueError, match="Invalid SV junction"):
+        RNACandidateSet.from_dict(changed)
 
 
 def test_cli_rna_candidates_to_proteome_pipeline(tmp_path):

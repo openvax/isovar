@@ -217,13 +217,16 @@ def _intervals(indices):
     return result
 
 
-def sv_path_rows(result):
+def sv_path_rows(result, *, junctions_only=False):
     """Summarize every retained SV RNA path for a source-separated table.
 
     Parameters
     ----------
     result : dict
         Output of reconstruct_sv_rna for one oriented adjacency.
+    junctions_only : bool, default False
+        Emit only junction rows, skipping sequence, translation and status
+        rows. Used for portable RNA candidate sets.
 
     Returns
     -------
@@ -231,10 +234,11 @@ def sv_path_rows(result):
         One sequence row per path, followed by its junctions and annotated
         translation candidates. The path ID joins these records without
         repeating the full RNA per junction or assigning every protein to
-        every junction. Empty searches retain one status row.
+        every junction. Empty searches retain one status row by default
+        and return an empty list with ``junctions_only=True``.
     """
-    base = dict(row_type="status", event_id=result["event_id"], status=result["status"],
-                limitations=";".join(result["limitations"]), path_number="", path_id="",
+    base = dict(row_type="status", event_id=result["event_id"], status=result.get("status", ""),
+                limitations=";".join(result.get("limitations", ())), path_number="", path_id="",
                 event_linkage="", frame_status="", sequence="", blocks="", relation="",
                 query_start="", query_end="", unplaced_bases="", direct_fragments="",
                 support_scope="", anchor_bases="", upstream_splice="", downstream_splice="",
@@ -249,17 +253,18 @@ def sv_path_rows(result):
     rows = []
     for number, path in enumerate(result["paths"], 1):
         common = dict(base, row_type="path", path_number=number, path_id=path["path_id"],
-                      event_linkage=path["event_linkage"]["status"], frame_status=path["frame_status"])
-        blocks = ";".join(
-            "{query_start}-{query_end}={contig}:{reference_start}-{reference_end}{strand}".format(**block)
-            for block in path["blocks"])
-        rows.append(dict(common, sequence=path["sequence"], blocks=blocks))
+                      event_linkage=path.get("event_linkage", {}).get("status", ""), frame_status=path["frame_status"])
+        if not junctions_only:
+            blocks = ";".join(
+                "{query_start}-{query_end}={contig}:{reference_start}-{reference_end}{strand}".format(**block)
+                for block in path["blocks"])
+            rows.append(dict(common, sequence=path["sequence"], blocks=blocks))
         for junction in path["junctions"]:
             start, end = junction["query_interval"]
             support = junction.get("path_support", {})
             row = dict(common, row_type="junction", relation=junction["relation"], query_start=start, query_end=end,
-                       unplaced_bases=junction["unplaced_bases"],
-                       direct_fragments=junction["direct_support"]["fragments"],
+                       unplaced_bases=junction.get("unplaced_bases", ""),
+                       direct_fragments=junction.get("direct_support", {}).get("fragments"),
                        support_scope=support.get("scope"), anchor_bases=support.get("anchor_bases"),
                        upstream_splice=support.get("upstream_splice"), downstream_splice=support.get("downstream_splice"))
             for name, window in support.get("windows", {}).items():
@@ -277,10 +282,14 @@ def sv_path_rows(result):
                     row[prefix + role + "_read"] = observation["identity"][1]
                 row[prefix + "splice_transcripts"] = ";".join(link["transcript_ids"])
             rows.append(row)
+        if junctions_only:
+            continue
         for product in path["translations"]:
             rows.append(dict(common, row_type="translation", query_start=product["translation_start"],
                              query_end=product["translation_end"], amino_acids=product["amino_acids"],
                              transcript_ids=";".join(product["transcript_ids"]),
                              ends_with_stop_codon=product["ends_with_stop_codon"],
                              departure_relations=";".join(sorted({f["departure_relation"] for f in product["frame_evidence"]}))))
-    return rows or [base]
+    if not rows and not junctions_only:
+        rows.append(base)
+    return rows
