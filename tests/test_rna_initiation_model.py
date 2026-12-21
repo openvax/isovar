@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pysam
 import pytest
-from orfdata.models import StartEvidence, TranscriptInput, assess_initiation
+from orfdata.models import SiteScore, StartEvidence, TranscriptInput, assess_initiation
 from pyensembl import cached_release
 from varcode import Variant, transcript_product
 
@@ -180,6 +180,20 @@ def test_modeled_start_loss_retains_both_products_and_never_calls_loss_from_clip
             assert r.selection.leading_initiation.primary_offset == lead
             assert r.selection.frame_preserving.best_offset == second
             assert r.selection.canonical_output.direction in ("decreased", "likely_abolished_or_severely_reduced")
+            if gene == "BRCA2":
+                # Reporter-context predictions from openvax/orfdata#257.
+                # Use stored scores only on the two measured alternate contexts.
+                def titer(sequence, offset, codon, table):
+                    if sequence == seq and offset in (first, second):
+                        return SiteScore("titer", 0.223 if offset == first else 0.325,
+                                         "titer_context_score", provenance="orfdata#257")
+                    return None
+
+                conflict = assess_rna_initiation(path, transcript=model, reference=ref, extra_scorers=(titer,))
+                choice = conflict.selection.leading_initiation
+                assert choice.primary_offset is None and choice.model_conflicts
+                assert {first, second} <= set(choice.alternative_offsets)
+                assert conflict.selection.frame_preserving.best_offset == second
             unmapped = assess_rna_initiation(dict(path, blocks=[]), transcript=model, reference=ref)
             assert unmapped.comparison is None and unmapped.status == "unresolved_origins"
 
@@ -262,3 +276,30 @@ def test_partial_cds_supplies_only_phase_and_destroyed_anchors_do_not_become_sta
     assert anchor.assessment.candidate_at(6).codon == "AAA"
     assert 6 not in [s.start_offset for s in anchor.ranked_candidates()]
     assert 6 not in [s["start"] for s in anchor.evidence()]
+
+
+def test_adaptive_path_preserves_two_local_witnesses_without_inventing_a_full_read(tmp_path):
+    from tests.test_cpx_rna import A, B, INTERNAL, call, record, write_bam
+    from isovar import reconstruct_cpx_rna
+
+    reads = [record("left", "1", 122, "18M160N30M", A + INTERNAL),
+             record("right", "1", 300, "30M170N18M", INTERNAL + B)]
+    bam_path = write_bam(tmp_path / "overlap.bam", reads)
+    with pysam.AlignmentFile(bam_path) as bam:
+        original = reconstruct_cpx_rna(bam, call())
+        retained = reconstruct_cpx_rna(bam, call(), max_path_matches=10)
+        limited = reconstruct_cpx_rna(bam, call(), max_path_matches=1)
+    assert original["budget"]["scanned_records"] == retained["budget"]["scanned_records"]
+    assert "exact_matches" not in original["paths"][0]
+    path, = retained["paths"]
+    assert path["sequence"] == A + INTERNAL + B and path["spanning_fragments"] == 0
+    result = assess_rna_initiation(path)
+    assert result.assessment.transcript.junction_offsets == (18, 48)
+    first = next(result.evidence())
+    left, right = first["junctions"]
+    assert first["start"] == 0
+    assert [f[1] for f in left["with_start"]] == ["left"]
+    assert [f[1] for f in right["fragments"]] == ["right"]
+    assert right["with_start"] == []
+    assert limited["paths"][0]["path_match_limit_reached"]
+    assert "exact_matches" not in limited["paths"][0]

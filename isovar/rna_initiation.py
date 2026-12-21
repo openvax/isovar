@@ -140,7 +140,8 @@ def initiation_transcript(path, transcript, reference) -> TranscriptInput:
     from varcode.effects.codon_tables import codon_table_for_transcript
 
     sequence = path["sequence"].upper().replace("U", "T")
-    readings = path.get("coding", ()) or [p["candidate"] for p in path.get("proteins", ())]
+    readings = (path.get("coding") or path.get("protein_candidates")
+                or [p["candidate"] for p in path.get("proteins", ())])
     tables = {c["translation_table"] for c in readings if c.get("translation_table") is not None}
     if reference is not None:
         if reference.transcript is None or not reference.cdna_sequence:
@@ -156,7 +157,8 @@ def initiation_transcript(path, transcript, reference) -> TranscriptInput:
         anchors = {c["translation_start"] for c in readings if c.get("complete_5prime")}
         # A frame anchor may lie within a clipped CDS. In that case retain
         # only the phase, never promote the first observed codon to a start.
-        phases = {c["translation_start"] % 3 for c in readings if "translation_start" in c}
+        phases = {start % 3 for c in readings
+                  if (start := c.get("translation_start", c.get("coding_start"))) is not None}
         transcript = TranscriptInput(
             sequence, transcript_id=path["path_id"],
             cds_start=next(iter(anchors)) if len(anchors) == 1 else None,
@@ -185,7 +187,8 @@ def assess_rna_initiation(
     Parameters
     ----------
     path : dict
-        One assessed SV path or observed path from reconstruct_variant_rna_paths.
+        One assessed SV path or an observed path from reconstruct_cpx_rna
+        or reconstruct_variant_rna_paths.
     transcript : orfdata.models.TranscriptInput, optional
         Metadata for exactly this sequence, including verified ends, CDS
         anchors, genetic code and start-specific assays. Both ends default
@@ -292,10 +295,14 @@ def rna_initiation_evidence(
         including possible alternative placements. It cannot establish
         initiation, translation, RNA polarity or a full-length transcript.
     """
+    from .sv_rna_reconciliation import fragment_identity
+
+    if path.get("path_match_timeout"):
+        raise ValueError("Original RNA match collection timed out")
     if path.get("path_match_limit_reached"):
         raise ValueError("Original RNA evidence exceeded max_path_matches")
     if "exact_matches" not in path:
-        raise ValueError("Expected exact_matches from SV assessment or a positive max_path_matches on literal paths")
+        raise ValueError("Expected exact_matches from SV assessment or a positive max_path_matches during reconstruction")
     sequence = path["sequence"].upper().replace("U", "T")
     size = len(sequence)
     if sites is None:
@@ -342,7 +349,7 @@ def rna_initiation_evidence(
         junctions.append(dict(
             junction_index=junction["junction_index"], relation=junction["relation"],
             interval=(a, b), query_interval=(left, right),
-            fragments=[tuple(f) for f in junction["exact_sequence_support"]["complete_fragments"]],
+            fragments=[fragment_identity(f) for f in junction["exact_sequence_support"]["complete_fragments"]],
         ))
 
     # Sweep once over start-sorted matches. Only placements covering the
@@ -352,13 +359,21 @@ def rna_initiation_evidence(
         left, right = match["path_interval"]
         if not 0 <= left < right <= size:
             raise ValueError("Exact match outside RNA path")
+
+    def covering_fragments(a, b):
+        return sorted({fragment_identity(m["fragment_id"]) for m in matches
+                       if m["path_interval"][0] <= a and m["path_interval"][1] >= b})
+
+    # Adaptive paths store whole-path witnesses on the original junction.
+    # A read can cover that junction without reaching both path ends.
+    if "spanning_fragment_ids" in path:
+        for junction in junctions:
+            junction["fragments"] = covering_fragments(*junction["interval"])
     for feature in path.get("features", ()):
         if feature["id"].startswith("junction_"):
             a, b = feature["start"], feature["end"]
-            fragments = {tuple(m["fragment_id"]) for m in matches
-                         if m["path_interval"][0] <= a and m["path_interval"][1] >= b}
             junctions.append(dict(junction_index=len(junctions), relation="path_discontinuity",
-                                  interval=(a, b), query_interval=(a + 1, b - 1), fragments=sorted(fragments)))
+                                  interval=(a, b), query_interval=(a + 1, b - 1), fragments=covering_fragments(a, b)))
     cursor = 0
     active: list[PathMatch] = []
     for start, stop in sorted(stops.items()):
@@ -368,8 +383,7 @@ def rna_initiation_evidence(
             cursor += 1
             left, right = match["path_interval"]
             if right >= start + 3:
-                rg, name = match["fragment_id"]
-                active.append(PathMatch((rg, name), match["mate"], left, right))
+                active.append(PathMatch(fragment_identity(match["fragment_id"]), match["mate"], left, right))
         coding_end = stop if stop is not None else start + (size - start) // 3 * 3
         end = coding_end + (3 if stop is not None else 0)
         contexts = {}

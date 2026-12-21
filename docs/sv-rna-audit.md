@@ -83,7 +83,7 @@ on the RNA path and its orientation.
 Isovar 2.25.0, 2026-12-21
 
 Use `--initiation-tsv ranked` to evaluate competing starts with
-[ORFdata](https://github.com/openvax/orfdata/blob/v0.73.0/docs/initiation-models.md)
+[ORFdata](https://github.com/openvax/orfdata/blob/v0.74.0/docs/initiation-models.md)
 on each retained path. With the flag alone the existing table of retained
 starts is unchanged. Neither option changes the default protein calls.
 
@@ -142,8 +142,10 @@ fragments establish endogenous translation.
 Pass one oriented path at a time. `transcript` must contain exactly
 the observed sequence. It can supply CDS boundaries, genetic code, a
 frame anchor, and position-specific `StartEvidence` with assay provenance.
-Set end completeness only with independent evidence. A read spanning
-the entire reconstructed segment does not establish a complete leader.
+Set end completeness only with independent evidence. The optional
+`extra_scorers` argument accepts ORFdata site scorers. Inspect
+`leading_initiation.model_conflicts` for disagreements that leave the
+leading start unresolved. A read spanning the entire reconstructed segment does not establish a complete leader.
 
 ```python
 from orfdata.models import TranscriptInput
@@ -178,11 +180,15 @@ An over-budget path returns `path_base_limit` without a model. An
 over-budget reference returns `reference_base_limit` with the observed
 path model. Neither sequence is truncated.
 
-For literal alleles, pass a path from `reconstruct_variant_rna_paths`.
+For literal alleles or adaptive exon-anchored assemblies, pass a path from
+`reconstruct_variant_rna_paths` or `reconstruct_cpx_rna`. The former
+uses the declared input library. The latter is restricted to observations
+acquired by the event search. Check its search status and limitations.
 To call `result.evidence()`, set a positive `max_path_matches` during
 reconstruction to retain original match intervals. The limit covers the
 entire run. Overflow discards those optional intervals and sets
-`path_match_limit_reached` on every observed path. Ordinary coverage and
+`path_match_limit_reached` on every observed path. A timeout during collection on an adaptive path
+sets `path_match_timeout`. Ordinary coverage and
 ORF selection remain available. Retention is off by default. Reference
 competitors cannot be substituted for observed assemblies.
 
