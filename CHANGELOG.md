@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.21.0
+
+- Recover junction translations for large literal indels in `run` and `protein-sequences`. Precise symbolic deletions can also use local assembly. Deletions over 1,000 bases go directly to breakpoint windows. Preserve the original allele and count each result once (#897).
+- Trim shared sequence at both ends of literal SV inventory alleles and keep the remaining replacement bases (#897).
+
 ## 2.20.1
 
 - Preserve SV splice overlap lengths, read names, compatible transcripts and exact-window assessments once per oriented junction in `RNACandidateSet.sv_path_rows`. These survive export, replay and merging without changing RNA support (#894).

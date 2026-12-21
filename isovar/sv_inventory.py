@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Literal, Sequence
 
 from .file_identity import file_sha256
+from .variant_helpers import MIN_INDEL_JUNCTION_SIZE, LiteralVariantLocus
 from .sv_callset_support import normalize_sv_event_class
 from .sv_sources import SVSourceRecord, SourceProfile, read_sv_source
 
@@ -367,43 +368,18 @@ def _literal_sv_adjacency(rec: SVSourceRecord) -> SVAdjacency | None:
             if sep and k == "SVTYPE":
                 info_svtype = normalize_sv_event_class(v)
                 break
-    # Sequence-resolved deletion: REF is anchor + deleted bases, ALT is anchor (or shorter replacement).
-    if len(ref) > len(alt) and (info_svtype == "DEL" or (len(ref) - len(alt)) >= 50):
-        # Trim shared prefix bases (standard VCF anchor) conservatively.
-        prefix = 0
-        while prefix < len(alt) and prefix < len(ref) and ref[prefix] == alt[prefix]:
-            prefix += 1
-        left_retained = pos + max(0, prefix - 1)
-        right_retained = pos + len(ref)
-        inserted = alt[prefix:]
-        return SVAdjacency.canonical(
-            contig,
-            left_retained,
-            "left",
-            contig,
-            right_retained,
-            "right",
-            event_class="DEL",
-            inserted_seq=inserted,
-        )
-    # Sequence-resolved insertion: ALT is anchor + inserted bases.
-    if len(alt) > len(ref) and (info_svtype == "INS" or (len(alt) - len(ref)) >= 50):
-        prefix = 0
-        while prefix < len(ref) and prefix < len(alt) and ref[prefix] == alt[prefix]:
-            prefix += 1
-        anchor_pos = pos + max(0, prefix - 1)
-        inserted = alt[prefix:]
-        return SVAdjacency.canonical(
-            contig,
-            anchor_pos,
-            "left",
-            contig,
-            anchor_pos + 1,
-            "right",
-            event_class="INS",
-            inserted_seq=inserted,
-        )
-    return None
+    if len(ref) == len(alt):
+        return None
+    kind = "DEL" if len(ref) > len(alt) else "INS"
+    if info_svtype != kind and abs(len(ref) - len(alt)) < MIN_INDEL_JUNCTION_SIZE:
+        return None
+    locus = LiteralVariantLocus.from_fields(pos, ref, alt)
+    if locus.start < 1:
+        return None  # no retained base to the left
+    return SVAdjacency.canonical(
+        contig, locus.start, "left", contig, locus.end + 1, "right",
+        event_class=kind, inserted_seq=locus.alt,
+    )
 
 
 def load_sv_source_adjacencies(source: SVSource) -> list[SourceObservation]:

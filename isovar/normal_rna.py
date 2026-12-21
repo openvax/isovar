@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 
 from .contig_resolution import UnresolvedContigError
+from .default_parameters import SV_BREAKPOINT_WINDOW
 from .read_identity import count_reads
 
 
@@ -42,7 +43,9 @@ class NormalRNAEvidence:
     def collect(cls, result, alignment_file, read_collector):
         """Measure one locus without retaining normal read sequences or IDs."""
         source = Path(os.fsdecode(alignment_file.filename)).name
-        if result.sv_rna_result is not None or getattr(result.variant, "is_structural", False):
+
+        if (getattr(result.variant, "is_structural", False)
+                or (result.sv_rna_result is not None and len(result.variant.ref) > SV_BREAKPOINT_WINDOW)):
             return cls(source, "unsupported_variant")
         try:
             reads = read_collector.read_evidence_for_variant(result.variant, alignment_file)

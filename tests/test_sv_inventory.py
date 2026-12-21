@@ -246,3 +246,25 @@ def test_collect_path_evidence_handles_cram_without_reset_error(tmp_path):
     assert evidence["fragments_scanned"] == 1
 
 
+
+
+def test_inventory_trims_both_flanks_and_keeps_replacement_bases(tmp_path):
+    from isovar.sv_inventory import load_sv_source_adjacencies
+
+    seq = "T" * 60
+    vcf = _vcf(tmp_path, "flanks.vcf", [
+        f"1\t100\tdel\tA{seq}C\tAC\t.\tPASS\t.",
+        f"1\t200\tins\tAC\tA{seq}C\t.\tPASS\t.",
+        f"1\t300\treplace\tA{seq}C\tAGC\t.\tPASS\t.",
+        f"1\t400\tright\tC\t{seq}C\t.\tPASS\t.",
+        f"1\t1\tterminal\t{seq}C\tC\t.\tPASS\t.",
+    ])
+    source = SVSource("lit", vcf, "GRCh38", "dna_read", "Sniffles2", "HiFi")
+    deletion, insertion, replacement, right, terminal = [
+        row.adjacency for row in load_sv_source_adjacencies(source)
+    ]
+    assert (deletion.pos_a, deletion.pos_b, deletion.inserted_seq) == (100, 161, "")
+    assert (insertion.pos_a, insertion.pos_b, insertion.inserted_seq) == (200, 201, seq)
+    assert (replacement.pos_a, replacement.pos_b, replacement.inserted_seq) == (300, 361, "G")
+    assert (right.pos_a, right.pos_b, right.inserted_seq) == (399, 400, seq)
+    assert terminal is None

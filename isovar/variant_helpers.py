@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from varcode import Variant
 from varcode.string_helpers import trim_shared_flanking_strings
 
+from .default_parameters import SV_BREAKPOINT_WINDOW
 from .logging import get_logger
 from .dna import reverse_complement_dna
 
@@ -55,6 +56,16 @@ class LiteralVariantLocus:
         """Use the same literal validation and trimming as ordinary collection."""
         return cls(*trim_variant(variant))
 
+    @classmethod
+    def from_fields(cls, position, ref, alt):
+        """Trim a literal REF/ALT pair, including a right padding base."""
+        _require_literal_alleles(ref, alt)
+        deleted, inserted, prefix, _ = trim_shared_flanking_strings(ref, alt)
+        start = position + len(prefix)
+        if ref and not deleted and inserted:
+            start -= 1
+        return cls(start, deleted, inserted)
+
     @property
     def start(self) -> int:
         return self.base1_position if not self.ref else self.base1_position - 1
@@ -67,6 +78,42 @@ class LiteralVariantLocus:
         """Arguments for the shared collector's normalized locus extraction."""
         return dict(base0_start_inclusive=self.start, base0_end_exclusive=self.end,
                     trimmed_base1_start=self.base1_position, trimmed_ref=self.ref, trimmed_alt=self.alt)
+
+
+# Match the existing SV inventory threshold. This nominates a second
+# reconstruction route, never a read or a supported junction.
+MIN_INDEL_JUNCTION_SIZE = 50
+
+
+def literal_indel_for_junction(variant):
+    """Return a normalized pure indel with two retained bases, if eligible."""
+    if not isinstance(variant, Variant) or getattr(variant, "is_structural", False):
+        return None
+    if bool(variant.ref) == bool(variant.alt) or max(len(variant.ref), len(variant.alt)) < MIN_INDEL_JUNCTION_SIZE:
+        return None
+    locus = LiteralVariantLocus.from_variant(variant)
+    return locus if locus.start > 0 else None
+
+
+def reconstruction_inputs(variants):
+    """Return local and junction nominations, including bounded indels in both.
+
+    An insertion has zero reference span. A long deletion must never trigger
+    a whole-interval RNA fetch just because its REF was supplied explicitly.
+    """
+    local, junctions = [], []
+    for variant in variants:
+        if getattr(variant, "is_structural", False):
+            junctions.append(variant)
+            continue
+        require_literal_variant(variant)
+        locus = literal_indel_for_junction(variant)
+        if locus is not None:
+            junctions.append(variant)
+            if len(locus.ref) > SV_BREAKPOINT_WINDOW:
+                continue
+        local.append(variant)
+    return tuple(local), tuple(junctions)
 
 
 def require_literal_variant(variant):
@@ -112,12 +159,8 @@ def trim_variant(variant):
     require_literal_variant(variant)
     if isinstance(variant, Variant):
         return variant.start, variant.ref, variant.alt
-    ref, alt, prefix, _ = trim_shared_flanking_strings(variant.ref, variant.alt)
-    if len(ref) == 0:
-        start = variant.start + max(0, len(prefix) - 1)
-    else:
-        start = variant.start + len(prefix)
-    return start, ref, alt
+    locus = LiteralVariantLocus.from_fields(variant.start, variant.ref, variant.alt)
+    return locus.base1_position, locus.ref, locus.alt
 
 
 def base0_interval_for_variant_fields(base1_location, ref, alt):

@@ -764,10 +764,27 @@ done
 
 ## Unified structural-variant reconstruction in `run_isovar` and CLI
 
-Passing a VCF containing structural variants directly to `run_isovar()`,
-`isovar run --vcf`, or `isovar protein-sequences --vcf` automatically
-partitions `StructuralVariant` records into SV-RNA reconstruction alongside
-small variants (preserving VCF record IDs and INFO metadata).
+As of Isovar 2.21.0 (2026-12-21), `run_isovar()`, `isovar run` and
+`isovar protein-sequences` can use both local alleles and oriented junctions
+for the same indel. The original input allele stays on the result. Isovar
+keeps each nomination separate, including two VCF records for the same edit.
+
+For example, a padded 500 bp deletion at POS 100 and a precise `<DEL>`
+with POS 100 and END 600 both join retained bases 100 and 601. Isovar tries
+local translation first if it has the deleted sequence. A symbolic deletion
+requires a complete reference lookup for bases 101 through 600. A confidence
+interval with nonzero offsets or an imprecise call prevents this local step.
+When local translation succeeds, Isovar keeps its support counts and stops.
+Otherwise the junction search can recover split alignments and spliced RNA.
+An ordinary intron skip alone does not establish deletion support.
+
+Pure literal insertions and deletions of at least 50 bases with a retained
+left anchor qualify for this fallback. Shorter literals use local assembly.
+Deletions longer than 1,000 bases use bounded breakpoint windows directly.
+The cutoffs select work to attempt. All junctions still require RNA evidence
+and the existing search limits apply. A stopped search reports `unassessed`.
+Pooled libraries retain their local route. Junction searches require one
+alignment input per run.
 
 Strict audit validation (`isovar sv-source` / `read_sv_source()`) retains its
 exact pinned `resolved_adjacency` / `unresolved` / `invalid` provenance rules
@@ -778,8 +795,9 @@ DNA coordinates or sequence:
 
 | SV class / VCF representation | Callers | Reconstruction path |
 | --- | --- | --- |
-| `<DEL>`, `<DUP>`, `<DUP:TANDEM>`, `<INV>`, paired `BND` (`T[2:2001[`) | Manta, Delly, Sniffles2, PBSV, GRIDSS, Severus | Oriented breakend junctions via `reconstruct_sv_rna()` |
-| Sequence-resolved literal indels (`REF=A`, `ALT=ACGT...`) | Sniffles2, PBSV, Manta, Mutect2 | Small-variant pipeline with `soft_clip_policy="screened"` rescue |
+| `<DEL>` | Manta, Delly, Sniffles2, Severus | Local assembly for exact bounded alleles with reference sequence, then oriented junctions if needed |
+| `<DUP>`, `<DUP:TANDEM>`, `<INV>`, paired `BND` (`T[2:2001[`) | Manta, Delly, Sniffles2, PBSV, GRIDSS, Severus | Oriented breakend junctions via `reconstruct_sv_rna()` |
+| Sequence-resolved literal indels (`REF=A`, `ALT=ACGT...`) | Sniffles2, PBSV, Manta, Mutect2 | Local assembly for bounded alleles, with junction fallback for eligible indels |
 | Symbolic `<INS>` with `INFO/INSSEQ` or `INFO/SVINSSEQ` (`alt_assembly`) | Manta, Sniffles2, PBSV, CuteSV, DRAGEN | Literal insertion reconstruction (including screened soft-clip rescue), with SV-RNA insertion-site fallback for intronic/long events |
 | Sequence-unresolved `<INS>` / `<INS:ME:*>` (no `INSSEQ`/`SVINSSEQ`) | Manta, Sniffles2, SURVIVOR, MELT | RNA-driven insertion-site discovery via CIGAR `I` spans, breakpoint soft clips, and retained introns (`unresolved_insertion_sequence_rna_discovery`) |
 | Symbolic `<TRA>` / `<BND>` with `CHR2` + `POS2`/`END` | Delly (`CT`), Sniffles2/LUMPY (`STRANDS`), CuteSV | Oriented junction from `CT` (`3to5`/`5to3`/`3to3`/`5to5`) or `STRANDS` (`+-`/`-+`/`++`/`--`); evaluates all 4 kept-side orientations when unoriented (`unoriented_breakend_all_orientations_evaluated`) |

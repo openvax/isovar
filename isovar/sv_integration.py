@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from varcode import ContigResolver, Variant
+from varcode.genome_sequence import reference_range
 from varcode.reference import infer_genome
 from varcode.structural_variant import StructuralVariant
 from varcode.sv_allele_parser import parse_symbolic_alt
@@ -74,7 +75,7 @@ from .unmapped_rescue import (
     sv_junction_rescue_target,
 )
 from .value_object import ValueObject
-from .variant_helpers import interbase_range_affected_by_variant_on_transcript
+from .variant_helpers import interbase_range_affected_by_variant_on_transcript, literal_indel_for_junction
 
 logger = get_logger(__name__)
 
@@ -235,6 +236,7 @@ def _recover_standard_unresolved_record(
     rec: SVSourceRecord,
     *,
     reference_name: str,
+    genome=None,
 ) -> tuple[SVSourceRecord, dict[str, Any]] | None:
     """Recover actionable SVs (INS, TRA/CHR2, CNV, single BND) from strict ``read_sv_source`` rows."""
     if rec.state != "unresolved" or rec.variant is not None:
@@ -257,18 +259,41 @@ def _recover_standard_unresolved_record(
         )
     except (TypeError, ValueError):
         return None
+    if parsed is None and set((columns[3] + alt).upper()) <= set("ACGTN"):
+        try:
+            literal = Variant(
+                columns[0], int(columns[1]), columns[3], alt, genome=genome or reference_name,
+                normalize_contig_names=False, convert_ucsc_contig_names=False,
+            )
+        except ValueError:
+            return None
+        if literal_indel_for_junction(literal) is not None:
+            return replace(rec, variant=_indel_junction(literal), literal_variant=literal), raw_info
     if parsed is None or not resolve_sv_adjacencies(parsed, vcf_info=raw_info).is_actionable:
         return None
     recovered = replace(rec, variant=parsed)
     return recovered, dict(raw_info)
 
 
+def _indel_junction(literal):
+    """Express a pure indel as retained bases for Varcode's oriented junctions."""
+    locus = literal_indel_for_junction(literal)
+    if locus is None:
+        raise ValueError("Expected a junction-eligible literal indel")
+    return StructuralVariant(
+        contig=literal.contig, start=locus.start, end=locus.end,
+        sv_type="DEL" if locus.ref else "INS",
+        affected_start=locus.start + 1 if locus.ref else None,
+        alt_assembly=locus.alt or None, genome=literal.genome,
+        normalize_contig_names=False, convert_ucsc_contig_names=False,
+    )
+
+
 def _wrap_structural_variant(variant, index, *, record_id=None):
+    literal = None
     if not getattr(variant, "is_structural", False):
-        raise ValueError(
-            "sv_variants entries must be structural variants, SVSourceRecord, or VCF paths; "
-            f"got {type(variant).__name__}: {variant!r}"
-        )
+        literal = variant
+        variant = _indel_junction(literal)
     resolved_id = (
         record_id
         if isinstance(record_id, str) and record_id and record_id != "."
@@ -286,6 +311,7 @@ def _wrap_structural_variant(variant, index, *, record_id=None):
         caller_evidence=(),
         coordinate_claims=(),
         variant=variant,
+        literal_variant=literal,
     )
 
 
@@ -314,7 +340,7 @@ def _load_sv_source_records_with_info(
     if record_info:
         merged_record_info.update(record_info)
 
-    if isinstance(sv_variants, (str, os.PathLike, SVSourceRecord, StructuralVariant)):
+    if isinstance(sv_variants, (str, os.PathLike, SVSourceRecord, Variant)):
         items = [sv_variants]
     else:
         items = list(sv_variants)
@@ -341,7 +367,7 @@ def _load_sv_source_records_with_info(
                 if rec.variant is None:
                     if sv_source_profile == "standard":
                         recovered = _recover_standard_unresolved_record(
-                            rec, reference_name=ref_name
+                            rec, reference_name=ref_name, genome=resolved_genome
                         )
                         if recovered is not None:
                             rec_obj, raw_info = recovered
@@ -366,9 +392,10 @@ def _load_sv_source_records_with_info(
                 ref_name = ref_name or item.variant.reference_name
                 resolved_genome = _resolve_genome(None, ref_name)
             records.append(item)
-        elif getattr(item, "is_structural", False):
+        elif getattr(item, "is_structural", False) or literal_indel_for_junction(item) is not None:
             item_info = merged_record_info.get(item)
-            if not _has_resolved_sv_adjacencies(item, vcf_info=item_info):
+            wrapped = _wrap_structural_variant(item, idx, record_id=merged_record_ids.get(item))
+            if not _has_resolved_sv_adjacencies(wrapped.variant, vcf_info=item_info):
                 logger.warning(
                     "Skipping unresolved structural variant %s (%s)%s",
                     getattr(item, "short_description", item),
@@ -383,17 +410,12 @@ def _load_sv_source_records_with_info(
             elif resolved_genome is None and getattr(item, "reference_name", None):
                 ref_name = ref_name or item.reference_name
                 resolved_genome = _resolve_genome(None, ref_name)
-            wrapped = _wrap_structural_variant(
-                item,
-                idx,
-                record_id=merged_record_ids.get(item),
-            )
             records.append(wrapped)
             if item_info:
                 per_record_info[wrapped] = item_info
         else:
             raise ValueError(
-                "sv_variants entries must be structural variants, SVSourceRecord, or VCF paths; "
+                "sv_variants entries must be structural variants, large indels, SVSourceRecord, or VCF paths; "
                 f"got {type(item).__name__}: {item!r}"
             )
 
@@ -415,9 +437,9 @@ def load_sv_source_records(
 
     Parameters
     ----------
-    sv_variants : str, Path, SVSourceRecord, StructuralVariant, iterable, or None
-        One SV VCF path, an iterable of VCF paths, or an iterable of
-        ``SVSourceRecord`` / ``varcode.StructuralVariant`` objects.
+    sv_variants : str, Path, SVSourceRecord, Variant, iterable, or None
+        VCF paths, resolved records, structural variants or pure literal
+        indels of at least 50 bases with a retained left anchor.
     genome : pyensembl.Genome or str or None
         Genome context used to infer ``reference_name`` when loading VCFs.
     reference_name : str or None
@@ -557,23 +579,46 @@ def _sv_read_collector_for_sv_rna(read_collector):
     return read_collector
 
 
-def _build_literal_insertion_variant(variant, inserted_sequence: str, genome, resolver: ContigResolver):
-    """Construct an equivalent literal ``varcode.Variant`` for a sequence-resolved ``<INS>``."""
+def _local_allele(record, geometry, genome, resolver, vcf_info):
+    """Recover an exact, bounded local equivalent when the nomination permits it."""
+    variant = record.variant
+    if record.literal_variant is not None:
+        literal = record.literal_variant
+        return literal if len(literal.ref) <= SV_BREAKPOINT_WINDOW else None
+    if variant.sv_type not in ("DEL", "INS"):
+        return None
+    info = {**(vcf_info or {}), **(variant.info or {})}
+    if (info.get("imprecise") or info.get("IMPRECISE")
+            or any(ci and any(ci) for ci in (variant.ci_start, variant.ci_end))):
+        return None
     resolution = resolve_reference_contig(resolver, variant.contig)
     if resolution.resolved_name is None:
         return None
-    try:
-        return Variant(
-            contig=resolution.resolved_name,
-            start=int(variant.start),
-            ref="",
-            alt=inserted_sequence,
-            genome=genome,
-            normalize_contig_names=False,
-            convert_ucsc_contig_names=False,
-        )
-    except Exception:
-        return None
+    contig = resolution.resolved_name
+    if variant.sv_type == "INS":
+        if not geometry.literal_insertion_sequence:
+            return None
+        start, ref, alt = variant.start, "", geometry.literal_insertion_sequence
+    else:
+        if (len(geometry.junctions) != 1 or variant.alt_assembly
+                or info.get("INSSEQ") or info.get("SVINSSEQ")):
+            return None
+        left, right = geometry.junctions[0]
+        span = right.position - left.position - 1
+        if (not 0 < span <= SV_BREAKPOINT_WINDOW or left.contig != right.contig
+                or (left.keeps, right.keeps) != ("left", "right")
+                or variant.junction_inserted_sequence((left, right)) != ""):
+            return None
+        start, alt = left.position + 1, ""
+        try:
+            ref = reference_range(genome, contig, start, right.position - 1)
+        except (AttributeError, KeyError, ValueError, OSError) as error:
+            logger.debug("Reference sequence unavailable for %s: %s", record.record_id, error)
+            return None
+        if len(ref) != span or not set(ref) <= set("ACGT"):
+            return None
+    return Variant(contig, start, ref, alt, genome=genome,
+                   normalize_contig_names=False, convert_ucsc_contig_names=False)
 
 
 def _top_sv_effect(variant, transcript_id_whitelist=None, *, literal_fallback=None):
@@ -1031,6 +1076,7 @@ def reconstruct_sv_protein_sequences(
     vcf_info=None,
     rescue_unmapped_oea=True,
     rescue_unmapped_tail=False,
+    local_evidence=None,
 ):
     """Run ``reconstruct_sv_rna`` for one SV nomination and assemble ``ProteinSequence`` objects.
 
@@ -1051,63 +1097,64 @@ def reconstruct_sv_protein_sequences(
     geometry = resolve_sv_adjacencies(record.variant, vcf_info=vcf_info)
     variant = _sv_variant_for_result(record, genome, resolver)
 
-    literal_read_evidence = None
+    literal_read_evidence = local_evidence
     literal_rescue_reports = None
-    if geometry.literal_insertion_sequence is not None:
-        literal_variant = _build_literal_insertion_variant(
-            record.variant, geometry.literal_insertion_sequence, genome, resolver
-        )
-        if literal_variant is not None:
-            try:
+    literal_variant = _local_allele(record, geometry, genome, resolver, vcf_info)
+    if literal_variant is not None:
+        try:
+            if literal_read_evidence is None:
                 literal_read_evidence = read_collector.read_evidence_for_variant(
                     variant=literal_variant,
                     alignment_file=alignment_file,
                 )
-                if (rescue_unmapped_oea or rescue_unmapped_tail) and getattr(
-                    alignment_file, "references", None
-                ):
-                    bam_refs_ins = {str(ref) for ref in alignment_file.references}
-                    has_chr_ins = any(ref.startswith("chr") for ref in bam_refs_ins)
-                    bam_c = _adapt_contig(literal_variant.contig, bam_refs_ins, has_chr_ins)
-                    ins_targets = _insertion_rescue_targets_for_variant(
-                        literal_variant,
-                        geometry.literal_insertion_sequence,
-                        record_id=record.record_id,
-                        bam_contig=bam_c,
-                        transcript_id_whitelist=transcript_id_whitelist,
-                    )
-                    rescued_ins, literal_rescue_reports = _run_unmapped_rescue_for_targets(
-                        alignment_file,
-                        ins_targets,
-                        rescue_unmapped_oea=rescue_unmapped_oea,
-                        rescue_unmapped_tail=rescue_unmapped_tail,
-                    )
-                    if rescued_ins:
-                        targets_by_id = {t.target_id: t for t in ins_targets}
-                        existing_segs = {
-                            sa[0]
-                            for r in literal_read_evidence.alt_reads
-                            for sa in (getattr(r, "source_alignments", ()) or ())
-                        }
-                        extra_reads: list[AlleleRead] = []
-                        for rr in rescued_ins:
-                            if rr.segment_identity in existing_segs:
-                                continue
-                            converted = _rescued_insertion_read_to_allele_read(
-                                rr, targets_by_id[rr.target_id]
-                            )
-                            if converted is not None:
-                                existing_segs.add(rr.segment_identity)
-                                extra_reads.append(converted)
-                        if extra_reads:
-                            literal_read_evidence = ReadEvidence(
-                                trimmed_base1_start=literal_read_evidence.trimmed_base1_start,
-                                trimmed_ref=literal_read_evidence.trimmed_ref,
-                                trimmed_alt=literal_read_evidence.trimmed_alt,
-                                ref_reads=literal_read_evidence.ref_reads,
-                                alt_reads=tuple(literal_read_evidence.alt_reads) + tuple(extra_reads),
-                                other_reads=literal_read_evidence.other_reads,
-                            )
+            if (geometry.literal_insertion_sequence and (rescue_unmapped_oea or rescue_unmapped_tail)
+                    and getattr(alignment_file, "references", None)):
+                bam_refs_ins = {str(ref) for ref in alignment_file.references}
+                has_chr_ins = any(ref.startswith("chr") for ref in bam_refs_ins)
+                bam_c = _adapt_contig(literal_variant.contig, bam_refs_ins, has_chr_ins)
+                ins_targets = _insertion_rescue_targets_for_variant(
+                    literal_variant,
+                    geometry.literal_insertion_sequence,
+                    record_id=record.record_id,
+                    bam_contig=bam_c,
+                    transcript_id_whitelist=transcript_id_whitelist,
+                )
+                rescued_ins, literal_rescue_reports = _run_unmapped_rescue_for_targets(
+                    alignment_file,
+                    ins_targets,
+                    rescue_unmapped_oea=rescue_unmapped_oea,
+                    rescue_unmapped_tail=rescue_unmapped_tail,
+                )
+                if rescued_ins:
+                    targets_by_id = {t.target_id: t for t in ins_targets}
+                    existing_segs = {
+                        sa[0]
+                        for r in literal_read_evidence.alt_reads
+                        for sa in (getattr(r, "source_alignments", ()) or ())
+                    }
+                    extra_reads: list[AlleleRead] = []
+                    for rr in rescued_ins:
+                        if rr.segment_identity in existing_segs:
+                            continue
+                        converted = _rescued_insertion_read_to_allele_read(
+                            rr, targets_by_id[rr.target_id]
+                        )
+                        if converted is not None:
+                            existing_segs.add(rr.segment_identity)
+                            extra_reads.append(converted)
+                    if extra_reads:
+                        literal_read_evidence = ReadEvidence(
+                            trimmed_base1_start=literal_read_evidence.trimmed_base1_start,
+                            trimmed_ref=literal_read_evidence.trimmed_ref,
+                            trimmed_alt=literal_read_evidence.trimmed_alt,
+                            ref_reads=literal_read_evidence.ref_reads,
+                            alt_reads=tuple(literal_read_evidence.alt_reads) + tuple(extra_reads),
+                            other_reads=literal_read_evidence.other_reads,
+                        )
+            # A failed local assembly has already run in run_isovar.
+            # Reassemble only if insertion rescue added new molecules.
+            literal_proteins = []
+            if local_evidence is None or literal_read_evidence is not local_evidence:
                 assessment = protein_sequence_creator.assess_variant_reads(
                     literal_variant,
                     literal_read_evidence.alt_reads,
@@ -1116,45 +1163,45 @@ def reconstruct_sv_protein_sequences(
                 literal_proteins = list(
                     protein_sequence_creator.protein_sequences_from_assessment(assessment)
                 )
-            except Exception as error:
-                logger.debug(
-                    "Literal insertion reconstruction for %s fell back to SV-RNA: %s",
-                    record.record_id,
-                    error,
-                )
-                literal_proteins = []
-            if literal_proteins:
-                gene_names = sorted(
-                    {g for p in literal_proteins for g in getattr(p, "gene_names", ()) if g}
-                )
-                if not gene_names:
-                    try:
-                        gene_names = sorted(
-                            {
-                                g.name
-                                for g in genome.genes_at_locus(
-                                    literal_variant.contig,
-                                    max(1, literal_variant.start - 1),
-                                    literal_variant.start + 1,
-                                )
-                                if g.name
-                            }
-                        )
-                    except Exception:
-                        gene_names = []
-                sv_rna_summary = dict(
-                    event_id=record.record_id,
-                    sv_type=getattr(variant, "sv_type", None),
-                    resolution_mode="literal_alt_assembly",
-                    inserted_sequence=geometry.literal_insertion_sequence,
-                    gene_names=gene_names,
-                    limitations=list(geometry.limitations),
-                    views=[],
-                    exploratory_orfs=None,
-                )
-                if literal_rescue_reports is not None:
-                    sv_rna_summary["unmapped_rescue"] = literal_rescue_reports
-                return variant, literal_read_evidence, literal_proteins, sv_rna_summary
+        except Exception as error:
+            logger.debug(
+                "Local indel reconstruction for %s fell back to SV-RNA: %s",
+                record.record_id,
+                error,
+            )
+            literal_proteins = []
+        if literal_proteins:
+            gene_names = sorted(
+                {g for p in literal_proteins for g in getattr(p, "gene_names", ()) if g}
+            )
+            if not gene_names:
+                try:
+                    gene_names = sorted(
+                        {
+                            g.name
+                            for g in genome.genes_at_locus(
+                                literal_variant.contig,
+                                max(1, literal_variant.start - 1),
+                                literal_variant.start + 1,
+                            )
+                            if g.name
+                        }
+                    )
+                except Exception:
+                    gene_names = []
+            sv_rna_summary = dict(
+                event_id=record.record_id,
+                sv_type=getattr(variant, "sv_type", None),
+                resolution_mode="literal_alt_assembly",
+                inserted_sequence=geometry.literal_insertion_sequence,
+                gene_names=gene_names,
+                limitations=list(geometry.limitations),
+                views=[],
+                exploratory_orfs=None,
+            )
+            if literal_rescue_reports is not None:
+                sv_rna_summary["unmapped_rescue"] = literal_rescue_reports
+            return variant, literal_read_evidence, literal_proteins, sv_rna_summary
 
     budget = SVSearchBudget(
         flank=max(annotation_flank, region_flank, SV_BREAKPOINT_WINDOW),
@@ -1420,8 +1467,14 @@ def run_sv_variants(
     sv_options=None,
     record_ids=None,
     record_info=None,
+    local_evidence=None,
 ):
-    """Reconstruct RNA-backed SV translations and return unified ``IsovarResult`` objects."""
+    """Reconstruct junctions and return one result per resolved nomination.
+
+    For literal indels already attempted by ``run_isovar``, ``local_evidence``
+    maps failed local assemblies to their collected reads. Reuse those
+    observations without collecting or counting the same molecule twice.
+    """
     records, resolved_genome, per_record_info = _load_sv_source_records_with_info(
         sv_variants,
         genome=genome,
@@ -1460,15 +1513,12 @@ def run_sv_variants(
             sample_id=sample_id,
             source=source,
             vcf_info=rec_info,
+            local_evidence=(local_evidence or {}).get(record.literal_variant),
             **opts,
         )
         literal_fallback = None
         if sv_rna_summary.get("resolution_mode") == "literal_alt_assembly":
-            inserted_seq = sv_rna_summary.get("inserted_sequence")
-            if isinstance(inserted_seq, str) and inserted_seq:
-                literal_fallback = _build_literal_insertion_variant(
-                    record.variant, inserted_seq, resolved_genome, resolver
-                )
+            literal_fallback = protein_sequences[0].translations[0].reference_context.variant
         predicted_effect = _top_sv_effect(
             variant,
             transcript_id_whitelist=transcript_id_whitelist,
@@ -1480,7 +1530,7 @@ def run_sv_variants(
             if key in ("min_num_alt_reads", "min_num_alt_fragments")
         }
         isovar_result = IsovarResult(
-            variant=variant,
+            variant=record.literal_variant or variant,
             predicted_effect=predicted_effect,
             read_evidence=read_evidence,
             sorted_protein_sequences=protein_sequences,
@@ -1552,4 +1602,4 @@ def sv_protein_sequences_generator(
             vcf_info=per_record_info.get(record),
             **opts,
         )
-        yield variant, protein_sequences
+        yield record.literal_variant or variant, protein_sequences

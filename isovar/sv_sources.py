@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from pyensembl import Genome
-from varcode import ContigResolver
+from varcode import ContigResolver, Variant
 from varcode.structural_variant import StructuralVariant
 from varcode.sv_allele_parser import breakend_mate, parse_symbolic_alt
 
@@ -76,6 +76,8 @@ class SVSourceRecord:
     caller_evidence: tuple[str, ...]
     coordinate_claims: tuple[CallerCoordinateClaim, ...]
     variant: StructuralVariant | None
+    # Integrated runs retain the original allele alongside its junction.
+    literal_variant: Variant | None = None
 
     def for_annotation(self, genome: Genome, resolver: ContigResolver) -> StructuralVariant:
         """Resolve both source contigs against one explicit annotation vocabulary.
