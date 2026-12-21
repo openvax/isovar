@@ -326,8 +326,8 @@ def _assess_job(job: _AuditJob, context: _AuditContext, evidence: PathEvidence,
 
 
 def run_sv_rna_audit(manifest_path: str | Path, output_dir: str | Path, *, resume: bool = False,
-                      event_ids: Iterable[str] | None = None, library_cache_dir: str | Path | None = None
-                      ) -> dict[str, Any]:
+                      event_ids: Iterable[str] | None = None, library_cache_dir: str | Path | None = None,
+                      initiation_tsv: bool = False) -> dict[str, Any]:
     """Reconstruct, route and assess an inventory through one source-specific flow.
 
     Inputs and completed/staged artifacts are verified before reuse. Each source
@@ -340,6 +340,8 @@ def run_sv_rna_audit(manifest_path: str | Path, output_dir: str | Path, *, resum
     Its location does not affect scientific fingerprints or discovery budgets.
     Interrupted reconstructions remain in ``.reconstructions`` for verified
     resume; completed final snapshots retain the existing audit schema.
+    With ``initiation_tsv=True``, also write per-start evidence from those
+    snapshots without reopening the alignments.
     """
     manifest_path, output_dir = Path(manifest_path).resolve(), Path(output_dir)
     selected = None if event_ids is None else set(event_ids)
@@ -402,4 +404,10 @@ def run_sv_rna_audit(manifest_path: str | Path, output_dir: str | Path, *, resum
         writer = csv.DictWriter(stream, fields, delimiter='\t', lineterminator='\n')
         writer.writeheader()
         writer.writerows(dict(row, limitations=';'.join(row['limitations'])) for row in ordered)
+    if initiation_tsv:
+        from .rna_initiation import write_rna_initiation_tsv
+
+        snapshots = (read_json(output_dir / row["artifact"]) for row in ordered)
+        with (output_dir / (name + ".initiation.tsv")).open("w", newline="") as stream:
+            write_rna_initiation_tsv(snapshots, stream)
     return report

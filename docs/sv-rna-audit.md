@@ -22,6 +22,62 @@ original FASTQ ends through `raw_reads=(read_group, query_name, mate, sequence)`
 these add sequence evidence, never genomic placements. Thresholds and budgets
 are recorded in every result.
 
+## Check RNA support for each proposed start
+
+Isovar 2.24.0, 2026-12-21
+
+Add `--initiation-tsv` to write `report.initiation.tsv`. A selected event
+report uses the same suffix. On verified resume, the table uses the exact
+matches in existing snapshots and requires no new read search.
+
+```sh
+isovar sv-audit --manifest manifest.json --output-dir results --resume --initiation-tsv
+```
+
+Each row identifies one source, view, path and start. The default sites are
+retained exploratory ORFs and translations with an observed CDS start.
+A partial frame whose start lies outside the assembly supplies no start site.
+Check `candidate_limit_reached` and `limitations` before interpreting a short
+list. An unassessed event and a path with no retained start have status rows.
+
+| Field | Interpretation |
+|---|---|
+| `start`, `stop` | Zero-based offsets of the first base of each codon on the oriented path |
+| `observed_end` | Exclusive end including the stop, or the end of the last complete codon |
+| `start_position_1based` | First base on the genome when placed, including reverse-strand paths |
+| `noderer` | Relative mammalian AUG reporter estimate from [ORFdata](https://github.com/openvax/orfdata) |
+| `codon_fragments` | Distinct fragments covering the start triplet within an exact match of at least `min_path_match` bases |
+| `context_11nt_fragments`, `context_203nt_fragments` | Fragments spanning positions −6 through +5 or 100 bases on each side of the triplet |
+| `through_stop_fragments` | Fragments with one read end covering the entire ORF including its stop |
+| `junction_fragments`, `start_to_junction_fragments` | Counts for each junction window alone and in a continuous match with the start, in `junction_indices` order |
+| `crossed_junction_indices` | Junctions with coding bases on both sides before the stop |
+
+Blank counts mean the required interval is unavailable. A zero means no
+qualifying exact match. Counts describe sequence compatibility within the
+source and can include reads with competing placements. Do not sum across
+paths or starts. A 203-base match measures context coverage only.
+
+In Python, inspect the fragment identities or supply additional candidates
+without changing the reconstruction. Pass a path from
+`assess_sv_rna_paths` and its own start and stop offsets. Use `None` when
+the assembly ends before the stop.
+
+```python
+from isovar import rna_initiation_evidence
+
+for site in rna_initiation_evidence(path):
+    print(site["start"], site["codon"], site["through_stop_fragments"])
+
+sites = [(first_start, first_stop), (second_start, None)]
+evidence = list(rna_initiation_evidence(path, sites))
+```
+
+On the [COLO829 Kinnex SV3 subset](https://github.com/openvax/isovar/tree/v2.23.0/tests/data/colo829_whole_run),
+four fragments carry both start windows. Four span the 37-amino-acid ORF
+through its stop and three span the 162-amino-acid alternative. This
+difference does not establish which start is used. Both remain conditional
+on the RNA path and its orientation.
+
 ## Compare observed paths with predictions
 
 Isovar 2.23.0, 2026-12-21
