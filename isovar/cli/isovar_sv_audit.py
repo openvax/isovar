@@ -22,6 +22,8 @@ def make_parser(prog="isovar sv-audit"):
         required=True,
         help="Directory for per-run snapshots, receipts and report.json/report.tsv",
     )
+    parser.add_argument("--initiation-tsv", action="store_true",
+                        help="Report exact fragment support for each retained translation start in a separate TSV")
     parser.add_argument("--resume", action="store_true",
                         help="Reuse snapshots whose implementation, inputs and parameters match")
     parser.add_argument("--event-id", action="append", help="Select event IDs; default: every manifest event")
@@ -42,7 +44,8 @@ def run(args=None, prog=None):
         from ..sv_rna_audit import run_sv_rna_audit
 
         report = run_sv_rna_audit(options.manifest, options.output_dir, resume=options.resume,
-                                  event_ids=options.event_id, library_cache_dir=options.library_cache_dir)
+                                  event_ids=options.event_id, library_cache_dir=options.library_cache_dir,
+                                  initiation_tsv=options.initiation_tsv)
         logger.info("Assessed %d event/source/view runs; report in %s", len(report["runs"]), options.output_dir)
     except KeyError as error:
         input_error(parser, "Missing manifest entry %s" % error)
