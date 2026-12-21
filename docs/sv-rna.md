@@ -914,7 +914,10 @@ Ordinary exon joins can connect the flanks. Event linkage stays unresolved
 even if an observed RNA interval has an annotated reading frame.
 
 Missing flanks or contigs and hard search limits produce `unassessed`.
-A path cap preserves recovered paths with `search_status=unassessed`.
+The event's path allowance covers direct paths first, then extended
+branches, including those that never reach a second anchor. If extension
+hits the path cap or deadline, completed paths remain available with
+`search_status=unassessed`.
 Check `limitations` for truncated searches. A sample without eligible reads,
 a region without coverage and a search without a spanning path have separate
 statuses. None establishes absence of expression.

@@ -1,5 +1,6 @@
 """Only actual original placements can move the ends of an RNA path."""
 
+from pathlib import Path
 from types import SimpleNamespace
 import json
 
@@ -8,7 +9,7 @@ import pytest
 from varcode import ExonBoundary, parse_symbolic_alt, transcript_product
 from pyensembl import cached_release
 
-from isovar import reconcile_sv_rna_hypotheses, reconstruct_cpx_rna
+from isovar import ReadCollector, reconcile_sv_rna_hypotheses, reconstruct_cpx_rna
 from isovar.dna import reverse_complement_dna
 from isovar.sample_manifest import PooledAlignmentFiles
 from tests.test_cpx_rna import A, B, INTERNAL, Exon, LEFT, RIGHT, transcript
@@ -153,3 +154,44 @@ def test_hypothetical_vps13b_exon_skip_from_observation_to_comparison(tmp_path):
     assert reading["difference"]["novel_junctions"] == (24,)
     assert not reading["difference"]["novel_residues"]
     assert sum(p["status"] == "novel" for p in reading["difference"]["peptides"]) == 7
+
+
+def test_extension_deadline_keeps_direct_evidence_and_marks_search_incomplete(tmp_path, monkeypatch):
+    from isovar import cpx_rna, sv_rna_collection
+
+    now = 0
+    extend = cpx_rna.extend_path_both_directions
+
+    def late_extension(*args, **kwargs):
+        nonlocal now
+        now += 2
+        return extend(*args, **kwargs)
+
+    monkeypatch.setattr(sv_rna_collection, "monotonic", lambda: now)
+    monkeypatch.setattr(cpx_rna, "extend_path_both_directions", late_extension)
+    reads = [record("direct", "1", 122, "18M560N18M", A+B),
+             record("seed", "1", 122, "18M160N30M", A+INTERNAL)]
+    with pysam.AlignmentFile(write_bam(tmp_path / "timeout.bam", reads)) as bam:
+        result = reconstruct_cpx_rna(bam, four_exons(), timeout_seconds=1)
+    assert result["status"] == "flanks_connected" and result["search_status"] == "unassessed"
+    assert "timeout" in result["limitations"]
+    path, = result["paths"]
+    assert path["spanning_fragment_ids"] == [["a", "direct"]]
+    assert path["reference_status"] == "unassessed" and not path["protein_candidates"]
+
+
+def test_colo829_kinnex_keeps_four_original_witnesses_without_assigning_frame(tmp_path):
+    data = Path(__file__).parent / "data" / "colo829_whole_run"
+    source = data / "SMAFI23EHXSO.sv3-splice.bam"
+    index = str(tmp_path / "reads.bai")
+    pysam.index("-o", index, str(source))
+    variant = parse_symbolic_alt("chr1", 224595102, "N", "<DEL>", {"END": 224598323},
+                                 genome=87, convert_ucsc_contig_names=True)
+    with pysam.AlignmentFile(source, index_filename=index) as bam:
+        result = reconstruct_cpx_rna(
+            bam, variant, read_collector=ReadCollector(use_soft_clipped_bases=True),
+            record_id="COLO829_SOMATIC_SV3_DEL", sample_id="COLO829", source="SMAFI23EHXSO")
+    path, = result["paths"]
+    assert {name.split("/")[1] for _, name in path["spanning_fragment_ids"]} == {
+        "36836605", "133366050", "159716678", "231344363"}
+    assert not path["protein_candidates"] and path["event_linkage"] == "unresolved"

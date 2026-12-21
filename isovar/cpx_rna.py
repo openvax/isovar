@@ -18,7 +18,7 @@ from .default_parameters import (
     SV_MIN_OVERLAP, SV_TIMEOUT_SECONDS,
 )
 from .read_collector import ReadCollector
-from .rna_observation import RnaObservationStore
+from .rna_observation import RnaObservation, RnaObservationStore
 from .rna_path_assembly import extend_path_both_directions
 from .rna_path_geometry import path_breaks, path_insertion_breaks, position_runs
 from .sv_rna_collection import PooledIndexedAlignments, SVBudgetExceeded, SVSearchBudget, collect_sv_records
@@ -430,9 +430,9 @@ def path_anchors(runs, upstream, downstream, minimum):
     return left, right
 
 
-def collect_anchored_paths(store, chains, budget, minimum, min_overlap, max_paths, limits):
+def collect_anchored_paths(paths, store, chains, budget, minimum, min_overlap, max_paths, limits):
     """Share each seed extension across models and retain original witnesses."""
-    paths, seeds = {}, {}
+    seeds: dict[tuple, RnaObservation] = {}
     thresholds = (SV_MIN_ALTERNATIVE_FRAGMENTS, SV_MIN_ALTERNATIVE_FRACTION, SV_MIN_LOCAL_VARIANT_FRACTION)
 
     def admit(sequence, positions, runs, direct=None, voters=()):
@@ -473,18 +473,23 @@ def collect_anchored_paths(store, chains, budget, minimum, min_overlap, max_path
                 seeds.setdefault(key, observation)
             elif key not in seeds:
                 limits.add("seed_segment_limit")
+    # Terminal overlap branches consume the same event allowance even if
+    # they fail to reach a second anchor. Do not reset it for each read.
+    remaining = max_paths - len(paths)
     for seed in seeds.values():
         budget.check()
-        if len(paths) >= max_paths:
+        if remaining <= 0:
             limits.add("path_limit")
             break
         for sequence, placements, voters, _ in extend_path_both_directions(
                 seed.sequence, seed.positions, store, min_overlap, thresholds,
-                max_paths - len(paths), [], limits, check_budget=budget.check, seed_observation=seed):
+                remaining, [], limits, check_budget=budget.check, seed_observation=seed):
+            if (sequence, placements) == seed.comparison_key:
+                continue
+            remaining -= 1
             admit(sequence, placements, position_runs(placements), voters=voters | {seed.key})
     if store.limited:
         limits.add("extension_segment_limit")
-    return paths
 
 
 def anchored_path(sequence, positions, evidence, flank, complex_span):
@@ -645,16 +650,20 @@ def reconstruct_cpx_rna(
         for identity in sorted(store.groups):
             budget.build_group(store.groups[identity])
             store.build(identity)
-        paths = collect_anchored_paths(store, chains, budget, min_anchor_bases, min_overlap, max_paths, limits)
+        paths = {}
+        try:
+            collect_anchored_paths(paths, store, chains, budget, min_anchor_bases, min_overlap, max_paths, limits)
+        except SVBudgetExceeded as exc:
+            # The deadline ends discovery. Retain observations already admitted.
+            limits.add(str(exc))
         complex_span = getattr(variant, "sv_type", None) == "CPX"
         products = [anchored_path(seq, positions, evidence, min_anchor_bases, complex_span)
                     for (seq, positions), evidence in paths.items()]
         products.sort(key=lambda p: (-p["spanning_fragments"], p["sequence"], p["blocks"]))
-        budget.check()
         result["paths"] = products
         result["status"] = ("flanks_connected" if paths else "no_spanning_path" if store.observations
                             else "no_eligible_reads" if records else "no_coverage")
-        if any(reason.endswith("_limit") for reason in limits):
+        if "timeout" in limits or any(reason.endswith("_limit") for reason in limits):
             if not paths:
                 result["status"] = "unassessed"
         else:
