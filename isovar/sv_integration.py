@@ -22,7 +22,6 @@ from pathlib import Path
 from typing import Any
 
 from varcode import ContigResolver, Variant
-from varcode.genome_sequence import reference_range
 from varcode.reference import infer_genome
 from varcode.structural_variant import StructuralVariant
 from varcode.sv_allele_parser import parse_symbolic_alt
@@ -59,7 +58,7 @@ from .read_collector import ReadCollector
 from .read_evidence import ReadEvidence
 from .rna_path_geometry import reverse_position
 from .sv_rna import reconstruct_sv_rna
-from .sv_rna_collection import SVBudgetExceeded, SVSearchBudget
+from .sv_rna_collection import PooledDeletionAlignments, SVBudgetExceeded, SVSearchBudget
 from .sv_rna_orf_export import export_sv_rna_orfs
 from .sv_rna_relations import EVENT_LINKED_RELATIONS, RETAINED_INTRON_RELATIONS
 from .sv_source_preparation import prepare_sv_source_record, resolve_sv_adjacencies
@@ -75,7 +74,10 @@ from .unmapped_rescue import (
     sv_junction_rescue_target,
 )
 from .value_object import ValueObject
-from .variant_helpers import interbase_range_affected_by_variant_on_transcript, literal_indel_for_junction
+from .variant_helpers import (
+    bounded_deletion_reference, interbase_range_affected_by_variant_on_transcript,
+    literal_indel_for_junction, precise_deletion_interval,
+)
 
 logger = get_logger(__name__)
 
@@ -277,14 +279,14 @@ def _recover_standard_unresolved_record(
 
 def _indel_junction(literal):
     """Express a pure indel as retained bases for Varcode's oriented junctions."""
-    locus = literal_indel_for_junction(literal)
-    if locus is None:
+    edit = literal_indel_for_junction(literal)
+    if edit is None:
         raise ValueError("Expected a junction-eligible literal indel")
     return StructuralVariant(
-        contig=literal.contig, start=locus.start, end=locus.end,
-        sv_type="DEL" if locus.ref else "INS",
-        affected_start=locus.start + 1 if locus.ref else None,
-        alt_assembly=locus.alt or None, genome=literal.genome,
+        contig=literal.contig, start=edit.start0, end=edit.end0,
+        sv_type="DEL" if literal.ref else "INS",
+        affected_start=edit.start0 + 1 if literal.ref else None,
+        alt_assembly=edit.alt or None, genome=literal.genome,
         normalize_contig_names=False, convert_ucsc_contig_names=False,
     )
 
@@ -485,7 +487,9 @@ def _adapt_contig(contig: str, bam_refs: Set[str], has_chr: bool) -> str:
 
 def _observation_to_allele_read(obs_key: str, obs: dict[str, Any]) -> AlleleRead:
     identity = obs.get("identity") or ("", obs_key, 0)
-    rg = str(identity[0]) if len(identity) > 0 and identity[0] is not None else ""
+    rg = identity[0] or ""
+    if isinstance(rg, list):
+        rg = tuple(rg)
     qname = str(identity[1]) if len(identity) > 1 and identity[1] is not None else obs_key
     mate_bits = int(identity[2]) if len(identity) > 2 and identity[2] is not None else 0
     seg_id = (rg, qname, mate_bits)
@@ -587,36 +591,26 @@ def _local_allele(record, geometry, genome, resolver, vcf_info):
         return literal if len(literal.ref) <= SV_BREAKPOINT_WINDOW else None
     if variant.sv_type not in ("DEL", "INS"):
         return None
-    info = {**(vcf_info or {}), **(variant.info or {})}
-    if (info.get("imprecise") or info.get("IMPRECISE")
-            or any(ci and any(ci) for ci in (variant.ci_start, variant.ci_end))):
-        return None
     resolution = resolve_reference_contig(resolver, variant.contig)
     if resolution.resolved_name is None:
         return None
     contig = resolution.resolved_name
     if variant.sv_type == "INS":
+        info = {**(vcf_info or {}), **(variant.info or {})}
+        if (info.get("imprecise") or info.get("IMPRECISE")
+                or any(ci and any(ci) for ci in (variant.ci_start, variant.ci_end))):
+            return None
         if not geometry.literal_insertion_sequence:
             return None
         start, ref, alt = variant.start, "", geometry.literal_insertion_sequence
     else:
-        if (len(geometry.junctions) != 1 or variant.alt_assembly
-                or info.get("INSSEQ") or info.get("SVINSSEQ")):
+        interval = precise_deletion_interval(variant, vcf_info)
+        if interval is None:
             return None
-        left, right = geometry.junctions[0]
-        span = right.position - left.position - 1
-        if (not 0 < span <= SV_BREAKPOINT_WINDOW or left.contig != right.contig
-                or (left.keeps, right.keeps) != ("left", "right")
-                or variant.junction_inserted_sequence((left, right)) != ""):
+        ref = bounded_deletion_reference(genome, contig, interval)
+        if ref is None:
             return None
-        start, alt = left.position + 1, ""
-        try:
-            ref = reference_range(genome, contig, start, right.position - 1)
-        except (AttributeError, KeyError, ValueError, OSError) as error:
-            logger.debug("Reference sequence unavailable for %s: %s", record.record_id, error)
-            return None
-        if len(ref) != span or not set(ref) <= set("ACGT"):
-            return None
+        start, alt = interval[0] + 1, ""
     return Variant(contig, start, ref, alt, genome=genome,
                    normalize_contig_names=False, convert_ucsc_contig_names=False)
 
@@ -1093,9 +1087,14 @@ def reconstruct_sv_protein_sequences(
         Annotated structural variant, event-linked ``ReadEvidence``, ranked
         ``ProteinSequence`` list, and full ``sv_rna_result`` summary dict.
     """
+    from .sample_manifest import PooledAlignmentFiles
+
     annotation = _annotation_label(genome)
     geometry = resolve_sv_adjacencies(record.variant, vcf_info=vcf_info)
     variant = _sv_variant_for_result(record, genome, resolver)
+    pooled = isinstance(alignment_file, PooledAlignmentFiles)
+    if pooled and variant.sv_type != "DEL":
+        raise ValueError("Pooled SV reconstruction currently supports deletions only")
 
     literal_read_evidence = local_evidence
     literal_rescue_reports = None
@@ -1203,6 +1202,8 @@ def reconstruct_sv_protein_sequences(
                 sv_rna_summary["unmapped_rescue"] = literal_rescue_reports
             return variant, literal_read_evidence, literal_proteins, sv_rna_summary
 
+    if pooled:
+        alignment_file = PooledDeletionAlignments(alignment_file, record.variant, read_collector)
     budget = SVSearchBudget(
         flank=max(annotation_flank, region_flank, SV_BREAKPOINT_WINDOW),
         max_scanned_records=max_scanned_records, max_read_groups=max_read_groups,

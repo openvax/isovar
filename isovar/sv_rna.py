@@ -27,7 +27,7 @@ from .rna_observation import RnaObservation as RnaObservation
 from .rna_path_assembly import extend_path_both_directions, supported_alternatives
 from .rna_path_geometry import interval_contains, merge_intervals
 from .sv_rna_witnesses import count_sv_junction_windows, splice_overlaps, sv_junction_windows
-from .sv_rna_collection import SVSearchBudget, collect_sv_records
+from .sv_rna_collection import SVSearchBudget, collect_sv_records, record_key
 from .sv_rna_event import (
     MIN_RETAINED_INTRON_OVERHANG,
     OrientedAdjacency,
@@ -359,13 +359,13 @@ def extend_intron_records(bam, config, records, acquisition, donors):
         if any(a <= q_start and q_end <= b for a, b in covered[contig]):
             continue
         if record_map is None:
-            record_map = search.records.copy() if search is not None else {sam_record_id(r): r for r in records}
+            record_map = search.records.copy() if search is not None else {record_key(r): r for r in records}
         for read in bam.fetch(contig, q_start, q_end):
             if config.budget is not None:
                 config.budget.scan()
             if read.query_name is None:
                 continue
-            key = sam_record_id(read)
+            key = record_key(read)
             if key in record_map:
                 continue
             if len(record_map) >= config.max_records:
@@ -420,7 +420,8 @@ def _collect_sv_observations(bam, config: _SvConfig) -> _SvCollected:
         bam, config.regions, config.references, config.max_records, config.max_queries,
         breakpoints, config.breakpoint_window, budget=config.budget,
     )
-    header = bam.header.to_dict()
+    header = ({"headers_by_library": bam.headers_by_library}
+              if hasattr(bam, "headers_by_library") else bam.header.to_dict())
     store = SvObservationStore(
         records, config.read_collector, config.max_extension_segments,
         header, config.sample_id, config.source, budget=config.budget,

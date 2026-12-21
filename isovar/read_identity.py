@@ -18,6 +18,8 @@ def scoped_read_group(read, *, library_id=None):
     """Return read group, scoped by ``library_id`` when pooling multiple libraries."""
     group = read_group(read)
     if library_id is None:
+        library_id = getattr(read, "library_id", None)
+    if library_id is None:
         return group
     return (library_id, group)
 

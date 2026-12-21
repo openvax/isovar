@@ -1063,7 +1063,7 @@ class ReadCollector:
         return None
 
     @staticmethod
-    def _interval_overlaps_reference_skip(read, start, end):
+    def interval_overlaps_reference_skip(read, start, end):
         """Reject skipped reference bases, without rejecting unrelated splices.
 
         An insertion has an empty interval and needs the two neighboring
@@ -1413,7 +1413,7 @@ class ReadCollector:
             logger.debug("Skipping read %r: %s", name, reason)
             return None
 
-        if self._interval_overlaps_reference_skip(
+        if self.interval_overlaps_reference_skip(
                 pysam_aligned_segment, base0_start_inclusive, base0_end_exclusive):
             return None
 
@@ -1840,9 +1840,13 @@ class ReadCollector:
         library_id=None,
         splice_clip_targets=None,
         variant_clip_target=None,
+        records=None,
     ):
         """
         Collect public LocusReads or compact internal equivalents.
+
+        An optional iterator of indexed records can restrict acquisition
+        independently of the interval whose alleles are being measured.
 
         If `merge_overlapping_fragments` is enabled then overlapping paired-end
         reads from the same fragment are conservatively merged so downstream
@@ -1895,9 +1899,9 @@ class ReadCollector:
         # any reads
         base0_pos_before_start = max(0, base0_start_inclusive - 1)
         base0_pos_after_end = base0_end_exclusive + 1
-        for aligned_segment in alignment_file.fetch(
-            chromosome, base0_pos_before_start, base0_pos_after_end
-        ):
+        if records is None:
+            records = alignment_file.fetch(chromosome, base0_pos_before_start, base0_pos_after_end)
+        for aligned_segment in records:
             total_count += 1
             # we get a significant speed up if we skip reads that have spliced
             # out the entire interval of interest. this is redundant with the

@@ -1,12 +1,56 @@
-"""Separate matched-normal RNA observations for literal tumor variants."""
+"""Separate matched-normal RNA observations for local alleles and precise deletions."""
 
 from dataclasses import dataclass
 import os
 from pathlib import Path
 
-from .contig_resolution import UnresolvedContigError
+from .allele_read_helpers import allele_reads_from_locus_reads, split_reads_into_ref_alt_other
+from .contig_resolution import UnresolvedContigError, require_resolved_contig
 from .default_parameters import SV_BREAKPOINT_WINDOW
 from .read_identity import count_reads
+from .sv_rna_collection import SVBudgetExceeded, SVSearchBudget
+from .variant_helpers import bounded_deletion_reference, precise_deletion_interval
+
+
+def _deletion_counts(variant, interval, bam, collector, options):
+    """Count exact deletion alleles in a single indexed boundary query.
+
+    A callable alignment must cover the preceding retained base or the first
+    deleted base, and reach the far boundary. Use the complete interval for
+    CIGAR interpretation, without expanding a deletion into reference bases.
+    """
+    start, end = interval
+    chrom = require_resolved_contig(collector.resolve_variant_contig(variant, bam), bam)
+    budget = SVSearchBudget(
+        flank=SV_BREAKPOINT_WINDOW,
+        **{k: v for k, v in (options or {}).items()
+           if k in ("max_scanned_records", "max_read_groups", "max_query_bases", "timeout_seconds")},
+    )
+
+    def spanning_records():
+        for read in bam.fetch(chrom, max(0, start - 1), start + 1):
+            budget.scan()
+            # Charge all scans, but exclude spliced-out loci before spending
+            # the sequence budget on long reads that cannot call this allele.
+            if (read.reference_end or 0) < end or collector.interval_overlaps_reference_skip(read, start, end):
+                continue
+            budget.account_group(read.query_length or 0)
+            yield read
+
+    locus_reads = collector.collect_locus_reads_with_optional_compaction(
+        bam, chrom, start, end, compact=True, records=spanning_records())
+    alleles = list(allele_reads_from_locus_reads(locus_reads))
+    budget.check()
+    ref = None if getattr(variant, "is_structural", False) else variant.ref
+    # A symbolic deletion needs no REF for an empty observed ALT. Only a
+    # full-length competing allele can require a reference comparison.
+    unknown = ref is None and any(len(r.allele) == end - start for r in alleles)
+    if unknown:
+        ref = bounded_deletion_reference(variant.genome, variant.contig, interval)
+        unknown = ref is None
+    refs, alts, others = split_reads_into_ref_alt_other(ref, "", alleles)
+    budget.check()
+    return count_reads(alts), None if unknown else count_reads(refs), None if unknown else count_reads(others)
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,22 +84,32 @@ class NormalRNAEvidence:
         }
 
     @classmethod
-    def collect(cls, result, alignment_file, read_collector):
+    def collect(cls, result, alignment_file, read_collector, *, sv_options=None, vcf_info=None):
         """Measure one locus without retaining normal read sequences or IDs."""
         source = Path(os.fsdecode(alignment_file.filename)).name
 
-        if (getattr(result.variant, "is_structural", False)
-                or (result.sv_rna_result is not None and len(result.variant.ref) > SV_BREAKPOINT_WINDOW)):
-            return cls(source, "unsupported_variant")
+        variant = result.variant
         try:
-            reads = read_collector.read_evidence_for_variant(result.variant, alignment_file)
+            if getattr(variant, "is_structural", False) or (
+                    not variant.alt and len(variant.ref) > SV_BREAKPOINT_WINDOW):
+                interval = precise_deletion_interval(variant, vcf_info)
+                if interval is None:
+                    return cls(source, "unsupported_variant")
+                alt, ref, other = _deletion_counts(
+                    variant, interval, alignment_file, read_collector, sv_options)
+            else:
+                reads = read_collector.read_evidence_for_variant(variant, alignment_file)
+                alt = count_reads(reads.alt_reads)
+                ref = count_reads(reads.ref_reads)
+                other = count_reads(reads.other_reads)
         except UnresolvedContigError:
             return cls(source, "unresolved_contig")
-        alt = count_reads(reads.alt_reads)
-        ref = count_reads(reads.ref_reads)
-        other = count_reads(reads.other_reads)
+        except SVBudgetExceeded:
+            return cls(source, "unassessed")
         if alt:
             status = "alt_observed"
+        elif ref is None:
+            status = "unresolved_reference"
         elif ref:
             status = "ref_observed"
         elif other:

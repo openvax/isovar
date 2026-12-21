@@ -5,11 +5,13 @@ from __future__ import annotations
 from collections import defaultdict, deque
 from copy import deepcopy
 from dataclasses import dataclass, field
-from itertools import groupby
+from heapq import merge
+from itertools import chain, groupby
 from math import isfinite
 from time import monotonic
 
 from .chimeric_alignment import sa_entries
+from .contig_resolution import require_resolved_contig
 from .default_parameters import (
     SV_BREAKPOINT_WINDOW, SV_MAX_QUERIES, SV_MAX_RECORDS, SV_MAX_READ_GROUPS,
     SV_MAX_SCANNED_RECORDS, SV_MAX_QUERY_BASES, SV_MAX_SEGMENT_PLACEMENTS, SV_TIMEOUT_SECONDS,
@@ -19,6 +21,65 @@ from .rna_path_geometry import interval_contains, merge_intervals
 
 _HOP_WINDOW = 1000  # Nearby SA/mate targets share one indexed query.
 _MAX_GAP_SCANS = 16  # Seek past dense unrequested gaps instead of decoding them.
+
+
+class _LibraryRead:
+    """Expose a library and shared contig name without altering the SAM payload."""
+
+    __slots__ = ("read", "library_id", "reference_name")
+
+    def __init__(self, read, library_id, contig):
+        self.read = read
+        self.library_id = library_id
+        self.reference_name = contig
+
+    def __getattr__(self, name):
+        return getattr(self.read, name)
+
+
+class PooledDeletionAlignments:
+    """Merge one indexed deletion query across compatible technical libraries.
+
+    Keep one lookahead per library. The SV search owns the shared scan,
+    assembly and time limits, including both orientations and rescue.
+    """
+
+    def __init__(self, pool, variant, collector):
+        self.libraries = []
+        self.headers_by_library = pool.headers_by_library
+        lengths = set()
+        for library_id, bam in pool.libraries:
+            name = require_resolved_contig(collector.resolve_variant_contig(variant, bam), bam)
+            lengths.add(bam.get_reference_length(name))
+            self.libraries.append((library_id, bam, name))
+        if len(lengths) != 1:
+            raise ValueError("Incompatible lengths for pooled deletion contig")
+        self.references = (variant.contig,)
+        self.lengths = tuple(lengths)
+
+    def has_index(self):
+        return all(bam.has_index() for _, bam, _ in self.libraries)
+
+    def fetch(self, contig, *args, **kwargs):
+        def stream(library_id, bam, name):
+            target = "*" if contig == "*" else name
+            for read in bam.fetch(target, *args, **kwargs):
+                yield _LibraryRead(read, library_id, contig if contig != "*" else None)
+
+        streams = [stream(*entry) for entry in self.libraries]
+        if contig == "*":
+            return chain.from_iterable(streams)
+        if contig not in self.references:
+            raise ValueError("Unexpected contig in deletion search")
+        return merge(*streams, key=lambda r: r.reference_start)
+
+
+def record_key(read):
+    """Deduplicate repeated fetches within a library, retaining original SAM hashes."""
+    digest = sam_record_id(read)
+    if isinstance(read, _LibraryRead):
+        return (read.library_id, digest)
+    return digest
 
 
 class SVBudgetExceeded(Exception):
@@ -291,7 +352,7 @@ def collect_sv_records(bam, regions, references, max_records=SV_MAX_RECORDS, max
                 fragment = segment_identity(read)[:2]
                 if fragments is not None and fragment not in fragments:
                     continue
-                key = sam_record_id(read)
+                key = record_key(read)
                 if key in records:
                     continue
                 if len(records) >= max_records:

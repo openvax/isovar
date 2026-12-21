@@ -787,8 +787,12 @@ left anchor qualify for this fallback. Shorter literals use local assembly.
 Deletions longer than 1,000 bases use bounded breakpoint windows directly.
 The cutoffs select work to attempt. All junctions still require RNA evidence
 and the existing search limits apply. A stopped search reports `unassessed`.
-Pooled libraries retain their local route. Junction searches require one
-alignment input per run.
+
+For deletions, technical libraries in a single tumor sample can share a
+junction search. Isovar streams indexed windows from each library under
+one event budget. A segment overlapping both windows counts once. Matching
+read names and read groups in distinct libraries remain separate. Other
+junction searches still require one alignment input per run.
 
 Strict audit validation (`isovar sv-source` / `read_sv_source()`) retains its
 exact pinned `resolved_adjacency` / `unresolved` / `invalid` provenance rules
