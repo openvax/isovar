@@ -28,6 +28,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 import csv
 from dataclasses import dataclass
+from functools import cached_property
 import json
 import os
 from pathlib import Path
@@ -263,6 +264,14 @@ class PooledAlignmentFiles:
         self.reference_names = dict(reference_names or {})
         self._owned_handles = tuple(owned_handles)
         validate_compatible_references(self.libraries, declared_references=self.reference_names)
+
+    @cached_property
+    def headers_by_library(self):
+        """Cache read group and program tables once, omitting large sequence dictionaries."""
+        return {
+            library: {k: v for k, v in bam.header.to_dict().items() if k in ("RG", "PG")}
+            for library, bam in self.libraries
+        }
 
     @property
     def library_ids(self) -> tuple[str, ...]:

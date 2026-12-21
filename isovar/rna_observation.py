@@ -396,7 +396,10 @@ def _oriented_observations(part: _SegmentPath, identity, members, intern, cache,
     sequence, positions, breaks, interval, qualities = part
     mapqs = [r.mapping_quality for r in members]
     record_ids = tuple(sorted(sam_record_id(r) for r in members))
-    key = sha256("".join(record_ids).encode()).hexdigest()[:24]
+    # Identical SAM records in different technical libraries are distinct
+    # observations of the same sequence. Their payload digests stay intact.
+    scope = identity[0][0] + ":" if isinstance(identity[0], tuple) else ""
+    key = sha256((scope + "".join(record_ids)).encode()).hexdigest()[:24]
     if split:
         key += ":%d-%d" % interval
     missing_qualities = any(r.query_qualities is None for r in members)
@@ -731,7 +734,8 @@ class RnaObservationStore:
             self.extent[identity][contig] = (min(low, read.reference_start), max(high, read.reference_end))
         self.placement_groups = None
         self.lineage = ReadLineage(self.groups, header)
-        self.cell_umi = CellUmiEvidence(self.groups, header, sample_id, source)
+        self.cell_umi = CellUmiEvidence(self.groups, header, sample_id, source,
+                                        headers_by_library=header.get("headers_by_library"))
         if prebuilt is not None:
             for identity, observations in prebuilt.items():
                 self._register(identity, observations)

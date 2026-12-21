@@ -16,7 +16,8 @@ Helper functions for normalizing and working with genomic variants
 
 from dataclasses import dataclass
 
-from varcode import Variant
+from varcode import Variant, local_edit
+from varcode.genome_sequence import reference_range
 from varcode.string_helpers import trim_shared_flanking_strings
 
 from .default_parameters import SV_BREAKPOINT_WINDOW
@@ -91,8 +92,43 @@ def literal_indel_for_junction(variant):
         return None
     if bool(variant.ref) == bool(variant.alt) or max(len(variant.ref), len(variant.alt)) < MIN_INDEL_JUNCTION_SIZE:
         return None
-    locus = LiteralVariantLocus.from_variant(variant)
-    return locus if locus.start > 0 else None
+    # Varcode already normalized this literal. Revalidating all of REF at
+    # each handoff would make even a two-base query scale with deletion size.
+    edit = local_edit(variant)
+    return edit if edit is not None and edit.start0 > 0 else None
+
+
+def precise_deletion_interval(variant, info=None):
+    """Return the half-open interval between retained bases for a simple DEL."""
+    if not getattr(variant, "is_structural", False):
+        edit = local_edit(variant)
+        return (edit.start0, edit.end0) if edit is not None and edit.alt == "" else None
+    if variant.sv_type != "DEL" or len(variant.junctions) != 1:
+        return None
+    info = {**(info or {}), **(variant.info or {})}
+    if (variant.alt_assembly or info.get("INSSEQ") or info.get("SVINSSEQ")
+            or info.get("imprecise") or info.get("IMPRECISE")
+            or any(ci and any(ci) for ci in (variant.ci_start, variant.ci_end))):
+        return None
+    left, right = variant.junctions[0]
+    if (left.contig != right.contig or (left.keeps, right.keeps) != ("left", "right")
+            or right.position <= left.position + 1
+            or variant.junction_inserted_sequence((left, right)) != ""):
+        return None
+    return left.position, right.position - 1
+
+
+def bounded_deletion_reference(genome, contig, interval):
+    """Return exact REF for a small deletion, or None if unavailable."""
+    start, end = interval
+    if end - start > SV_BREAKPOINT_WINDOW:
+        return None
+    try:
+        ref = reference_range(genome, contig, start + 1, end)
+    except (AttributeError, KeyError, ValueError, OSError) as error:
+        logger.debug("Reference unavailable for %s:%s-%s: %s", contig, start + 1, end, error)
+        return None
+    return ref if ref and len(ref) == end - start and set(ref) <= set("ACGT") else None
 
 
 def reconstruction_inputs(variants):
@@ -106,12 +142,12 @@ def reconstruction_inputs(variants):
         if getattr(variant, "is_structural", False):
             junctions.append(variant)
             continue
-        require_literal_variant(variant)
-        locus = literal_indel_for_junction(variant)
-        if locus is not None:
+        edit = literal_indel_for_junction(variant)
+        if edit is not None:
             junctions.append(variant)
-            if len(locus.ref) > SV_BREAKPOINT_WINDOW:
+            if edit.end0 - edit.start0 > SV_BREAKPOINT_WINDOW:
                 continue
+        require_literal_variant(variant)
         local.append(variant)
     return tuple(local), tuple(junctions)
 

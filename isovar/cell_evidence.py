@@ -70,9 +70,7 @@ class CellUmiAlleles:
         self.alignment_file = alignment_file
         if isinstance(alignment_file, PooledAlignmentFiles):
             self._pooled_libraries = alignment_file.libraries
-            self.headers_by_library = {
-                lib_id: af.header.to_dict() for lib_id, af in alignment_file.libraries
-            }
+            self.headers_by_library = alignment_file.headers_by_library
             self.header = {}
         else:
             self._pooled_libraries = None

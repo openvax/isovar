@@ -449,8 +449,8 @@ def run_isovar(
         grouped single-sample ``SampleGroup`` / ``PooledAlignmentFiles``.
 
     normal_bam : path-like, optional
-        Separate indexed matched-normal RNA BAM/CRAM. Annotates small variants
-        without changing the tumor read pool, assembly, phasing or filters.
+        Separate indexed matched-normal RNA BAM/CRAM. Annotates local alleles
+        and precise deletions independently of tumor assembly, phasing and filters.
 
     normal_cram_reference : path-like, optional
         FASTA used only for decoding the matched-normal CRAM.
@@ -840,26 +840,21 @@ def run_isovar(
                     if result.variant in refined_effects else result
                     for result in results
                 ]
+        sv_record_info = {}
         if partitioned_sv_variants or sv_variants is not None:
             from varcode import Variant
             from .sv_integration import extract_vcf_record_ids, extract_vcf_record_info, run_sv_variants
             from .sv_sources import SVSourceRecord
 
-            # Keep successful local translations and pooled-library results.
-            # Only retry a bounded local indel when no protein was recovered.
+            # Retry eligible deletions across all libraries together. Keep
+            # successful local translations and the pooled insertion route.
             pooled = isinstance(alignment_file, PooledAlignmentFiles)
             junctions = set(partitioned_sv_variants)
             local = {r.variant: r for r in results if r.variant in junctions}
             combined_sv_inputs = [
                 v for v in partitioned_sv_variants
-                if v not in local or (not pooled and not local[v].sorted_protein_sequences)
+                if v not in local or (not local[v].sorted_protein_sequences and (not pooled or v.is_deletion))
             ]
-            if pooled and (combined_sv_inputs or sv_variants is not None):
-                raise ValueError(
-                    "sv_variants reconstruction does not yet support pooled multi-library "
-                    "alignment inputs directly; run SV reconstruction per library or supply "
-                    "a single alignment_file."
-                )
             sv_record_ids = extract_vcf_record_ids(variants)
             sv_record_info = extract_vcf_record_info(variants)
             if sv_variants is not None:
@@ -928,5 +923,7 @@ def run_isovar(
             from .normal_rna import NormalRNAEvidence
 
             for result in results:
-                result.normal_rna = NormalRNAEvidence.collect(result, normal_alignment, read_collector)
+                result.normal_rna = NormalRNAEvidence.collect(
+                    result, normal_alignment, read_collector, sv_options=sv_options,
+                    vcf_info=sv_record_info.get(result.variant))
         return results

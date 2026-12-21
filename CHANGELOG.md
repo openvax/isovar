@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.22.0
+
+- Recover deletion junctions across pooled tumor RNA libraries, including literal and symbolic deletions longer than 1,000 bases. Keep library identities distinct and share search limits across the pool (#900).
+- Count exact deletion alleles in matched-normal RNA with a separate indexed boundary query. Leave counts unavailable when a search stops early or the reference cannot be resolved (#900).
+- Require Varcode 15.9 or later in the 15.x series to reuse normalized literal coordinates without rescanning megabase alleles.
+
 ## 2.21.0
 
 - Recover junction translations for large literal indels in `run` and `protein-sequences`. Precise symbolic deletions can also use local assembly. Deletions over 1,000 bases go directly to breakpoint windows. Preserve the original allele and count each result once (#897).

@@ -1291,6 +1291,6 @@ def test_unavailable_local_allele_never_queries_deleted_sequence(monkeypatch, kw
     opts = {"end": 1050, **kwargs}
     call = StructuralVariant("1", 1030, "DEL", genome=genome, **opts)
     resolver = ContigResolver(genome.contigs(), reference_name=genome.reference_name)
-    monkeypatch.setattr(sv_integration, "reference_range", lambda *args: pytest.fail("unexpected REF lookup"))
+    monkeypatch.setattr("isovar.variant_helpers.reference_range", lambda *args: pytest.fail("unexpected REF lookup"))
     record = sv_integration._wrap_structural_variant(call, 1)
     assert sv_integration._local_allele(record, resolve_sv_adjacencies(call), genome, resolver, {}) is None

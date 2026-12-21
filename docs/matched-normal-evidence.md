@@ -24,7 +24,20 @@ under `normal_rna`. No control fields appear in an ordinary tumor-only export.
 | `ref_observed` | Reference support was observed and alternate support was zero. |
 | `other_only` | Only other alleles were observed. |
 | `no_coverage` | No eligible reads were available at this locus. |
-| `unresolved_contig`, `unsupported_variant` | Counts are unavailable. This includes structural variants. |
+| `unresolved_reference` | No ALT was observed. A full-length allele could not be classified as REF or other. |
+| `unassessed` | The independent normal deletion search reached a resource limit. Counts are blank. |
+| `unresolved_contig`, `unsupported_variant` | Counts are unavailable. This includes imprecise or complex symbolic deletions and other symbolic SV classes. |
+
+For precise symbolic deletions and literal deletions over 1,000 bases, one
+indexed query covers the retained base on the left and the first deleted
+base. Isovar checks whether each read spans the deletion and supports the
+exact allele. A splice skip alone does not count as deletion support. The
+normal search does not assemble split reads or translate proteins.
+
+A symbolic deletion needs no reference lookup to count reads supporting
+the exact deletion. If a competing full-length allele needs a comparison,
+Isovar fetches at most 1,000 reference bases. When the comparison is
+unavailable, REF and other counts stay blank even if ALT was observed.
 
 The same read eligibility and counting rules apply separately to each alignment.
 Normal observations leave tumor assembly, phasing and filters unchanged. Zero
