@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections import defaultdict, deque
 from copy import deepcopy
 from dataclasses import dataclass, field
-from heapq import merge
+from heapq import heappop, heappush, heappushpop, merge
 from itertools import chain, groupby
 from math import isfinite
 from time import monotonic
@@ -21,6 +22,9 @@ from .rna_path_geometry import interval_contains, merge_intervals
 
 _HOP_WINDOW = 1000  # Nearby SA/mate targets share one indexed query.
 _MAX_GAP_SCANS = 16  # Seek past dense unrequested gaps instead of decoding them.
+_MAX_ADAPTIVE_GAP = 65536  # Never stream between distant loci.
+_MAX_SPAN_ENDS = 1024  # Bound gap work even when many long reads span it.
+_MAX_DEFERRED_LINKS = 64  # Re-seek rather than retaining unbounded SAM payloads.
 
 
 class _LibraryRead:
@@ -193,59 +197,127 @@ def _hop_targets(read):
     return targets, notes
 
 
+def query_batches(regions, windows):
+    """Group sorted queries within a breakpoint window or across short gaps."""
+    if windows:
+        def window(query):
+            c, start, _, _ = query
+            return c, next(lo for lo, hi in windows[c] if lo <= start < hi)
+
+        for _, group in groupby(regions, key=window):
+            yield list(group)
+        return
+
+    batch = []
+    for query in regions:
+        if batch and (query[0] != batch[-1][0] or query[1] - batch[-1][2] > _MAX_ADAPTIVE_GAP):
+            yield batch
+            batch = []
+        batch.append(query)
+    if batch:
+        yield batch
+
+
 def background_streams(bam, budget, regions, windows, covered):
-    """Serve sorted disjoint queries in order from one scan per window.
+    """Serve sorted disjoint exon or link queries in their original order.
 
-    Trim fully searched breakpoint edges. A record spanning multiple
-    queries is first encountered in the earliest one it overlaps, since
-    indexed alignments are coordinate sorted. Keep just one lookahead and
-    seek again if an intervening gap is dense. Consume each stream in full
-    before requesting the next one.
+    Each read is encountered in the first interval it overlaps, including
+    through CIGAR N or D. Exons accept any fragment. For filtered links a
+    placement can first be eligible in a later interval. Defer just those
+    matches, in file order, until their logical query is admitted.
     """
-    def window(query):
-        c, start, _, _ = query
-        return c, next(lo for lo, hi in windows[c] if lo <= start < hi)
+    def take(index, left, right):
+        nonlocal pending, stream, restart
+        if restart:
+            stream = bam.fetch(contig, left, stop)
+            pending = None
+            span_ends.clear()
+            restart = False
+        for _ in range(len(deferred)):
+            destination, read = deferred.popleft()
+            if destination == index:
+                yield read
+            else:
+                deferred.append((destination, read))
 
-    def take(left, right):
-        nonlocal pending, stream
+        # Seeking to the next exon re-reads every placement spanning it.
+        # Scale the gap allowance with that cost. Only the longest end
+        # coordinates are needed, never the spanning payloads.
+        while span_ends and span_ends[0] <= left:
+            heappop(span_ends)
+        gap_limit = _MAX_GAP_SCANS if windows else max(1, len(span_ends))
         skipped = 0
         while True:
             if pending is None:
                 pending = next(stream, None)
                 if pending is None:
                     return
-                budget.scan()  # Gap-only reads also cost work.
+                budget.scan()
             if pending.reference_start >= right:
                 return
             read, pending = pending, None
-            # Indexed overlap includes CIGAR N and D. HTSlib gives an
-            # alignment consuming no reference sequence a span of one.
             start = read.reference_start
             end = read.reference_end or start + 1
             if end <= left:
                 skipped += 1
-                if skipped == _MAX_GAP_SCANS:
+                if skipped == gap_limit:
                     stream = bam.fetch(contig, left, stop)
-            elif not any(start < b and a < end for a, b in primary):
-                # The original payload was already admitted by an exhausted
-                # breakpoint query. Avoid formatting and hashing it again.
+                    span_ends.clear()
+                    deferred.clear()
+                continue
+            if not windows and end > right and right < stop:
+                if len(span_ends) < _MAX_SPAN_ENDS:
+                    heappush(span_ends, end)
+                else:
+                    heappushpop(span_ends, end)
+            if primary and any(start < b and a < end for a, b in primary):
+                continue
+            if not targets or read.query_name is None:
                 yield read
+                continue
+            # Avoid reading tags on unrelated records at deep hop targets.
+            # A matching name still requires the exact library/read group.
+            if read.query_name not in names:
+                continue
+            rows = targets.get(segment_identity(read)[:2], ())
+            slot = bisect_left(rows, index)
+            if slot == len(rows):
+                continue
+            destination = rows[slot]
+            if destination == index:
+                yield read
+            elif not restart and intervals[destination][0] < end:
+                if len(deferred) < _MAX_DEFERRED_LINKS:
+                    deferred.append((destination, read))
+                else:
+                    # A new indexed fetch at the next target will recover
+                    # every deferred record, including the overflow.
+                    deferred.clear()
+                    restart = True
 
-    for (contig, _), group in groupby(regions, key=window):
-        primary = covered[contig]
+    for group in query_batches(regions, windows):
+        contig = group[0][0]
+        primary = covered[contig] if windows else ()
         intervals = []
-        for _, a, b, _ in group:
+        targets = defaultdict(list)
+        for i, (_, a, b, fragments) in enumerate(group):
             for lo, hi in primary:
                 if lo <= a < hi:
                     a = hi
                 if lo < b <= hi:
                     b = lo
             intervals.append((a, b))
+            for fragment in fragments or ():
+                targets[fragment].append(i)
+        names = {name for _, name in targets}
         stop = intervals[-1][1]
         stream = bam.fetch(contig, intervals[0][0], stop)
         pending = None
-        for start, end in intervals:
-            yield take(start, end)
+        span_ends = []
+        deferred = deque()
+        restart = False
+        for i, (start, end) in enumerate(intervals):
+            yield take(i, start, end)
 
 
 def collect_sv_records(bam, regions, references, max_records=SV_MAX_RECORDS, max_queries=SV_MAX_QUERIES,
@@ -419,7 +491,10 @@ def collect_sv_records(bam, regions, references, max_records=SV_MAX_RECORDS, max
                     pending[-1] = (contig, previous[1], position + 1, previous[3] | targets[contig, position])
                 else:
                     pending.append((contig, position, position + 1, frozenset(targets[contig, position])))
-            targets = collect(pending)
+            streams = None
+            if budget is not None and not restricted:
+                streams = background_streams(bam, budget, pending[:max_queries - queries], windows, covered)
+            targets = collect(pending, streams=streams)
             if limitations & {"query_limit", "record_limit"}:
                 break
 
@@ -428,7 +503,7 @@ def collect_sv_records(bam, regions, references, max_records=SV_MAX_RECORDS, max
         background = [(c, a, b, None) for c in sorted(searched) for a, b in searched[c]
                       if not any(start <= a and b <= end for start, end in covered[c])]
         streams = None
-        if restricted:
+        if budget is not None:
             streams = background_streams(
                 bam, budget, background[:max_queries - queries], windows, covered)
         recover(collect(background, streams=streams))

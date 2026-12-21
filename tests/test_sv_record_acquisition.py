@@ -276,3 +276,79 @@ def test_reuse_requires_same_source_and_search_and_skips_dense_gap(tmp_path):
             assert {r.query_name for r in selected} == {r.query_name for r in reads[:n]}
     selected, _ = collect(other, bp, regions, budget=budget)
     assert [r.query_name for r in selected] == ["end"]
+
+
+def test_adaptive_exons_charge_each_long_alignment_once(tmp_path):
+    from .test_pooled_deletions import RecordingBam
+
+    reads = [record(str(i), "1", 100, "10M16000N10M", "A" * 20) for i in range(50)]
+    reads += [record("del", "1", 500, "5M15600D5M", "G" * 10)]
+    # Gap records are charged, but skipping back to the index after just 16
+    # would be more costly than continuing through this sparse gap.
+    noise = [record("noise%d" % i, "1", 5010, "10M", "T" * 10) for i in range(20)]
+    path = write_bam(tmp_path / "exons.bam", reads + noise)
+    regions = [("1", p, p+10) for p in [100, 5000, 11000, 16110]]
+    budget = SVSearchBudget(flank=1000, max_scanned_records=len(reads) + len(noise))
+    with pysam.AlignmentFile(path) as bam:
+        recorded = RecordingBam(bam)
+        selected, audit = collect_sv_records(recorded, regions, [], budget=budget)
+    assert {r.to_string() for r in selected} == {r.to_string() for r in reads}
+    assert audit["queries"] == 4 and not audit["limitations"]
+    assert recorded.scanned == budget.scanned_records == len(reads) + len(noise)
+    assert len(recorded.queries) == 1
+
+
+def test_adaptive_hops_defer_only_later_fragment_matches_in_index_order(tmp_path):
+    from .test_pooled_deletions import RecordingBam
+
+    early = record("early", "1", 100, "10M", "A" * 10)
+    late = record("late", "1", 100, "10M", "G" * 10, flag=65)
+    early.set_tag("SA", "2,1001,+,10M,60,0;")
+    late.next_reference_id, late.next_reference_start = 1, 5000
+    first = record("early", "2", 1000, "10M", "C" * 10, flag=2048)
+    spanning = [record("late", "2", 900, "10M4100N10M", "G" * 20, flag=f) for f in (385, 2177)]
+    # Also recover the mate itself. An unrelated read group and a placement
+    # ending exactly at the second target are not eligible for either hop.
+    mate = record("late", "2", 5000, "10M", "G" * 10, flag=129)
+    excluded = [record("late", "2", 901, "10M4100N10M", "G" * 20, group="b"),
+                record("late", "2", 902, "10M4078N10M", "G" * 20)]
+    path = write_bam(tmp_path / "hop.bam", [early, late, first, mate] + spanning + excluded)
+    regions = [("1", 100, 110)]
+    with pysam.AlignmentFile(path) as bam:
+        for limits in ({}, dict(max_queries=2), dict(max_records=3), dict(max_records=4)):
+            expected, original = collect_sv_records(bam, regions, [], **limits)
+            traced = RecordingBam(bam)
+            budget = SVSearchBudget(flank=1000)
+            selected, audit = collect_sv_records(traced, regions, [], budget=budget, **limits)
+            assert audit == original
+            assert [r.to_string() for r in selected] == [r.to_string() for r in expected]
+            if not limits:
+                assert len(selected) == 6 and len(audit["hop_queries"]) == 2
+                assert budget.scanned_records == traced.scanned == 8
+                assert traced.queries == [("1", 100, 110), ("2", 1000, 5001)]
+
+
+@pytest.mark.parametrize("count,gap", [(3, 1000), (80, 0)])
+def test_dense_gaps_and_deferred_overflow_reseek_without_losing_placements(tmp_path, count, gap):
+    from .test_pooled_deletions import RecordingBam
+
+    # One short query, then two hop targets. Every long placement passes
+    # through the first target but belongs exclusively to the second.
+    seed = record("early", "1", 100, "10M", "A" * 10)
+    seed.set_tag("SA", "2,1001,+,10M,60,0;")
+    reads = [seed, record("early", "2", 1000, "10M", "C" * 10, flag=2048)]
+    for i in range(count):
+        name = "late%d" % i
+        seed = record(name, "1", 100, "10M", "G" * 10)
+        seed.set_tag("SA", "2,5001,+,10M,60,0;")
+        reads.extend([seed, record(name, "2", 990, "10M4000N10M", "A" * 20, flag=2048)])
+    noise = [record("other%d" % i, "2", 2000, "10M", "A" * 10) for i in range(gap)]
+    path = write_bam(tmp_path / "dense-hop.bam", reads + noise)
+    budget = SVSearchBudget(flank=1000, max_scanned_records=len(reads) + 2 * count)
+    with pysam.AlignmentFile(path) as bam:
+        traced = RecordingBam(bam)
+        selected, audit = collect_sv_records(traced, [("1", 100, 110)], [], budget=budget)
+    assert len(traced.queries) == 3 and traced.queries[-1] == ("2", 5000, 5001)
+    assert traced.scanned == budget.scanned_records
+    assert {r.to_string() for r in selected} == {r.to_string() for r in reads}
+    assert all(q["complete"] for q in audit["hop_queries"])

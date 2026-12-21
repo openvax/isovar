@@ -195,3 +195,23 @@ def test_colo829_kinnex_keeps_four_original_witnesses_without_assigning_frame(tm
     assert {name.split("/")[1] for _, name in path["spanning_fragment_ids"]} == {
         "36836605", "133366050", "159716678", "231344363"}
     assert not path["protein_candidates"] and path["event_linkage"] == "unresolved"
+
+
+def test_kinnex_adaptive_sv3_one_scan_per_original_record(tmp_path):
+    source = Path(__file__).parent / "data/colo829_whole_run/SMAFI23EHXSO.sv3-splice.bam"
+    index = str(tmp_path / "subset.bai")
+    pysam.index("-o", index, str(source))
+    variant = parse_symbolic_alt("chr1", 224595102, "N", "<DEL>", {"END": 224598323},
+                                 genome=87, convert_ucsc_contig_names=True)
+    with pysam.AlignmentFile(source, index_filename=index) as bam:
+        traced = RecordingBam(bam)
+        result = reconstruct_cpx_rna(traced, variant, read_collector=ReadCollector(use_soft_clipped_bases=True),
+                                     max_scanned_records=5, max_read_groups=5, max_query_bases=19034)
+    assert result["search_status"] == "complete"
+    assert result["acquisition"]["queries"] > 1
+    assert len(traced.queries) == 1 and traced.scanned == result["budget"]["scanned_records"] == 5
+    assert result["budget"]["read_groups"] == 5 and result["budget"]["query_bases"] == 19034
+    joined, = result["paths"]
+    assert joined["sequence"] == "ATTTGCCCTGTTGTCAGGCCTATAGTAGAACTTCTTTTGGAGTTGCTTCTTATGG"
+    assert {name.split("/")[1] for _, name in joined["spanning_fragment_ids"]} == {
+        "36836605", "133366050", "159716678", "231344363"}
