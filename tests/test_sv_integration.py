@@ -925,14 +925,18 @@ def test_cnv_loss_gain_untyped_and_neutral_cn2(tmp_path, monkeypatch, caplog):
     assert "cnv_gain_tandem_duplication_hypothesis" in dup_results[0].sv_rna_result["limitations"]
 
 
-@pytest.mark.parametrize("sv_type", ["DEL", "DUP"])
+@pytest.mark.parametrize("sv_type", ["DEL", "DUP", "literal"])
 def test_megabase_sv_integrated_fetch_stays_near_breakpoints(tmp_path, monkeypatch, sv_type):
     genome, *_ = _make_single_contig_multi_exon_genome()
     monkeypatch.setattr(StructuralVariant, "effects", lambda self: [])
     tx = genome.transcript_by_id("ENST_MULTI1")
     tx.exons[1] = SimpleNamespace(start=1_000_001, end=1_000_030)
     tx.exons[2] = SimpleNamespace(start=2_631_401, end=2_631_427)
-    sv = StructuralVariant("1", 1024, sv_type, end=2_631_406, ref="N", alt=f"<{sv_type}>", genome=genome)
+    if sv_type == "literal":
+        from varcode import Variant
+        sv = Variant("1", 1025, "C" * (2_631_406 - 1024), "", genome)
+    else:
+        sv = StructuralVariant("1", 1024, sv_type, end=2_631_406, ref="N", alt=f"<{sv_type}>", genome=genome)
     path = tmp_path / "megabase.bam"
     header = pysam.AlignmentHeader.from_dict(dict(SQ=[dict(SN="1", LN=3_000_000)]))
     with pysam.AlignmentFile(str(path), "wb", header=header) as out:
@@ -1167,3 +1171,126 @@ def test_sv_review_cli_reports_direct_support_and_respects_minima(tmp_path, monk
     assert df.failed_filters.tolist() == ["has_protein_changing_predicted_effect"]
     commands.run(args + ["--min-alt-rna-fragments", "4"])
     assert pd.read_csv(table, sep="\t").status.tolist() == ["no_review_candidate"]
+
+
+def _indel_bam(tmp_path, cigar, sequence):
+    def records(header):
+        for i in range(3):
+            read = pysam.AlignedSegment(header)
+            read.query_name = f"molecule{i}"
+            read.reference_id = 0
+            read.reference_start = 1000
+            read.cigarstring = cigar
+            read.query_sequence = sequence
+            read.query_qualities = pysam.qualitystring_to_array("I" * len(sequence))
+            read.mapping_quality = 60
+            read.set_tag("RG", "a")
+            yield read
+
+    return _write_bam_from_segments(tmp_path, "indel", ["1"], records)
+
+
+@pytest.mark.parametrize("op,length", [("D", 10), ("D", 500), ("I", 100)])
+def test_local_indel_equivalence(tmp_path, monkeypatch, op, length):
+    from varcode import Variant
+    from isovar.variant_helpers import reconstruction_inputs
+
+    genome, first, _, last = _make_single_contig_multi_exon_genome()
+    tx = genome.transcript_by_id("ENST_MULTI1")
+    ref, alt = ("C" * length, "") if op == "D" else ("", "C" * length)
+    tx.sequence = tx.coding_sequence = first + ref + last
+    tx.end = 1000 + len(tx.sequence)
+    tx.exons = [SimpleNamespace(start=1001, end=tx.end)]
+    tx.start_codon_positions = [1001, 1002, 1003]
+    tx.stop_codon_positions = [tx.end - 2, tx.end - 1, tx.end]
+    tx.coding_sequence_position_ranges = [(1001, tx.end)]
+    tx.exon_intervals = [(1001, tx.end)]
+    tx.last_stop_codon_spliced_offset = len(tx.sequence) - 1
+    tx.stop_codon_spliced_offsets = list(range(len(tx.sequence) - 3, len(tx.sequence)))
+    monkeypatch.setattr(StructuralVariant, "effects", lambda *args, **kwargs: [])
+    literal = Variant("1", 1030, first[-1] + ref, first[-1] + alt, genome)
+    symbolic = StructuralVariant("1", 1030, "DEL" if ref else "INS", end=1030 + len(ref),
+                                 alt_assembly=alt or None, genome=genome)
+    local, junctions = reconstruction_inputs([literal, symbolic])
+    assert local == (literal,)
+    assert junctions == ((literal, symbolic) if length >= 50 else (symbolic,))
+    bam = _indel_bam(tmp_path, f"30M{length}{op}27M", first + alt + last)
+    a, b = run_isovar([literal, symbolic], str(bam), nc_orf_catalog=None)
+    assert a.variant is literal and b.variant.is_structural
+    assert b.sv_rna_result["resolution_mode"] == "literal_alt_assembly"
+    assert a.num_alt_fragments == b.num_alt_fragments == 3
+    assert a.top_protein_sequence.amino_acids == b.top_protein_sequence.amino_acids
+    assert a.read_evidence.trimmed_ref == b.read_evidence.trimmed_ref == ref
+    assert a.read_evidence.trimmed_alt == b.read_evidence.trimmed_alt == alt
+    from isovar.rna_candidates import candidates_from_result
+    for r in (a, b):
+        candidates = candidates_from_result(r, sample_id="sample", source="library")
+        assert a.top_protein_sequence.amino_acids in {c.amino_acids for c in candidates}
+
+
+@pytest.mark.parametrize("cigar", ["24M382D21M", "30M170N30M", "24M382N21M"])
+def test_indel_junction_equivalence(tmp_path, monkeypatch, cigar):
+    from varcode import load_vcf
+
+    genome, first, middle, last = _make_single_contig_multi_exon_genome()
+    monkeypatch.setattr(StructuralVariant, "effects", lambda *args, **kwargs: [])
+    annotated = cigar == "30M170N30M"
+    seq = first + middle if annotated else first[:24] + last[6:]
+    start, end = (1030, 1200) if annotated else (1024, 1406)
+    ref = "C" * 170 if annotated else first[24:] + "C" * 170 + middle + "C" * 170 + last[:6]
+    anchor = first[start - 1001]
+    vcf = tmp_path / "pair.vcf"
+    vcf.write_text(
+        "##fileformat=VCFv4.2\n##reference=GRCh38\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        f"1\t{start}\tlit\t{anchor}{ref}\t{anchor}\t.\tPASS\t.\n"
+        f"1\t{start}\tsym\t{anchor}\t<DEL>\t.\tPASS\tSVTYPE=DEL;END={end}\n"
+    )
+    calls = load_vcf(str(vcf), genome=genome, parse_structural_variants=True)
+    bam = _indel_bam(tmp_path, cigar, seq)
+    a, b = run_isovar(calls, str(bam), nc_orf_catalog=None)
+    assert a.variant.ref == ref and b.variant.is_structural
+    assert a.num_alt_fragments == b.num_alt_fragments
+    if "N" in cigar:
+        for result in (a, b):
+            views = result.sv_rna_result["views"]
+            assert views
+            if not annotated:
+                assert {j["relation"] for v in views for p in v["paths"] for j in p["junctions"]} == {
+                    "splice_ambiguous_event_junction"
+                }
+        assert "sv_rna_within_budget" not in a.filter_values  # unchanged local evidence
+        assert not a.num_alt_fragments
+        assert a.top_protein_sequence is b.top_protein_sequence is None
+    else:
+        assert a.num_alt_fragments == 3
+        assert a.top_protein_sequence.amino_acids == b.top_protein_sequence.amino_acids == "MAEGSKVLDYINQK"
+        assert [r.sv_rna_result["event_id"] for r in (a, b)] == ["lit", "sym"]
+        monkeypatch.setattr("varcode.reference.infer_genome", lambda name: (genome, False))
+        monkeypatch.setattr("varcode.vcf.infer_genome", lambda name: (genome, False))
+        for command, column in [("run", "protein_sequence"), ("protein-sequences", "amino_acids")]:
+            output = tmp_path / f"{command}.csv"
+            commands.run([command, "--vcf", str(vcf), "--genome", "GRCh38", "--bam", str(bam),
+                          "--output", str(output), "--log-level", "ERROR"])
+            assert pd.read_csv(output)[column].tolist() == ["MAEGSKVLDYINQK"] * 2
+        stopped, = run_isovar([a.variant], str(bam), nc_orf_catalog=None, sv_options={"max_scanned_records": 1})
+        assert stopped.sv_rna_result["status"] == "unassessed"
+        assert stopped.num_alt_fragments == 0 and stopped.top_protein_sequence is None
+
+
+@pytest.mark.parametrize("kwargs", [
+    dict(ci_start=(-1, 2)), dict(ci_end=(-10, 5)), dict(info={"imprecise": True}),
+    dict(alt_assembly="GG"), dict(end=51_030),
+])
+def test_unavailable_local_allele_never_queries_deleted_sequence(monkeypatch, kwargs):
+    from varcode import ContigResolver
+    from isovar import sv_integration
+    from isovar.sv_source_preparation import resolve_sv_adjacencies
+
+    genome, *_ = _make_single_contig_multi_exon_genome()
+    opts = {"end": 1050, **kwargs}
+    call = StructuralVariant("1", 1030, "DEL", genome=genome, **opts)
+    resolver = ContigResolver(genome.contigs(), reference_name=genome.reference_name)
+    monkeypatch.setattr(sv_integration, "reference_range", lambda *args: pytest.fail("unexpected REF lookup"))
+    record = sv_integration._wrap_structural_variant(call, 1)
+    assert sv_integration._local_allele(record, resolve_sv_adjacencies(call), genome, resolver, {}) is None

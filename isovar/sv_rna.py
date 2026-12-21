@@ -732,6 +732,7 @@ def _build_sv_path_results(
             ),
             junction_cache=junction_cache,
             splice_donors=collected.splice_donors,
+            deletion=config.event_provenance.get("sv_type") == "DEL",
         )
         windows = sv_junction_windows(result, positions, collected.annotated, config.min_anchor_bases,
                                       scope="built_direct_observations")
@@ -860,6 +861,8 @@ def reconstruct_sv_rna(bam, *, event_id, reference_name, donor, acceptor, region
     sample_id, source : str
         Sample and alignment-source identity.
     event_provenance : dict
+        A known ``sv_type="DEL"`` marks forward joins supported only by
+        CIGAR N as splice-ambiguous, even outside annotated splice sites.
         Caller-supplied DNA event evidence, retained verbatim.
     read_collector : ReadCollector, optional
         Read filters, soft-clip use and read-end handling.

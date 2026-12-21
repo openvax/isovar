@@ -56,7 +56,7 @@ from .phasing import (
 )
 from .protein_sequence_creator import ProteinSequenceCreator
 from .read_collector import ReadCollector
-from .variant_helpers import require_literal_variant
+from .variant_helpers import reconstruction_inputs, require_literal_variant
 
 logger = get_logger(__name__)
 
@@ -439,9 +439,10 @@ def run_isovar(
     ----------
     variants : varcode.VariantCollection, iterable of varcode.Variant / StructuralVariant, or path-like
         Somatic variants, or the path of a VCF file (including structural
-        variants). ``StructuralVariant`` entries are automatically partitioned
-        and reconstructed via :func:`isovar.run_sv_variants` alongside any
-        explicit ``sv_variants``.
+        variants). Pure indels of at least 50 bases can use the same junction
+        reconstruction as symbolic calls. Deletions longer than 1,000 bases
+        go directly to breakpoint windows. Shorter literal indels retain
+        local assembly and phasing first.
 
     alignment_file : pysam.AlignmentFile, SampleGroup, PooledAlignmentFiles, or str
         Aligned tumor RNA reads, the path of a BAM/CRAM file, or an explicitly
@@ -620,28 +621,8 @@ def run_isovar(
     elif isinstance(variants, (str, os.PathLike)):
         variants = load_vcf(os.fspath(variants), parse_structural_variants=True)
 
-    sv_record_ids = {}
-    sv_record_info = {}
-    for source_entries in (getattr(variants, "source_to_metadata_dict", None) or {}).values():
-        if not isinstance(source_entries, dict):
-            continue
-        for variant, meta in source_entries.items():
-            if not isinstance(meta, dict):
-                continue
-            if variant not in sv_record_ids:
-                raw_id = meta.get("id")
-                if isinstance(raw_id, str) and raw_id and raw_id != ".":
-                    sv_record_ids[variant] = raw_id
-            if variant not in sv_record_info:
-                raw_info = meta.get("info")
-                if isinstance(raw_info, dict) and raw_info:
-                    sv_record_info[variant] = dict(raw_info)
-
     all_variants = tuple(variants)
-    small_variants = tuple(v for v in all_variants if not getattr(v, "is_structural", False))
-    partitioned_sv_variants = tuple(v for v in all_variants if getattr(v, "is_structural", False))
-    for variant in small_variants:
-        require_literal_variant(variant)
+    small_variants, partitioned_sv_variants = reconstruction_inputs(all_variants)
 
     genome = next(
         (getattr(v, "genome", None) for v in small_variants if getattr(v, "genome", None) is not None),
@@ -860,25 +841,31 @@ def run_isovar(
                     for result in results
                 ]
         if partitioned_sv_variants or sv_variants is not None:
-            from varcode.structural_variant import StructuralVariant
-            from .sv_integration import (
-                extract_vcf_record_ids,
-                extract_vcf_record_info,
-                run_sv_variants,
-            )
+            from varcode import Variant
+            from .sv_integration import extract_vcf_record_ids, extract_vcf_record_info, run_sv_variants
             from .sv_sources import SVSourceRecord
 
-            if isinstance(alignment_file, PooledAlignmentFiles):
+            # Keep successful local translations and pooled-library results.
+            # Only retry a bounded local indel when no protein was recovered.
+            pooled = isinstance(alignment_file, PooledAlignmentFiles)
+            junctions = set(partitioned_sv_variants)
+            local = {r.variant: r for r in results if r.variant in junctions}
+            combined_sv_inputs = [
+                v for v in partitioned_sv_variants
+                if v not in local or (not pooled and not local[v].sorted_protein_sequences)
+            ]
+            if pooled and (combined_sv_inputs or sv_variants is not None):
                 raise ValueError(
                     "sv_variants reconstruction does not yet support pooled multi-library "
                     "alignment inputs directly; run SV reconstruction per library or supply "
                     "a single alignment_file."
                 )
-            combined_sv_inputs = list(partitioned_sv_variants)
+            sv_record_ids = extract_vcf_record_ids(variants)
+            sv_record_info = extract_vcf_record_info(variants)
             if sv_variants is not None:
                 sv_record_ids.update(extract_vcf_record_ids(sv_variants))
                 sv_record_info.update(extract_vcf_record_info(sv_variants))
-                if isinstance(sv_variants, (str, os.PathLike, SVSourceRecord, StructuralVariant)):
+                if isinstance(sv_variants, (str, os.PathLike, SVSourceRecord, Variant)):
                     combined_sv_inputs.append(sv_variants)
                 else:
                     combined_sv_inputs.extend(sv_variants)
@@ -897,6 +884,7 @@ def run_isovar(
                 sv_options=sv_options,
                 record_ids=sv_record_ids or None,
                 record_info=sv_record_info or None,
+                local_evidence={v: r.read_evidence for v, r in local.items()},
             )
             if (
                 resolved_sample_id is not None
@@ -918,7 +906,24 @@ def run_isovar(
                         )
                     )
                 sv_results = updated_sv_results
-            results.extend(sv_results)
+            # Each nomination contributes one result. A successful junction
+            # replaces its local attempt in place, never summing evidence.
+            positions = {r.variant: i for i, r in enumerate(results) if r.variant in local}
+            for result in sv_results:
+                previous = local.get(result.variant)
+                if previous is None:
+                    results.append(result)
+                    continue
+                if result.read_evidence is previous.read_evidence and not result.sorted_protein_sequences:
+                    # No new evidence. Preserve the phased local assessment,
+                    # including any noncanonical ORFs, and the junction audit.
+                    result = previous.clone_with_updates(sv_rna_result=result.sv_rna_result)
+                elif not result.sv_rna_result.get("budget_exceeded"):
+                    result = result.clone_with_updates(
+                        nc_orf_result=previous.nc_orf_result,
+                        germline_read_evidence=previous.germline_read_evidence,
+                    )
+                results[positions[result.variant]] = result
         if normal_alignment is not None:
             from .normal_rna import NormalRNAEvidence
 

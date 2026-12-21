@@ -43,7 +43,7 @@ def _junction_summary(direct, segments, kinds, left, right, store):
 
 
 def build_sv_path_result(sequence, positions, voters, store, event, annotated, adjacency, clip_support, frame_evidence,
-                 orf_evidence, junction_cache=None, linked_intervals=None, splice_donors=None):
+                 orf_evidence, junction_cache=None, linked_intervals=None, splice_donors=None, deletion=False):
     """Serialize one path with junction, sequence and frame evidence.
 
     Parameters
@@ -68,6 +68,8 @@ def build_sv_path_result(sequence, positions, voters, store, event, annotated, a
         Frame and ORF adapters consuming observed path evidence.
     junction_cache : dict, optional
         Candidate-independent summaries for one frozen observation scope.
+    deletion : bool
+        Whether the nominated allele is a deletion.
     linked_intervals : dict, optional
         Streamed half-open co-observed path intervals for those summaries.
 
@@ -121,6 +123,12 @@ def build_sv_path_result(sequence, positions, voters, store, event, annotated, a
         if (not kinds and relation is None) or (
                 kinds == {"D"} and not event.relation(left, right, j - i - 1, kind="D")[0]):
             continue
+        # A forward CIGAR N can reproduce the exact deletion coordinates
+        # by splicing alone. Classify after pooling the direct witnesses so
+        # a D or split alignment at the same join remains informative.
+        if (deletion and relation == "breakpoint_junction" and kinds == {"N"}
+                and j == i + 1 and is_forward_splice(left, right)):
+            relation = "splice_ambiguous_event_junction"
         rows.append((i, j, relation or "regional_novel_junction", assignment, is_annotated, summary))
     for i, j, assignment in event.clips(positions, len(sequence)):
         side = "donor" if assignment[0] == 0 else "acceptor"

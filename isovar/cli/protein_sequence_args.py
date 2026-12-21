@@ -127,8 +127,12 @@ def protein_sequences_generator_from_args(args):
     """
     protein_sequence_creator = protein_sequence_creator_from_args(args)
     variants = variant_collection_from_args(args, allow_structural=True)
-    small_variants = tuple(v for v in variants if not getattr(v, "is_structural", False))
-    sv_variants = tuple(v for v in variants if getattr(v, "is_structural", False))
+    from ..variant_helpers import reconstruction_inputs
+
+    local, sv_variants = reconstruction_inputs(variants)
+    # The integrated generator handles both local and junction assembly.
+    junctions = set(sv_variants)
+    small_variants = tuple(v for v in local if v not in junctions)
     read_collector = read_collector_from_args(args)
 
     if not sv_variants:
