@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.20.1
+
+- Preserve SV splice overlap lengths, read names, compatible transcripts and exact-window assessments once per oriented junction in `RNACandidateSet.sv_path_rows`. These survive export, replay and merging without changing RNA support (#894).
+
 ## 2.20.0
 
 - Compare RNA and focal-reference AUG contexts on the same observed background. Report predictions in `run`, `protein-hypotheses` and `rna-candidates`, and use them only to break ranking ties. Supplied ORF models also report separate DNA predictions using Varcode 15.8 or later.

@@ -975,6 +975,12 @@ def test_reciprocal_sv_views_share_segment_builds_but_not_evidence_counts(tmp_pa
     )
     summary = result.sv_rna_result
     assert [v["observation_counts"]["built_reads"] for v in summary["views"]] == [3, 3]
+    from isovar import candidates_from_result, sv_path_rows
+
+    replay = candidates_from_result(result, sample_id="sample", source="library")
+    assert replay.sv_path_rows == tuple(
+        row for view in summary["views"] for row in sv_path_rows(view) if row["row_type"] == "junction"
+    )
     assert summary["budget"]["read_groups"] == 3
     # Six primary/supplementary records, one search and one OEA pass.
     assert summary["budget"]["scanned_records"] == 12

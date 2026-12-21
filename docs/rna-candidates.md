@@ -59,6 +59,37 @@ antigen-isoform reconstructors and merges their normalized outputs into one
   contigs, or isoforms with zero candidates or search limitations are preserved
   in `candidate_set.unresolved` and `candidate_set.limitations`.
 
+## Read SV junction support after replay
+
+Isovar 2.20.1, 2026-12-21
+
+`RNACandidateSet.sv_path_rows` contains the junction rows from each native SV
+view, including paths without a protein. The exchange file stores each
+junction once. Annotated translations and exploratory ORFs on the same
+path share this evidence. Match both `event_id` and `path_id` in the
+candidate's `origin`. Reciprocal orientations can share a path ID.
+
+To read the junctions as a separate table after loading an exchange file, use
+
+```python
+import pandas as pd
+from isovar import load_rna_candidates
+
+candidates = load_rna_candidates("sample.rna_candidates.json.gz")
+junctions = pd.DataFrame(candidates.sv_path_rows)
+junctions.to_csv("junctions.tsv", sep="\t", index=False)
+```
+
+Use `sv_path_rows(view, junctions_only=True)` for the same rows directly
+from a native reconstruction. A zero in `upstream_fragments` means the
+exact window was assessed and had no spanning fragments. A missing count
+with `upstream_unassessed` gives the reason it could not be assessed.
+[Splice overlap witnesses](sv-rna.md#trace-an-rna-junction-to-an-annotated-splice-on-two-reads)
+describe a separate two-fragment observation. Never add these witnesses
+to the direct or exact-window counts. Older candidate files without the
+junction table load with an empty tuple. Reconvert the native SV result
+to recover its evidence.
+
 ## Interpret AUG predictions
 
 For small variants, Isovar scores the 11 RNA bases from −6 through +5 around

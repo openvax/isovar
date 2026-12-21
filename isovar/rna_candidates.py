@@ -48,6 +48,7 @@ from .rna_validation import (
     validate_translation,
 )
 from .sv_rna_orf_export import export_sv_rna_orfs
+from .sv_rna_result import sv_path_rows
 from .variant_initiation import INITIATION_COLUMNS, consensus_initiation, initiation_columns
 from .variant_library_counts import VariantLibraryCounts
 from .variant_rna_orfs import variant_orf_translation_table
@@ -294,7 +295,12 @@ class RNACandidate:
 
 @dataclass(frozen=True)
 class RNACandidateSet:
-    """Source-scoped collection of unified :class:`RNACandidate` records."""
+    """Source-scoped collection of unified :class:`RNACandidate` records.
+
+    ``sv_path_rows`` holds junctions once per oriented event and path.
+    Match both ``event_id`` and ``path_id`` from a candidate's ``origin``.
+    A path can have multiple junctions or no protein candidates.
+    """
 
     candidates: tuple[RNACandidate, ...]
     sample_id: str
@@ -305,6 +311,7 @@ class RNACandidateSet:
     unresolved: tuple[dict[str, Any], ...] = ()
     limitations: tuple[str, ...] = ()
     metadata: dict[str, Any] = field(default_factory=dict)
+    sv_path_rows: tuple[dict[str, Any], ...] = ()
 
     def __post_init__(self) -> None:
         validate_evidence_scope(self.sample_id, self.source)
@@ -316,6 +323,20 @@ class RNACandidateSet:
             if candidate.candidate_id in seen:
                 raise ValueError(f"Duplicate RNACandidate.candidate_id: {candidate.candidate_id!r}")
             seen.add(candidate.candidate_id)
+        # A path ID hashes sequence and placement, so reciprocal views may share it.
+        junctions = {}
+        for row in self.sv_path_rows:
+            event, path = row.get("event_id"), row.get("path_id")
+            start, end = row.get("query_start"), row.get("query_end")
+            if (row.get("row_type") != "junction"
+                    or not all(isinstance(x, str) and x for x in (event, path))
+                    or type(start) is not int or type(end) is not int or not 0 <= start <= end):
+                raise ValueError("Invalid SV junction row in sv_path_rows")
+            key = (event, path, start, end)
+            if key in junctions and junctions[key] != row:
+                raise ValueError(f"Conflicting SV junction evidence for {key!r}")
+            junctions[key] = row
+        object.__setattr__(self, "sv_path_rows", tuple(deepcopy(dict(r)) for r in junctions.values()))
         object.__setattr__(self, "candidates", candidates)
         object.__setattr__(self, "evidence_sets", deepcopy(dict(self.evidence_sets)))
         object.__setattr__(self, "unresolved", tuple(deepcopy(dict(u)) for u in self.unresolved))
@@ -394,6 +415,7 @@ class RNACandidateSet:
             unresolved=self.unresolved + other.unresolved,
             limitations=self.limitations + other.limitations,
             metadata={**self.metadata, **other.metadata},
+            sv_path_rows=self.sv_path_rows + other.sv_path_rows,
         )
 
     def with_library_counts(self, library_counts: VariantLibraryCounts) -> RNACandidateSet:
@@ -420,15 +442,8 @@ class RNACandidateSet:
             new_extra = {**cand.rna_support.extra, **rates}
             new_support = replace(cand.rna_support, extra=new_extra)
             updated_candidates.append(replace(cand, rna_support=new_support))
-        return RNACandidateSet(
-            candidates=tuple(updated_candidates),
-            sample_id=self.sample_id,
-            source=self.source,
-            reference_name=self.reference_name,
-            species=self.species,
-            evidence_sets=self.evidence_sets,
-            unresolved=self.unresolved,
-            limitations=self.limitations,
+        return replace(
+            self, candidates=tuple(updated_candidates),
             metadata={**self.metadata, "library_counts": library_counts.to_dict()},
         )
 
@@ -448,6 +463,7 @@ class RNACandidateSet:
             "evidence_sets": {k: deepcopy(self.evidence_sets[k]) for k in sorted(self.evidence_sets)},
             "limitations": list(self.limitations),
             "metadata": deepcopy(self.metadata),
+            **({"sv_path_rows": deepcopy(list(self.sv_path_rows))} if self.sv_path_rows else {}),
         }
 
     @classmethod
@@ -493,6 +509,7 @@ class RNACandidateSet:
             unresolved=unresolved,
             limitations=tuple(data.get("limitations") or ()),
             metadata=dict(data.get("metadata") or {}),
+            sv_path_rows=tuple(dict(r) for r in validate_json_rows(data.get("sv_path_rows", []), "sv_path_rows")),
         )
 
     def to_proteome(self, *, reference):
@@ -1064,6 +1081,7 @@ def _from_sv_native(result: Mapping[str, Any]) -> RNACandidateSet:
         unresolved=tuple(unresolved),
         limitations=tuple(result.get("limitations") or ()),
         metadata={"event_id": event_id},
+        sv_path_rows=tuple(sv_path_rows(result, junctions_only=True)),
     )
 
 
@@ -1595,17 +1613,7 @@ def _from_isovar_results(
     combined = _from_protein_hypotheses(export)
     for extra in attached_sets:
         if extra.sample_id != effective_sample or extra.source != effective_source:
-            extra = RNACandidateSet(
-                candidates=extra.candidates,
-                sample_id=effective_sample,
-                source=effective_source,
-                reference_name=extra.reference_name,
-                species=extra.species,
-                evidence_sets=extra.evidence_sets,
-                unresolved=extra.unresolved,
-                limitations=extra.limitations,
-                metadata=extra.metadata,
-            )
+            extra = replace(extra, sample_id=effective_sample, source=effective_source)
         combined = combined.merge(extra)
     if attached_library_counts:
         first_counts = attached_library_counts[0]
