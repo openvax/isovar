@@ -14,6 +14,7 @@ assembled for it.
 |---|---|---|
 | `variant` | `variant`, `chr`, `pos`, `ref`, `alt` | The input variant |
 | `top_protein_sequence` | `protein_sequence` and other `protein_sequence_*` columns | The top-ranked mutant protein assembled from RNA, or none |
+| | `initiation_efficiency`, `reference_initiation_efficiency`, `initiation_efficiency_delta`, `initiation_model` | [AUG predictions](rna-candidates.md#interpret-aug-predictions) for the top protein when its RNA contexts agree |
 | `sorted_protein_sequences` | | Every protein kept, ranked; one by default |
 | `num_alt_reads`, `num_alt_fragments`, `fraction_ref_reads`, ... | Same names | Read evidence for the ref, alt and other alleles |
 | `predicted_effect` | `predicted_effect` | Varcode's selected comparison with its retained alternatives and supplied patient-baseline evidence |

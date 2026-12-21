@@ -30,6 +30,7 @@ from .variant_helpers import (
     NoExonicReferenceBases, interbase_range_affected_by_variant_on_transcript,
     require_literal_variant, trim_variant,
 )
+from .variant_initiation import dna_initiation, initiation_rank, translation_initiation
 from .variant_orf_helpers import match_variant_sequence_to_reference_context
 
 
@@ -84,8 +85,8 @@ def _context(variant, reference, size, resolved_contig):
     except NoExonicReferenceBases:
         return None, None, 'no_exonic_reference_bases'
     if start < reference.start + 3:
-        return None, None, ('reference_start_affected' if end > reference.start
-                            else 'outside_reference_orf')
+        reason = 'reference_start_affected' if end > reference.start else 'outside_reference_orf'
+        return None, (start, end), reason
     if start >= reference.end:
         return None, None, 'outside_reference_orf'
     key = ReferenceSequenceKey.from_variant_and_transcript(variant, reference.transcript, size)
@@ -305,6 +306,7 @@ def _candidate(sequence, tiling, context, locus, reference, model_id, rna_id, ev
         phased_co_somatic_variants=phased_co_somatic,
         unexplained_edit_count=unexplained_count,
         rna_support=evidence.support(sequence.reads), coding_support=support,
+        **translation_initiation(translation),
         initiation_observed=False, translation_observed=False,
         evidence_state='reference_orf_frame_on_mutation_supporting_rna')
 
@@ -424,11 +426,15 @@ def reconstruct_variant_orfs(variant, read_evidence, reference_orfs, *, sample_i
         models.append(dict(model_id=model_id, reference=model,
                            state='rna_frame_candidates' if accepted else 'unresolved',
                            reason=None if accepted else reason,
+                           **dna_initiation(variant, reference, locus),
                            compatible_rna_candidate_count=len(matching_sequences),
                            candidate_ids=[c['candidate_id'] for c in accepted]))
         candidates.extend(accepted)
     candidates = list({c['candidate_id']: c for c in candidates}.values())
-    candidates.sort(key=lambda c: (-c['rna_support']['fragments'], -len(c['protein_sequence']), c['candidate_id']))
+    candidates.sort(key=lambda c: (
+        -c['rna_support']['fragments'], -len(c['protein_sequence']),
+        -initiation_rank(c),
+        c['candidate_id']))
     obs_germline = {
         (v['contig'], v['start'], v['ref'], v['alt']): v
         for c in candidates for v in c['phased_germline_variants']

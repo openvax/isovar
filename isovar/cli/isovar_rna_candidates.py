@@ -1,9 +1,9 @@
-"""Convert Isovar RNA results into a unified ``RNACandidateSet`` JSON/TSV export.
+"""Convert Isovar RNA results into a unified ``RNACandidateSet`` JSON, TSV or CSV export.
 
 Accepts one or more recorded Isovar RNA JSON/JSON.gz files from any of the six
 target families (small variants, ncORFs, structural variants, fusions, viral
 sequences, antigen isoforms) or existing ``RNACandidateSet`` exports, and
-writes one validated JSON/JSON.gz (plus optional TSV and protein FASTA).
+writes a flat table or exchange JSON/JSON.gz with optional TSV and protein FASTA.
 """
 
 from pathlib import Path
@@ -29,7 +29,7 @@ def make_parser(prog="isovar rna-candidates"):
     add_output_file_arg(
         parser,
         required=True,
-        help="Unified RNACandidateSet JSON or JSON.gz output path",
+        help="Flat .tsv or .csv table, or RNACandidateSet .json or .json.gz exchange file",
     )
     parser.add_argument(
         "--no-tsv",
@@ -81,7 +81,10 @@ def run(args=None, *, prog=None):
         inputs = {Path(path).resolve() for path in options.input}
         out_path = Path(options.output).resolve()
         outputs = [out_path]
-        if not options.no_tsv:
+        table_only = out_path.suffix.lower() in (".csv", ".tsv")
+        if table_only and options.no_tsv:
+            raise ValueError("--no-tsv applies only to a JSON output")
+        if not table_only and not options.no_tsv:
             outputs.append(rna_candidates_tsv_path(out_path).resolve())
         if options.fasta:
             outputs.append(Path(options.fasta).resolve())

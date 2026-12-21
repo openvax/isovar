@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.20.0
+
+- Compare RNA and focal-reference AUG contexts on the same observed background. Report predictions in `run`, `protein-hypotheses` and `rna-candidates`, and use them only to break ranking ties. Supplied ORF models also report separate DNA predictions using Varcode 15.8 or later.
+- Write `rna-candidates` directly to a CSV or TSV file without generating an exchange file.
+
 ## 2.19.0
 
 - Score exploratory SV AUGs with ORFdata and order the deduplicated ORF export by RNA support, start tier and predicted initiation efficiency. Keep unscored and conflicting starts, original candidate IDs and reconstruction limits (#563).

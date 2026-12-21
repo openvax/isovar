@@ -28,6 +28,7 @@ from .default_parameters import (
 from .logging import get_logger
 from .protein_sequence import ProteinSequence
 from .translation import Translation
+from .variant_initiation import initiation_rank, protein_initiation
 
 logger = get_logger(__name__)
 
@@ -151,6 +152,7 @@ def _sort_single_pool(protein_sequences, preference, peptide_length, min_support
             key=lambda p: (
                 p.ascending_sort_key(),
                 _num_reference_transcripts(p),
+                initiation_rank(protein_initiation(p)),
                 p.amino_acids, p.mutation_start_idx, p.mutation_end_idx,
                 p.ends_with_stop_codon, p.frameshift,
             ),
@@ -174,6 +176,7 @@ def _sort_single_pool(protein_sequences, preference, peptide_length, min_support
             # Prefer broader annotated transcript consensus on exact context/support
             # ties before falling back to deterministic lexicographic content order.
             _num_reference_transcripts(p),
+            initiation_rank(protein_initiation(p)),
             # Deterministic content ties, independent of input/hash order.
             p.amino_acids, p.mutation_start_idx, p.mutation_end_idx,
             p.ends_with_stop_codon, p.frameshift,
@@ -192,6 +195,8 @@ def sort_protein_sequences(protein_sequences, preference=PROTEIN_SEQUENCE_PREFER
     Balanced maximizes useful peptide windows within a relative compatible
     read-name support budget. Context ignores that relative budget. Neither
     mode treats the budget as a calibrated confidence or expression estimate.
+
+    Concordant mammalian AUG scores break ties after transcript consensus.
 
     At multi-reading-frame coding loci (e.g. ``CDKN2A`` ``p16INK4a`` /
     ``p14ARF``), each distinct expressed mutant reading frame selects its best
