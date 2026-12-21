@@ -886,7 +886,7 @@ isovar cpx-rna --vcf calls.vcf --genome GRCh38 --bam tumor.bam -o paths.tsv
 
 ### Follow observed exon boundaries
 
-Isovar 2.23.0, 2026-12-21
+Isovar 2.25.2, 2026-12-21
 
 In Python, pass an open alignment or a technical library pool and a
 genome-bound Varcode call to `isovar.reconstruct_cpx_rna(bam, variant)`.
@@ -913,11 +913,26 @@ The same fragment may support several transcript models or placements.
 Ordinary exon joins can connect the flanks. Event linkage stays unresolved
 even if an observed RNA interval has an annotated reading frame.
 
-Missing flanks or contigs and hard search limits produce `unassessed`.
-The event's path allowance covers direct paths first, then extended
-branches, including those that never reach a second anchor. If extension
-hits the path cap or deadline, completed paths remain available with
-`search_status=unassessed`.
+When a call specifies oriented breakpoints, Isovar gives the first path
+slots to reads with an observed junction near both ends. Other direct
+paths and overlap extensions share the remaining slots. An interval-only
+complex call supplies no expected join, so all direct paths have equal
+priority.
+
+A result can have `status=flanks_connected` and `search_status=unassessed`.
+This means that reads connect the flanks but the search stopped early.
+Isovar checks whether all local read groups fit before building per-base
+observations. A projected `query_base_limit` or `read_group_limit` can
+trigger a smaller search for direct joins. The budget reports actual
+work, so the charged total can be below the limit.
+
+If a mate or supplementary lookup is deferred or interrupted, Isovar
+withholds the whole affected fragment. The acquisition report counts
+these fragments in `unassessed_link_fragments`. An incomplete regional
+scan cannot supply paths. When only direct joins were assessed, counts
+cover those observations alone. A request for optional match intervals
+then returns `path_matches_unassessed` in `limitations`.
+
 Check `limitations` for truncated searches. A sample without eligible reads,
 a region without coverage and a search without a spanning path have separate
 statuses. None establishes absence of expression.
