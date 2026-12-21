@@ -35,3 +35,11 @@ sharing an outer 100-base flank and the first record with the annotated
 skip. Both comparison records have annotated splices. The selected
 subset tests counting and geometry. Full regional numbers are in the
 [SV RNA guide](../../../docs/sv-rna.md#colo829-sv3).
+
+`SMAFI23EHXSO.sv3-splice.bam` is a separate five-alignment replay from
+the same source. Retain the four exact 319-base matches above plus
+`m84046_240327_205511_s2/95753954/ccs/18098_20383` in coordinate order,
+with unchanged header and records. This read crosses the GRCh38 chr1
+224566264 to 224583163 splice. Its suffix matches the first 1,087 bases
+of `m84046_240327_205511_s2/36836605/ccs/10627_16980`. These records
+test a two-fragment sequence path and its absent coding anchor.
