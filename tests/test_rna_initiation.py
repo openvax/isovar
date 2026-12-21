@@ -116,6 +116,13 @@ def test_sv_audit_adds_only_an_opt_in_table_on_verified_resume(tmp_path):
     tumor = [r for r in rows if r["source_id"] == "tumor"]
     assert any(r["start"] == "20" for r in tumor)
     assert len(tumor) == len({(r["path_id"], r["start"]) for r in tumor})
+    assert "rank" not in tumor[0]
+    run(["sv-audit", "--manifest", str(manifest), "--output-dir", str(out), "--resume", "--initiation-tsv", "ranked"])
+    with table.open() as stream:
+        ranked = list(csv.DictReader(stream, delimiter="\t"))
+    assert any(r["site_status"] == "ranked" and r["rank"] == "1" for r in ranked)
+    assert any(r["site_status"] == "unassessed" and not r["rank"] for r in ranked)
+    assert run_sv_rna_audit(manifest, out, resume=True) == report
 
 
 def test_mlh1_start_loss_keeps_both_complete_alternatives_and_a_partial_path():

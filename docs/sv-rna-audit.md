@@ -78,6 +78,114 @@ through its stop and three span the 162-amino-acid alternative. This
 difference does not establish which start is used. Both remain conditional
 on the RNA path and its orientation.
 
+## Select ORFs across an observed path
+
+Isovar 2.25.0, 2026-12-21
+
+Use `--initiation-tsv ranked` to evaluate competing starts with
+[ORFdata](https://github.com/openvax/orfdata/blob/v0.73.0/docs/initiation-models.md)
+on each retained path. With the flag alone the existing table of retained
+starts is unchanged. Neither option changes the default protein calls.
+
+```sh
+isovar sv-audit --manifest manifest.json --output-dir results --resume --initiation-tsv ranked
+```
+
+Rows stay in path order. `rank` and `tier` describe the **whole path**,
+including upstream ORFs. Check `selection_status`, `access_uncertain`
+and `leading_start` before interpreting rank 1. An unresolved choice can
+still have a deterministic display order. `frame_start` is the preferred
+start retaining an anchored reading frame. `canonical_output` is a
+qualitative prediction that requires a paired baseline. The audit has
+no paired baseline by default. `noderer_unavailable` explains blank scores.
+
+The three junction fields answer different questions.
+
+| Field | Question |
+|---|---|
+| `start_to_junction_fragments` | How many original fragments continuously match the start and each junction window? |
+| `crossed_junction_indices` | Which junctions have translated bases on both sides? |
+| `coding_window_indices` | Which entire audit windows lie in coding bases before the stop? |
+
+For a different window, use zero-based, half-open offsets on **that path**.
+The model evaluates all starts before selecting the subset. A zero-width
+interval requires coding bases on both sides of the join. Incomplete
+products can be candidates. Check `stop_complete` if a stop is required.
+
+```python
+from isovar import assess_rna_initiation
+
+result = assess_rna_initiation(path)
+if result.selection is not None:
+    print(result.selection.leading_initiation)
+    print(result.selection.frame_preserving)
+    print(result.selection.canonical_output)
+    window = tuple(path["junctions"][-1]["exact_sequence_support"]["interval"])
+    for site in result.ranked_candidates(window):
+        print(site.start_offset, site.codon, site.aa_length, site.stop_complete)
+    for row in result.evidence(window):
+        print(row["ranking"].rank, row["through_stop_fragments"])
+else:
+    print(result.status)
+```
+
+On the COLO829 SV3 fixtures, the provisional whole-path leads stop before
+the event. Eleven candidates cover the default 24-base audit window.
+Ten cover the entire 55-base SV3 sequence used in the
+[SV3 regression](https://github.com/openvax/isovar/blob/v2.25.0/tests/test_rna_initiation_model.py).
+The 37- and 162-amino-acid AUG products come first and second in either
+subset. They share a model tier. Neither the ordering nor the shared
+fragments establish endogenous translation.
+
+### Compare a verified complete RNA with a normal product
+
+Pass one oriented path at a time. `transcript` must contain exactly
+the observed sequence. It can supply CDS boundaries, genetic code, a
+frame anchor, and position-specific `StartEvidence` with assay provenance.
+Set end completeness only with independent evidence. A read spanning
+the entire reconstructed segment does not establish a complete leader.
+
+```python
+from orfdata.models import TranscriptInput
+from varcode import transcript_product
+
+normal = transcript_product(reference_transcript)
+observed = TranscriptInput(path["sequence"], five_prime_complete=True,
+                           three_prime_complete=True)
+result = assess_rna_initiation(path, transcript=observed, reference=normal)
+if result.comparison is not None:
+    print(result.comparison.gained_candidates(aug_only=True))
+    print(result.comparison.lost_candidates(aug_only=True))
+    choices = result.selection
+    offsets = [choices.leading_initiation.primary_offset,
+               choices.frame_preserving.best_offset]
+    starts = [s for s in offsets if s is not None]
+    if starts:
+        differences = result.compare_products(starts)
+        print(differences.groups("protein"))
+else:
+    print(result.status)
+```
+
+Use the matching [Varcode](https://github.com/openvax/varcode) normal
+isoform or phased haplotype from the same assembly. Additional DNA
+`predictions` and `normals` can be passed to `compare_products`. Only
+nominated starts are translated. An output change can coexist with an
+unchanged canonical protein. Unverified ends, a partial baseline or
+ambiguous origins leave the path assessment available without calling
+unseen sequence a deletion. `max_bases` defaults to 100,000 per sequence.
+An over-budget path returns `path_base_limit` without a model. An
+over-budget reference returns `reference_base_limit` with the observed
+path model. Neither sequence is truncated.
+
+For literal alleles, pass a path from `reconstruct_variant_rna_paths`.
+To call `result.evidence()`, set a positive `max_path_matches` during
+reconstruction to retain original match intervals. The limit covers the
+entire run. Overflow discards those optional intervals and sets
+`path_match_limit_reached` on every observed path. Ordinary coverage and
+ORF selection remain available. Retention is off by default. Reference
+competitors cannot be substituted for observed assemblies.
+
 ## Compare observed paths with predictions
 
 Isovar 2.23.0, 2026-12-21

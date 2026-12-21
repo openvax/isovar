@@ -1,15 +1,15 @@
 datacache>=1.38.0,<3
 pyensembl>=2.47.0,<3
 # Ordered retained exon boundaries and coordinate-aware product comparisons.
-varcode>=15.10.0,<16
+varcode>=15.11.0,<16
 pandas>=3,<4
 pysam>=0.15.2
 edlib>=1.3.9.post1,<2
 pyahocorasick>=2,<3
 
 # Shared species-scoped ORF models and reference MS observations
-# Includes the shared mammalian AUG initiation model.
-orfdata>=0.72.0,<1
+# Shared transcript-wide initiation assessment and paired comparison.
+orfdata>=0.73.0,<1
 
 # Versioned human CTA nomination with policy, reference and source provenance.
 oncoref>=1.21.0,<2
