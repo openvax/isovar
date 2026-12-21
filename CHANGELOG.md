@@ -4,6 +4,7 @@
 
 - Recover junction translations for large literal indels in `run` and `protein-sequences`. Precise symbolic deletions can also use local assembly. Deletions over 1,000 bases go directly to breakpoint windows. Preserve the original allele and count each result once (#897).
 - Trim shared sequence at both ends of literal SV inventory alleles and keep the remaining replacement bases (#897).
+- Preserve the splice ambiguity of exact forward skips supported only by CIGAR `N` in deletion searches, including unannotated sites (#899).
 
 ## 2.20.1
 

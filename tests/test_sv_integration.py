@@ -1228,16 +1228,16 @@ def test_local_indel_equivalence(tmp_path, monkeypatch, op, length):
         assert a.top_protein_sequence.amino_acids in {c.amino_acids for c in candidates}
 
 
-@pytest.mark.parametrize("cigar", ["24M382D21M", "30M170N30M"])
+@pytest.mark.parametrize("cigar", ["24M382D21M", "30M170N30M", "24M382N21M"])
 def test_indel_junction_equivalence(tmp_path, monkeypatch, cigar):
     from varcode import load_vcf
 
     genome, first, middle, last = _make_single_contig_multi_exon_genome()
     monkeypatch.setattr(StructuralVariant, "effects", lambda *args, **kwargs: [])
-    splice = "N" in cigar
-    seq = first + middle if splice else first[:24] + last[6:]
-    start, end = (1030, 1200) if splice else (1024, 1406)
-    ref = "C" * 170 if splice else first[24:] + "C" * 170 + middle + "C" * 170 + last[:6]
+    annotated = cigar == "30M170N30M"
+    seq = first + middle if annotated else first[:24] + last[6:]
+    start, end = (1030, 1200) if annotated else (1024, 1406)
+    ref = "C" * 170 if annotated else first[24:] + "C" * 170 + middle + "C" * 170 + last[:6]
     anchor = first[start - 1001]
     vcf = tmp_path / "pair.vcf"
     vcf.write_text(
@@ -1251,7 +1251,15 @@ def test_indel_junction_equivalence(tmp_path, monkeypatch, cigar):
     a, b = run_isovar(calls, str(bam), nc_orf_catalog=None)
     assert a.variant.ref == ref and b.variant.is_structural
     assert a.num_alt_fragments == b.num_alt_fragments
-    if splice:
+    if "N" in cigar:
+        for result in (a, b):
+            views = result.sv_rna_result["views"]
+            assert views
+            if not annotated:
+                assert {j["relation"] for v in views for p in v["paths"] for j in p["junctions"]} == {
+                    "splice_ambiguous_event_junction"
+                }
+        assert "sv_rna_within_budget" not in a.filter_values  # unchanged local evidence
         assert not a.num_alt_fragments
         assert a.top_protein_sequence is b.top_protein_sequence is None
     else:

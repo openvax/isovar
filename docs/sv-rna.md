@@ -776,7 +776,11 @@ requires a complete reference lookup for bases 101 through 600. A confidence
 interval with nonzero offsets or an imprecise call prevents this local step.
 When local translation succeeds, Isovar keeps its support counts and stops.
 Otherwise the junction search can recover split alignments and spliced RNA.
-An ordinary intron skip alone does not establish deletion support.
+For a deletion nomination, a forward join witnessed only by CIGAR `N`
+remains splice-ambiguous even when it matches the breakpoint exactly and
+the splice sites are absent from the annotation. The junction audit keeps
+the observed skip. A CIGAR `D` or a split alignment at the same join is
+evaluated separately from this splice-only case.
 
 Pure literal insertions and deletions of at least 50 bases with a retained
 left anchor qualify for this fallback. Shorter literals use local assembly.

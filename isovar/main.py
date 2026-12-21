@@ -917,10 +917,7 @@ def run_isovar(
                 if result.read_evidence is previous.read_evidence and not result.sorted_protein_sequences:
                     # No new evidence. Preserve the phased local assessment,
                     # including any noncanonical ORFs, and the junction audit.
-                    result = previous.clone_with_updates(
-                        sv_rna_result=result.sv_rna_result,
-                        filter_values={**previous.filter_values, "sv_rna_within_budget": True},
-                    )
+                    result = previous.clone_with_updates(sv_rna_result=result.sv_rna_result)
                 elif not result.sv_rna_result.get("budget_exceeded"):
                     result = result.clone_with_updates(
                         nc_orf_result=previous.nc_orf_result,
