@@ -271,7 +271,8 @@ def discover_rna_paths(groups, regions, collector, max_discovery_reads, max_path
                          observation_rejections=dict(reasons))
 
 
-def support_rna_paths(groups, candidates, regions, collector, header, sample_id, source, *, label="isoform"):
+def support_rna_paths(groups, candidates, regions, collector, header, sample_id, source, *, label="isoform",
+                      max_path_matches=0):
     """Measure fixed candidate paths against the complete declared original input.
 
     Parameters
@@ -294,6 +295,9 @@ def support_rna_paths(groups, candidates, regions, collector, header, sample_id,
     label : str, optional
         Existing native schema label (isoform, sequence or path). Changes
         identifier-key spelling only, never attribution or counting rules.
+    max_path_matches : int
+        Opt-in total limit for saving exact intervals on paths with features.
+        Discard the entire optional set on overflow to avoid biased counts.
 
     Returns
     -------
@@ -311,6 +315,8 @@ def support_rna_paths(groups, candidates, regions, collector, header, sample_id,
     segment witnesses are separate from tiled coverage. Shared alternative counts
     are not additive. Discovery truncation does not cap this support pass.
     """
+    if type(max_path_matches) is not int or max_path_matches < 0:
+        raise ValueError("max_path_matches must be a nonnegative integer")
     compatible_key, overlapping_key = "compatible_" + label + "s", "overlapping_" + label + "s"
     ids_key = label + "_ids"
     coverage = {c["id"]: [0] * len(c["sequence"]) for c in candidates}
@@ -322,6 +328,8 @@ def support_rna_paths(groups, candidates, regions, collector, header, sample_id,
     supporters, whole, assignments = defaultdict(set), defaultdict(set), Counter()
     whole_cds = defaultdict(set)
     linkage = {c["id"]: [] for c in candidates if "features" in c}
+    retained = {cid: [] for cid in linkage} if max_path_matches else {}
+    remaining = max_path_matches
     witnesses, reasons, cache = [], Counter(), ObservationGeometryCache()
     lineage = ReadLineage(groups, header)
     labels = CellUmiEvidence(groups, header, sample_id, source, template_loader=groups.template)
@@ -372,6 +380,15 @@ def support_rna_paths(groups, candidates, regions, collector, header, sample_id,
         for cid, matches in template_matches.items():
             if matches:
                 candidate = by_id[cid]
+                if retained:
+                    remaining -= len(matches)
+                    if remaining < 0:
+                        retained.clear()
+                    else:
+                        retained[cid].extend(
+                            dict(fragment_id=list(m.identity[:2]), mate=m.identity[2], path_interval=[m.start, m.end])
+                            for m in matches
+                        )
                 linkage[cid].append(dict(fragment=list(observations[0][0][:2]),
                     **template_path_linkage(matches, len(candidate["sequence"]), candidate["features"])))
         assignments[ids, outside] += 1
@@ -405,6 +422,10 @@ def support_rna_paths(groups, candidates, regions, collector, header, sample_id,
         candidate["signal_support"] = lineage.support(supporters[cid])
         if cid in linkage:
             rows = linkage[cid]
+            if max_path_matches:
+                candidate["path_match_limit_reached"] = remaining < 0
+                if cid in retained:
+                    candidate["exact_matches"] = retained[cid]
             candidate["linkage"] = dict(
                 single_read_whole_path_fragments=sum(bool(row["whole_path_single_read_segments"]) for row in rows),
                 paired_template_whole_path_fragments=sum(row["whole_path_paired_template"] for row in rows),

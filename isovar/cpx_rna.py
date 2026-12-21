@@ -520,13 +520,48 @@ def anchored_path(sequence, positions, evidence, flank, complex_span):
         event_linkage="unresolved")
 
 
+def retain_cpx_matches(products, paths, store, budget, limit, flank):
+    """Keep exact local matches from acquired observations before releasing the store.
+
+    The extension index can restrict its voters, so recount against all
+    acquired observations, including partial matches. Publish only complete
+    sets. A timeout or match limit must never produce truncated counts.
+    """
+    from .rna_path_geometry import PathPositions, PlacementIndex
+    from .rna_reconstruction import matching_observation_intervals
+
+    placements = {i: PathPositions(pos) for i, (_, pos) in enumerate(paths)}
+    index = PlacementIndex(placements)
+    pending = [[] for _ in products]
+    for observation in store.observations.values():
+        budget.check()
+        hits = index.overlapping(observation.positions, 0, len(observation.sequence))
+        for i in sorted({i for i, _ in hits}):
+            for a, b in matching_observation_intervals(products[i]["sequence"], placements[i], observation):
+                if not limit:
+                    for path in products:
+                        path["path_match_limit_reached"] = True
+                    return
+                limit -= 1
+                pending[i].append(dict(fragment_id=list(observation.fragment), mate=observation.identity[2],
+                                       path_interval=[a, b]))
+    for path, matches in zip(products, pending, strict=True):
+        path["exact_matches"] = matches
+        path["path_match_limit_reached"] = False
+        for i, join in enumerate(path["junctions"]):
+            left, right = join["query_interval"]
+            join["junction_index"] = i
+            join["exact_sequence_support"]["interval"] = [
+                max(0, left - flank), min(len(path["sequence"]), right + flank)]
+
+
 def reconstruct_cpx_rna(
         bam, variant, *, read_collector=None, min_anchor_bases=SV_MIN_ANCHOR_BASES,
         min_overlap=SV_MIN_OVERLAP, max_paths=SV_MAX_PATHS,
         max_scanned_records=SV_MAX_SCANNED_RECORDS, max_read_groups=SV_MAX_READ_GROUPS,
         max_query_bases=SV_MAX_QUERY_BASES, timeout_seconds=SV_TIMEOUT_SECONDS,
         max_records=SV_MAX_RECORDS, max_queries=SV_MAX_QUERIES,
-        prefetch_transcript_ids=(), record_id=None, sample_id="sample", source="rna"):
+        prefetch_transcript_ids=(), record_id=None, sample_id="sample", source="rna", max_path_matches=0):
     """Reconstruct observed RNA between supported anchors around a nominated edit.
 
     Parameters
@@ -546,6 +581,10 @@ def reconstruct_cpx_rna(
     prefetch_transcript_ids : iterable of str, optional
         Additional IDs from the same release to retain during a FASTA scan
         for subsequent events. These do not participate in this comparison.
+    max_path_matches : int
+        Total optional read intervals for initiation evidence within the
+        acquired records. Zero disables retention. Overflow discards all
+        optional matches without changing the reconstructed sequences.
 
     Returns
     -------
@@ -563,6 +602,8 @@ def reconstruct_cpx_rna(
     from varcode import allele_junctions
     from .sample_manifest import PooledAlignmentFiles
 
+    if type(max_path_matches) is not int or max_path_matches < 0:
+        raise ValueError("max_path_matches must be a nonnegative integer")
     for value in (min_anchor_bases, min_overlap, max_paths, max_queries, max_records):
         if type(value) is not int or value < 1:
             raise ValueError("Anchor, overlap and path limits must be positive integers")
@@ -659,8 +700,7 @@ def reconstruct_cpx_rna(
         complex_span = getattr(variant, "sv_type", None) == "CPX"
         products = [anchored_path(seq, positions, evidence, min_anchor_bases, complex_span)
                     for (seq, positions), evidence in paths.items()]
-        products.sort(key=lambda p: (-p["spanning_fragments"], p["sequence"], p["blocks"]))
-        result["paths"] = products
+        result["paths"] = sorted(products, key=lambda p: (-p["spanning_fragments"], p["sequence"], p["blocks"]))
         result["status"] = ("flanks_connected" if paths else "no_spanning_path" if store.observations
                             else "no_eligible_reads" if records else "no_coverage")
         if "timeout" in limits or any(reason.endswith("_limit") for reason in limits):
@@ -668,8 +708,15 @@ def reconstruct_cpx_rna(
                 result["status"] = "unassessed"
         else:
             result["search_status"] = "complete"
-        if compare_cpx_paths(products, models, contig, budget, prefetch_transcript_ids):
+        if compare_cpx_paths(result["paths"], models, contig, budget, prefetch_transcript_ids):
             limits.add("reference_comparison_timeout")
+        if max_path_matches and products:
+            try:
+                retain_cpx_matches(products, paths, store, budget, max_path_matches, min_anchor_bases)
+            except SVBudgetExceeded:
+                limits.add("path_match_timeout")
+                for path in products:
+                    path["path_match_timeout"] = True
     except SVBudgetExceeded as exc:
         limits.add(str(exc))
     except (InvalidContigError, UnresolvedContigError):

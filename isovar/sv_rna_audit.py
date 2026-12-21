@@ -327,7 +327,7 @@ def _assess_job(job: _AuditJob, context: _AuditContext, evidence: PathEvidence,
 
 def run_sv_rna_audit(manifest_path: str | Path, output_dir: str | Path, *, resume: bool = False,
                       event_ids: Iterable[str] | None = None, library_cache_dir: str | Path | None = None,
-                      initiation_tsv: bool = False) -> dict[str, Any]:
+                      initiation_tsv: bool | str = False) -> dict[str, Any]:
     """Reconstruct, route and assess an inventory through one source-specific flow.
 
     Inputs and completed/staged artifacts are verified before reuse. Each source
@@ -341,8 +341,11 @@ def run_sv_rna_audit(manifest_path: str | Path, output_dir: str | Path, *, resum
     Interrupted reconstructions remain in ``.reconstructions`` for verified
     resume; completed final snapshots retain the existing audit schema.
     With ``initiation_tsv=True``, also write per-start evidence from those
-    snapshots without reopening the alignments.
+    snapshots without reopening the alignments. Use "ranked" to score all
+    observed-path starts through ORFdata before any ORF display cap.
     """
+    if initiation_tsv not in (False, True, "retained", "ranked"):
+        raise ValueError("Expected retained or ranked initiation TSV")
     manifest_path, output_dir = Path(manifest_path).resolve(), Path(output_dir)
     selected = None if event_ids is None else set(event_ids)
     context = _load_audit_context(manifest_path, selected)
@@ -409,5 +412,5 @@ def run_sv_rna_audit(manifest_path: str | Path, output_dir: str | Path, *, resum
 
         snapshots = (read_json(output_dir / row["artifact"]) for row in ordered)
         with (output_dir / (name + ".initiation.tsv")).open("w", newline="") as stream:
-            write_rna_initiation_tsv(snapshots, stream)
+            write_rna_initiation_tsv(snapshots, stream, ranked=initiation_tsv == "ranked")
     return report

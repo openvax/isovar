@@ -192,7 +192,7 @@ def reconstruct_variant_rna_paths(
         max_discovery_reads: int = 10000, max_seed_segments: int = 10000, max_paths: int = 256,
         min_overlap: int = 30, min_anchor_bases: int = 12, flank: int = 1000,
         library_index: RnaLibraryIndex | None = None, read_filter_identity: str | None = None,
-        scratch_dir: str | None = None) -> dict[str, Any]:
+        scratch_dir: str | None = None, max_path_matches: int = 0) -> dict[str, Any]:
     """Assemble literal-allele RNA before assessing any supplied coding model.
 
     Parameters
@@ -225,6 +225,10 @@ def reconstruct_variant_rna_paths(
         Stable custom-filter identity required for persistent index reuse.
     scratch_dir : str, optional
         Parent directory for private temporary files.
+    max_path_matches : int
+        Retain at most this many original read-to-path matches in total for
+        initiation evidence. Zero disables retention. Overflow is explicit
+        and does not affect ordinary support or sequence assessment.
 
     Returns
     -------
@@ -283,7 +287,7 @@ def reconstruct_variant_rna_paths(
         reference_candidates = _reference_competitors(candidates, models)
         logger.info("%s: recounting original support for %d retained RNA paths", source, len(candidates))
         support = support_rna_paths(groups, candidates + reference_candidates, search, collector,
-                           bam.header.to_dict(), sample_id, source, label="path")
+                           bam.header.to_dict(), sample_id, source, label="path", max_path_matches=max_path_matches)
         statistics, library_identity = groups.statistics, groups.prepared.identity
     for candidate in candidates + reference_candidates:
         candidate["mapping"] = [list(run) for run in position_runs(candidate.pop("placements"))]
