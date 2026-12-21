@@ -1063,7 +1063,7 @@ class ReadCollector:
         return None
 
     @staticmethod
-    def _interval_overlaps_reference_skip(read, start, end):
+    def interval_overlaps_reference_skip(read, start, end):
         """Reject skipped reference bases, without rejecting unrelated splices.
 
         An insertion has an empty interval and needs the two neighboring
@@ -1413,7 +1413,7 @@ class ReadCollector:
             logger.debug("Skipping read %r: %s", name, reason)
             return None
 
-        if self._interval_overlaps_reference_skip(
+        if self.interval_overlaps_reference_skip(
                 pysam_aligned_segment, base0_start_inclusive, base0_end_exclusive):
             return None
 

@@ -110,6 +110,12 @@ def test_independent_normal_filters_aliases_and_limits(tmp_path, monkeypatch):
         assert r.num_alt_fragments == 6
         assert r.normal_rna.status == "no_coverage"
         assert r.normal_rna.alt == 0
+        with pysam.AlignmentFile(normal) as spliced:
+            # These records cost scans but require no query sequence.
+            def status(**limits):
+                return NormalRNAEvidence.collect(r, spliced, ReadCollector(), sv_options=limits).status
+            assert status(max_query_bases=1) == "no_coverage"
+            assert status(max_scanned_records=1) == "unassessed"
         r, = run_isovar([literal], pool, normal_bam=empty, nc_orf_catalog=None)
         assert r.normal_rna.status == "no_coverage" and r.num_alt_fragments == 6
         r, = run_isovar([literal], pool, normal_bam=normal, nc_orf_catalog=None,

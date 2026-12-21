@@ -30,9 +30,12 @@ def _deletion_counts(variant, interval, bam, collector, options):
     def spanning_records():
         for read in bam.fetch(chrom, max(0, start - 1), start + 1):
             budget.scan()
-            if (read.reference_end or 0) >= end:
-                budget.account_group(read.query_length or 0)
-                yield read
+            # Charge all scans, but exclude spliced-out loci before spending
+            # the sequence budget on long reads that cannot call this allele.
+            if (read.reference_end or 0) < end or collector.interval_overlaps_reference_skip(read, start, end):
+                continue
+            budget.account_group(read.query_length or 0)
+            yield read
 
     locus_reads = collector.collect_locus_reads_with_optional_compaction(
         bam, chrom, start, end, compact=True, records=spanning_records())
