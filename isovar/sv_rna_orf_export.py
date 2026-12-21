@@ -16,7 +16,7 @@ from .default_parameters import (
     SV_MIN_LOCAL_VARIANT_FRACTION,
 )
 from .json_files import write_json
-from .orf_start import summarize_orf_start_evidence
+from .orf_start import initiation_prediction, summarize_orf_start_evidence
 from .read_lineage import summarize_lineage_rows
 from .rna_validation import extract_coding_sequence, validate_translation
 from .rna_evidence import (
@@ -147,6 +147,9 @@ def _occurrence(path, candidate, pool):
     row["reconstruction_scopes"] = deepcopy(path["reconstruction_scopes"])
     row["end_reasons"] = deepcopy(path["end_reasons"])
     row["start_evidence"] = deepcopy(candidate["start_evidence"])
+    # Older v5 inputs lack the prediction. Use the actual path for every occurrence.
+    row["start_evidence"]["initiation_efficiency"] = initiation_prediction(
+        path["sequence"], candidate["query_interval"][0])
     for key in ("reference_orf_annotations", "reference_orf_lookup", "reference_uorf_annotations", "reference_uorf_lookup"):
         if key in candidate:
             row[key] = deepcopy(candidate[key])
@@ -168,6 +171,8 @@ def _flags(candidate, result):
     flags = {"initiation_unobserved", "translation_unobserved", "peptide_novelty_unassessed",
              "rna_strand_unresolved", "interval_base_quality_unassessed"}
     support, occurrences = candidate["rna_support"], candidate["occurrences"]
+    if candidate["initiation_efficiency"] is None:
+        flags.add("initiation_context_unavailable_or_conflicting")
     if candidate["start_evidence_summary"]["status"] != "consistent":
         flags.add("start_tier_" + candidate["start_evidence_summary"]["status"])
     if not any(o["annotated_start"] for o in occurrences):
@@ -278,8 +283,18 @@ def export_sv_rna_orfs(result):
         candidate["rna_support"] = support_for_observations(frozenset(candidate_keys))
         candidate["start_evidence_summary"] = summarize_orf_start_evidence(
             o["start_evidence"] for o in candidate["occurrences"])
+        # Identical coding sequences can have different upstream flanks.
+        predictions = [o["start_evidence"]["initiation_efficiency"] for o in candidate["occurrences"]]
+        candidate["initiation_efficiency"] = predictions[0] if all(
+            p == predictions[0] for p in predictions) else None
         candidate["uncertainty_flags"] = _flags(candidate, result)
         candidates.append(candidate)
+    # Stable ties retain candidate ID order. Never change path admission or start tiers.
+    candidates.sort(key=lambda c: (
+        -c["rna_support"]["fragments"],
+        c["start_evidence_summary"]["priority"] or float("inf"),
+        -c["initiation_efficiency"]["efficiency"] if c["initiation_efficiency"] else float("inf"),
+    ))
     export = {key: deepcopy(result[key]) for key in (
         "event_id", "reference_name", "sample_id", "source", "event_provenance", "donor", "acceptor",
         "reference_models", "parameters", "limitations")}
@@ -318,7 +333,9 @@ def write_sv_rna_orfs(export, prefix):
                "original_query_fragments", "reverse_complement_fragments", "mixed_orientation_fragments",
                "missing_quality_reads", "evidence_set_id", "uncertainty_flags",
                "start_tier_status", "start_tier", "start_priority", "start_evidence_json",
-               "reference_uorf_annotations_json", "reference_orf_annotations_json"]
+               "reference_uorf_annotations_json", "reference_orf_annotations_json",
+               "initiation_efficiency", "initiation_lower_bound", "initiation_upper_bound",
+               "initiation_model", "initiation_context"]
     with paths["tsv"].open("w", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=columns, delimiter="\t", lineterminator="\n")
         writer.writeheader()
@@ -334,6 +351,8 @@ def write_sv_rna_orfs(export, prefix):
                        reverse_complement_fragments=support["fragment_query_orientations"]["reverse_complement"],
                        mixed_orientation_fragments=support["fragment_query_orientations"]["mixed"],
                        uncertainty_flags=";".join(candidate["uncertainty_flags"]))
+            if prediction := candidate.get("initiation_efficiency"):
+                row.update({f"initiation_{k}": v for k, v in prediction.items()})
             summary = candidate["start_evidence_summary"]
             row.update(start_tier_status=summary["status"], start_tier=summary["tier"],
                        start_priority=summary["priority"],

@@ -1,4 +1,4 @@
-"""Export fidelity and evidence denominators, using only synthetic sequences."""
+"""Export fidelity and evidence denominators, including the COLO829 SV3 replay."""
 
 import csv
 import json
@@ -381,3 +381,62 @@ def test_occurrence_hash_collisions_still_compare_complete_values(monkeypatch):
     monkeypatch.setattr(module, "sha256", Collision)
     rows = [dict(path_id="same", witnesses=[dict(observation=key)]) for key in ("second", "first", "second")]
     assert module._unique_occurrences(rows) == [rows[1], rows[0]]
+
+
+def test_sv3_rank_keeps_evidence_before_initiation_predictions(tmp_path):
+    from isovar import candidates_from_result
+    from tests.test_sv_rna import kinnex_sv3
+
+    result = kinnex_sv3(tmp_path, False, "SMAFI23EHXSO.sv3.bam", 16749)
+    for path in result["paths"]:
+        short, long = path["exploratory_orfs"]["candidates"]
+        assert short["start_evidence"]["initiation_efficiency"]["efficiency"] == 101
+        assert long["start_evidence"]["initiation_efficiency"]["efficiency"] == 82
+    export = export_sv_rna_orfs(result)
+    short, long = export["candidates"]
+    assert [(len(c["amino_acids"]), c["rna_support"]["fragments"])
+            for c in (short, long)] == [(37, 4), (162, 3)]
+    assert all(not c["initiation_observed"] and not c["translation_observed"] for c in (short, long))
+    assert {c.origin["initiation_efficiency"]["efficiency"] for c in candidates_from_result(result)} == {101, 82}
+    paths = write_sv_rna_orfs(export, tmp_path / "sv3")
+    with paths["tsv"].open() as handle:
+        first, second = csv.DictReader(handle, delimiter="\t")
+    assert first["initiation_model"] == "noderer2014"
+    assert first["initiation_context"] == "AACATCATGTG"
+    assert (first["initiation_efficiency"], first["initiation_lower_bound"],
+            first["initiation_upper_bound"]) == ("101", "93", "110")
+    assert second["initiation_efficiency"] == "82"
+
+    # Replaying old v5 results must yield the same score. With equal RNA
+    # support and tiers, the first start wins even though its ID sorts last.
+    assert short["candidate_id"] > long["candidate_id"]
+    for path in result["paths"]:
+        a, b = path["exploratory_orfs"]["candidates"]
+        for c in (a, b):
+            del c["start_evidence"]["initiation_efficiency"]
+        retained = {w["observation"] for w in b["full_interval_support"]["witnesses"]}
+        support = a["full_interval_support"]
+        support["witnesses"] = [w for w in support["witnesses"] if w["observation"] in retained]
+    tied = export_sv_rna_orfs(result)["candidates"]
+    assert [(len(c["amino_acids"]), c["rna_support"]["fragments"]) for c in tied] == [(37, 3), (162, 3)]
+    # The model must never overturn stronger fragment support.
+    for path in result["paths"]:
+        path["exploratory_orfs"]["candidates"][0]["full_interval_support"]["witnesses"] = []
+    assert [len(c["amino_acids"]) for c in export_sv_rna_orfs(result)["candidates"]] == [162, 37]
+
+
+def test_initiation_context_requires_agreement_across_occurrences(tmp_path):
+    result = reconstruction(insertion_inputs("AACATCATGTGCC", "GCC", "GCCTAA"))
+    assert only(result)["initiation_efficiency"]["efficiency"] == 101
+    other = reconstruction(insertion_inputs("TGCCTCATGTGCC", "GCC", "GCCTAA"))["paths"][0]
+    other["path_id"] = "alternative-flank"
+    result["paths"].append(other)
+    candidate = only(result)
+    assert len(candidate["occurrences"]) == 2
+    assert candidate["initiation_efficiency"] is None
+    assert "initiation_context_unavailable_or_conflicting" in candidate["uncertainty_flags"]
+    assert only(reconstruction())["initiation_efficiency"] is None
+    paths = write_sv_rna_orfs(export_sv_rna_orfs(result), tmp_path / "mixed")
+    with paths["tsv"].open() as handle:
+        row, = csv.DictReader(handle, delimiter="\t")
+    assert row["initiation_efficiency"] == ""

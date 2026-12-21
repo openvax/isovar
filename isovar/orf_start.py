@@ -1,6 +1,18 @@
 """Transcript-specific ATG origins, separate from observed initiation."""
 
+from dataclasses import asdict
+
+from orfdata import predict_initiation_efficiency
+
 from .genetic_code import standard_genetic_code
+
+
+def initiation_prediction(sequence, start):
+    """Return the mammalian reporter estimate and its exact 11-base input, if available."""
+    score = predict_initiation_efficiency(sequence, start)
+    if score is None:
+        return None
+    return dict(context=sequence[start - 6:start + 5], **asdict(score))
 
 
 def summarize_orf_start_evidence(annotations):
@@ -165,6 +177,8 @@ def annotate_orf_start(sequence, positions, start, references):
         unresolved stop, and an in-frame extension; a UTR ATG is not itself
         proof of a translated uORF. Alternative transcript assessments are
         retained, and conflicting tiers receive no single numeric priority.
+        The optional mammalian reporter prediction in initiation_efficiency
+        is independent of the annotation tier and does not change it.
     """
     if (len(sequence) != len(positions) or isinstance(start, bool) or not isinstance(start, int)
             or not 0 <= start <= len(sequence) - 3 or sequence[start:start + 3] != "ATG"):
@@ -186,6 +200,7 @@ def annotate_orf_start(sequence, positions, start, references):
     if not assessments:
         assessments.append(_classify_unmatched_start(placed))
     result = dict(policy="isovar.orf_start.v1", query_offset=start,
+                  initiation_efficiency=initiation_prediction(sequence, start),
                   genomic_positions=[list(p) if p is not None else None for p in codon_positions],
                   assessments=assessments, reference_comparisons=comparisons,
                   initiation_observed=False, translation_observed=False, rna_polarity="unresolved")
