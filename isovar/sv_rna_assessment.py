@@ -15,13 +15,14 @@ from typing import Any, NotRequired, TypedDict
 
 import pysam
 
-from .default_parameters import SV_MAX_SEGMENT_PLACEMENTS, SV_MIN_ANCHOR_BASES
+from .default_parameters import SV_INCLUSION_MIN_BASE_QUALITY, SV_MAX_SEGMENT_PLACEMENTS, SV_MIN_ANCHOR_BASES
 from .fusion import FusionReference
 from .read_collector import ReadCollector
 from .read_end_inference import ReadSequenceView
 from .read_identity import read_group, sam_record_id
 from .rna_observation import alignment_gaps
 from .rna_path_geometry import merge_intervals, path_positions
+from .soft_clip_screening import screen_terminal_soft_clip
 from .sv_rna_collection import SVBudgetExceeded, SVSearchBudget
 from .sv_rna_path_support import (
     exact_path_matches,
@@ -505,54 +506,107 @@ def assess_sv_rna_paths(result: dict[str, Any], bam: pysam.AlignmentFile | None,
                 translation_observed=False, somatic_causation_proven=False)
 
 
+def junction_regions(result, bam, positions, left, right, flank):
+    """Merge DNA breakpoint windows or, for adaptive paths, the two observed RNA boundaries."""
+    if "donor" in result or "acceptor" in result:
+        boundaries = [(bp["contig"], bp["position"]) for bp in (result["donor"], result["acceptor"])
+                      if bp is not None]
+    else:
+        boundaries = []
+        for position, upstream in ((positions[left - 1], True), (positions[right], False)):
+            if position is None:
+                raise ValueError("Expected placed bases immediately flanking the RNA junction")
+            contig, base, strand = position
+            # Base coordinates become interbase boundaries in path orientation.
+            boundaries.append((contig, base + int(upstream == (strand == "+"))))
+    spans = defaultdict(list)
+    for contig, pos in boundaries:
+        if contig not in bam.references or not 0 <= pos <= bam.get_reference_length(contig):
+            raise ValueError("Breakpoint outside comparison reference")
+        spans[contig].append((max(0, pos - flank), min(bam.get_reference_length(contig), pos + flank)))
+    if not spans:
+        raise ValueError("Junction assessment requires a nominated breakpoint")
+    return [(c, a, b) for c in sorted(spans) for a, b in merge_intervals(spans[c])]
+
+
+def screened_query_bounds(read, collector, min_base_quality):
+    """Retain the aligned interval plus biological terminal sequence for clip assessment."""
+    sequence = read.query_sequence
+    start, end = read.query_alignment_start, read.query_alignment_end
+    profile = collector.profile_for_read_group(read_group(read))
+    adapters = tuple(a.sequence for a in profile.adapters if a.sequence) if profile else ()
+    qualities = read.query_qualities
+    lo, _ = screen_terminal_soft_clip(
+        sequence, qualities, 0, start, side="left", extra_adapters=adapters,
+        min_base_quality=min_base_quality, clip_reference=collector.clip_reference)
+    _, hi = screen_terminal_soft_clip(
+        sequence, qualities, end, len(sequence), side="right", extra_adapters=adapters,
+        min_base_quality=min_base_quality, clip_reference=collector.clip_reference)
+    return lo, hi
+
+
 def assess_sv_rna_junction(result, bam, references, *, source, path_id, junction_index,
                            budget: SVSearchBudget, junction_flank=SV_MIN_ANCHOR_BASES,
-                           anchor_bases=SV_MIN_ANCHOR_BASES,
+                           anchor_bases=SV_MIN_ANCHOR_BASES, query_interval=None,
+                           min_base_quality=SV_INCLUSION_MIN_BASE_QUALITY,
                            min_exon_overlap=15, read_collector=None):
     """Compare a frozen RNA junction with original alignments in one library.
 
     Parameters
     ----------
     result : dict
-        Output of reconstruct_sv_rna on the same reference assembly.
+        Output of reconstruct_sv_rna or reconstruct_cpx_rna on the same assembly.
     bam : pysam.AlignmentFile
         Indexed comparison library. Each alignment must carry the entire
         window in a single eligible query interval.
     references : iterable of FusionReference or dict
-        Models for annotated skips and same-record exon overlap.
+        Models for competing transcript sequences, annotated skips and exon overlap.
     source : str
         Comparison library identifier, recorded separately from the path source.
     path_id, junction_index : str, int
         Observed path ID and zero-based junction index.
     budget : SVSearchBudget
-        Flank around each nominated DNA breakpoint and scan, time and
-        materialization limits. Exhaustion raises SVBudgetExceeded.
+        Flank around each DNA breakpoint (observed RNA boundary for adaptive
+        paths) and search limits. Exhaustion raises SVBudgetExceeded.
     junction_flank, anchor_bases : int
         Bases required on each side and how many outermost bases on each
         side to check for placement agreement.
+    query_interval : pair of int, optional
+        Zero-based half-open path interval in place of symmetric junction_flank.
+        Must include at least anchor_bases on each side of the junction.
+    min_base_quality : int
+        Minimum Phred quality at every window base for qualified clip counts.
+        Missing qualities never qualify. Raw sequence counts are unchanged.
     min_exon_overlap : int
         Minimum aligned block overlap for a same-record exon link.
     read_collector : ReadCollector, optional
-        Record filters, clip and sequence-view policy.
+        Set use_soft_clipped_bases=True to include clips. Record filters and
+        sequence-view barriers apply before matching.
 
     Returns
     -------
     dict
         Fragment counts and flat witness rows. Coordinate agreement includes
-        unplaced bases. No frame or event linkage is transferred to this source.
+        unplaced bases. Compatible clips require an agreeing outer anchor,
+        quality and technical screening, no observed placement ambiguity and
+        no match in the supplied transcripts. Without models this count is
+        unknown. Remote placements, frame and event linkage are not inferred.
     """
     if not source or type(junction_index) is not int or junction_index < 0:
         raise ValueError("Expected comparison source and nonnegative junction index")
-    if (any(type(x) is not int or x < 1 for x in (junction_flank, anchor_bases, min_exon_overlap))
-            or anchor_bases > junction_flank):
-        raise ValueError("Expected positive thresholds with anchor_bases <= junction_flank")
+    if any(type(x) is not int or x < 1 for x in (junction_flank, anchor_bases, min_exon_overlap)):
+        raise ValueError("Expected positive thresholds")
+    if type(min_base_quality) is not int or not 0 <= min_base_quality <= 93:
+        raise ValueError("Expected min_base_quality between 0 and 93")
     paths = [p for p in result["paths"] if p["path_id"] == path_id]
     if len(paths) != 1 or junction_index >= len(paths[0]["junctions"]):
         raise ValueError("Expected one retained path and an existing junction")
     path, = paths
     left, right = path["junctions"][junction_index]["query_interval"]
-    start, end = left - junction_flank, right + junction_flank
-    if not 0 <= start <= left <= right <= end <= len(path["sequence"]):
+    start, end = (left - junction_flank, right + junction_flank) if query_interval is None else query_interval
+    if (type(start) is not int or type(end) is not int or
+            not 0 <= start <= left <= right <= end <= len(path["sequence"]) or
+            min(left - start, end - right) < anchor_bases):
         raise ValueError("Incomplete junction flanks")
     if end - start > budget.max_query_bases:
         raise SVBudgetExceeded("query_base_limit")
@@ -563,21 +617,13 @@ def assess_sv_rna_junction(result, bam, references, *, source, path_id, junction
     models = tuple(FusionReference(**r) if isinstance(r, dict) else r for r in references)
     if any(r.reference_name != result["reference_name"] for r in models):
         raise ValueError("Assessment reference assembly mismatch")
+    regions = junction_regions(result, bam, positions, left - start, right - start, budget.flank)
+    strands = ((False, window), (True, reverse_complement(window)))
+    competitors = sorted({r.transcript_id for r in models
+                          if any(dna in r.sequence for _, dna in strands)}) if models else None
     exons, _ = exon_catalog(models)
     annotated = set().union(*(TranscriptPathModel(r).junctions() for r in models))
-    spans = defaultdict(list)
-    for bp in (result["donor"], result["acceptor"]):
-        if bp is None:
-            continue
-        contig, pos = bp["contig"], bp["position"]
-        if contig not in bam.references or not 0 <= pos <= bam.get_reference_length(contig):
-            raise ValueError("Breakpoint outside comparison reference")
-        spans[contig].append((max(0, pos - budget.flank), min(bam.get_reference_length(contig), pos + budget.flank)))
-    if not spans:
-        raise ValueError("Junction assessment requires a nominated breakpoint")
-    regions = [(c, a, b) for c in sorted(spans) for a, b in merge_intervals(spans[c])]
     collector = ReadCollector() if read_collector is None else read_collector
-    strands = ((False, window), (True, reverse_complement(window)))
     witnesses, seen, spliced = [], set(), set()
     hits: dict[tuple, int] = defaultdict(int)
     scanned_bases = 0
@@ -608,10 +654,13 @@ def assess_sv_rna_junction(result, bam, references, *, source, path_id, junction
             view = collector.read_sequence_view(read) if collector.sequence_views_enabled else None
             record = placement_record(read, fragment, mate, view)
             exon_link = bool(exon_placements(read, exons, min_exon_overlap)) if models else None
+            aligned_start, aligned_end = read.query_alignment_start, read.query_alignment_end
+            qualities = read.query_qualities
+            screened = None
             for offset, stop, reverse, eligible in window_occurrences(record, strands):
                 budget.check()
-                if not eligible or (not collector.use_soft_clipped_bases and
-                                    (offset < read.query_alignment_start or stop > read.query_alignment_end)):
+                clipped = len(window) - max(0, min(stop, aligned_end) - max(offset, aligned_start))
+                if not eligible or (clipped and not collector.use_soft_clipped_bases):
                     continue
                 hits[fragment, mate] += 1
                 if hits[fragment, mate] > SV_MAX_SEGMENT_PLACEMENTS:
@@ -621,17 +670,36 @@ def assess_sv_rna_junction(result, bam, references, *, source, path_id, junction
                 observed = _placement_positions(record, offset, stop, reverse)
                 bases = {p[1] for p in observed if p is not None}
                 local = [(a, b) for a, b in skips if a[1] in bases and b[1] in bases]
+                quality = min(qualities[offset:stop]) if qualities is not None else None
+                clip_pass = None
+                if clipped:
+                    if screened is None:
+                        screened = screened_query_bounds(read, collector, min_base_quality)
+                    clip_pass = screened[0] <= offset and stop <= screened[1]
                 witnesses.append(dict(
                     source=source, path_source=result["source"], event_id=result["event_id"],
                     path_id=path_id, junction_index=junction_index, read_group=fragment[0],
                     query_name=fragment[1], mate=mate, flag=read.flag, mapq=read.mapping_quality,
                     contig=contig, reference_start=read.reference_start, cigar=read.cigarstring,
                     query_start=offset, query_end=stop, reverse_complement=reverse,
+                    soft_clipped_bases=clipped, min_base_quality=quality,
+                    quality_pass=quality is not None and quality >= min_base_quality,
+                    clip_screen_pass=clip_pass, has_sa_tag=read.has_tag("SA"),
+                    ambiguous_placement=(read.is_secondary or read.mapping_quality == 0
+                                         or (read.has_tag("NH") and read.get_tag("NH") > 1)),
                     left_anchor=observed[:anchor_bases] == positions[:anchor_bases],
                     right_anchor=observed[-anchor_bases:] == positions[-anchor_bases:],
-                    exact_placement=observed == positions, exon_link=exon_link,
+                    exact_placement=not clipped and observed == positions, exon_link=exon_link,
                     window_skips=",".join(f"{a[1]+1}-{b[1]}" for a, b in local),
                     annotated_skip=any(pair in annotated for pair in local) if models else None))
+    # An alternative for the same segment may arrive in the second region.
+    for w in witnesses:
+        key = (w["read_group"], w["query_name"]), w["mate"]
+        w["ambiguous_placement"] |= hits[key] > 1
+        w["compatible_clip"] = (
+            w["quality_pass"] and bool(w["clip_screen_pass"]) and not w["ambiguous_placement"]
+            and (w["left_anchor"] or w["right_anchor"]) and not competitors
+        ) if models else None
     budget.check()
 
     def count(*fields):
@@ -640,8 +708,14 @@ def assess_sv_rna_junction(result, bam, references, *, source, path_id, junction
     return dict(event_id=result["event_id"], path_source=result["source"], source=source, path_id=path_id,
                 reference_name=result["reference_name"], junction_index=junction_index,
                 query_interval=[start, end], window_sequence=window, anchor_bases=anchor_bases,
+                use_soft_clipped_bases=collector.use_soft_clipped_bases,
+                min_base_quality=min_base_quality, reference_match_ids=competitors,
+                path_search_status=result.get("search_status"), remote_placements_assessed=False,
                 regions=regions, budget=budget.summary(), scanned_query_bases=scanned_bases,
                 sequence_fragments=count(), both_anchor_fragments=count("left_anchor", "right_anchor"),
+                clipped_fragments=count("soft_clipped_bases"),
+                quality_clipped_fragments=count("soft_clipped_bases", "quality_pass"),
+                compatible_clip_fragments=count("compatible_clip") if models else None,
                 exact_placement_fragments=count("exact_placement"),
                 exon_linked_fragments=count("exon_link") if models else None,
                 annotated_skip_fragments=count("annotated_skip") if models else None,

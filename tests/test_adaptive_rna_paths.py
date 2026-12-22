@@ -2,6 +2,7 @@
 
 from pathlib import Path
 from types import SimpleNamespace
+import gzip
 import json
 
 import pysam
@@ -9,7 +10,8 @@ import pytest
 from varcode import ExonBoundary, parse_symbolic_alt, transcript_product
 from pyensembl import cached_release
 
-from isovar import ReadCollector, reconcile_sv_rna_hypotheses, reconstruct_cpx_rna
+from isovar import (ReadCollector, SVSearchBudget, assess_sv_rna_junction,
+                    reconcile_sv_rna_hypotheses, reconstruct_cpx_rna)
 from isovar.dna import reverse_complement_dna
 from isovar.sample_manifest import PooledAlignmentFiles
 from tests.test_cpx_rna import A, B, INTERNAL, Exon, LEFT, RIGHT, transcript
@@ -195,6 +197,23 @@ def test_colo829_kinnex_keeps_four_original_witnesses_without_assigning_frame(tm
     assert {name.split("/")[1] for _, name in path["spanning_fragment_ids"]} == {
         "36836605", "133366050", "159716678", "231344363"}
     assert not path["protein_candidates"] and path["event_linkage"] == "unresolved"
+
+    # The regional Illumina realignment has different placements from the
+    # full STAR CRAM. Assess only its own original alignments here.
+    with gzip.open(data / "ensembl87_cnih3_models.json.gz") as f:
+        models = json.load(f)["models"]
+    with pysam.AlignmentFile(data / "SRR8615617.cnih3_source_candidates.grch38.bam") as bam:
+        check = assess_sv_rna_junction(
+            result, bam, models, source="regional", path_id=path["path_id"], junction_index=1,
+            query_interval=(0, 55), budget=SVSearchBudget(flank=1000, max_scanned_records=5000),
+            read_collector=ReadCollector(use_soft_clipped_bases=True))
+    assert check["source"] == "regional" and check["path_source"] == "SMAFI23EHXSO"
+    assert check["reference_match_ids"] == []
+    assert check["clipped_fragments"] == 4 and check["quality_clipped_fragments"] == 3
+    assert check["compatible_clip_fragments"] == 1
+    witness, = [w for w in check["witnesses"] if w["compatible_clip"]]
+    assert witness["query_name"] == "SRR8615617.101713327" and witness["soft_clipped_bases"] == 36
+    assert check["exact_placement_fragments"] == check["both_anchor_fragments"] == 0
 
 
 def test_kinnex_adaptive_sv3_one_scan_per_original_record(tmp_path):

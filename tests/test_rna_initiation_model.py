@@ -182,14 +182,25 @@ def test_modeled_start_loss_retains_both_products_and_never_calls_loss_from_clip
             assert r.selection.canonical_output.direction in ("decreased", "likely_abolished_or_severely_reduced")
             if gene == "BRCA2":
                 # Reporter-context predictions from openvax/orfdata#257.
-                # Use stored scores only on the two measured alternate contexts.
+                # The retained c.323 window is identical after exon skipping.
+                # Simulate batch roundoff on the reference score (#916).
+                retained = first + removed
+                assert ref.cdna_sequence[retained-100:retained+103] == seq[first-100:first+103]
+
                 def titer(sequence, offset, codon, table):
+                    if sequence == ref.cdna_sequence and offset == retained:
+                        return SiteScore("titer", 0.223 - 2.7e-9, "titer_context_score",
+                                         provenance="simulated float32 roundoff")
                     if sequence == seq and offset in (first, second):
                         return SiteScore("titer", 0.223 if offset == first else 0.325,
                                          "titer_context_score", provenance="orfdata#257")
                     return None
 
                 conflict = assess_rna_initiation(path, transcript=model, reference=ref, extra_scorers=(titer,))
+                pair = conflict.comparison.pair_for_alt(first)
+                assert pair.ref_offset == retained and pair.route_changed
+                delta, = [d for d in pair.score_deltas if d.model == "titer"]
+                assert delta.direction == "unchanged" and delta.delta == 0
                 choice = conflict.selection.leading_initiation
                 assert choice.primary_offset is None and choice.model_conflicts
                 assert {first, second} <= set(choice.alternative_offsets)

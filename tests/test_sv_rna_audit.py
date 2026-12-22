@@ -471,3 +471,79 @@ def test_frozen_junction_witnesses_are_local_and_require_one_placement(tmp_path,
             assess_sv_rna_junction(result, bam, [ref], source="second", path_id="p", junction_index=0,
                                    budget=SVSearchBudget(flank=1000), junction_flank=21)
     assert result == original
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_adaptive_junction_clips_require_one_screened_anchored_segment(tmp_path, reverse):
+    from isovar import ReadCollector, SVSearchBudget, assess_sv_rna_junction
+    from isovar.dna import reverse_complement_dna
+    from isovar.read_end_inference import Adapter, ReadEndProfile
+
+    scenario = Scenario()
+    ref = scenario.donor_ref
+    seq = ref.sequence[80:120]
+    blocks = [(0, 20, "1", 1080, 1100, "+"), (20, 40, "1", 2000, 2020, "+")]
+    if reverse:
+        blocks = [(40-b, 40-a, c, lo, hi, "-") for a, b, c, lo, hi, _ in reversed(blocks)]
+    path = dict(sequence=reverse_complement_dna(seq) if reverse else seq, blocks=blocks,
+                path_id="p", junctions=[dict(query_interval=[20, 20])])
+    result = dict(reference_name="test", event_id="alt", source="discovery", paths=[path],
+                  search_status="unassessed")
+    original = deepcopy(result)
+
+    def clipped(name, **kwargs):
+        return record(name, "1", 1080, "20M20S", seq, **kwargs)
+
+    good = clipped("good", flag=65, mapq=255)
+    good.set_tag("SA", "2,999,+,20S20M,60,0;")
+    good.query_qualities = [2] + [20] * 38 + [2]  # low outside the selected interval
+    low = clipped("low")
+    low.query_qualities = [30] * 29 + [19] + [30] * 10
+    multi = clipped("multi")
+    multi.set_tag("NH", 2)
+    rows = [
+        good, good, record("good", "1", 2000, "20S20M", seq, flag=129),
+        clipped("good", group="b"), low, multi, clipped("missing", qualities=False),
+        clipped("two"), record("two", "1", 2000, "20S20M", seq, flag=2048),
+        record("wrong", "1", 1081, "20M20S", seq),
+        record("entire", "1", 1095, "5M40S", "CTAGC" + seq),
+        record("mates", "1", 1080, "20M", seq[:20], flag=65),
+        record("mates", "1", 2000, "20M", seq[20:], flag=129),
+    ]
+    with pysam.AlignmentFile(write_bam(tmp_path / "clips.bam", rows)) as bam:
+        def check(models=(scenario.acceptor_ref,), interval=(2, 37), **kwargs):
+            return assess_sv_rna_junction(
+                result, bam, models, source="other", path_id="p", junction_index=0,
+                budget=SVSearchBudget(flank=10), anchor_bases=10, query_interval=interval,
+                read_collector=ReadCollector(use_soft_clipped_bases=True,
+                                             use_reads_without_base_qualities=True, **kwargs))
+
+        value = check()
+        assert value["regions"] == [("1", 1090, 1110), ("1", 1990, 2010)]
+        assert value["path_search_status"] == "unassessed" and not value["remote_placements_assessed"]
+        assert value["sequence_fragments"] == value["clipped_fragments"] == 8
+        assert value["quality_clipped_fragments"] == 6
+        assert value["compatible_clip_fragments"] == 2
+        assert value["exact_placement_fragments"] == value["both_anchor_fragments"] == 0
+        witnesses = value["witnesses"]
+        assert len(witnesses) == 10
+        assert {w["query_name"] for w in witnesses if w["compatible_clip"]} == {"good"}
+        assert {w["query_name"] for w in witnesses if w["ambiguous_placement"]} == {"two", "multi"}
+        first, = [w for w in witnesses if w["has_sa_tag"]]
+        assert first["soft_clipped_bases"] == (18 if reverse else 17)
+        assert first["min_base_quality"] == 20 and first["reverse_complement"] == reverse
+        assert first["right_anchor"] == reverse and first["left_anchor"] != reverse
+        assert check([])["compatible_clip_fragments"] is None
+        competing = check([ref])
+        assert competing["reference_match_ids"] == [ref.transcript_id]
+        assert competing["compatible_clip_fragments"] == 0
+        with pytest.raises(ValueError, match="Incomplete junction"):
+            check(interval=(11, 38))
+
+        # An adapter on the clipped side cannot validate even an exact, high-Q match.
+        profile = ReadEndProfile("test", "1", (Adapter("test", seq[20:]),))
+        screened = check(read_end_profile=profile)
+        assert not any(w["compatible_clip"] for w in screened["witnesses"] if w["has_sa_tag"])
+        trimmed = check(read_end_profile=profile, trim_adapters=True)
+        assert not any(w["has_sa_tag"] for w in trimmed["witnesses"])
+    assert result == original

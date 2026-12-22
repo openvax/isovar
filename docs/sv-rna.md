@@ -1069,12 +1069,12 @@ writes these rows directly.
 
 ## Compare an observed junction across libraries
 
-Isovar 2.17.1, 2026-12-20
+Isovar 2.26.0, 2026-12-21
 
 Use `assess_sv_rna_junction` when a first library supplies a retained RNA
 path and a second aligner may place the same bases differently. Select the
 path by ID and the junction by its zero-based index. Use a fresh budget and
-one indexed BAM on the same assembly per comparison.
+one indexed BAM or CRAM on the same assembly per comparison.
 
 ```python
 import pandas as pd
@@ -1091,7 +1091,9 @@ if check["witnesses"]:
     pd.DataFrame(check["witnesses"]).to_csv("witnesses.tsv", sep="\t", index=False)
 ```
 
-Isovar scans the union of the two DNA breakpoint windows. A single
+Isovar scans the union of the DNA breakpoint windows. For paths from
+`reconstruct_cpx_rna`, it centers the windows on the two observed RNA
+boundaries flanking the selected junction. A single
 eligible alignment must contain the complete query window in either
 orientation. Only exact sequence hits incur the placement construction
 budget. Every fetched record counts against the scan limit, including
@@ -1114,6 +1116,56 @@ distant exons. `exon_linked_fragments` requires an overlapping aligned
 block on the matching record. These counts can overlap. They are
 unavailable without reference models. No frame is transferred.
 An unaligned read or a remote mate outside the search is unevaluated.
+
+### Check a soft-clipped sequence against a known junction
+
+Use an independently observed path. Choose a zero-based, half-open
+`query_interval` on that path to include unequal flanks. Each flank must
+include at least `anchor_bases` bases. The outer anchors must be placed on
+the path. The default collector excludes clips.
+
+```python
+from isovar import ReadCollector, SVSearchBudget, assess_sv_rna_junction
+
+# The central skip on the 55-base adaptive COLO829 SV3 path.
+check = assess_sv_rna_junction(
+    kinnex_result, star_cram, references, source="SRR8615617-STAR",
+    path_id=path["path_id"], junction_index=1, query_interval=(0, 55),
+    anchor_bases=18, min_base_quality=20, budget=SVSearchBudget(flank=1000),
+    read_collector=ReadCollector(use_soft_clipped_bases=True),
+)
+print(check["compatible_clip_fragments"], check["exact_placement_fragments"])
+```
+
+| Count | Required evidence |
+| --- | --- |
+| `clipped_fragments` | An exact match on one eligible segment with at least one soft-clipped base |
+| `quality_clipped_fragments` | The same match with recorded quality of at least Q20 by default at every base |
+| `compatible_clip_fragments` | The quality-checked match survives terminal screening, agrees with at least one entire outer anchor and passes the competition checks below |
+
+Screening checks for adapters, low-quality ends and low-complexity tails.
+Configured trimming applies even to the raw match count. Multiple eligible
+occurrences on one segment, a secondary alignment, MAPQ zero or an
+[`NH` tag](https://samtools.github.io/hts-specs/SAMtags.pdf) above one
+flag placement ambiguity. A match in either orientation of a supplied
+transcript also excludes a clip. Without transcript models,
+`reference_match_ids` and `compatible_clip_fragments` are unknown.
+
+The check preserves `path_search_status` from discovery. It follows
+neither mates nor supplementary alignment tags to other loci, so
+`remote_placements_assessed` stays false. A compatible clip contributes
+no exact placement. It cannot establish a reading frame.
+
+In the [SV3 replay](https://github.com/openvax/isovar/issues/914), four
+tumor Kinnex fragments placed the 55-base path. The full STAR CRAM took
+4,684 local record scans. Three fragments matched the shorter interval
+`[16, 43)` with two-base outer anchors, and two matched all 55 bases.
+Only one passed Q20 for either interval. It retained an 18-base anchor
+and had a minimum quality of Q32 across the 55 bases. No STAR record
+placed both sides. Neither window occurred in the 14 supplied Ensembl 87
+CNIH3 transcripts or the two lower-coverage Kinnex controls. The regional
+realignment of the same Illumina reads has different placements. Keep
+its counts separate.
 
 ### COLO829 SV3
 

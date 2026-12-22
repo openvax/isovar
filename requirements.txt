@@ -8,8 +8,8 @@ edlib>=1.3.9.post1,<2
 pyahocorasick>=2,<3
 
 # Shared species-scoped ORF models and reference MS observations
-# Transcript-wide selection, including abstention when local models disagree.
-orfdata>=0.74.0,<1
+# Preserve ties when identical initiation windows incur float32 roundoff.
+orfdata>=0.76.1,<1
 
 # Versioned human CTA nomination with policy, reference and source provenance.
 oncoref>=1.21.0,<2
