@@ -4,7 +4,9 @@ from hashlib import sha256
 from pathlib import Path
 
 import orfdata
-from orfdata import SourceRNA, TranscriptORF, viral_orfs, viral_references
+from orfdata import TranscriptORF
+from orfdata.rna import SourceRNA
+from orfdata.viral import viral_orfs, viral_references
 from varcode import ContigResolver
 
 from .antigen_reference import contig_in_reference

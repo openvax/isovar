@@ -7,7 +7,9 @@ from pathlib import Path
 
 import pysam
 import pytest
-from orfdata import ReferenceContext, SourceRNA, TranscriptORF, viral_orfs
+from orfdata import ReferenceContext, TranscriptORF
+from orfdata.rna import SourceRNA
+from orfdata.viral import viral_orfs
 
 from isovar import write_viral_proteins
 from isovar.cli.commands import run
