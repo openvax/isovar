@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from bisect import bisect_left
 from collections import defaultdict, deque
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import dataclass, field
 from heapq import heappop, heappush, heappushpop, merge
 from itertools import chain, groupby
@@ -162,6 +162,18 @@ class SVSearchBudget:
             raise SVBudgetExceeded("segment_placement_limit")
         bases = sum(r.query_length or r.infer_query_length() or 0 for r in records)
         self.account_group(bases)
+
+    def observation_limit(self, groups):
+        """Check whether all eligible groups would fit, without charging any."""
+        trial = copy(self)  # build_group changes only the two scalar counters.
+        try:
+            for records in groups:
+                trial.build_group(records)
+        except SVBudgetExceeded as exc:
+            if str(exc) == "timeout":
+                raise
+            return str(exc)
+        return None
 
     def account_group(self, bases):
         """Charge one unique mapped or rescued segment before using it in a path."""
@@ -321,7 +333,7 @@ def background_streams(bam, budget, regions, windows, covered):
 
 
 def collect_sv_records(bam, regions, references, max_records=SV_MAX_RECORDS, max_queries=SV_MAX_QUERIES,
-                       breakpoints=(), breakpoint_window=SV_BREAKPOINT_WINDOW, *, budget=None):
+                       breakpoints=(), breakpoint_window=SV_BREAKPOINT_WINDOW, *, budget=None, plan_links=None):
     """Fetch both breakpoint neighborhoods and their links before background.
 
     Parameters
@@ -343,6 +355,11 @@ def collect_sv_records(bam, regions, references, max_records=SV_MAX_RECORDS, max
         flanks. Explicit exon regions without breakpoints use the same
         scan limits and can follow bounded, fragment-specific SA/mate links.
 
+    plan_links : callable, optional
+        For adaptive RNA, return priority fragment IDs and an optional
+        observation limit from the completed regional records. Follow only
+        priority links if limited. Withhold unresolved fragments as a unit.
+
     Returns
     -------
     records : list of pysam.AlignedSegment
@@ -356,6 +373,8 @@ def collect_sv_records(bam, regions, references, max_records=SV_MAX_RECORDS, max
     """
     lengths = dict(zip(bam.references, bam.lengths))
     restricted = budget is not None and bool(breakpoints)
+    if plan_links is not None and (budget is None or breakpoints):
+        raise ValueError("Local evidence recovery requires a bounded adaptive region search")
     spans, priority = defaultdict(list), set()
     windows = defaultdict(list)
     if budget is not None:
@@ -394,12 +413,13 @@ def collect_sv_records(bam, regions, references, max_records=SV_MAX_RECORDS, max
         # Filtered hops are deterministic only for the complete plan.
         plan = (sorted(priority), windows, searched, max_records, max_queries)
         previous = budget.completed_search
-        if previous is not None and previous.bam is bam and previous.plan == plan:
+        if plan_links is None and previous is not None and previous.bam is bam and previous.plan == plan:
             budget.check()
             return list(previous.records.values()), deepcopy(previous.audit)
         budget.completed_search = None
     records, hops, region_queries, requested, limitations = {}, [], [], set(), set()
     covered = defaultdict(list)
+    unresolved = set()
     queries = 0
 
     def collect(pending, interleave=False, streams=None):
@@ -471,12 +491,22 @@ def collect_sv_records(bam, regions, references, max_records=SV_MAX_RECORDS, max
                 else:
                     if interleave:
                         active.rotate(-1)
+        except SVBudgetExceeded as exc:
+            # Only filtered links may fail independently of a completed
+            # regional search. A partial region or expired deadline aborts.
+            if plan_links is None or not pending or pending[0][3] is None or str(exc) != "scanned_record_limit":
+                raise
+            limitations.add(str(exc))
         finally:
             for iterator in active:
                 iterator.close()
+        if plan_links is not None:
+            for (_, _, _, fragments), row in zip(pending, rows):
+                if fragments and not row["complete"]:
+                    unresolved.update(fragments)
         return targets
 
-    def recover(targets):
+    def recover(targets, priority_fragments=()):
         while targets:
             pending = []
             for contig, position in sorted(targets):
@@ -493,9 +523,20 @@ def collect_sv_records(bam, regions, references, max_records=SV_MAX_RECORDS, max
                     pending.append((contig, position, position + 1, frozenset(targets[contig, position])))
             streams = None
             if budget is not None and not restricted:
-                streams = background_streams(bam, budget, pending[:max_queries - queries], windows, covered)
+                # Keep merged hop intervals intact. Each batch must remain
+                # coordinate sorted for shared alignment streams.
+                if priority_fragments:
+                    pending.sort(key=lambda q: q[3].isdisjoint(priority_fragments))
+                batches = groupby(pending[:max_queries - queries],
+                                  key=lambda q: q[3].isdisjoint(priority_fragments))
+                streams = (stream for _, batch in batches
+                           for stream in background_streams(bam, budget, batch, windows, covered))
             targets = collect(pending, streams=streams)
-            if limitations & {"query_limit", "record_limit"}:
+            if limitations & {"query_limit", "record_limit", "scanned_record_limit"}:
+                if plan_links is not None:
+                    for (c, position), fragments in targets.items():
+                        if not interval_contains(covered[c], position):
+                            unresolved.update(fragments)
                 break
 
     recover(collect(sorted(priority), interleave=True))
@@ -506,20 +547,40 @@ def collect_sv_records(bam, regions, references, max_records=SV_MAX_RECORDS, max
         if budget is not None:
             streams = background_streams(
                 bam, budget, background[:max_queries - queries], windows, covered)
-        recover(collect(background, streams=streams))
-    selected = {key: records[key] for key in sorted(records)}
+        targets = collect(background, streams=streams)
+        priority_fragments = set()
+        if plan_links is not None and targets:
+            # Only links outside completed, unfiltered regions need a lookup.
+            targets = {(c, p): fragments for (c, p), fragments in targets.items()
+                       if not interval_contains(covered[c], p)}
+            if targets and all(row["complete"] for row in region_queries):
+                priority_fragments, limit = plan_links(records.values())
+                if limit:
+                    limitations.add(limit)
+                    for fragments in targets.values():
+                        unresolved.update(fragments - priority_fragments)
+                    targets = {target: fragments & priority_fragments for target, fragments in targets.items()
+                               if not fragments.isdisjoint(priority_fragments)}
+        recover(targets, priority_fragments)
+    if unresolved:
+        limitations.add("incomplete_fragment_links")
+    selected = {key: records[key] for key in sorted(records)
+                if not unresolved or segment_identity(records[key])[:2] not in unresolved}
     audit = dict(
         searched_regions=[[c, a, b] for c in sorted(searched) for a, b in searched[c]],
-        region_queries=region_queries, hop_queries=hops, queries=queries, records=len(records),
+        region_queries=region_queries, hop_queries=hops, queries=queries, records=len(selected),
         limitations=sorted(limitations),
         scope=("breakpoint_windows" if restricted else "indexed_regions_and_observed_SA_or_mate_locations"),
         **({"breakpoint_windows": [[c, a, b] for c in sorted(windows) for a, b in windows[c]]}
            if restricted else {}),
         genome_wide_competing_placements_assessed=False)
+    if unresolved:
+        audit["unassessed_link_fragments"] = len(unresolved)
+        audit["excluded_link_records"] = len(records) - len(selected)
     # The plan includes both caps and the ordered breakpoint queries. Repeating
     # it selects the same records even at a cap. Replay the audit verbatim,
     # never infer interval coverage from a truncated query. An interrupted
     # search (e.g. a scan budget exception) never reaches this point.
-    if budget is not None:
+    if budget is not None and plan_links is None:
         budget.completed_search = CompletedSearch(bam, plan, selected, deepcopy(audit))
     return list(selected.values()), audit

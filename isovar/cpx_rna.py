@@ -1,6 +1,7 @@
 """Observed RNA paths anchored by retained exons or oriented DNA ends."""
 
 from collections import defaultdict, deque
+from functools import partial
 from hashlib import sha256
 
 import pysam
@@ -12,16 +13,19 @@ from varcode.errors import InvalidContigError
 
 from .contig_resolution import require_resolved_contig, UnresolvedContigError
 from .default_parameters import (
-    SV_BREAKPOINT_WINDOW, SV_MAX_EXTENSION_SEGMENTS, SV_MAX_PATHS, SV_MAX_QUERIES, SV_MAX_QUERY_BASES,
+    SV_BREAKPOINT_WINDOW, SV_MAX_BREAKPOINT_SHIFT, SV_MAX_EXTENSION_SEGMENTS, SV_MAX_PATHS, SV_MAX_QUERIES, SV_MAX_QUERY_BASES,
     SV_MAX_READ_GROUPS, SV_MAX_RECORDS, SV_MAX_SCANNED_RECORDS, SV_MIN_ALTERNATIVE_FRACTION,
     SV_MIN_ALTERNATIVE_FRAGMENTS, SV_MIN_ANCHOR_BASES, SV_MIN_LOCAL_VARIANT_FRACTION,
     SV_MIN_OVERLAP, SV_TIMEOUT_SECONDS,
 )
+from .fusion import FusionBreakpoint
 from .read_collector import ReadCollector
+from .read_identity import segment_identity
 from .rna_observation import RnaObservation, RnaObservationStore
 from .rna_path_assembly import extend_path_both_directions
-from .rna_path_geometry import path_breaks, path_insertion_breaks, position_runs
+from .rna_path_geometry import path_breaks, path_insertion_breaks, position_runs, reverse_position
 from .sv_rna_collection import PooledIndexedAlignments, SVBudgetExceeded, SVSearchBudget, collect_sv_records
+from .sv_rna_event import OrientedAdjacency
 
 
 # Reuse completed local lookups without retaining a transcriptome or writing
@@ -430,21 +434,83 @@ def path_anchors(runs, upstream, downstream, minimum):
     return left, right
 
 
-def collect_anchored_paths(paths, store, chains, budget, minimum, min_overlap, max_paths, limits):
+def near_event_join(event, left, right, kind, unplaced):
+    """Screen an observed discontinuity against both oriented DNA ends."""
+    relation, offsets = event.relation(left, right, unplaced, kind)
+    return bool(relation and event.near_breakpoint(*offsets, unplaced))
+
+
+def adaptive_link_plan(records, *, collector, events, budget):
+    """Follow breakpoint-adjacent fragments first, including their alternatives.
+
+    Use aligned block edges, not a long intron spanning the whole event.
+    When even the local groups exceed the budget, defer unrelated links.
+    A custom read filter runs only in the observation store.
+    """
+    cuts = {(end.contig, end.position) for event in events for end in (event.donor, event.acceptor)}
+    priority = set()
+    groups = defaultdict(list)
+    for read in records:
+        budget.check()
+        identity = segment_identity(read)
+        if collector.read_filter is None:
+            if collector.alignment_filter_reason(read) is not None:
+                continue
+            groups[identity].append(read)
+        if any(abs(edge - cut) <= SV_MAX_BREAKPOINT_SHIFT
+               for block in read.get_blocks() for edge in block
+               for contig, cut in cuts if read.reference_name == contig):
+            priority.add(identity[:2])
+    return priority, budget.observation_limit(groups.values())
+
+
+def event_groups(store, events, budget):
+    """Screen single placements by CIGAR before constructing per-base observations.
+
+    A linked split can be visible only after grouping its original records.
+    Keep such segments whole, including every competing placement.
+    """
+    split = []
+    for identity in sorted(store.groups):
+        budget.check()
+        records = store.groups[identity]
+        if len(records) > 1:
+            split.append(identity)
+            continue
+        read, = records
+        if any(near_event_join(event, a, b, kind, len(inserted))
+               for event in events
+               for left, right, kind, inserted in event.alignment_joins(read, store.collector)
+               for a, b in ((left, right), (reverse_position(right), reverse_position(left)))):
+            yield identity
+    yield from split
+
+
+def collect_anchored_paths(paths, store, chains, budget, minimum, min_overlap, max_paths, limits,
+                           events, direct_only):
     """Share each seed extension across models and retain original witnesses."""
     seeds: dict[tuple, RnaObservation] = {}
     thresholds = (SV_MIN_ALTERNATIVE_FRAGMENTS, SV_MIN_ALTERNATIVE_FRACTION, SV_MIN_LOCAL_VARIANT_FRACTION)
 
-    def admit(sequence, positions, runs, direct=None, voters=()):
+    def admit(sequence, positions, runs, direct=None, voters=(), priority=False):
         anchored = connected = False
-        for (upstream, downstream), tids in chains.items():
+        for upstream, downstream in (events if priority else chains):
             budget.check()
+            if priority:
+                event = events[upstream, downstream]
+                joins = [(i, j) for i, j, kind in event.observation_breaks(direct)
+                         if near_event_join(event, positions[i], positions[j], kind, j - i - 1)]
+                if not joins:
+                    continue
             left, right = path_anchors(runs, upstream, downstream, minimum)
             anchored |= bool(left or right)
             if not (left and right and left[0] + minimum <= right[0]):
                 continue
             connected = True
             a, b = left[0], right[0] + minimum
+            if priority and not any(a <= i and j < b for i, j in joins):
+                continue
+            tids = chains[upstream, downstream]
             key = sequence[a:b], positions[a:b]
             if key not in paths and len(paths) >= max_paths:
                 limits.add("path_limit")
@@ -459,6 +525,18 @@ def collect_anchored_paths(paths, store, chains, budget, minimum, min_overlap, m
             else:
                 row["contributors"].update(store.observations[k].fragment for k in voters)
         return anchored and not connected
+
+    # Reserve slots for *observed* event joins before admitting regional
+    # splice paths. A CIGAR hit alone never establishes a spanning fragment.
+    identities = event_groups(store, events.values(), budget) if direct_only else sorted(store.groups)
+    for identity in identities:
+        budget.build_group(store.groups[identity])
+        observations = store.build(identity)
+        if events:
+            for obs in observations:
+                admit(obs.sequence, obs.positions, store.observation_runs(obs), obs, priority=True)
+    if direct_only:
+        return  # Never build extensions or count partial matches from an incomplete store.
 
     for observation in store.observations.values():
         budget.check()
@@ -598,6 +676,9 @@ def reconstruct_cpx_rna(
         lists preserve each model's outcome, including tied local matches.
         `protein_candidates` contains partial, model-specific translations
         of directly supported altered intervals. DNA linkage stays unresolved.
+        For oriented events, directly observed joins can survive incomplete
+        remote or observation searches. Check ``search_status`` and
+        ``limitations`` before interpreting counts or missing alternatives.
     """
     from varcode import allele_junctions
     from .sample_manifest import PooledAlignmentFiles
@@ -637,6 +718,7 @@ def reconstruct_cpx_rna(
         contig = resolve(variant.contig)
         models = defaultdict(dict)
         chains = defaultdict(set)
+        events = {}
         regions = set()
         for context in variant.exon_contexts():
             budget.check()
@@ -668,6 +750,7 @@ def reconstruct_cpx_rna(
                     if models and strand not in models:
                         continue
                     sides = []
+                    ends = []
                     for index, end in enumerate((view.first, view.second)):
                         chrom = resolve(end.contig)
                         strand = "+" if (end.keeps == "left") == (index == 0) else "-"
@@ -675,25 +758,36 @@ def reconstruct_cpx_rna(
                                      if end.keeps == "left" else
                                      (end.position - 1, end.position - 1 + budget.flank))
                         regions.add((chrom, low, high))
+                        cut = end.position if end.keeps == "left" else end.position - 1
+                        ends.append(FusionBreakpoint(chrom, cut, strand))
                         sides.append(((chrom, strand, low, high, None),))
                     chains[tuple(sides)].add(None)
+                    events[tuple(sides)] = OrientedAdjacency(*ends, SV_MAX_BREAKPOINT_SHIFT, (), 0)
         if not chains:
             return dict(result, limitations=sorted(limits | {"no_flanking_exon_pair"}), budget=budget.summary())
         lengths = dict(zip(bam.references, bam.lengths))
         regions = [(c, a, min(b, lengths[c])) for c, a, b in regions if a < lengths[c]]
-        records, audit = collect_sv_records(bam, regions, [], max_records, max_queries, budget=budget)
+        plan_links = (partial(adaptive_link_plan, collector=collector, events=events.values(), budget=budget)
+                      if events else None)
+        records, audit = collect_sv_records(bam, regions, [], max_records, max_queries, budget=budget,
+                                            plan_links=plan_links)
         result["acquisition"] = audit
         limits.update(audit["limitations"])
-        if limits & {"record_limit", "query_limit"}:
+        direct_only = "incomplete_fragment_links" in limits
+        if (not all(row["complete"] for row in audit["region_queries"])
+                or (limits & {"record_limit", "query_limit"} and not direct_only)):
             return dict(result, limitations=sorted(limits), budget=budget.summary())
         store = RnaObservationStore(records, collector, SV_MAX_EXTENSION_SEGMENTS, header, sample_id, source)
         store.sequence_overlaps = True
-        for identity in sorted(store.groups):
-            budget.build_group(store.groups[identity])
-            store.build(identity)
+        if events and not direct_only:
+            limit = budget.observation_limit(store.groups.values())
+            if limit:
+                direct_only = True
+                limits.add(limit)
         paths = {}
         try:
-            collect_anchored_paths(paths, store, chains, budget, min_anchor_bases, min_overlap, max_paths, limits)
+            collect_anchored_paths(paths, store, chains, budget, min_anchor_bases, min_overlap,
+                                   max_paths, limits, events, direct_only)
         except SVBudgetExceeded as exc:
             # The deadline ends discovery. Retain observations already admitted.
             limits.add(str(exc))
@@ -710,7 +804,9 @@ def reconstruct_cpx_rna(
             result["search_status"] = "complete"
         if compare_cpx_paths(result["paths"], models, contig, budget, prefetch_transcript_ids):
             limits.add("reference_comparison_timeout")
-        if max_path_matches and products:
+        if max_path_matches and products and direct_only:
+            limits.add("path_matches_unassessed")
+        elif max_path_matches and products:
             try:
                 retain_cpx_matches(products, paths, store, budget, max_path_matches, min_anchor_bases)
             except SVBudgetExceeded:

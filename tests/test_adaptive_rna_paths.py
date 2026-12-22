@@ -215,3 +215,90 @@ def test_kinnex_adaptive_sv3_one_scan_per_original_record(tmp_path):
     assert joined["sequence"] == "ATTTGCCCTGTTGTCAGGCCTATAGTAGAACTTCTTTTGGAGTTGCTTCTTATGG"
     assert {name.split("/")[1] for _, name in joined["spanning_fragment_ids"]} == {
         "36836605", "133366050", "159716678", "231344363"}
+
+
+@pytest.mark.parametrize("direct_name,other", [("aaa", "zzz"), ("zzz", "aaa")])
+def test_direct_join_precedes_ordinary_splices_regardless_of_names(tmp_path, direct_name, other):
+    literal, symbolic, sequence = deletion_pair(5000)
+    reads = [record(f"{other}{i}", "1", 1000, "24M5100N21M", sequence) for i in range(8)]
+    reads += [record(f"{direct_name}{i}", "1", 1000, "24M5000N21M", sequence) for i in range(2)]
+    with pysam.AlignmentFile(write_bam(tmp_path / "competition.bam", reads)) as bam:
+        for variant in (literal, symbolic):
+            full = reconstruct_cpx_rna(bam, variant)
+            assert full["search_status"] == "complete"
+            assert sorted(p["spanning_fragments"] for p in full["paths"]) == [2, 8]
+            for options, reason in [({"max_paths": 1}, "path_limit"),
+                                    ({"max_query_bases": 90}, "query_base_limit"),
+                                    ({"max_read_groups": 2}, "read_group_limit")]:
+                result = reconstruct_cpx_rna(bam, variant, **options)
+                assert result["status"] == "flanks_connected" and result["search_status"] == "unassessed"
+                assert reason in result["limitations"]
+                joined, = result["paths"]
+                assert joined["spanning_fragment_ids"] == [["a", f"{direct_name}{i}"] for i in range(2)]
+                assert joined["junctions"][0]["relation"] == "splice_ambiguous_event_junction"
+                assert joined["event_linkage"] == "unresolved"
+                if reason != "path_limit":
+                    assert result["budget"]["query_bases"] == 90
+
+
+@pytest.mark.parametrize("hint", ["mate", "SA"])
+def test_unfinished_link_never_contributes_part_of_a_fragment(tmp_path, hint):
+    _, variant, sequence = deletion_pair(5000)
+    linked = record("linked", "1", 1000, "24M5000N21M", sequence, flag=65 if hint == "mate" else 0)
+    if hint == "mate":
+        linked.next_reference_id, linked.next_reference_start = 1, 4000
+    else:
+        linked.set_tag("SA", "2,4001,+,20M,60,0;")
+    reads = [linked, record("linked", "1", 1000, "24M5000N21M", sequence, group="b")]
+    reads += [record(f"noise{i}", "2", 4000, "20M", "A" * 20) for i in range(100)]
+    with pysam.AlignmentFile(write_bam(tmp_path / "remote.bam", reads)) as bam:
+        full = reconstruct_cpx_rna(bam, variant)
+        assert full["paths"][0]["spanning_fragments"] == 2
+        for cap in (dict(max_scanned_records=10), dict(max_queries=len(full["acquisition"]["region_queries"]))):
+            result = reconstruct_cpx_rna(bam, variant, max_path_matches=10, **cap)
+            assert result["acquisition"]["unassessed_link_fragments"] == 1
+            assert not result["acquisition"]["hop_queries"][-1]["complete"]
+            assert result["search_status"] == "unassessed"
+            assert "path_matches_unassessed" in result["limitations"]
+            joined, = result["paths"]
+            assert joined["spanning_fragment_ids"] == [["b", "linked"]]
+            assert "exact_matches" not in joined
+        early = reconstruct_cpx_rna(bam, variant, max_scanned_records=1)
+        assert early["status"] == "unassessed" and not early["paths"]
+
+
+def test_dense_local_groups_follow_event_links_before_unrelated_targets(tmp_path):
+    _, variant, sequence = deletion_pair(5000)
+    direct = record("direct", "1", 1000, "24M5000N21M", sequence, flag=65)
+    direct.next_reference_id, direct.next_reference_start = 1, 8000
+    mate = record("direct", "2", 8000, "20M", "C" * 20, flag=129)
+    mate.next_reference_id, mate.next_reference_start = 0, 1000
+    unrelated = record("other", "1", 950, "20M", "C" * 20)
+    unrelated.set_tag("SA", "2,2001,+,20M,60,0;")
+    reads = [direct, mate, unrelated] + [record(f"noise{i}", "2", 2000, "20M", "A" * 20) for i in range(100)]
+    with pysam.AlignmentFile(write_bam(tmp_path / "priority.bam", reads)) as bam:
+        traced = RecordingBam(bam)
+        result = reconstruct_cpx_rna(traced, variant, max_query_bases=45, max_scanned_records=5)
+    assert result["search_status"] == "unassessed" and "query_base_limit" in result["limitations"]
+    assert result["paths"][0]["spanning_fragment_ids"] == [["a", "direct"]]
+    assert [(a, b) for c, a, b in traced.queries if c == "2"] == [(8000, 8001)]
+    assert result["acquisition"]["unassessed_link_fragments"] == 1
+
+
+def test_kinnex_direct_path_survives_budget_without_a_complete_match_table(tmp_path):
+    source = Path(__file__).parent / "data/colo829_whole_run/SMAFI23EHXSO.sv3-splice.bam"
+    index = str(tmp_path / "budget.bai")
+    pysam.index("-o", index, str(source))
+    variant = parse_symbolic_alt("chr1", 224595102, "N", "<DEL>", {"END": 224598323},
+                                 genome=87, convert_ucsc_contig_names=True)
+    with pysam.AlignmentFile(source, index_filename=index) as bam:
+        result = reconstruct_cpx_rna(
+            bam, variant, read_collector=ReadCollector(use_soft_clipped_bases=True),
+            max_paths=1, max_query_bases=16749, max_path_matches=100)
+    assert result["search_status"] == "unassessed" and result["status"] == "flanks_connected"
+    assert set(result["limitations"]) == {"query_base_limit", "path_matches_unassessed"}
+    assert result["budget"]["read_groups"] == 4 and result["budget"]["query_bases"] == 16749
+    path, = result["paths"]
+    assert {name.split("/")[1] for _, name in path["spanning_fragment_ids"]} == {
+        "36836605", "133366050", "159716678", "231344363"}
+    assert "exact_matches" not in path and path["event_linkage"] == "unresolved"
