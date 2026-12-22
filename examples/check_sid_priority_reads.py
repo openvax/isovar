@@ -5,11 +5,10 @@ from collections import Counter
 import csv
 from hashlib import sha256
 from pathlib import Path
-import subprocess
 
 import pysam
 
-from examples.check_sid_sv_pilot import check_candidate
+from examples.check_sid_sv_pilot import check_candidate, original_record_count
 from examples.sid_sv_audit import acquisition, reconstruct, references
 from examples.sid_sv_audit.inventory import digest, identity, load_inventory, read_json, write_json
 
@@ -82,8 +81,7 @@ def verify(directory, output):
                 row = dict(source_id=sid, targets=sorted(names), acquisition_status=receipt["status"],
                            input_limitations=receipt.get("receipt", {}).get("limits", []))
                 if "bam" in receipt:
-                    count = int(subprocess.run(["samtools", "view", "-c", receipt["bam"]["path"]],
-                                               capture_output=True, check=True).stdout)
+                    count = original_record_count(receipt["bam"]["path"])
                     row.update(original_records=count, bam_sha256=receipt["bam"]["sha256"],
                                bam_path=str(Path(receipt["bam"]["path"]).relative_to(directory)))
                 rows.append(row)
@@ -102,8 +100,7 @@ def verify(directory, output):
                 pin(directory / "sources" / sid / (bid + ".json"))
             native_total = None
             if "bam" in receipt:
-                native_total = int(subprocess.run(["samtools", "view", "-c", receipt["bam"]["path"]],
-                                                  capture_output=True, check=True).stdout)
+                native_total = original_record_count(receipt["bam"]["path"])
             for view in ("forward", "reverse"):
                 path = reconstruct.result_path(directory, sid, gid, view)
                 result = read_json(path)
