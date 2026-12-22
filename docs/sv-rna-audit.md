@@ -80,7 +80,7 @@ on the RNA path and its orientation.
 
 ## Select ORFs across an observed path
 
-Isovar 2.25.0, 2026-12-21
+Isovar 2.26.0, 2026-12-21
 
 Use `--initiation-tsv ranked` to evaluate competing starts with
 [ORFdata](https://github.com/openvax/orfdata/blob/v0.74.0/docs/initiation-models.md)
@@ -146,6 +146,13 @@ Set end completeness only with independent evidence. The optional
 `extra_scorers` argument accepts ORFdata site scorers. Inspect
 `leading_initiation.model_conflicts` for disagreements that leave the
 leading start unresolved. A read spanning the entire reconstructed segment does not establish a complete leader.
+
+An upstream edit can change access to a retained start while leaving
+its local sequence intact. For example, BRCA2 exon 2 skipping changes
+the route to the c.323 AUG. The 203-base context scored by the optional
+TITER model stays the same. Inspect `route_changed` and `score_deltas`
+separately on the paired candidate. [ORFdata 0.76.1](https://github.com/openvax/orfdata/pull/266)
+preserves ties between scores that differ only by numerical roundoff.
 
 ```python
 from orfdata.models import TranscriptInput
