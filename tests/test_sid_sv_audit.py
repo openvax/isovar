@@ -590,6 +590,24 @@ def test_supplemental_atp5mg_uses_original_fixture_without_changing_parent():
         supplemental_inventory(parent, fixture, "other-hash", "parent-hash")
 
 
+def test_original_bam_recount_preserves_regional_union_without_executable(tmp_path, monkeypatch):
+    from examples.check_sid_sv_pilot import original_record_count
+
+    path = tmp_path / "original.bam"
+    sid_data.export("fusions/long-read/TPST1--CRCP.PacBio-T1.sam.gz", path)
+    with pysam.AlignmentFile(path) as bam:
+        records = list(bam)
+    first = next(r for r in records if not r.is_unmapped)
+    position = first.reference_start
+    region = (first.reference_name, position, position + 1)
+    overlapping = sum(r.reference_name == first.reference_name and not r.is_unmapped
+                      and r.reference_start <= position < r.reference_end for r in records)
+    assert 0 < overlapping < len(records)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    assert original_record_count(path) == len(records)
+    assert original_record_count(path, [region, region]) == overlapping
+
+
 def test_priority_checker_retains_nonliteral_allele_as_unassessable(tmp_path, monkeypatch, empty_audit):
     from dataclasses import asdict
     from osteosarc.models import Variant

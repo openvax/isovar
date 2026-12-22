@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.26.2
+
+- Use the SAMtools library bundled with pysam for independent Sid BAM recounts.
+  The test extra requires Osteosarc 0.15.18 so CI can extract reads and verify
+  witnesses without a separate SAMtools installation.
+
 ## 2.26.1
 
 - Import `SourceRNA` from `orfdata.rna` and `viral_orfs` / `viral_references` from `orfdata.viral` in `isovar.viral_coding` and its tests, eliminating `DeprecationWarning` noise under `orfdata 0.78+` while remaining compatible with earlier `orfdata` releases.

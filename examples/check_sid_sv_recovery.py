@@ -1,6 +1,6 @@
 """Verify the complete selected recovery scope against original BAM records.
 
-Native samtools recounts every input and its requested regional records.
+The SAMtools library bundled with pysam recounts every input and its requested regional records.
 Biotite translates every ORF; the best-supported candidate per pair also
 gets an independent SAM sequence/fragment recount. This does not establish
 translation, tumor specificity, RNA polarity or independent cell abundance.
@@ -10,12 +10,10 @@ import argparse
 from collections import Counter
 from hashlib import sha256
 from pathlib import Path
-import subprocess
-import tempfile
 
 import pysam
 
-from examples.check_sid_sv_pilot import check_candidate
+from examples.check_sid_sv_pilot import check_candidate, original_record_count
 from examples.recover_sid_sv_pilot import coverage
 from examples.sid_sv_audit import acquisition, reconstruct, references
 from examples.sid_sv_audit.biotite_verify import translate_dna
@@ -95,14 +93,9 @@ def verify(directory, output, *, allow_unresolved=False):
             path = directory / "sources" / sid / (bid + ".json")
             pins[str(path.relative_to(directory))] = digest(path)
         bam_path = receipt["bam"]["path"]
-        native_total = int(subprocess.run(["samtools", "view", "-c", bam_path],
-                                         capture_output=True, check=True).stdout)
+        native_total = original_record_count(bam_path)
         assert native_total == receipt["receipt"]["records"]
-        with tempfile.TemporaryDirectory() as temporary:
-            bed = Path(temporary) / "regions.bed"
-            bed.write_text("".join("%s\t%d\t%d\n" % tuple(region) for region in batch["regions"]))
-            native_regional = int(subprocess.run(["samtools", "view", "-c", "-M", "-L", str(bed), bam_path],
-                                                capture_output=True, check=True).stdout)
+        native_regional = original_record_count(bam_path, batch["regions"])
         candidates, views = [], {}
         for orientation in ("forward", "reverse"):
             path = reconstruct.result_path(directory, sid, gid, orientation)

@@ -39,7 +39,7 @@ isovar = ["data/references/*.json"]
 "Bug Tracker" = "https://github.com/openvax/isovar/issues"
 
 [project.optional-dependencies]
-test = ["pypdf>=5,<7", "osteosarc>=0.15.5,<0.16"]  # PDF text inspection and Sid test reads in tests.
+test = ["pypdf>=5,<7", "osteosarc>=0.15.18,<0.16"]  # PDF text inspection and Sid test reads in tests.
 
 [dependency-groups]
 lint = [

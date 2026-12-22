@@ -13,6 +13,9 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import re
+import tempfile
+
+import pysam
 
 from examples.sid_sv_audit.biotite_verify import reverse_complement, translate_dna
 
@@ -20,6 +23,20 @@ from examples.sid_sv_audit.biotite_verify import reverse_complement, translate_d
 def load(path):
     with gzip.open(path, "rt") as handle:
         return json.load(handle)
+
+
+def original_record_count(path, regions=None):
+    """Recount original BAM records independently of acquisition receipts.
+
+    With zero-based, half-open regions, use their union so overlapping
+    requests never multiply a record. Whole-file counts include unmapped reads.
+    """
+    if regions is None:
+        return int(pysam.samtools.view("-c", str(path)))
+    with tempfile.TemporaryDirectory() as temporary:
+        bed = Path(temporary) / "regions.bed"
+        bed.write_text("".join(f"{contig}\t{start}\t{end}\n" for contig, start, end in regions))
+        return int(pysam.samtools.view("-c", "-M", "-L", str(bed), str(path)))
 
 
 def check_candidate(candidate, details, references):
