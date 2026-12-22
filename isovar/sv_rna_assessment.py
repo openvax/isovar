@@ -22,7 +22,6 @@ from .read_end_inference import ReadSequenceView
 from .read_identity import read_group, sam_record_id
 from .rna_observation import alignment_gaps
 from .rna_path_geometry import merge_intervals, path_positions
-from .soft_clip_screening import screen_terminal_soft_clip
 from .sv_rna_collection import SVBudgetExceeded, SVSearchBudget
 from .sv_rna_path_support import (
     exact_path_matches,
@@ -529,22 +528,6 @@ def junction_regions(result, bam, positions, left, right, flank):
     return [(c, a, b) for c in sorted(spans) for a, b in merge_intervals(spans[c])]
 
 
-def screened_query_bounds(read, collector, min_base_quality):
-    """Retain the aligned interval plus biological terminal sequence for clip assessment."""
-    sequence = read.query_sequence
-    start, end = read.query_alignment_start, read.query_alignment_end
-    profile = collector.profile_for_read_group(read_group(read))
-    adapters = tuple(a.sequence for a in profile.adapters if a.sequence) if profile else ()
-    qualities = read.query_qualities
-    lo, _ = screen_terminal_soft_clip(
-        sequence, qualities, 0, start, side="left", extra_adapters=adapters,
-        min_base_quality=min_base_quality, clip_reference=collector.clip_reference)
-    _, hi = screen_terminal_soft_clip(
-        sequence, qualities, end, len(sequence), side="right", extra_adapters=adapters,
-        min_base_quality=min_base_quality, clip_reference=collector.clip_reference)
-    return lo, hi
-
-
 def assess_sv_rna_junction(result, bam, references, *, source, path_id, junction_index,
                            budget: SVSearchBudget, junction_flank=SV_MIN_ANCHOR_BASES,
                            anchor_bases=SV_MIN_ANCHOR_BASES, query_interval=None,
@@ -674,7 +657,7 @@ def assess_sv_rna_junction(result, bam, references, *, source, path_id, junction
                 clip_pass = None
                 if clipped:
                     if screened is None:
-                        screened = screened_query_bounds(read, collector, min_base_quality)
+                        screened = collector.screened_query_bounds(read, min_base_quality)
                     clip_pass = screened[0] <= offset and stop <= screened[1]
                 witnesses.append(dict(
                     source=source, path_source=result["source"], event_id=result["event_id"],

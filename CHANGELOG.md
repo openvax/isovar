@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.27.0
+
+- Screen terminal soft clips before default SV reconstruction. Poly(A/T) clips alone could create insertion support and spurious protein extensions. Preserve aligned sequence and report screened clips per SV view (#920).
+- Use `ClipReference.three_prime_end(read, strand="+")` to check an RNA endpoint for internal priming even after tail trimming. Report intronic location, A-rich genomic context, and visible tail evidence separately (#838, #920).
+
 ## 2.26.2
 
 - Use the SAMtools library bundled with pysam for independent Sid BAM recounts.

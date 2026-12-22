@@ -22,6 +22,7 @@ from .dna import reverse_complement_dna
 from .read_end_inference import ReadSequenceView, uncovered_intervals
 from .read_identity import sam_record_id, segment_identity, source_alignments_from_pysam
 from .read_lineage import ReadLineage
+from .soft_clip_screening import poly_a_tail_length
 from .rna_path_geometry import (
     PathPositions,
     PlacementIndex,
@@ -469,6 +470,16 @@ def build_segment_observations(identity, records, collector, reasons, intern, ca
         if len(records) > 1 and len(members) == 1 and members[0].has_tag("SA"):
             reasons["SA_declared_piece_not_linked"] += 1
         views = [collector.read_sequence_view(read) for read in members]
+        if collector.use_soft_clipped_bases and collector.soft_clip_policy == "screened":
+            for i, (read, view) in enumerate(zip(members, views)):
+                lo, hi = collector.screened_query_bounds(read)
+                if lo > view.start or hi < view.end:
+                    removed = (view.original_sequence[view.start:lo], view.original_sequence[hi:view.end][::-1])
+                    tail = any(poly_a_tail_length(part, base) for part in removed for base in "AT")
+                    reasons["poly_a_or_t_clip_screened" if tail else "terminal_soft_clip_screened"] += 1
+                    # Exclude only this placement's overhang. A reciprocal
+                    # record can still supply aligned bases at those offsets.
+                    views[i] = view._replace(start=max(lo, view.start), end=min(hi, view.end))
         built = _segment_path(members, collector, intern, cache, views)
         if isinstance(built, str):
             reasons[built] += 1

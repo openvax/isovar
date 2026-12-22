@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Mapping, Set
+from copy import copy
 from dataclasses import dataclass, replace
 import os
 from pathlib import Path
@@ -554,32 +555,12 @@ def _sv_variant_for_result(record: SVSourceRecord, genome, resolver: ContigResol
 
 
 def _sv_read_collector_for_sv_rna(read_collector):
-    """Enable breakpoint-screened soft-clips for SV-RNA under default ``soft_clip_policy='screened'``.
-
-    Explicit ``soft_clip_policy='drop'`` / ``use_soft_clipped_bases=False`` is
-    always honored. Under ``'screened'``, ``OrientedAdjacency.clips`` restricts
-    clip seeding strictly to reads whose placed alignment ends at exact distance
-    zero from the nominated breakpoint.
-    """
-    if (
-        isinstance(read_collector, ReadCollector)
-        and getattr(read_collector, "soft_clip_policy", None) == "screened"
-    ):
-        return ReadCollector(
-            use_secondary_alignments=read_collector.use_secondary_alignments,
-            use_duplicate_reads=read_collector.use_duplicate_reads,
-            min_mapping_quality=read_collector.min_mapping_quality,
-            soft_clip_policy="keep",
-            merge_overlapping_fragments=read_collector.merge_overlapping_fragments,
-            use_reads_without_base_qualities=read_collector.use_reads_without_base_qualities,
-            infer_read_ends=read_collector.infer_read_ends,
-            read_end_profile=read_collector.read_end_profile,
-            trim_adapters=read_collector.trim_adapters,
-            trim_poly_a=read_collector.trim_poly_a,
-            read_filter=read_collector.read_filter,
-            match_mitochondrion_by_length=read_collector.match_mitochondrion_by_length,
-            rescue_annotated_splice_clips=read_collector.rescue_annotated_splice_clips,
-        )
+    """Admit screened clips at breakpoints without switching to raw sequence."""
+    if isinstance(read_collector, ReadCollector) and read_collector.soft_clip_policy == "screened":
+        # Local allele collection rescues clips separately. SV discovery needs
+        # them in the observation itself, after screening the original query.
+        read_collector = copy(read_collector)
+        read_collector.use_soft_clipped_bases = True
     return read_collector
 
 

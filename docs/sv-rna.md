@@ -813,10 +813,16 @@ DNA coordinates or sequence:
 | `<CN0>`, `<CN1>`, `<CN3>`+, untyped `<CNV>` (`END > POS`) | GATK gCNV, DRAGEN CNV, CNVkit, Control-FREEC | Deletion junction for `<CN0>`/`<CN1>`, tandem-duplication hypothesis for `<CN3>`+, both hypotheses for untyped `<CNV>`; copy-neutral `<CN2>` is skipped with a warning |
 
 Under the default `ReadCollector()` (`soft_clip_policy="screened"`),
-`run_sv_variants()` enables breakpoint-screened soft clips for SV-RNA views
-(strictly gated at exact breakpoint distance zero by `OrientedAdjacency.clips()`),
-while always honoring explicit `use_soft_clipped_bases=False` /
-`soft_clip_policy="drop"`.
+`run_sv_variants()` screens terminal sequence before accepting a soft clip
+at an exact breakpoint. A poly(A/T) overhang alone cannot supply a novel
+insertion or protein. A reciprocal alignment can still place those bases.
+Inspect each view’s `read_path_notes` for `poly_a_or_t_clip_screened`
+and `terminal_soft_clip_screened`. These count screening decisions within
+that view. The same alignment can occur in multiple views.
+Explicit `soft_clip_policy="keep"` admits raw clips after any requested
+trimming. `soft_clip_policy="drop"` excludes them. For a processed read,
+[check the genomic end for internal priming](read-end-inference.md#check-for-internal-priming-after-tail-removal)
+even when no clip remains.
 
 ### Unmapped junction reads and reading frames
 

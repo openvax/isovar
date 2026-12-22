@@ -1294,3 +1294,40 @@ def test_unavailable_local_allele_never_queries_deleted_sequence(monkeypatch, kw
     monkeypatch.setattr("isovar.variant_helpers.reference_range", lambda *args: pytest.fail("unexpected REF lookup"))
     record = sv_integration._wrap_structural_variant(call, 1)
     assert sv_integration._local_allele(record, resolve_sv_adjacencies(call), genome, resolver, {}) is None
+
+
+@pytest.mark.parametrize("clip", ["A" * 6, "A" * 24, "T" * 24, "AAAC" + "A" * 16, "A" * 12 + "C" + "A" * 10])
+def test_default_sv_discovery_cannot_translate_a_tail_alone(tmp_path, monkeypatch, clip):
+    genome, *_ = _make_single_contig_multi_exon_genome()
+    monkeypatch.setattr(StructuralVariant, "effects", lambda self: [])
+    variant = StructuralVariant("1", 1030, "INS", ref="T", alt="<INS>", genome=genome)
+
+    def reads(header):
+        for i in range(3):
+            seq = DONOR_DNA + clip
+            yield pysam.AlignedSegment.fromstring(
+                f"r{i}\t0\t1\t1001\t60\t30M{len(clip)}S\t*\t0\t0\t{seq}\t{'I' * len(seq)}\tRG:Z:a", header)
+
+    bam = _write_bam_from_segments(tmp_path, "tail", ["1"], reads)
+    kwargs = dict(variants=[variant], alignment_file=str(bam), nc_orf_catalog=None)
+    result, = run_isovar(**kwargs)
+    assert result.num_alt_fragments == 0 and result.top_protein_sequence is None
+    assert any(v["read_path_notes"].get("poly_a_or_t_clip_screened") == 3 for v in result.sv_rna_result["views"])
+    raw, = run_isovar(**kwargs, read_collector=ReadCollector(soft_clip_policy="keep"))
+    assert raw.num_alt_fragments == 3 and raw.top_protein_sequence is not None
+
+
+def test_reciprocal_placement_preserves_genomic_a_rich_sequence():
+    from collections import Counter
+    from isovar.read_identity import segment_identity
+    from isovar.rna_observation import build_segment_observations
+    from isovar.sv_integration import _sv_read_collector_for_sv_rna
+
+    bases = DONOR_DNA + "A" * 24
+    reads = aligned("linked", bases, [("1", 1000+i, "+") for i in range(30)] +
+                    [("2", 2000+i, "+") for i in range(24)])
+    collector = ReadCollector()
+    observations = build_segment_observations(
+        segment_identity(reads[0]), reads, _sv_read_collector_for_sv_rna(collector), Counter(), {})
+    assert not collector.use_soft_clipped_bases
+    assert any(o.sequence == bases and all(o.positions) for o in observations)
