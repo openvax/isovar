@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.26.1
+
+- Import `SourceRNA` from `orfdata.rna` and `viral_orfs` / `viral_references` from `orfdata.viral` in `isovar.viral_coding` and its tests, eliminating `DeprecationWarning` noise under `orfdata 0.78+` while remaining compatible with earlier `orfdata` releases.
+
 ## 2.23.0
 
 - Follow observed RNA across skipped exons, inserted sequence, cryptic exons and split partners with Varcode 15.10's ordered boundaries. Share the search budget across models and keep direct fragment support separate from overlap assembly. Preserve completed paths when extension reaches the deadline (#902, #905).
