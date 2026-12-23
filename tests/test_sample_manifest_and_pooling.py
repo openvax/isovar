@@ -673,3 +673,180 @@ def test_normal_rna_cli_pairs_samples_without_pooling(tmp_path):
     assert set(frame["num_alt_reads"]) == {1}
     assert set(frame["num_normal_alt_reads"]) == {1}
     assert set(frame["normal_rna_status"]) == {"alt_observed"}
+
+
+def test_manifest_sample_identity_and_per_sample_denominators_enforced(tmp_path):
+    """Regression for #934: manifest owns sample/library labels and prevents denominator reuse."""
+    from isovar import VariantLibraryCounts
+    from isovar.dataframe_helpers import isovar_results_to_dataframe
+
+    tx, exon, seq, i, _, variant, _ = _tp53_exon_fixture()
+    header = {"SQ": [{"SN": str(tx.contig), "LN": 81195210}]}
+    alt = _mutate(seq, {i: variant.alt})
+    bam_a = _write_indexed_bam(
+        tmp_path / "a.bam", header, [{"qname": "r1", "seq": alt, "start": exon.start - 1}]
+    )
+    bam_b = _write_indexed_bam(
+        tmp_path / "b.bam",
+        header,
+        [
+            {"qname": "r1", "seq": alt, "start": exon.start - 1},
+            {"qname": "r2", "seq": alt, "start": exon.start - 1},
+        ],
+    )
+    manifest = SampleManifest.from_separate_samples([bam_a, bam_b], sample_ids=["A", "B"])
+    counts_a = VariantLibraryCounts("A", str(bam_a), "[]", "{}", 10, 10)
+    counts_b = VariantLibraryCounts("B", str(bam_b), "[]", "{}", 20, 20)
+
+    # Multi-sample overrides and shared single denominators are rejected.
+    with pytest.raises(ValueError, match="sample_id"):
+        run_isovar_samples([variant], manifest, sample_id="bogus", nc_orf_catalog=False)
+    with pytest.raises(ValueError, match="library_ids"):
+        run_isovar_samples([variant], manifest, library_ids="abc", nc_orf_catalog=False)
+    with pytest.raises(ValueError, match="library_ids"):
+        run_isovar_samples([variant], manifest, library_ids=["A"], nc_orf_catalog=False)
+    with pytest.raises(ValueError, match="multiple independent samples"):
+        run_isovar_samples([variant], manifest, library_counts=counts_a, nc_orf_catalog=False)
+    with pytest.raises(ValueError, match="not present in manifest"):
+        run_isovar_samples(
+            [variant], manifest, library_counts={"Z": counts_a}, nc_orf_catalog=False
+        )
+    with pytest.raises(ValueError, match="mismatched sample_id"):
+        run_isovar_samples(
+            [variant], manifest, library_counts={"B": counts_a}, nc_orf_catalog=False
+        )
+
+    # Direct run_isovar rejects conflicting labels, bare string library_ids, and wrong counts.
+    with pytest.raises(ValueError, match="conflicts with SampleGroup"):
+        run_isovar([variant], manifest.samples[0], sample_id="B", nc_orf_catalog=False)
+    with pytest.raises(ValueError, match="not a single string"):
+        run_isovar([variant], bam_a, library_ids="abc", nc_orf_catalog=False)
+    with pytest.raises(ValueError, match="disagrees with sample_id"):
+        run_isovar(
+            [variant], manifest.samples[0], library_counts=counts_b, nc_orf_catalog=False
+        )
+
+    # Valid per-sample denominator mapping attaches sample-matched columns in sample_results_to_dataframe.
+    by_sample = run_isovar_samples(
+        [variant],
+        manifest,
+        library_counts={"A": counts_a, "B": counts_b},
+        nc_orf_catalog=False,
+    )
+    df = sample_results_to_dataframe(by_sample)
+    assert list(df["sample_id"]) == ["A", "B"]
+    assert list(df["library_sample_id"]) == ["A", "B"]
+    assert list(df["library_reads"]) == [10, 20]
+    assert list(df["alt_reads_per_million"]) == pytest.approx([1e5, 1e5])
+
+    # Single-sample manifest accepts one matching VariantLibraryCounts and matches single-table export.
+    single_manifest = SampleManifest.from_separate_samples([bam_a], sample_ids=["A"])
+    with pytest.raises(ValueError, match="disagrees with manifest sample_id"):
+        run_isovar_samples([variant], single_manifest, library_counts=counts_b, nc_orf_catalog=False)
+    single_by_sample = run_isovar_samples(
+        [variant], single_manifest, library_counts=counts_a, nc_orf_catalog=False
+    )
+    single_sample_df = sample_results_to_dataframe(single_by_sample)
+    ordinary_df = isovar_results_to_dataframe(single_by_sample["A"])
+    assert single_sample_df["alt_reads_per_million"].iloc[0] == pytest.approx(
+        ordinary_df["alt_reads_per_million"].iloc[0]
+    )
+
+    # sample_results_to_dataframe rejects mismatched result.sample_id vs mapping key.
+    with pytest.raises(ValueError, match="disagrees with mapping sample_id"):
+        sample_results_to_dataframe({"B": by_sample["A"]})
+
+
+def test_protein_hypotheses_resolves_normal_templates_with_requested_sample_id(tmp_path):
+    """Regression for #937: --normal-bam and --normal-cram-reference use --sample-id, not 'sample'."""
+    from isovar.cli import isovar_protein_hypotheses
+
+    tx, exon, seq, i, _, variant, _ = _tp53_exon_fixture()
+    header = {"SQ": [{"SN": str(tx.contig), "LN": 81195210}]}
+    alt = _mutate(seq, {i: variant.alt})
+    start0 = exon.start - 1
+
+    tumor_bam = _write_indexed_bam(
+        tmp_path / "case.bam",
+        header,
+        [{"qname": "t1", "seq": alt, "start": start0}],
+    )
+    a_normal = _write_indexed_bam(
+        tmp_path / "A.normal.bam",
+        header,
+        [
+            {"qname": "n1", "seq": alt, "start": start0},
+            {"qname": "n2", "seq": alt, "start": start0},
+        ],
+    )
+    default_normal = _write_indexed_bam(
+        tmp_path / "sample.normal.bam",
+        header,
+        [{"qname": "s1", "seq": seq, "start": start0}],
+    )
+    vcf = tmp_path / "case.vcf"
+    vcf.write_text(
+        "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        f"{variant.contig}\t{variant.start}\t.\t{variant.ref}\t{variant.alt}\t.\tPASS\t.\n"
+    )
+    template = str(tmp_path / "{sample_id}.normal.bam")
+
+    # 1. Both A.normal.bam (2 alt) and sample.normal.bam (1 ref) exist -> picks A.normal.bam.
+    json_out = tmp_path / "both.json"
+    isovar_protein_hypotheses.run(
+        [
+            "--sample-id", "A",
+            "--vcf", str(vcf),
+            "--genome", "GRCh37",
+            "--bam", str(tumor_bam),
+            "--normal-bam", template,
+            "--output", str(json_out),
+        ]
+    )
+    tsv_df = pd.read_csv(tmp_path / "both.tsv", sep="\t")
+    assert set(tsv_df["sample_id"]) == {"A"}
+    assert set(tsv_df["normal_rna_source"]) == {"A.normal.bam"}
+    assert set(tsv_df["num_normal_alt_reads"]) == {2}
+    assert set(tsv_df["num_normal_ref_reads"]) == {0}
+    exported = json.loads(json_out.read_text())
+    assert exported["sample_id"] == "A"
+    assert exported["events"][0]["normal_rna"]["normal_rna_source"] == "A.normal.bam"
+    assert exported["events"][0]["normal_rna"]["num_normal_alt_reads"] == 2
+    assert exported["events"][0]["normal_rna"]["num_normal_ref_reads"] == 0
+
+    # 2. Remove sample.normal.bam so only A.normal.bam remains -> still succeeds.
+    default_normal.unlink()
+    default_normal.with_suffix(".bam.bai").unlink()
+    only_tsv = tmp_path / "only_a.tsv"
+    isovar_protein_hypotheses.run(
+        [
+            "--sample-id", "A",
+            "--vcf", str(vcf),
+            "--genome", "GRCh37",
+            "--bam", str(tumor_bam),
+            "--normal-bam", template,
+            "--output", str(only_tsv),
+        ]
+    )
+    only_df = pd.read_csv(only_tsv, sep="\t")
+    assert set(only_df["normal_rna_source"]) == {"A.normal.bam"}
+    assert set(only_df["num_normal_alt_reads"]) == {2}
+
+    # 3. Also verify --normal-cram-reference expands {sample_id} with the requested --sample-id.
+    a_ref = tmp_path / "A.ref.fa"
+    a_ref.write_text(f">{tx.contig}\nACGT\n")
+    cram_out = tmp_path / "with_ref.tsv"
+    isovar_protein_hypotheses.run(
+        [
+            "--sample-id", "A",
+            "--vcf", str(vcf),
+            "--genome", "GRCh37",
+            "--bam", str(tumor_bam),
+            "--normal-bam", template,
+            "--normal-cram-reference", str(tmp_path / "{sample_id}.ref.fa"),
+            "--output", str(cram_out),
+        ]
+    )
+    cram_df = pd.read_csv(cram_out, sep="\t")
+    assert set(cram_df["normal_rna_source"]) == {a_normal.name}
+    assert set(cram_df["num_normal_alt_reads"]) == {2}

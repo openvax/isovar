@@ -251,7 +251,14 @@ class IsovarResult:
         self.nc_orf_result = nc_orf_result
         self.sv_rna_result = sv_rna_result
         self.sample_id = sample_id
-        self.library_ids = tuple(library_ids) if library_ids is not None else None
+        if library_ids is not None:
+            if isinstance(library_ids, (str, bytes)):
+                raise ValueError(
+                    f"library_ids must be a sequence of strings, not a single string: {library_ids!r}"
+                )
+            self.library_ids = tuple(library_ids)
+        else:
+            self.library_ids = None
         self.library_counts = library_counts
         self.normal_rna = normal_rna
         self.phasing_settings = phasing_settings

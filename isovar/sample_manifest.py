@@ -826,11 +826,77 @@ def run_isovar_samples(
         objects in variant order.
     """
     from .main import run_isovar
+    from .variant_library_counts import VariantLibraryCounts
 
     if isinstance(manifest, (str, os.PathLike)):
         manifest = SampleManifest.load(manifest)
     elif not isinstance(manifest, SampleManifest):
         raise TypeError(f"Expected SampleManifest or path, got {type(manifest).__name__}")
+
+    kwargs = dict(run_isovar_kwargs)
+    supplied_sample_id = kwargs.pop("sample_id", None)
+    supplied_library_ids = kwargs.pop("library_ids", None)
+    supplied_library_counts = kwargs.pop("library_counts", None)
+
+    if supplied_sample_id is not None:
+        cleaned_sid = _clean_label(supplied_sample_id, "sample_id")
+        if len(manifest.samples) > 1 or cleaned_sid != manifest.samples[0].sample_id:
+            raise ValueError(
+                f"Cannot override manifest sample_id values {manifest.sample_ids!r} "
+                f"with sample_id={supplied_sample_id!r}"
+            )
+    if supplied_library_ids is not None:
+        if isinstance(supplied_library_ids, (str, bytes)):
+            raise ValueError(
+                "library_ids must be a sequence of strings, not a single string: "
+                f"{supplied_library_ids!r}"
+            )
+        cleaned_lib_ids = tuple(_clean_label(lib_id, "library_id") for lib_id in supplied_library_ids)
+        if len(manifest.samples) > 1 or cleaned_lib_ids != manifest.samples[0].library_ids:
+            raise ValueError(
+                "Cannot override manifest library_ids with "
+                f"library_ids={supplied_library_ids!r}"
+            )
+
+    counts_by_sample: dict[str, VariantLibraryCounts] = {}
+    if supplied_library_counts is not None:
+        if isinstance(supplied_library_counts, Mapping):
+            known_sids = set(manifest.sample_ids)
+            for sid, counts in supplied_library_counts.items():
+                if sid not in known_sids:
+                    raise ValueError(
+                        f"library_counts key {sid!r} is not present in manifest samples "
+                        f"{manifest.sample_ids!r}"
+                    )
+                if counts is None:
+                    continue
+                if not isinstance(counts, VariantLibraryCounts):
+                    raise TypeError(
+                        f"library_counts[{sid!r}] must be a VariantLibraryCounts instance or None"
+                    )
+                if counts.sample_id != sid:
+                    raise ValueError(
+                        f"library_counts[{sid!r}] has mismatched sample_id {counts.sample_id!r}"
+                    )
+                counts_by_sample[sid] = counts
+        elif isinstance(supplied_library_counts, VariantLibraryCounts):
+            if len(manifest.samples) > 1:
+                raise ValueError(
+                    "Cannot reuse a single VariantLibraryCounts across multiple independent "
+                    f"samples {manifest.sample_ids!r}; pass a mapping keyed by sample_id"
+                )
+            only_sid = manifest.samples[0].sample_id
+            if supplied_library_counts.sample_id != only_sid:
+                raise ValueError(
+                    f"library_counts sample_id {supplied_library_counts.sample_id!r} disagrees "
+                    f"with manifest sample_id {only_sid!r}"
+                )
+            counts_by_sample[only_sid] = supplied_library_counts
+        else:
+            raise TypeError(
+                "library_counts must be a VariantLibraryCounts instance, a mapping of "
+                "sample_id to VariantLibraryCounts, or None"
+            )
 
     # Materialize iterable variants once so every sample sees the exact same variant set.
     if variants is not None and not isinstance(variants, (str, os.PathLike, list, tuple)):
@@ -845,11 +911,14 @@ def run_isovar_samples(
     )
     results_by_sample: OrderedDict[str, list] = OrderedDict()
     for group in manifest.samples:
+        sample_kwargs = dict(kwargs)
+        if group.sample_id in counts_by_sample:
+            sample_kwargs["library_counts"] = counts_by_sample[group.sample_id]
         results_by_sample[group.sample_id] = run_isovar(
             variants=variants,
             alignment_file=group,
             **controls.get(group.sample_id, {}),
-            **run_isovar_kwargs,
+            **sample_kwargs,
         )
     return results_by_sample
 
@@ -860,29 +929,50 @@ def sample_results_to_dataframe(results_by_sample: Mapping[str, Sequence[Any]]) 
     Prepends ``sample_id`` and ``library_ids`` columns while preserving stable
     ``variant``, ``chr``, ``pos``, ``ref``, ``alt`` and all standard
     :meth:`IsovarResult.to_record` columns for cross-sample treatment/timepoint
-    comparisons.
+    comparisons. When results carry ``library_counts``, attaches row-matched
+    whole-library denominators and RPM/FPM columns.
     """
+    from .dataframe_helpers import attach_library_counts_to_dataframe
     from .isovar_result import IsovarResult
 
     records = []
+    flat_results = []
     normal_columns = []
     for sample_id, results in results_by_sample.items():
         for result in results:
+            embedded_sample_id = getattr(result, "sample_id", None)
+            if embedded_sample_id is not None and embedded_sample_id != sample_id:
+                raise ValueError(
+                    f"Result sample_id {embedded_sample_id!r} disagrees with "
+                    f"mapping sample_id {sample_id!r}"
+                )
+            counts = getattr(result, "library_counts", None)
+            if counts is not None and counts.sample_id != sample_id:
+                raise ValueError(
+                    f"Result library_counts sample_id {counts.sample_id!r} disagrees with "
+                    f"mapping sample_id {sample_id!r}"
+                )
+            lib_ids = getattr(result, "library_ids", None)
+            if isinstance(lib_ids, (str, bytes)):
+                raise ValueError(
+                    f"Result library_ids must be a sequence of strings, not {lib_ids!r}"
+                )
             rec = result.to_record()
             if not normal_columns and getattr(result, "normal_rna", None) is not None:
                 normal_columns = list(result.normal_rna.to_record())
-            lib_ids = getattr(result, "library_ids", None)
             lib_str = ";".join(lib_ids) if lib_ids else ""
             row = OrderedDict([
-                ("sample_id", getattr(result, "sample_id", None) or sample_id),
+                ("sample_id", sample_id),
                 ("library_ids", lib_str),
             ])
             row.update(rec)
             records.append(row)
+            flat_results.append(result)
     columns = ["sample_id", "library_ids"] + list(IsovarResult.record_columns()) + normal_columns
     if not records:
         return pd.DataFrame(columns=columns)
-    return pd.DataFrame.from_records(records, columns=columns)
+    frame = pd.DataFrame.from_records(records, columns=columns)
+    return attach_library_counts_to_dataframe(frame, flat_results)
 
 
 def sample_allele_counts_to_dataframe(
