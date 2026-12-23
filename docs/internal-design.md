@@ -22,33 +22,41 @@ Isovar's inputs are one or more somatic variant call (VCF) files and a BAM file
 of aligned tumor RNA reads. These objects carry the information from one stage
 to the next:
 
-1. [`LocusRead`](https://github.com/openvax/isovar/blob/master/isovar/locus_read.py): a read overlapping a variant locus.
+1. [`VariantNomination`](https://github.com/openvax/isovar/blob/master/isovar/variant_nomination.py): an immutable,
+   uniform representation of any variant input (SNV, MNV, short indel, bounded
+   or long literal indel, symbolic structural variant, breakend, or
+   `SVSourceRecord`). `nominate_variants()` normalizes inputs once into
+   nominations carrying explicit local-locus and/or breakpoint-junction
+   reconstruction routes, preserving VCF record IDs and INFO metadata.
+2. [`LocusRead`](https://github.com/openvax/isovar/blob/master/isovar/locus_read.py): a read overlapping a variant locus.
    It keeps the quality and alignment details used for filtering (for example
    MAPQ > 0), which later stages drop.
-2. [`AlleleRead`](https://github.com/openvax/isovar/blob/master/isovar/allele_read.py): a filtered read reduced to its
+3. [`AlleleRead`](https://github.com/openvax/isovar/blob/master/isovar/allele_read.py): a filtered read reduced to its
    cDNA sequence before, at and after the variant locus.
-3. [`ReadEvidence`](https://github.com/openvax/isovar/blob/master/isovar/read_evidence.py): the `AlleleRead`s at one locus,
+4. [`ReadEvidence`](https://github.com/openvax/isovar/blob/master/isovar/read_evidence.py): the `AlleleRead`s at one locus,
    grouped into ref reads (agreeing with the reference), alt reads (agreeing
    with the mutation) and other reads (any other allele). The alt reads are
    used to determine a mutant coding sequence; the ref and other groups are kept
    for filtering.
-4. [`VariantSequence`](https://github.com/openvax/isovar/blob/master/isovar/variant_sequence.py): a longer candidate coding
+5. [`VariantSequence`](https://github.com/openvax/isovar/blob/master/isovar/variant_sequence.py): a longer candidate coding
    sequence that `VariantSequenceCreator` assembles from overlapping alt reads,
    together with the reads used to build it.
-5. [`ReferenceContext`](https://github.com/openvax/isovar/blob/master/isovar/reference_context.py): the cDNA upstream of
+6. [`ReferenceContext`](https://github.com/openvax/isovar/blob/master/isovar/reference_context.py): the cDNA upstream of
    the variant and which of the {0, +1, +2} reading frames it is translated in.
    Isovar collapses the Ensembl transcripts overlapping the locus into one or
    more of these.
-6. [`VariantORF`](https://github.com/openvax/isovar/blob/master/isovar/variant_orf.py) and
-   [`Translation`](https://github.com/openvax/isovar/blob/master/isovar/translation.py): a `VariantSequence` placed in the
-   reading frame of a `ReferenceContext`, and its translation into a protein
-   fragment.
-7. [`ProteinSequence`](https://github.com/openvax/isovar/blob/master/isovar/protein_sequence.py): distinct variant
+7. [`VariantORF`](https://github.com/openvax/isovar/blob/master/isovar/variant_orf.py),
+   [`Translation`](https://github.com/openvax/isovar/blob/master/isovar/translation.py), and `SVTranslation`: a
+   `VariantSequence` or reconstructed structural RNA path placed in the reading
+   frame of a reference transcript and translated into a protein fragment. Both
+   `Translation` and `SVTranslation` expose the same `reading_frame_keys`
+   contract for frame-diverse ranking.
+8. [`ProteinSequence`](https://github.com/openvax/isovar/blob/master/isovar/protein_sequence.py): distinct variant
    sequences and reference contexts can give the same translation, so
-   `ProteinSequenceCreator` groups equivalent `Translation` objects into one
+   `ProteinSequenceCreator` groups equivalent translations into one
    `ProteinSequence`. `TranscriptAssemblyEdit` records the transcript-relative
    edits observed in its assemblies.
-8. [`IsovarResult`](https://github.com/openvax/isovar/blob/master/isovar/isovar_result.py): a variant and the
+9. [`IsovarResult`](https://github.com/openvax/isovar/blob/master/isovar/isovar_result.py): a variant and the
    `ProteinSequence` objects associated with it, since one locus can have reads
    that assemble into several incompatible coding sequences. Protein sequences
    are ranked by the configured context/support preference, and the top one is

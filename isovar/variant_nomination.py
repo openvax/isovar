@@ -1,0 +1,658 @@
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Uniform internal representation of genomic variant nominations of any size.
+
+Small variants (SNVs, MNVs, short indels), long literal indels, symbolic SVs
+(``<DEL>``, ``<DUP>``, ``<INV>``, ``<INS>``, ``<TRA>``, ``<CNV>``), paired and
+single breakends, ``SVSourceRecord`` rows, and SV VCF paths normalize into one
+immutable :class:`VariantNomination` value object carrying explicit local-locus
+and/or breakpoint-junction reconstruction strategies.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass, field, replace
+import os
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any
+
+from varcode import ContigResolver, Variant
+from varcode.reference import infer_genome
+from varcode.structural_variant import StructuralVariant
+from varcode.sv_allele_parser import parse_symbolic_alt
+
+from .contig_resolution import resolve_reference_contig
+from .default_parameters import SV_BREAKPOINT_WINDOW
+from .file_identity import file_sha256
+from .logging import get_logger
+from .sv_source_preparation import ResolvedSVGeometry, resolve_sv_adjacencies
+from .sv_sources import SVSourceRecord, SourceProfile, parse_vcf_info, read_sv_source
+from .variant_helpers import (
+    bounded_deletion_reference,
+    literal_indel_for_junction,
+    precise_deletion_interval,
+    require_literal_variant,
+)
+
+logger = get_logger(__name__)
+
+_EMPTY_INFO: Mapping[str, Any] = MappingProxyType({})
+
+
+def resolve_nomination_genome(genome=None, reference_name=None):
+    """Resolve an explicit ``pyensembl.Genome`` object from a genome or reference name."""
+    if genome is not None:
+        if isinstance(genome, str):
+            resolved, _ = infer_genome(genome)
+            return resolved
+        return genome
+    if reference_name is not None:
+        resolved, _ = infer_genome(reference_name)
+        return resolved
+    return None
+
+
+def extract_vcf_record_ids(variants) -> dict[Any, str]:
+    """Extract non-empty VCF ID values from a ``VariantCollection`` if available."""
+    source_meta = getattr(variants, "source_to_metadata_dict", None)
+    if not isinstance(source_meta, dict):
+        return {}
+    ids: dict[Any, str] = {}
+    for entries in source_meta.values():
+        if not isinstance(entries, dict):
+            continue
+        for variant, meta in entries.items():
+            if variant in ids or not isinstance(meta, dict):
+                continue
+            raw_id = meta.get("id")
+            if isinstance(raw_id, str) and raw_id and raw_id != ".":
+                ids[variant] = raw_id
+    return ids
+
+
+def extract_vcf_record_info(variants) -> dict[Any, dict[str, Any]]:
+    """Extract raw VCF INFO dicts from a ``VariantCollection`` if available."""
+    source_meta = getattr(variants, "source_to_metadata_dict", None)
+    if not isinstance(source_meta, dict):
+        return {}
+    infos: dict[Any, dict[str, Any]] = {}
+    for entries in source_meta.values():
+        if not isinstance(entries, dict):
+            continue
+        for variant, meta in entries.items():
+            if variant in infos or not isinstance(meta, dict):
+                continue
+            raw_info = meta.get("info")
+            if isinstance(raw_info, Mapping) and raw_info:
+                infos[variant] = dict(raw_info)
+    return infos
+
+
+def indel_structural_variant(literal: Variant) -> StructuralVariant:
+    """Express a junction-eligible literal indel as retained bases for oriented junctions."""
+    edit = literal_indel_for_junction(literal)
+    if edit is None:
+        raise ValueError("Expected a junction-eligible literal indel")
+    return StructuralVariant(
+        contig=literal.contig,
+        start=edit.start0,
+        end=edit.end0,
+        sv_type="DEL" if literal.ref else "INS",
+        affected_start=edit.start0 + 1 if literal.ref else None,
+        alt_assembly=edit.alt or None,
+        genome=literal.genome,
+        normalize_contig_names=False,
+        convert_ucsc_contig_names=False,
+    )
+
+
+def wrap_structural_variant(variant, index: int, *, record_id: str | None = None) -> SVSourceRecord:
+    """Wrap a ``StructuralVariant`` or junction-eligible literal indel as an ``SVSourceRecord``."""
+    literal = None
+    if not getattr(variant, "is_structural", False):
+        literal = variant
+        variant = indel_structural_variant(literal)
+    resolved_id = (
+        record_id
+        if isinstance(record_id, str) and record_id and record_id != "."
+        else (getattr(variant, "short_description", None) or f"sv_{index}")
+    )
+    return SVSourceRecord(
+        line_number=index,
+        original_row=str(variant),
+        record_id=resolved_id,
+        state="resolved_adjacency",
+        reasons=(),
+        interpreted_alt=getattr(variant, "alt", None),
+        transformations=(),
+        pcr_validation=None,
+        caller_evidence=(),
+        coordinate_claims=(),
+        variant=variant,
+        literal_variant=literal,
+    )
+
+
+def recover_standard_unresolved_record(
+    rec: SVSourceRecord,
+    *,
+    reference_name: str,
+    genome=None,
+) -> tuple[SVSourceRecord, dict[str, Any]] | None:
+    """Recover actionable SVs (INS, TRA/CHR2, CNV, single BND, literal indels) from strict rows."""
+    if rec.state != "unresolved" or rec.variant is not None:
+        return None
+    columns = rec.original_row.split("\t")
+    if len(columns) < 8:
+        return None
+    try:
+        raw_info = parse_vcf_info(columns[7])
+        alt = rec.interpreted_alt or columns[4]
+        parsed = parse_symbolic_alt(
+            columns[0],
+            int(columns[1]),
+            columns[3],
+            alt,
+            raw_info,
+            genome=reference_name,
+            normalize_contig_names=False,
+            convert_ucsc_contig_names=False,
+        )
+    except (TypeError, ValueError):
+        return None
+    if parsed is None and set((columns[3] + alt).upper()) <= set("ACGTN"):
+        try:
+            literal = Variant(
+                columns[0],
+                int(columns[1]),
+                columns[3],
+                alt,
+                genome=genome or reference_name,
+                normalize_contig_names=False,
+                convert_ucsc_contig_names=False,
+            )
+        except ValueError:
+            return None
+        if literal_indel_for_junction(literal) is not None:
+            return replace(rec, variant=indel_structural_variant(literal), literal_variant=literal), raw_info
+    if parsed is None or not resolve_sv_adjacencies(parsed, vcf_info=raw_info).is_actionable:
+        return None
+    return replace(rec, variant=parsed), dict(raw_info)
+
+
+def local_allele_for_nomination(
+    record: SVSourceRecord,
+    geometry: ResolvedSVGeometry,
+    genome,
+    resolver: ContigResolver,
+    vcf_info: Mapping[str, Any] | None = None,
+) -> Variant | None:
+    """Recover an exact, bounded local ``Variant`` equivalent when a structural nomination permits it."""
+    variant = record.variant
+    if variant is None:
+        return None
+    if record.literal_variant is not None:
+        literal = record.literal_variant
+        return literal if len(literal.ref) <= SV_BREAKPOINT_WINDOW else None
+    if variant.sv_type not in ("DEL", "INS"):
+        return None
+    resolution = resolve_reference_contig(resolver, variant.contig)
+    if resolution.resolved_name is None:
+        return None
+    contig = resolution.resolved_name
+    if variant.sv_type == "INS":
+        info = {**(vcf_info or {}), **(variant.info or {})}
+        if (
+            info.get("imprecise")
+            or info.get("IMPRECISE")
+            or any(ci and any(ci) for ci in (variant.ci_start, variant.ci_end))
+        ):
+            return None
+        if not geometry.literal_insertion_sequence:
+            return None
+        start, ref, alt = variant.start, "", geometry.literal_insertion_sequence
+    else:
+        interval = precise_deletion_interval(variant, vcf_info)
+        if interval is None:
+            return None
+        ref = bounded_deletion_reference(genome, contig, interval)
+        if ref is None:
+            return None
+        start, alt = interval[0] + 1, ""
+    return Variant(
+        contig,
+        start,
+        ref,
+        alt,
+        genome=genome,
+        normalize_contig_names=False,
+        convert_ucsc_contig_names=False,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class VariantNomination:
+    """Uniform immutable nomination for a genomic variant of any size or representation.
+
+    Separates the caller-facing variant identity from the concrete RNA
+    reconstruction strategies that apply to it:
+
+    - ``local_variant``: exact bounded literal allele eligible for single-locus
+      allele collection and local cDNA assembly.
+    - ``structural_record`` / ``geometry``: oriented breakend, single-breakend,
+      or insertion-site geometry eligible for breakpoint-window RNA path
+      reconstruction (:func:`isovar.reconstruct_sv_rna`).
+
+    Bounded pure indels ``>= 50 bp`` carry both strategies so local assembly
+    runs first and breakpoint-window reconstruction runs if local assembly
+    yields no protein. Exact bounded symbolic deletions and sequence-resolved
+    insertions resolve their local equivalent on demand via
+    :meth:`resolve_local_variant`.
+    """
+
+    record_id: str
+    variant: Any
+    local_variant: Variant | None = None
+    structural_record: SVSourceRecord | None = None
+    geometry: ResolvedSVGeometry | None = None
+    vcf_info: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_INFO)
+    from_literal: bool = False
+
+    def __post_init__(self) -> None:
+        if self.vcf_info is None:
+            object.__setattr__(self, "vcf_info", _EMPTY_INFO)
+        elif not isinstance(self.vcf_info, MappingProxyType):
+            object.__setattr__(self, "vcf_info", MappingProxyType(dict(self.vcf_info)))
+
+    @property
+    def supports_local_assembly(self) -> bool:
+        """Whether this nomination has an upfront bounded literal allele for local assembly."""
+        return self.local_variant is not None
+
+    @property
+    def supports_junction_reconstruction(self) -> bool:
+        """Whether this nomination carries actionable breakpoint-window RNA geometry."""
+        return (
+            self.structural_record is not None
+            and self.geometry is not None
+            and self.geometry.is_actionable
+        )
+
+    @property
+    def has_dual_routes(self) -> bool:
+        """Whether both local assembly and breakpoint-window reconstruction apply."""
+        return self.supports_local_assembly and self.supports_junction_reconstruction
+
+    def resolve_local_variant(self, genome, resolver: ContigResolver) -> Variant | None:
+        """Return the bounded local ``Variant`` for this nomination, or ``None``."""
+        if self.local_variant is not None:
+            return self.local_variant
+        if self.from_literal or self.structural_record is None or self.geometry is None:
+            return None
+        return local_allele_for_nomination(
+            self.structural_record,
+            self.geometry,
+            genome,
+            resolver,
+            self.vcf_info,
+        )
+
+    @classmethod
+    def from_source_record(
+        cls,
+        record: SVSourceRecord,
+        *,
+        vcf_info: Mapping[str, Any] | None = None,
+        from_literal: bool | None = None,
+    ) -> VariantNomination:
+        """Build a :class:`VariantNomination` from an ``SVSourceRecord``."""
+        geometry = resolve_sv_adjacencies(record.variant, vcf_info=vcf_info)
+        literal = record.literal_variant
+        is_literal = (literal is not None) if from_literal is None else bool(from_literal)
+        bounded_local = (
+            literal if literal is not None and len(literal.ref) <= SV_BREAKPOINT_WINDOW else None
+        )
+        return cls(
+            record_id=record.record_id,
+            variant=literal if literal is not None else record.variant,
+            local_variant=bounded_local,
+            structural_record=record,
+            geometry=geometry,
+            vcf_info=vcf_info or _EMPTY_INFO,
+            from_literal=is_literal,
+        )
+
+
+def infer_variant_genome(variant, resolved_genome, ref_name):
+    """Fill in ``resolved_genome`` and ``ref_name`` from ``variant`` if not already known."""
+    if resolved_genome is None and getattr(variant, "genome", None) is not None:
+        resolved_genome = variant.genome
+        ref_name = ref_name or getattr(resolved_genome, "reference_name", None)
+    elif resolved_genome is None and getattr(variant, "reference_name", None):
+        ref_name = ref_name or variant.reference_name
+        resolved_genome = resolve_nomination_genome(None, ref_name)
+    return resolved_genome, ref_name
+
+
+def nominate_sv_inputs(
+    sv_variants,
+    *,
+    genome=None,
+    reference_name=None,
+    sv_source_profile: SourceProfile = "standard",
+    record_ids: Mapping[Any, str] | None = None,
+    record_info: Mapping[Any, Mapping[str, Any]] | None = None,
+) -> tuple[tuple[VariantNomination, ...], Any]:
+    """Normalize SV inputs (VCF paths, ``SVSourceRecord``, ``StructuralVariant``, large indels).
+
+    Parameters
+    ----------
+    sv_variants : str, Path, SVSourceRecord, Variant, iterable, or None
+        Structural variants, pure literal indels of at least 50 bases with a
+        retained left anchor, ``SVSourceRecord`` objects, or SV VCF paths.
+    genome : pyensembl.Genome or str or None
+        Genome context used to infer ``reference_name`` when loading VCFs.
+    reference_name : str or None
+        Explicit reference assembly name (e.g. ``"GRCh38"``). Required when
+        loading an SV VCF without a ``genome``.
+    sv_source_profile : str
+        Source profile passed to :func:`isovar.read_sv_source` (default ``"standard"``).
+    record_ids : Mapping[Any, str] or None
+        Optional mapping from variant objects to original VCF record IDs.
+    record_info : Mapping[Any, Mapping[str, Any]] or None
+        Optional mapping from variant objects to raw VCF INFO dicts.
+
+    Returns
+    -------
+    tuple[tuple[VariantNomination, ...], pyensembl.Genome | None]
+        Actionable nominations in input order and the resolved genome.
+    """
+    if sv_variants is None:
+        return (), resolve_nomination_genome(genome, reference_name)
+
+    resolved_genome = resolve_nomination_genome(genome, reference_name)
+    ref_name = reference_name or (
+        getattr(resolved_genome, "reference_name", None) if resolved_genome is not None else None
+    )
+
+    merged_ids = extract_vcf_record_ids(sv_variants)
+    if record_ids:
+        merged_ids.update(record_ids)
+    merged_info = extract_vcf_record_info(sv_variants)
+    if record_info:
+        merged_info.update({k: dict(v) for k, v in record_info.items()})
+
+    if isinstance(sv_variants, (str, os.PathLike, SVSourceRecord, Variant)):
+        items = [sv_variants]
+    else:
+        items = list(sv_variants)
+
+    nominations: list[VariantNomination] = []
+    for idx, item in enumerate(items, 1):
+        if isinstance(item, (str, os.PathLike)):
+            path = Path(item)
+            if ref_name is None:
+                raise ValueError(
+                    f"Loading SV VCF {path} requires a genome or reference_name "
+                    "(pass --genome or supply small variants with a genome)."
+                )
+            loaded = read_sv_source(
+                path,
+                sha256=file_sha256(path),
+                reference_name=ref_name,
+                profile=sv_source_profile,
+            )
+            unresolved = 0
+            for rec in loaded:
+                if rec.variant is None:
+                    if sv_source_profile == "standard":
+                        recovered = recover_standard_unresolved_record(
+                            rec, reference_name=ref_name, genome=resolved_genome
+                        )
+                        if recovered is not None:
+                            rec_obj, raw_info = recovered
+                            nominations.append(
+                                VariantNomination.from_source_record(rec_obj, vcf_info=raw_info)
+                            )
+                            continue
+                    unresolved += 1
+                    continue
+                nominations.append(VariantNomination.from_source_record(rec))
+            if unresolved:
+                logger.warning("Skipped %d unresolved SV record(s) from %s", unresolved, path)
+        elif isinstance(item, SVSourceRecord):
+            if item.variant is None:
+                logger.warning("Skipping unresolved SVSourceRecord %s (%s)", item.record_id, item.state)
+                continue
+            item_info = merged_info.get(item) or merged_info.get(item.variant)
+            resolved_genome, ref_name = infer_variant_genome(item.variant, resolved_genome, ref_name)
+            nominations.append(VariantNomination.from_source_record(item, vcf_info=item_info))
+        elif getattr(item, "is_structural", False) or literal_indel_for_junction(item) is not None:
+            item_info = merged_info.get(item)
+            wrapped = wrap_structural_variant(item, idx, record_id=merged_ids.get(item))
+            geometry = resolve_sv_adjacencies(wrapped.variant, vcf_info=item_info)
+            if not geometry.is_actionable:
+                logger.warning(
+                    "Skipping unresolved structural variant %s (%s)%s",
+                    getattr(item, "short_description", item),
+                    getattr(item, "sv_type", "SV"),
+                    ". Use isovar cpx-rna to inspect flanking exons"
+                    if getattr(item, "sv_type", None) == "CPX"
+                    else "",
+                )
+                continue
+            resolved_genome, ref_name = infer_variant_genome(item, resolved_genome, ref_name)
+            nominations.append(
+                VariantNomination(
+                    record_id=wrapped.record_id,
+                    variant=item,
+                    local_variant=(
+                        item
+                        if wrapped.literal_variant is not None
+                        and len(wrapped.literal_variant.ref) <= SV_BREAKPOINT_WINDOW
+                        else None
+                    ),
+                    structural_record=wrapped,
+                    geometry=geometry,
+                    vcf_info=item_info or _EMPTY_INFO,
+                    from_literal=wrapped.literal_variant is not None,
+                )
+            )
+        else:
+            raise ValueError(
+                "sv_variants entries must be structural variants, large indels, SVSourceRecord, or VCF paths; "
+                f"got {type(item).__name__}: {item!r}"
+            )
+
+    if resolved_genome is None and ref_name is not None:
+        resolved_genome = resolve_nomination_genome(None, ref_name)
+    return tuple(nominations), resolved_genome
+
+
+def nominate_variants(
+    variants=None,
+    *,
+    sv_variants=None,
+    genome=None,
+    reference_name=None,
+    sv_source_profile: SourceProfile = "standard",
+    record_ids: Mapping[Any, str] | None = None,
+    record_info: Mapping[Any, Mapping[str, Any]] | None = None,
+) -> tuple[tuple[VariantNomination, ...], Any]:
+    """Normalize any mix of small variants, large literal indels, and SVs into uniform nominations.
+
+    Parameters
+    ----------
+    variants : iterable of Variant or StructuralVariant, optional
+        Primary variant inputs (including mixed ``VariantCollection`` objects
+        loaded with ``parse_structural_variants=True``).
+    sv_variants : str, Path, SVSourceRecord, Variant, iterable, or None
+        Additional structural-variant inputs (VCF paths, records, or variants).
+    genome : pyensembl.Genome or str or None
+        Optional explicit genome overriding inference from the variants.
+    reference_name : str or None
+        Optional assembly name when loading SV VCF paths without a genome.
+    sv_source_profile : str
+        Source profile for SV VCF loading (default ``"standard"``).
+    record_ids, record_info : Mapping or None
+        Optional VCF record ID and INFO metadata overrides.
+
+    Returns
+    -------
+    tuple[tuple[VariantNomination, ...], pyensembl.Genome | None]
+        Ordered :class:`VariantNomination` objects and the resolved genome.
+    """
+    resolved_genome = resolve_nomination_genome(genome, reference_name)
+    ref_name = reference_name or (
+        getattr(resolved_genome, "reference_name", None) if resolved_genome is not None else None
+    )
+
+    primary_ids = extract_vcf_record_ids(variants)
+    if record_ids:
+        primary_ids.update(record_ids)
+    primary_info = extract_vcf_record_info(variants)
+    if record_info:
+        primary_info.update({k: dict(v) for k, v in record_info.items()})
+
+    nominations: list[VariantNomination] = []
+    for idx, item in enumerate(() if variants is None else variants, 1):
+        if getattr(item, "is_structural", False):
+            item_info = primary_info.get(item)
+            wrapped = wrap_structural_variant(item, idx, record_id=primary_ids.get(item))
+            geometry = resolve_sv_adjacencies(wrapped.variant, vcf_info=item_info)
+            if not geometry.is_actionable:
+                logger.warning(
+                    "Skipping unresolved structural variant %s (%s)%s",
+                    getattr(item, "short_description", item),
+                    getattr(item, "sv_type", "SV"),
+                    ". Use isovar cpx-rna to inspect flanking exons"
+                    if getattr(item, "sv_type", None) == "CPX"
+                    else "",
+                )
+                continue
+            resolved_genome, ref_name = infer_variant_genome(item, resolved_genome, ref_name)
+            nominations.append(
+                VariantNomination(
+                    record_id=wrapped.record_id,
+                    variant=item,
+                    local_variant=None,
+                    structural_record=wrapped,
+                    geometry=geometry,
+                    vcf_info=item_info or _EMPTY_INFO,
+                    from_literal=False,
+                )
+            )
+            continue
+
+        edit = literal_indel_for_junction(item)
+        if edit is not None:
+            item_info = primary_info.get(item)
+            wrapped = wrap_structural_variant(item, idx, record_id=primary_ids.get(item))
+            geometry = resolve_sv_adjacencies(wrapped.variant, vcf_info=item_info)
+            bounded_local = item if (edit.end0 - edit.start0) <= SV_BREAKPOINT_WINDOW else None
+            if bounded_local is not None:
+                require_literal_variant(item)
+            resolved_genome, ref_name = infer_variant_genome(item, resolved_genome, ref_name)
+            nominations.append(
+                VariantNomination(
+                    record_id=wrapped.record_id,
+                    variant=item,
+                    local_variant=bounded_local,
+                    structural_record=wrapped if geometry.is_actionable else None,
+                    geometry=geometry if geometry.is_actionable else None,
+                    vcf_info=item_info or _EMPTY_INFO,
+                    from_literal=True,
+                )
+            )
+            continue
+
+        require_literal_variant(item)
+        resolved_genome, ref_name = infer_variant_genome(item, resolved_genome, ref_name)
+        item_id = primary_ids.get(item) or getattr(item, "short_description", None) or f"variant_{idx}"
+        nominations.append(
+            VariantNomination(
+                record_id=item_id,
+                variant=item,
+                local_variant=item,
+                structural_record=None,
+                geometry=None,
+                vcf_info=primary_info.get(item) or _EMPTY_INFO,
+                from_literal=True,
+            )
+        )
+
+    if sv_variants is not None:
+        sv_nominations, sv_genome = nominate_sv_inputs(
+            sv_variants,
+            genome=resolved_genome,
+            reference_name=ref_name,
+            sv_source_profile=sv_source_profile,
+            record_ids=record_ids,
+            record_info=record_info,
+        )
+        nominations.extend(sv_nominations)
+        if resolved_genome is None:
+            resolved_genome = sv_genome
+
+    if resolved_genome is None and ref_name is not None:
+        resolved_genome = resolve_nomination_genome(None, ref_name)
+    return tuple(nominations), resolved_genome
+
+
+def load_sv_source_records(
+    sv_variants,
+    *,
+    genome=None,
+    reference_name=None,
+    sv_source_profile: SourceProfile = "standard",
+    record_ids: Mapping[Any, str] | None = None,
+    record_info: Mapping[Any, Mapping[str, Any]] | None = None,
+) -> tuple[tuple[SVSourceRecord, ...], Any]:
+    """Normalize SV inputs (VCF paths, ``SVSourceRecord``, or ``StructuralVariant``) into resolved records.
+
+    Parameters
+    ----------
+    sv_variants : str, Path, SVSourceRecord, Variant, iterable, or None
+        VCF paths, resolved records, structural variants or pure literal
+        indels of at least 50 bases with a retained left anchor.
+    genome : pyensembl.Genome or str or None
+        Genome context used to infer ``reference_name`` when loading VCFs.
+    reference_name : str or None
+        Explicit reference assembly name (e.g. ``"GRCh38"``). Required when
+        loading an SV VCF without a ``genome``.
+    sv_source_profile : str
+        Source profile passed to :func:`isovar.read_sv_source` (default ``"standard"``).
+    record_ids : Mapping[Any, str] or None
+        Optional mapping from ``StructuralVariant`` to its original VCF record ID.
+    record_info : Mapping[Any, Mapping[str, Any]] or None
+        Optional mapping from ``StructuralVariant`` to its original VCF INFO dict.
+
+    Returns
+    -------
+    tuple[tuple[SVSourceRecord, ...], pyensembl.Genome | None]
+        Resolved ``SVSourceRecord`` objects and resolved ``genome``.
+    """
+    nominations, resolved_genome = nominate_sv_inputs(
+        sv_variants,
+        genome=genome,
+        reference_name=reference_name,
+        sv_source_profile=sv_source_profile,
+        record_ids=record_ids,
+        record_info=record_info,
+    )
+    records = tuple(
+        n.structural_record for n in nominations if n.structural_record is not None
+    )
+    return records, resolved_genome

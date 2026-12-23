@@ -88,8 +88,11 @@ def protein_reading_frame_keys(protein_sequence):
     """
     keys = set()
     for translation in getattr(protein_sequence, "translations", ()) or ():
+        explicit_keys = getattr(translation, "reading_frame_keys", None)
+        if explicit_keys is not None:
+            keys.update(explicit_keys)
+            continue
         if getattr(translation, "is_sv_translation", False):
-            keys.update(getattr(translation, "reading_frame_keys", ()))
             continue
         context = getattr(translation, "reference_context", None)
         if context is None:

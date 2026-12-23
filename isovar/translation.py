@@ -17,8 +17,13 @@ translations.
 """
 
 
+from dataclasses import dataclass
+from typing import Any
+
+from .common import normalize_base0_range_indices
 from .logging import get_logger
 from .translation_key import TranslationKey
+from .value_object import ValueObject
 
 
 logger = get_logger(__name__)
@@ -161,6 +166,20 @@ class Translation(TranslationKey):
         """
         return self.variant_orf.variant_cdna_interval_end
 
+    @property
+    def reading_frame_keys(self) -> tuple:
+        """Distinct ``(strand, reference_codon_phase, translation_table)`` keys for this translation."""
+        context = self.reference_context
+        if context is None:
+            return ()
+        seq_before = getattr(context, "sequence_before_variant_locus", None)
+        codon_offset = getattr(context, "offset_to_first_complete_codon", None)
+        if seq_before is None or codon_offset is None:
+            return ()
+        strand = getattr(context, "strand", None)
+        table = getattr(context, "translation_table", 1)
+        return ((strand, (len(seq_before) - codon_offset) % 3, table),)
+
     def as_translation_key(self):
         """
         Project Translation object or any other derived class into just a
@@ -170,5 +189,81 @@ class Translation(TranslationKey):
         return TranslationKey(**{
             name: getattr(self, name)
             for name in TranslationKey._fields})
+
+
+@dataclass(frozen=True, slots=True)
+class SVReferenceContext:
+    """Minimal transcript context for an SV-derived ``ProteinSequence``."""
+
+    transcripts: tuple[Any, ...]
+
+
+class SVTranslation(TranslationKey):
+    """Canonical-frame or exploratory RNA-path translation compatible with ``ProteinSequence``.
+
+    Exposes the shared :class:`TranslationKey` / ``ProteinSequence`` contract
+    (``amino_acids``, ``cdna_sequence``, ``reads``, ``reference_context``,
+    ``reading_frame_keys``) while preserving SV event and junction-departure
+    provenance.
+    """
+
+    __slots__ = [
+        "cdna_sequence",
+        "reads",
+        "reference_context",
+        "num_mismatches_before_variant",
+        "num_mismatches_after_variant",
+        "event_id",
+        "view_id",
+        "path_id",
+        "departure_relations",
+        "source_kind",
+        "is_sv_translation",
+        "reading_frame_keys",
+    ]
+
+    def __init__(
+        self,
+        *,
+        amino_acids,
+        contains_mutation,
+        mutation_start_idx,
+        mutation_end_idx,
+        ends_with_stop_codon,
+        frameshift,
+        cdna_sequence,
+        reads,
+        reference_context,
+        event_id,
+        view_id,
+        path_id,
+        departure_relations=(),
+        source_kind="sv_rna_annotated",
+        reading_frame_keys=(),
+    ):
+        mutation_start_idx, mutation_end_idx = normalize_base0_range_indices(
+            mutation_start_idx, mutation_end_idx, len(amino_acids)
+        )
+        ValueObject.__init__(
+            self,
+            amino_acids=amino_acids,
+            contains_mutation=contains_mutation,
+            mutation_start_idx=mutation_start_idx,
+            mutation_end_idx=mutation_end_idx,
+            ends_with_stop_codon=ends_with_stop_codon,
+            frameshift=frameshift,
+            cdna_sequence=cdna_sequence,
+            reads=tuple(reads),
+            reference_context=reference_context,
+            num_mismatches_before_variant=0,
+            num_mismatches_after_variant=0,
+            event_id=event_id,
+            view_id=view_id,
+            path_id=path_id,
+            departure_relations=tuple(departure_relations),
+            source_kind=source_kind,
+            is_sv_translation=True,
+            reading_frame_keys=tuple(sorted(set(reading_frame_keys))),
+        )
 
 

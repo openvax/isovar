@@ -34,8 +34,8 @@ _CALLER_COORDINATES = re.compile(
     r'(?P<contig>[^:]+):(?P<position>\d+)-(?P<mate_contig>[^:]+):(?P<mate_position>\d+)(?:_\d+)?$')
 
 
-def _info(column: str) -> dict[str, str | bool]:
-    """Preserve INFO values literally; reject ambiguous repeated keys."""
+def parse_vcf_info(column: str) -> dict[str, str | bool]:
+    """Preserve VCF INFO values literally; reject empty or repeated keys."""
     fields: dict[str, str | bool] = {}
     for entry in () if column == '.' else column.split(';'):
         key, separator, value = entry.partition('=')
@@ -150,7 +150,7 @@ def _interpret_row(line: str, number: int, profile: SourceProfile, reference_nam
     try:
         if len(columns) < 8 or not columns[0] or int(columns[1]) < 1:
             raise ValueError('SV source rows require eight fields and a positive VCF POS')
-        info = _info(columns[7])
+        info = parse_vcf_info(columns[7])
         pcr, evidence, claims = _metadata(info)
         interpreted_alt = columns[4]
         if profile == 'colo829_paulin_paz_v2' and interpreted_alt == '<BND>':

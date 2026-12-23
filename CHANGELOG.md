@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.28.0
+
+- Introduce `VariantNomination` and `nominate_variants` (`isovar.variant_nomination`) as one immutable internal representation for variants of any size (SNVs, MNVs, short indels, bounded and long literal indels, symbolic structural variants, breakends, `SVSourceRecord` entries, and SV VCF paths), eliminating duplicate VCF ID/INFO extraction and ad-hoc small-variant vs SV partitioning across `run_isovar` and CLI entrypoints.
+- Move `SVTranslation` and `SVReferenceContext` into `isovar.translation` alongside `Translation`, add a shared `reading_frame_keys` property on `Translation`, and extract unmapped-read rescue target/path construction into `isovar.rescue_paths`.
+- Slim `isovar.sv_integration` into a focused orchestration bridge over `VariantNomination` with public non-private functions (`reconstruct_nomination`, `run_nomination_junctions`, `iter_nomination_proteins`, `limit_sv_proteins`, `group_and_rank_sv_proteins`, `reconstruct_literal_sv_allele`).
+
 ## 2.27.0
 
 - Screen terminal soft clips before default SV reconstruction. Poly(A/T) clips alone could create insertion support and spurious protein extensions. Preserve aligned sequence and report screened clips per SV view (#920).
