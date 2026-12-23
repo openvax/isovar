@@ -352,7 +352,13 @@ def rescued_junction_paths(rescued, targets, refs, event_reads, budget, max_path
                     annotated=False,
                     direct_support=dict(
                         reads=len(reads),
-                        fragments=len({r.source_alignments[0][0][:2] for r in reads}),
+                        fragments=len(
+                            {
+                                seg_id[:2]
+                                for r in reads
+                                for seg_id, _ in (r.source_alignments or ())
+                            }
+                        ),
                     ),
                 )
             ],
