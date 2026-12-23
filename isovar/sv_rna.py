@@ -23,7 +23,7 @@ from hashlib import sha256
 from typing import TYPE_CHECKING, Any
 
 from .read_identity import sam_record_id
-from .rna_observation import ObservationIndex, alignment_gaps
+from .rna_observation import ObservationIndex, admits_soft_clips, alignment_gaps
 from .rna_observation import RnaObservation as RnaObservation
 from .rna_path_assembly import extend_path_both_directions, supported_alternatives
 from .rna_path_geometry import interval_contains, merge_intervals
@@ -117,11 +117,16 @@ class _SvConfig:
     max_evidence_groups: Any
     library_index: Any
     read_filter_identity: Any
+    include_screened_soft_clips: bool = False
     budget: SVSearchBudget | None = None
 
     def check_budget(self):
         if self.budget is not None:
             self.budget.check()
+
+    @property
+    def admits_soft_clips(self) -> bool:
+        return admits_soft_clips(self.read_collector, self.include_screened_soft_clips)
 
     @property
     def thresholds(self) -> tuple[int, float, float]:
@@ -167,6 +172,7 @@ class _SvConfig:
             max_orf_candidates=self.max_orf_candidates,
             inclusion=dict(self.inclusion_thresholds),
             read_collection=self.read_collector.collection_parameters(),
+            **(dict(include_screened_soft_clips=True) if self.include_screened_soft_clips else {}),
         )
 
 
@@ -272,6 +278,8 @@ def _validate_sv_rna_inputs(config: _SvConfig) -> _SvConfig:
         raise ValueError("include_retained_introns must be a boolean")
     if type(config.exon_anchored_clips) is not bool:
         raise ValueError("exon_anchored_clips must be a boolean")
+    if type(config.include_screened_soft_clips) is not bool:
+        raise ValueError("include_screened_soft_clips must be a boolean")
     references = tuple(config.references)
     if any(not isinstance(r, FusionReference) or r.reference_name != config.reference_name
            for r in references):
@@ -279,12 +287,16 @@ def _validate_sv_rna_inputs(config: _SvConfig) -> _SvConfig:
     if len({(r.annotation, r.transcript_id) for r in references}) != len(references):
         raise ValueError("Duplicate reference transcript identity")
     collector = ReadCollector() if config.read_collector is None else config.read_collector
-    if config.exon_anchored_clips and (not references or not collector.use_soft_clipped_bases):
+    if config.exon_anchored_clips and (
+            not references or not admits_soft_clips(collector, config.include_screened_soft_clips)):
         raise ValueError("Exon-anchored clips require reference models and soft-clipped bases")
-    config.peptide_lengths = lengths
-    config.references = references
-    config.read_collector = collector
-    return config
+    return replace(
+        config,
+        peptide_lengths=lengths,
+        references=references,
+        read_collector=collector,
+        regions=tuple(config.regions) if config.dense_support else config.regions,
+    )
 
 
 def _collect_inclusion_splices(store: SvObservationStore, config: _SvConfig):
@@ -421,11 +433,17 @@ def _collect_sv_observations(bam, config: _SvConfig) -> _SvCollected:
     header = ({"headers_by_library": bam.headers_by_library}
               if hasattr(bam, "headers_by_library") else bam.header.to_dict())
     store = SvObservationStore(
-        records, config.read_collector, config.max_extension_segments,
-        header, config.sample_id, config.source, budget=config.budget,
+        records,
+        config.read_collector,
+        config.max_extension_segments,
+        header,
+        config.sample_id,
+        config.source,
+        budget=config.budget,
+        include_screened_soft_clips=config.include_screened_soft_clips,
+        sequence_overlaps=config.exon_anchored_clips,
+        track_insertions=event.is_insertion,
     )
-    store.sequence_overlaps = config.exon_anchored_clips
-    store.track_insertions = event.is_insertion
     now, lazy, competing = store.classify(
         event, annotated, anchored,
         exonic if config.exon_anchored_clips else None,
@@ -445,11 +463,17 @@ def _collect_sv_observations(bam, config: _SvConfig) -> _SvCollected:
         if len(extended) > len(records):
             records = extended
             store = SvObservationStore(
-                records, config.read_collector, config.max_extension_segments,
-                header, config.sample_id, config.source, budget=config.budget,
+                records,
+                config.read_collector,
+                config.max_extension_segments,
+                header,
+                config.sample_id,
+                config.source,
+                budget=config.budget,
+                include_screened_soft_clips=config.include_screened_soft_clips,
+                sequence_overlaps=config.exon_anchored_clips,
+                track_insertions=event.is_insertion,
             )
-            store.sequence_overlaps = config.exon_anchored_clips
-            store.track_insertions = event.is_insertion
             now, lazy, competing = store.classify(
                 event, annotated, anchored,
                 exonic if config.exon_anchored_clips else None,
@@ -836,6 +860,7 @@ def reconstruct_sv_rna(bam, *, event_id, reference_name, donor, acceptor, region
                        inclusion_mapq_255_is_unique=SV_INCLUSION_MAPQ_255_IS_UNIQUE,
                        dense_support=False, scratch_dir=None, max_evidence_groups=None,
                        library_index: "RnaLibraryIndex | None" = None, read_filter_identity: str | None = None,
+                       include_screened_soft_clips: bool = False,
                        budget: SVSearchBudget | None = None):
     """Reconstruct RNA paths for one nominated, oriented DNA adjacency.
 
@@ -995,12 +1020,12 @@ def reconstruct_sv_rna(bam, *, event_id, reference_name, donor, acceptor, region
         inclusion_mapq_255_is_unique=inclusion_mapq_255_is_unique,
         dense_support=dense_support, scratch_dir=scratch_dir,
         max_evidence_groups=max_evidence_groups,
-        library_index=library_index, read_filter_identity=read_filter_identity, budget=budget,
+        library_index=library_index, read_filter_identity=read_filter_identity,
+        include_screened_soft_clips=include_screened_soft_clips, budget=budget,
     ))
     if config.dense_support:
         from .sv_rna_dense import reconstruct_dense_sv_rna
 
-        config.regions = tuple(config.regions)
         return reconstruct_dense_sv_rna(bam, config)
     return discover_sv_rna(bam, config)
 

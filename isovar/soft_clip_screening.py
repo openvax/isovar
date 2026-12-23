@@ -118,6 +118,15 @@ def poly_a_tail_length(edge: str, base: str = "A") -> int:
     return best
 
 
+def is_poly_at_tail(edge: str) -> bool:
+    """Return True if an outer-to-anchor clip segment is a poly(A) or poly(T) tail."""
+    if not edge:
+        return False
+    if edge[0] in "AT" and edge.count(edge[0]) == len(edge):
+        return True
+    return bool(poly_a_tail_length(edge, "A") or poly_a_tail_length(edge, "T"))
+
+
 def trim_poly_at_tail(clip: str, *, side: str) -> tuple[int, int]:
     """Return retained bounds after screening the outer A or T tail."""
     n = len(clip)

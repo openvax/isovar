@@ -1296,7 +1296,7 @@ def test_unavailable_local_allele_never_queries_deleted_sequence(monkeypatch, kw
     assert sv_integration._local_allele(record, resolve_sv_adjacencies(call), genome, resolver, {}) is None
 
 
-@pytest.mark.parametrize("clip", ["A" * 6, "A" * 24, "T" * 24, "AAAC" + "A" * 16, "A" * 12 + "C" + "A" * 10])
+@pytest.mark.parametrize("clip", ["A" * 4, "A" * 6, "A" * 24, "T" * 24, "AAAC" + "A" * 16, "A" * 12 + "C" + "A" * 10])
 def test_default_sv_discovery_cannot_translate_a_tail_alone(tmp_path, monkeypatch, clip):
     genome, *_ = _make_single_contig_multi_exon_genome()
     monkeypatch.setattr(StructuralVariant, "effects", lambda self: [])
@@ -1309,10 +1309,22 @@ def test_default_sv_discovery_cannot_translate_a_tail_alone(tmp_path, monkeypatc
                 f"r{i}\t0\t1\t1001\t60\t30M{len(clip)}S\t*\t0\t0\t{seq}\t{'I' * len(seq)}\tRG:Z:a", header)
 
     bam = _write_bam_from_segments(tmp_path, "tail", ["1"], reads)
+    collector = ReadCollector()
     kwargs = dict(variants=[variant], alignment_file=str(bam), nc_orf_catalog=None)
-    result, = run_isovar(**kwargs)
+    result, = run_isovar(**kwargs, read_collector=collector)
+    assert not collector.use_soft_clipped_bases
     assert result.num_alt_fragments == 0 and result.top_protein_sequence is None
     assert any(v["read_path_notes"].get("poly_a_or_t_clip_screened") == 3 for v in result.sv_rna_result["views"])
+    for view in result.sv_rna_result["views"]:
+        policy = view["parameters"]["read_collection"]
+        assert policy["soft_clip_policy"] == "screened"
+        assert policy["use_soft_clipped_bases"] is False
+        assert view["parameters"]["include_screened_soft_clips"] is True
+        replay_collector = ReadCollector.from_dict(
+            {k: v for k, v in policy.items() if k not in ("read_end_profile_sha256", "custom_read_filter")}
+        )
+        assert replay_collector.soft_clip_policy == "screened"
+        assert replay_collector.use_soft_clipped_bases is False
     raw, = run_isovar(**kwargs, read_collector=ReadCollector(soft_clip_policy="keep"))
     assert raw.num_alt_fragments == 3 and raw.top_protein_sequence is not None
 
@@ -1321,13 +1333,18 @@ def test_reciprocal_placement_preserves_genomic_a_rich_sequence():
     from collections import Counter
     from isovar.read_identity import segment_identity
     from isovar.rna_observation import build_segment_observations
-    from isovar.sv_integration import _sv_read_collector_for_sv_rna
 
     bases = DONOR_DNA + "A" * 24
     reads = aligned("linked", bases, [("1", 1000+i, "+") for i in range(30)] +
                     [("2", 2000+i, "+") for i in range(24)])
     collector = ReadCollector()
     observations = build_segment_observations(
-        segment_identity(reads[0]), reads, _sv_read_collector_for_sv_rna(collector), Counter(), {})
+        segment_identity(reads[0]),
+        reads,
+        collector,
+        Counter(),
+        {},
+        include_screened_soft_clips=True,
+    )
     assert not collector.use_soft_clipped_bases
     assert any(o.sequence == bases and all(o.positions) for o in observations)

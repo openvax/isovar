@@ -24,6 +24,7 @@ from .rna_evidence import rna_support
 from .rna_library import original_library_context
 from .rna_observation import (
     ObservationGeometryCache,
+    admits_soft_clips,
     build_segment_observations,
 )
 from .rna_path_assembly import SEQUENCE_BRIDGE_BASES
@@ -70,10 +71,10 @@ def _exonic(references):
     return lambda position: interval_contains(spans.get((position[0], position[2]), ()), position[1])
 
 
-def _priority(records, collector, event, annotated, exonic=None):
+def _priority(records, collector, event, annotated, exonic=None, *, include_screened_soft_clips=False):
     """Placed joins, breakpoint/exon clips, other joins, then context."""
     clip = exon_clip = False
-    possible_clip = collector.use_soft_clipped_bases and any(
+    possible_clip = admits_soft_clips(collector, include_screened_soft_clips) and any(
         has_breakpoint_clip(read, [(b.contig, b.position) for b in (event.donor, event.acceptor) if b is not None])
         for read in records)
     possible_exon_clip = exonic is not None and any(
@@ -81,7 +82,15 @@ def _priority(records, collector, event, annotated, exonic=None):
     if len(records) > 1 or possible_clip or possible_exon_clip:
         # Actual supplementary/alternative records stay together. An SA hint
         # alone neither raises priority nor fabricates its missing record.
-        store = SvObservationStore(records, collector, 1, {}, '', '')
+        store = SvObservationStore(
+            records,
+            collector,
+            1,
+            {},
+            '',
+            '',
+            include_screened_soft_clips=include_screened_soft_clips,
+        )
         for identity in store.groups:
             for o in store.build(identity):
                 clip |= bool(event.clips(o.positions, len(o.sequence)))
@@ -143,7 +152,11 @@ def _select(groups, db, options, collector, spans, event, annotated, exonic):
             cacheable = len(records) <= 6
             cached = priorities.get(signature) if cacheable else None
             if cached is None:
-                priority = _priority(records, collector, event, annotated, exonic)
+                priority = (
+                    _priority(records, collector, event, annotated, exonic, include_screened_soft_clips=True)
+                    if options['include_screened_soft_clips']
+                    else _priority(records, collector, event, annotated, exonic)
+                )
                 cursor = db.execute('INSERT OR IGNORE INTO alleles (priority, signature, structure) VALUES (?, ?, ?)',
                                     (priority, signature, structure))
                 group_id = (cursor.lastrowid if cursor.rowcount else db.execute(
@@ -212,7 +225,7 @@ def _select_group_representatives(groups, db, options):
         initial_representatives_per_group=options['min_alternative_fragments'])
 
 
-def _may_support(template, joins, collector, event, exonic=None):
+def _may_support(template, joins, collector, event, exonic=None, *, include_screened_soft_clips=False):
     """Conservative CIGAR screen: false positives are built and checked normally.
 
     Mates never form a split read. More than one actual record of a segment
@@ -224,7 +237,7 @@ def _may_support(template, joins, collector, event, exonic=None):
         if identity in identities:
             return True
         identities.add(identity)
-        if collector.use_soft_clipped_bases and has_breakpoint_clip(
+        if admits_soft_clips(collector, include_screened_soft_clips) and has_breakpoint_clip(
                 read, [(b.contig, b.position) for b in (event.donor, event.acceptor) if b is not None]):
             return True
         if exonic is not None and has_exon_clip(read, exonic, SEQUENCE_BRIDGE_BASES):
@@ -267,7 +280,11 @@ def _support(groups, result, collector, event, annotated, options, exonic=None):
     for template in groups.templates(regions) if result['paths'] else ():
         if not any(_overlaps_placements(read, placements.get(read.reference_name, ())) for read in template):
             continue
-        if not _may_support(template, joins, collector, event, clip_exonic):
+        if not (
+            _may_support(template, joins, collector, event, clip_exonic, include_screened_soft_clips=True)
+            if options['include_screened_soft_clips']
+            else _may_support(template, joins, collector, event, clip_exonic)
+        ):
             continue
         members = defaultdict(list)
         # Share overlapping coordinates without accumulating an input-wide
@@ -276,8 +293,20 @@ def _support(groups, result, collector, event, annotated, options, exonic=None):
             intern.clear()
         for read in template:
             members[segment_identity(read)].append(read)
-        observations = [o for identity, records in members.items()
-                        for o in build_segment_observations(identity, records, collector, reasons, intern, geometry_cache)]
+        observations = [
+            o
+            for identity, records in members.items()
+            for o in (
+                build_segment_observations(
+                    identity, records, collector, reasons, intern, geometry_cache,
+                    include_screened_soft_clips=True,
+                )
+                if options['include_screened_soft_clips']
+                else build_segment_observations(
+                    identity, records, collector, reasons, intern, geometry_cache
+                )
+            )
+        ]
         matched = set()
         if clip_seeds:
             for observation in observations:
@@ -312,11 +341,23 @@ def _support(groups, result, collector, event, annotated, options, exonic=None):
     del geometry_cache
     # Only output metadata persists. Parents and mates resolve from the original
     # disk-backed input, including records outside every candidate's intervals.
-    store = SvObservationStore([], collector, options['max_extension_segments'], header,
-                          options['sample_id'], options['source'])
-    store.lineage = ReadLineage(groups, header)
-    store.cell_umi = CellUmiEvidence(groups, header, options['sample_id'], options['source'],
-                                   template_loader=groups.template)
+    store = SvObservationStore(
+        [],
+        collector,
+        options['max_extension_segments'],
+        header,
+        options['sample_id'],
+        options['source'],
+        include_screened_soft_clips=options['include_screened_soft_clips'],
+        lineage=ReadLineage(groups, header),
+        cell_umi=CellUmiEvidence(
+            groups,
+            header,
+            options['sample_id'],
+            options['source'],
+            template_loader=groups.template,
+        ),
+    )
     for index in sorted({i for indices in clip_seeds.values() for i in indices}):
         witnesses = clip_matches[index]
         identities = {tuple(row['identity']) for row in witnesses.values()}

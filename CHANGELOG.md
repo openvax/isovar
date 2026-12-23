@@ -3,6 +3,7 @@
 ## 2.27.0
 
 - Screen terminal soft clips before default SV reconstruction. Poly(A/T) clips alone could create insertion support and spurious protein extensions. Preserve aligned sequence and report screened clips per SV view (#920).
+- Pass screened soft-clip admission explicitly via `include_screened_soft_clips` on `reconstruct_sv_rna`, `SvObservationStore`, and `build_segment_observations` rather than shallow-copying or mutating `ReadCollector`; keep `parameters["read_collection"]` round-trippable through `ReadCollector.from_dict`. Clean up `sv_integration` contig resolution and remove shallow-copy/post-init mutation patterns across SV, CPX, and CLI modules.
 - Use `ClipReference.three_prime_end(read, strand="+")` to check an RNA endpoint for internal priming even after tail trimming. Report intronic location, A-rich genomic context, and visible tail evidence separately (#838, #920).
 
 ## 2.26.2

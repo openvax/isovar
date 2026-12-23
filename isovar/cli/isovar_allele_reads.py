@@ -18,11 +18,16 @@ from .commands import run_dataframe_command
 from .output_args import add_output_args
 from .rna_args import make_rna_reads_arg_parser, allele_reads_dataframe_from_args
 
-parser = add_output_args(
-    make_rna_reads_arg_parser(description=__doc__),
-    filename="isovar-allele-reads.csv",
-    description="Output table of reads overlapping each variant")
+def make_parser(prog=None):
+    return add_output_args(
+        make_rna_reads_arg_parser(prog=prog, description=__doc__),
+        filename="isovar-allele-reads.csv",
+        description="Output table of reads overlapping each variant",
+    )
+
+
+parser = make_parser()
 
 
 def run(args=None, *, prog=None):
-    run_dataframe_command(parser, allele_reads_dataframe_from_args, args, prog)
+    run_dataframe_command(make_parser(prog), allele_reads_dataframe_from_args, args)

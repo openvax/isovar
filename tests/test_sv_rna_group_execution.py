@@ -269,3 +269,18 @@ def test_reused_build_keeps_view_local_joins_and_rejection_counts():
     budget.deadline = 0
     with pytest.raises(SVBudgetExceeded, match="timeout"):
         expired.build(identity)
+
+
+def test_sv_reuse_separates_include_screened_soft_clips_modes():
+    read = record("clipped", "1", 100, "20M12S", "G" * 20 + "ACGTTGCATGCA")
+    identity = segment_identity(read)
+    policy = ReadCollector()
+    budget = SVSearchBudget(flank=1000, max_read_groups=2, max_query_bases=100)
+    plain = SvObservationStore([read], policy, 5, HEADER.to_dict(), "sample", "rna", budget=budget)
+    screened = SvObservationStore(
+        [read], policy, 5, HEADER.to_dict(), "sample", "rna",
+        budget=budget, include_screened_soft_clips=True,
+    )
+    assert {len(o.sequence) for o in plain.build(identity)} == {20}
+    assert {len(o.sequence) for o in screened.build(identity)} == {32}
+    assert budget.read_groups == 2

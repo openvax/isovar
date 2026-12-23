@@ -11,7 +11,6 @@ import sys
 
 from ..default_parameters import CELL_RECONSTRUCTION_MODES as MODES
 from ..logging import configure_cli_logging, get_logger
-from .commands import parser_for_program
 from .base_quality_args import add_base_quality_args, base_quality_policy_from_args
 from .filter_args import filter_threshold_dict_from_args
 from .input_args import add_sample_id_arg, add_source_arg
@@ -22,50 +21,54 @@ from .validation import CommandInputError, check_outputs, input_error
 
 logger = get_logger(__name__)
 
-parser = make_isovar_arg_parser(description=__doc__)
-add_base_quality_args(parser)
-add_normal_rna_args(parser)
-parser.set_defaults(max_protein_sequences_per_variant=0)
-add_log_level_arg(parser)
-_group = parser.add_argument_group("Protein hypothesis export")
-add_sample_id_arg(parser, required=True, group=_group)
-add_source_arg(
-    parser,
-    help="Identity of the read set, which scopes read IDs with --sample-id (default: --bam)",
-    group=_group,
-)
-_group.add_argument(
-    "--cell-umi-labels", action="store_true",
-    help="Also report cell barcode/UMI labels behind each allele and protein (single-cell data)")
-add_output_file_arg(
-    parser,
-    default="isovar-protein-hypotheses.tsv",
-    help="Use .tsv or .tsv.gz for a standalone table (default %(default)s). "
-         "Use .json or .json.gz for machine-readable evidence plus the TSV.",
-    group=_group,
-)
+def make_parser(prog=None):
+    p = make_isovar_arg_parser(prog=prog, description=__doc__)
+    add_base_quality_args(p)
+    add_normal_rna_args(p)
+    p.set_defaults(max_protein_sequences_per_variant=0)
+    add_log_level_arg(p)
+    group = p.add_argument_group("Protein hypothesis export")
+    add_sample_id_arg(p, required=True, group=group)
+    add_source_arg(
+        p,
+        help="Identity of the read set, which scopes read IDs with --sample-id (default: --bam)",
+        group=group,
+    )
+    group.add_argument(
+        "--cell-umi-labels", action="store_true",
+        help="Also report cell barcode/UMI labels behind each allele and protein (single-cell data)")
+    add_output_file_arg(
+        p,
+        default="isovar-protein-hypotheses.tsv",
+        help="Use .tsv or .tsv.gz for a standalone table (default %(default)s). "
+             "Use .json or .json.gz for machine-readable evidence plus the TSV.",
+        group=group,
+    )
+    group.add_argument(
+        "--compact", action="store_true",
+        help="Omit read IDs, RNA candidate catalogs and per-fragment records. "
+             "Preserve every protein, translation, rank and support count. Automatic for .tsv.")
+    group.add_argument(
+        "--cell-reconstruction", choices=MODES,
+        help="Also reconstruct by this pool and attribute original reads to scoped cells (JSON)")
+    group.add_argument("--cell-groups", metavar="JSON", help="Scoped cell ID to group-name mapping for group mode")
+    group.add_argument("--partial-read-support", action="store_true",
+                       help="Also score partial-read support as fractional fragments across compatible hypotheses")
+    group.add_argument("--include-reference-completion", action="store_true",
+                       help="Attach separate, explicitly labelled reference-completion hypotheses alongside "
+                            "RNA-derived protein hypotheses (JSON only; observed RNA support unchanged)")
+    group.add_argument("--cell-max-edits", "--support-max-edits", type=int,
+                       help="Edit tolerance for cell attribution/partial-read scoring (default: 1)")
+    group.add_argument("--cell-min-overlap", "--support-min-overlap", type=int,
+                       help="Minimum compared bases for cell attribution/partial-read scoring (default: 10)")
+    return p
 
-_group.add_argument(
-    "--compact", action="store_true",
-    help="Omit read IDs, RNA candidate catalogs and per-fragment records. "
-         "Preserve every protein, translation, rank and support count. Automatic for .tsv.")
-_group.add_argument(
-    "--cell-reconstruction", choices=MODES,
-    help="Also reconstruct by this pool and attribute original reads to scoped cells (JSON)")
-_group.add_argument("--cell-groups", metavar="JSON", help="Scoped cell ID to group-name mapping for group mode")
-_group.add_argument("--partial-read-support", action="store_true",
-                    help="Also score partial-read support as fractional fragments across compatible hypotheses")
-_group.add_argument("--include-reference-completion", action="store_true",
-                    help="Attach separate, explicitly labelled reference-completion hypotheses alongside "
-                         "RNA-derived protein hypotheses (JSON only; observed RNA support unchanged)")
-_group.add_argument("--cell-max-edits", "--support-max-edits", type=int,
-                    help="Edit tolerance for cell attribution/partial-read scoring (default: 1)")
-_group.add_argument("--cell-min-overlap", "--support-min-overlap", type=int,
-                    help="Minimum compared bases for cell attribution/partial-read scoring (default: 10)")
+
+parser = make_parser()
 
 
 def run(args=None, *, prog=None):
-    command = parser_for_program(parser, prog)
+    command = make_parser(prog)
     args = command.parse_args(sys.argv[1:] if args is None else args)
     configure_cli_logging(args.log_level)
     try:

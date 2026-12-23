@@ -721,8 +721,10 @@ class ReadCollector:
 
     def screened_query_bounds(self, read, min_base_quality=MIN_CLIP_BASE_QUALITY):
         """Return half-open original query bounds after screening both soft clips."""
-        start, end = read.query_alignment_start, read.query_alignment_end
         sequence = read.query_sequence
+        if not sequence:
+            return 0, 0
+        start, end = read.query_alignment_start, read.query_alignment_end
         if start == 0 and end == len(sequence):
             return start, end
         adapters = self._extra_adapter_sequences(read)

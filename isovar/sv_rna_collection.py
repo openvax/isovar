@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from bisect import bisect_left
 from collections import defaultdict, deque
-from copy import copy, deepcopy
+from copy import deepcopy
 from dataclasses import dataclass, field
 from heapq import heappop, heappush, heappushpop, merge
 from itertools import chain, groupby
@@ -165,14 +165,19 @@ class SVSearchBudget:
 
     def observation_limit(self, groups):
         """Check whether all eligible groups would fit, without charging any."""
-        trial = copy(self)  # build_group changes only the two scalar counters.
-        try:
-            for records in groups:
-                trial.build_group(records)
-        except SVBudgetExceeded as exc:
-            if str(exc) == "timeout":
-                raise
-            return str(exc)
+        read_groups = self.read_groups
+        query_bases = self.query_bases
+        for records in groups:
+            self.check()
+            if len(records) > SV_MAX_SEGMENT_PLACEMENTS:
+                return "segment_placement_limit"
+            bases = sum(r.query_length or r.infer_query_length() or 0 for r in records)
+            if read_groups >= self.max_read_groups:
+                return "read_group_limit"
+            if query_bases + bases > self.max_query_bases:
+                return "query_base_limit"
+            read_groups += 1
+            query_bases += bases
         return None
 
     def account_group(self, bases):

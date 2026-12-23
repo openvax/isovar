@@ -6,30 +6,33 @@ from .help import HelpArgumentParser
 from .input_args import add_manifest_arg
 from .output_args import add_force_arg, add_log_level_arg, add_output_file_arg
 from ..logging import configure_cli_logging
-from .commands import parser_for_program
 from .validation import input_error
 
 
-parser = HelpArgumentParser(description=__doc__)
-add_manifest_arg(
-    parser,
-    required=True,
-    type=Path,
-    help="Versioned normal source inventory and pinned literal-allele nominations",
-)
-add_output_file_arg(
-    parser,
-    required=True,
-    type=Path,
-    help="New JSON or JSON.gz evidence receipt file; existing receipts are preserved unless --force is set",
-)
-add_force_arg(parser, help="Overwrite an existing --output receipt file")
+def make_parser(prog=None):
+    p = HelpArgumentParser(prog=prog, description=__doc__)
+    add_manifest_arg(
+        p,
+        required=True,
+        type=Path,
+        help="Versioned normal source inventory and pinned literal-allele nominations",
+    )
+    add_output_file_arg(
+        p,
+        required=True,
+        type=Path,
+        help="New JSON or JSON.gz evidence receipt file; existing receipts are preserved unless --force is set",
+    )
+    add_force_arg(p, help="Overwrite an existing --output receipt file")
+    add_log_level_arg(p)
+    return p
 
-add_log_level_arg(parser)
+
+parser = make_parser()
 
 
 def run(args=None, *, prog=None):
-    command = parser_for_program(parser, prog)
+    command = make_parser(prog)
     options = command.parse_args(args)
     configure_cli_logging(options.log_level)
     try:

@@ -2,7 +2,6 @@
 """Discoverable subcommands, delegating unchanged options to existing handlers."""
 
 import argparse
-from copy import copy
 from difflib import get_close_matches
 from importlib import import_module
 import shutil
@@ -91,14 +90,6 @@ def command_listing():
     return "\n".join(lines)
 
 
-def parser_for_program(parser, prog=None):
-    """Give a call its own help/error name without mutating a shared parser."""
-    parser = copy(parser)
-    if prog is not None:
-        parser.prog = prog
-    return parser
-
-
 def load_subcommand_parser(name):
     """Load one subcommand's argument parser without importing other handlers.
 
@@ -114,9 +105,6 @@ def load_subcommand_parser(name):
     """
     module_name, _ = COMMANDS[name]
     module = import_module("." + module_name, __package__)
-    parser = getattr(module, "parser", None)
-    if parser is not None:
-        return parser_for_program(parser, "isovar " + name)
     return module.make_parser("isovar " + name)
 
 
@@ -204,9 +192,8 @@ def build_completion_parser(environ=None):
     return build_parser({})
 
 
-def run_dataframe_command(parser, dataframe_from_args, args=None, prog=None):
+def run_dataframe_command(parser, dataframe_from_args, args=None):
     """Parse options, build one table from them and write it as CSV or TSV."""
-    parser = parser_for_program(parser, prog)
     args = parser.parse_args(sys.argv[1:] if args is None else args)
     configure_cli_logging(args.log_level)
     logger.debug("Options: %s", args)

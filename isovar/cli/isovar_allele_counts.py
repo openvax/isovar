@@ -28,20 +28,26 @@ from .rna_args import (
 from .validation import CommandInputError, variant_collection_from_args
 from .base_quality_args import add_base_quality_args
 
-parser = add_output_args(
-    make_rna_reads_arg_parser(description=__doc__),
-    filename="isovar-allele-counts.csv",
-    description="Output table of read and fragment counts")
-enable_multi_bam_args(parser)
-_cells = parser.add_argument_group("Cell/UMI labels (single-cell data)")
-_cells.add_argument(
-    "--cell-umi-labels", action="store_true",
-    help="Add num_{ref,alt,other}_{umis,cells,unlabeled_reads,unknown_library_reads}, "
-         "{ref,alt,other}_{umis,cells}_complete and num_cells_with_ref_and_alt columns from "
-         "CB/UB tags; needs --sample-id")
-add_sample_id_arg(parser, help="Sample the reads came from; scopes the labels", group=_cells)
-add_source_arg(parser, help="Identity of the read set (default: --bam)", group=_cells)
-add_base_quality_args(parser)
+def make_parser(prog=None):
+    p = add_output_args(
+        make_rna_reads_arg_parser(prog=prog, description=__doc__),
+        filename="isovar-allele-counts.csv",
+        description="Output table of read and fragment counts",
+    )
+    enable_multi_bam_args(p)
+    cells = p.add_argument_group("Cell/UMI labels (single-cell data)")
+    cells.add_argument(
+        "--cell-umi-labels", action="store_true",
+        help="Add num_{ref,alt,other}_{umis,cells,unlabeled_reads,unknown_library_reads}, "
+             "{ref,alt,other}_{umis,cells}_complete and num_cells_with_ref_and_alt columns from "
+             "CB/UB tags; needs --sample-id")
+    add_sample_id_arg(p, help="Sample the reads came from; scopes the labels", group=cells)
+    add_source_arg(p, help="Identity of the read set (default: --bam)", group=cells)
+    add_base_quality_args(p)
+    return p
+
+
+parser = make_parser()
 
 
 def _counts(args):
@@ -70,4 +76,4 @@ def _counts(args):
 
 
 def run(args=None, *, prog=None):
-    run_dataframe_command(parser, _counts, args, prog)
+    run_dataframe_command(make_parser(prog), _counts, args)

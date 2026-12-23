@@ -13,29 +13,34 @@ from pathlib import Path
 from .input_args import add_sample_id_arg
 from .output_args import add_log_level_arg, add_output_file_arg
 from ..logging import configure_cli_logging
-from .commands import parser_for_program
 from .protein_sequence_args import make_protein_sequences_arg_parser, protein_sequence_creator_from_args
 from .rna_args import alignment_file_from_args, read_collector_from_args
 from .validation import CommandInputError, check_outputs, input_error, variant_collection_from_args
 
 
-parser = make_protein_sequences_arg_parser(description=__doc__)
-parser.set_defaults(max_protein_sequences_per_variant=0)
-add_sample_id_arg(parser, required=True, help="Identity of the RNA sample")
-add_output_file_arg(parser, required=True, type=Path, help="Output PDF file")
-parser.add_argument("--output-tsv", dest="per_call", type=Path, metavar="FILE",
-                    help="Per-call TSV file (default: PDF stem + .tsv)")
-parser.add_argument("--output-json", dest="evidence_json", type=Path, metavar="FILE",
-                    help="Complete per-call protein paths and witness sets JSON file (default: PDF stem + .json)")
-parser.add_argument("--dna-source", help="DNA call-set identity (default: VCF path)")
-parser.add_argument("--rna-source", help="RNA read-set identity (default: BAM path)")
-parser.add_argument("--nc-orf-catalog", type=Path,
-                    help="Custom orfdata catalogue for reference coding-block candidates "
-                         "(default: bundled GRCh38 orfdata catalogue when matching genome)")
-parser.add_argument("--no-nc-orf-catalog", action="store_true",
-                    help="Disable default bundled orfdata ncORF coding-block screening")
-parser.add_argument("--self-fasta", type=Path,
-                    help="Optional reference protein FASTA for exact mutant-overlapping 9-mer screen")
+def make_parser(prog=None):
+    p = make_protein_sequences_arg_parser(prog=prog, description=__doc__)
+    p.set_defaults(max_protein_sequences_per_variant=0)
+    add_sample_id_arg(p, required=True, help="Identity of the RNA sample")
+    add_output_file_arg(p, required=True, type=Path, help="Output PDF file")
+    p.add_argument("--output-tsv", dest="per_call", type=Path, metavar="FILE",
+                   help="Per-call TSV file (default: PDF stem + .tsv)")
+    p.add_argument("--output-json", dest="evidence_json", type=Path, metavar="FILE",
+                   help="Complete per-call protein paths and witness sets JSON file (default: PDF stem + .json)")
+    p.add_argument("--dna-source", help="DNA call-set identity (default: VCF path)")
+    p.add_argument("--rna-source", help="RNA read-set identity (default: BAM path)")
+    p.add_argument("--nc-orf-catalog", type=Path,
+                   help="Custom orfdata catalogue for reference coding-block candidates "
+                        "(default: bundled GRCh38 orfdata catalogue when matching genome)")
+    p.add_argument("--no-nc-orf-catalog", action="store_true",
+                   help="Disable default bundled orfdata ncORF coding-block screening")
+    p.add_argument("--self-fasta", type=Path,
+                   help="Optional reference protein FASTA for exact mutant-overlapping 9-mer screen")
+    add_log_level_arg(p)
+    return p
+
+
+parser = make_parser()
 
 FIELDS = (
     "sample_id", "dna_source", "rna_source", "call_id", "class", "chrom", "pos",
@@ -187,11 +192,8 @@ def write_per_call(path, calls, annotations, summary, sources, self_scores):
                 self_fasta_sha256=sources.get("self_fasta_sha256", "")))
 
 
-add_log_level_arg(parser)
-
-
 def run(args=None, *, prog=None):
-    command = parser_for_program(parser, prog)
+    command = make_parser(prog)
     parsed = command.parse_args(args)
     configure_cli_logging(parsed.log_level)
     if parsed.output.suffix.lower() != ".pdf":

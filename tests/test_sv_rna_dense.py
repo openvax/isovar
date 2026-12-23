@@ -362,6 +362,31 @@ def test_clip_discovery_and_support_use_actual_aligned_edges(tmp_path, dense, le
     assert candidate(result)['junctions'][0]['direct_support']['fragments'] == 4
 
 
+@pytest.mark.parametrize('dense', [False, True])
+def test_screened_soft_clips_admit_biological_clips_and_drop_poly_a_without_mutating_collector(tmp_path, dense):
+    scenario = Scenario()
+    reads = [record(f'bio-{i}', '1', 2100, '50M50S', scenario.sequence[200:300]) for i in range(3)]
+    reads += [record(f'tail-{i}', '1', 2100, '50M20S', scenario.sequence[200:250] + 'A' * 20) for i in range(3)]
+    collector = ReadCollector()
+    result = scenario.run(
+        write_bam(tmp_path / 'screened.bam', reads),
+        *scenario.exact,
+        dense_support=dense,
+        assemble=False,
+        read_collector=collector,
+        include_screened_soft_clips=True,
+    )
+    assert not collector.use_soft_clipped_bases
+    assert result['parameters']['include_screened_soft_clips'] is True
+    assert result['parameters']['read_collection']['soft_clip_policy'] == 'screened'
+    assert result['parameters']['read_collection']['use_soft_clipped_bases'] is False
+    path = candidate(result)
+    assert path['sequence'] == scenario.sequence[200:300]
+    assert path['junctions'][0]['direct_support']['fragments'] == 3
+    if dense:
+        assert path['full_interval_support']['fragments'] == 3
+
+
 @pytest.mark.parametrize('change', ['base', 'insertion', 'coverage', 'placement',
                                     'supplementary', 'missing_supplementary', 'mate', 'sa_hint'])
 def test_grouping_keeps_full_alleles_and_actual_alignment_paths(change):
