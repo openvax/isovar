@@ -69,12 +69,13 @@ def add_reconstruction_args(parser):
     return names
 
 
-def add_nc_orf_catalog_arg(parser):
-    """Add the live RNA catalog option to a consuming parser."""
+def add_nc_orf_catalog_arg(parser, *, default=DEFAULT_NC_ORF_CATALOG, help_text=None):
+    """Add the catalog flag. Mixed DNA/RNA parsers can defer the default."""
     parser.add_argument(
-        "--nc-orf-catalog", default=DEFAULT_NC_ORF_CATALOG, metavar="CATALOG",
-        help="ORFdata ncORF/uORF catalog for RNA reconstruction (default %(default)s). "
-             "Pass none or false to disable, or a catalog JSON/JSON.gz path.")
+        "--nc-orf-catalog", default=default, metavar="CATALOG",
+        help=help_text or (
+            "ORFdata ncORF/uORF catalog for RNA reconstruction (default %(default)s). "
+            "Pass none or false to disable, or a catalog JSON/JSON.gz path."))
 
 
 def nc_orf_catalog_from_args(args):
