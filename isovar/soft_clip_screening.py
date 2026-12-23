@@ -45,6 +45,7 @@ MIN_CLIP_RESCUE_BASES = 3
 MIN_CLIP_CONSENSUS_BASES = 6
 MIN_CLIP_CONSENSUS_FRAGMENTS = 2
 MIN_CLIP_BASE_QUALITY = 10
+MIN_EXACT_TAIL_BASES = 5
 MIN_POLY_A_CLIP_LENGTH = 8
 MAX_HOMOPOLYMER_FRACTION = 0.85
 MIN_ADAPTER_EXACT_EDGE = 8
@@ -95,52 +96,46 @@ def is_low_complexity_homopolymer(seq: str) -> bool:
 _is_low_complexity_homopolymer = is_low_complexity_homopolymer
 
 
-def trim_poly_at_tail(clip: str, *, side: str) -> tuple[int, int]:
-    """Trim a terminal poly-A or poly-T homopolymer tail from the outer edge of ``clip``.
+def poly_a_tail_length(edge: str, base: str = "A") -> int:
+    """Measure an A or T tail from the outermost base towards the anchor.
 
-    Returns ``(lo, hi)`` relative to ``clip``.
+    Require both global purity and local support at the cut. Otherwise
+    a long tail dilutes errors enough to swallow a genuine adjacent clip.
     """
+    best = matches = local = 0
+    for length, observed in enumerate(edge, 1):
+        matches += observed == base
+        local += observed == base
+        if length > MIN_POLY_A_CLIP_LENGTH:
+            local -= edge[length - MIN_POLY_A_CLIP_LENGTH - 1] == base
+        if length < MIN_POLY_A_CLIP_LENGTH:
+            if length >= MIN_EXACT_TAIL_BASES and matches == length:
+                best = length
+        elif (matches >= MAX_HOMOPOLYMER_FRACTION * length
+              and local >= MAX_HOMOPOLYMER_FRACTION * MIN_POLY_A_CLIP_LENGTH
+              and (observed == base or length == len(edge))):
+            best = length
+    return best
+
+
+def is_poly_at_tail(edge: str) -> bool:
+    """Return True if an outer-to-anchor clip segment is a poly(A) or poly(T) tail."""
+    if not edge:
+        return False
+    if edge[0] in "AT" and edge.count(edge[0]) == len(edge):
+        return True
+    return bool(poly_a_tail_length(edge, "A") or poly_a_tail_length(edge, "T"))
+
+
+def trim_poly_at_tail(clip: str, *, side: str) -> tuple[int, int]:
+    """Return retained bounds after screening the outer A or T tail."""
     n = len(clip)
-    if n < MIN_POLY_A_CLIP_LENGTH:
-        return 0, n
-    if side == "right":
-        # Check whether the outer tail is poly-A or poly-T, walking inward to
-        # find the longest poly-A/T suffix with >= 85% purity.
-        best_cut = n
-        for base in ("A", "T"):
-            count = 0
-            best_for_base = n
-            for i in range(n - 1, -1, -1):
-                if clip[i] == base:
-                    count += 1
-                tail_len = n - i
-                if tail_len >= MIN_POLY_A_CLIP_LENGTH and count / tail_len >= MAX_HOMOPOLYMER_FRACTION:
-                    best_for_base = i
-            if best_for_base < best_cut:
-                # Trim back past any leading non-base residue inside the best
-                # window so the cut lands cleanly on the start of the poly-A/T run.
-                cut = best_for_base
-                while cut < n and clip[cut] != base:
-                    cut += 1
-                best_cut = min(best_cut, cut)
-        return 0, best_cut
-    # side == "left"
-    best_cut = 0
-    for base in ("A", "T"):
-        count = 0
-        best_for_base = 0
-        for i in range(n):
-            if clip[i] == base:
-                count += 1
-            head_len = i + 1
-            if head_len >= MIN_POLY_A_CLIP_LENGTH and count / head_len >= MAX_HOMOPOLYMER_FRACTION:
-                best_for_base = head_len
-        if best_for_base > best_cut:
-            cut = best_for_base
-            while cut > 0 and clip[cut - 1] != base:
-                cut -= 1
-            best_cut = max(best_cut, cut)
-    return best_cut, n
+    # Even a shorter pure overhang supplies no distinctive sequence.
+    if n and clip[0] in "AT" and clip.count(clip[0]) == n:
+        return (n, n) if side == "left" else (0, 0)
+    edge = clip if side == "left" else clip[::-1]
+    best = max(poly_a_tail_length(edge), poly_a_tail_length(edge, "T"))
+    return (best, n) if side == "left" else (0, n - best)
 
 
 _trim_poly_at_tail = trim_poly_at_tail

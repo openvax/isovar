@@ -572,13 +572,13 @@ class SvObservationStore(RnaObservationStore):
         SV join classification, gap kinds and exon-clipped seed identities.
     """
 
-    def __init__(self, *args, budget=None, **kwargs):
+    def __init__(self, *args, budget=None, track_insertions: bool = False, **kwargs):
         self.budget = budget
         self.gaps = defaultdict(dict)
         self.gap_kinds = defaultdict(set)
         self.exon_clipped = set()
         self.retained_introns = defaultdict(set)
-        self.track_insertions = False
+        self.track_insertions = bool(track_insertions)
         self.deferred = set()
         self.adjacency_segments = set()
         self.ranked_windows = {}
@@ -586,7 +586,8 @@ class SvObservationStore(RnaObservationStore):
 
     def grouped_overlapping(self, positions, lo, hi, *, sequence=None):
         """Defer impossible extenders without admitting lower-ranked replacements."""
-        if (sequence is None or self.budget is None or not self.collector.use_soft_clipped_bases
+        if (sequence is None or self.budget is None or not self.admits_soft_clips
+                or (self.include_screened_soft_clips and self.collector.soft_clip_policy == "screened")
                 or self.collector.sequence_views_enabled or self.sequence_overlaps
                 or self.track_insertions or self.retained_introns):
             return super().grouped_overlapping(positions, lo, hi)
@@ -619,8 +620,9 @@ class SvObservationStore(RnaObservationStore):
         records = self.groups[identity]
         cached = self.budget.observation_cache.get(identity)
         if cached is not None:
-            collector, record_ids, observations, reasons = cached
-            if (collector is self.collector and len(records) == len(record_ids)
+            collector, screened, record_ids, observations, reasons = cached
+            if (collector is self.collector and screened == self.include_screened_soft_clips
+                    and len(records) == len(record_ids)
                     and all(sam_record_id(r) == key for r, key in zip(records, record_ids))):
                 self.reasons.update(reasons)
                 self._register(identity, observations)
@@ -629,9 +631,21 @@ class SvObservationStore(RnaObservationStore):
         self.budget.build_group(records)
         reasons = Counter()
         observations = build_segment_observations(
-            identity, records, self.collector, reasons, self.intern, self.geometry_cache)
+            identity,
+            records,
+            self.collector,
+            reasons,
+            self.intern,
+            self.geometry_cache,
+            include_screened_soft_clips=self.include_screened_soft_clips,
+        )
         self.budget.observation_cache[identity] = (
-            self.collector, tuple(map(sam_record_id, records)), observations, reasons)
+            self.collector,
+            self.include_screened_soft_clips,
+            tuple(map(sam_record_id, records)),
+            observations,
+            reasons,
+        )
         self.reasons.update(reasons)
         self._register(identity, observations)
         return observations
@@ -702,9 +716,9 @@ class SvObservationStore(RnaObservationStore):
                         self.gap_kinds[left, right].add(kind)
                         now.add(identity)
             # SAM permits soft clips inside terminal hard clips.
-            if self.collector.use_soft_clipped_bases and has_breakpoint_clip(read, breakpoints):
+            if self.admits_soft_clips and has_breakpoint_clip(read, breakpoints):
                 now.add(identity)
-            if (exonic is not None and self.collector.use_soft_clipped_bases
+            if (exonic is not None and self.admits_soft_clips
                     and has_exon_clip(read, exonic, SEQUENCE_BRIDGE_BASES)):
                 now.add(identity)
                 self.exon_clipped.add(identity)

@@ -1,9 +1,10 @@
 """Batch competition of nominated RNA clips against a pinned reference FASTA."""
 
 from collections import defaultdict
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import Path
+import re
 
 import ahocorasick  # ty: ignore[import-not-found]
 import pysam
@@ -13,6 +14,7 @@ from varcode import ContigResolver
 from .contig_resolution import resolve_reference_contig
 from .dna import reverse_complement_dna
 from .file_identity import file_sha256
+from .soft_clip_screening import poly_a_tail_length
 
 
 def clip_queries(reads, collector):
@@ -85,6 +87,28 @@ def find_clip_matches(fasta, queries):
     return hits
 
 
+@dataclass(frozen=True, slots=True)
+class ThreePrimeEnd:
+    """Evidence at a proposed RNA 3′ end on the supplied transcript strand.
+
+    The position is the last aligned base in transcript order, one-based.
+    Context describes the genomic site, even when a library has already
+    removed the tail. A matching clip prefix is measured in transcript order.
+    None means unavailable. No field asserts transcript maturity.
+    """
+
+    strand: str
+    position: int | None = None
+    context: str = "unassessed"
+    intronic: bool | None = None
+    annotated_end: bool | None = None
+    signal: str | None = None
+    downstream_a_count: int | None = None
+    longest_a_run: int | None = None
+    matching_clip_bases: int | None = None
+    candidate_tail_bases: int | None = None
+
+
 class ClipReference:
     """Search a batch of candidate sequences against one indexed FASTA.
 
@@ -110,6 +134,8 @@ class ClipReference:
         if file_sha256(self.path) != sha256sum:
             raise ValueError("Clip reference SHA-256 mismatch")
         self.genome = genome
+        self.annotation_contigs = (ContigResolver(genome.contigs(), reference_name=genome.reference_name)
+                                   if hasattr(genome, "contigs") else None)
         self.source = f"{name}:sha256:{sha256sum}"
         self.queries = frozenset(s.upper() for s in sequences if 12 <= len(s) <= 512
                                  and len(set(s.upper())) > 1 and not set(s.upper()) - set("ACGT"))
@@ -150,6 +176,79 @@ class ClipReference:
         return replace(evidence, external_matches=tuple(hits), searched_intervals=tuple(searched),
                        sources=evidence.sources + (self.source,))
 
+    def three_prime_end(self, read, *, strand: str) -> ThreePrimeEnd:
+        """Check a nominated aligned endpoint for internal oligo(dT) priming.
+
+        Parameters
+        ----------
+        read : pysam.AlignedSegment
+            Original alignment. A soft clip or a poly(A) tag is optional.
+        strand : str
+            Transcript strand, "+" or "-". SAM orientation alone cannot
+            identify the transcript strand of a paired or unstranded library.
+
+        Returns
+        -------
+        ThreePrimeEnd
+            Site context and independent evidence from any visible clip.
+            A fragment boundary alone cannot establish cleavage.
+        """
+        if strand not in ("+", "-"):
+            raise ValueError("Expected transcript strand '+' or '-'")
+        self.verify_files()
+        unavailable = ThreePrimeEnd(strand, context="reference_unavailable")
+        if self.genome is None or self.contigs is None or read.is_unmapped or not read.cigartuples or not read.query_sequence:
+            return unavailable
+        left = strand == "-"
+        ops = [op for op, _ in read.cigartuples if op != 4]
+        if not ops or ops[0 if left else -1] not in (0, 7, 8):
+            return ThreePrimeEnd(strand)
+        contig = resolve_reference_contig(self.contigs, read.reference_name).resolved_name
+        if contig is None:
+            return unavailable
+        anchor = read.reference_start if left else read.reference_end
+        position = anchor + 1 if left else anchor
+        clip = (reverse_complement_dna(read.query_sequence[:read.query_alignment_start]) if left
+                else read.query_sequence[read.query_alignment_end:]).upper()
+        length = max(20, len(clip))
+        start, end = (anchor - length, anchor + 40) if left else (anchor - 40, anchor + length)
+        with pysam.FastaFile(str(self.path)) as fasta:
+            if start < 0 or end > fasta.get_reference_length(contig):
+                return unavailable
+            sequence = fasta.fetch(contig, start, end).upper()
+        if left:
+            sequence = reverse_complement_dna(sequence)
+        if set(sequence) - set("ACGT"):
+            return unavailable
+        downstream = sequence[40:60]
+        count = downstream.count("A")
+        longest = max((len(run) for run in re.findall("A+", downstream)), default=0)
+        signal = next((m for m in ("AATAAA", "ATTAAA") if m in sequence[:36]), None)
+        matching = next((i for i, base in enumerate(clip) if sequence[40+i] != base), len(clip))
+        residual = clip[matching:]
+        tail = len(residual) if poly_a_tail_length(residual[::-1]) == len(residual) else 0
+
+        # FASTA and annotation vocabularies can differ (e.g. chr1 and 1).
+        name = (contig if self.annotation_contigs is None else
+                resolve_reference_contig(self.annotation_contigs, contig).resolved_name)
+        transcripts = [] if name is None else [
+            t for t in self.genome.transcripts_at_locus(name, position) if t.strand == strand]
+        at_end = [(t.start if left else t.end) == position for t in transcripts]
+        intronic = None
+        if transcripts and all(getattr(t, "exons", None) for t in transcripts):
+            intronic = not any(e.start <= position <= e.end for t in transcripts for e in t.exons)
+        context = "reference_unavailable" if name is None else "unassessed"
+        if transcripts:
+            if longest >= 6 or count >= 14:
+                if not any(at_end):
+                    context = "internal_priming_risk"
+            elif all(at_end) or signal:
+                context = "polyadenylation_candidate"
+        return ThreePrimeEnd(
+            strand, position, context, intronic=intronic, annotated_end=any(at_end) if transcripts else None,
+            signal=signal, downstream_a_count=count, longest_a_run=longest,
+            matching_clip_bases=matching, candidate_tail_bases=tail)
+
     def tail_context(self, read, annotation):
         """Classify an A/T tail using the actual placement, never the sequence cache."""
         if self.genome is None or self.contigs is None or read.is_unmapped or not read.cigartuples:
@@ -161,46 +260,18 @@ class ClipReference:
         lo, hi = annotation.start, annotation.end
         if (hi < boundary if left else lo > boundary):
             return "unassessed"
-        contig = resolve_reference_contig(self.contigs, read.reference_name).resolved_name
-        if contig is None:
-            return "reference_unavailable"
-        anchor = read.reference_start if left else read.reference_end
-        with pysam.FastaFile(str(self.path)) as fasta:
-            if lo >= read.query_alignment_start and hi <= read.query_alignment_end:
-                positions = read.get_reference_positions(full_length=True)[lo:hi]
+        if lo >= read.query_alignment_start and hi <= read.query_alignment_end:
+            contig = resolve_reference_contig(self.contigs, read.reference_name).resolved_name
+            if contig is None:
+                return "reference_unavailable"
+            positions = read.get_reference_positions(full_length=True)[lo:hi]
+            with pysam.FastaFile(str(self.path)) as fasta:
                 if (positions and positions[0] is not None
                         and positions == list(range(positions[0], positions[0] + hi - lo))
                         and fasta.fetch(contig, positions[0], positions[-1]+1).upper() == read.query_sequence[lo:hi].upper()):
                     return "templated"
-                return "unassessed"
-            # Demand a contiguous aligned boundary. A terminal insertion or
-            # reference skip leaves the cleavage coordinate uncertain.
-            operations = [op for op, length in read.cigartuples if op not in (4, 5)]
-            if not operations or operations[0 if left else -1] not in (0, 7, 8):
-                return "unassessed"
-            length = max(20, boundary - lo if left else hi - boundary)
-            start, end = (anchor - length, anchor + 40) if left else (anchor - 40, anchor + length)
-            if start < 0 or end > fasta.get_reference_length(contig):
-                return "reference_unavailable"
-            context = fasta.fetch(contig, start, end).upper()
-        if left:
-            context = reverse_complement_dna(context)
-        if set(context) - set("ACGT"):
-            return "reference_unavailable"
-        downstream = context[40:]
-        clip = read.query_sequence[lo:boundary] if left else read.query_sequence[boundary:hi]
-        if clip and downstream.startswith(reverse_complement_dna(clip) if left else clip):
-            return "templated"
-        position = anchor + 1 if left else anchor
-        transcripts = [t for t in self.genome.transcripts_at_locus(contig, position)
-                       if t.strand == ("-" if left else "+")]
-        if not transcripts:
             return "unassessed"
-        at_end = [(t.start if left else t.end) == position for t in transcripts]
-        rich = "AAAAAA" in downstream[:20] or downstream[:20].count("A") >= 14
-        if rich:
-            return "internal_priming_risk" if not any(at_end) else "unassessed"
-        pas = any(motif in context[:36] for motif in ("AATAAA", "ATTAAA"))
-        if all(at_end) or pas:
-            return "polyadenylation_candidate"
-        return "unassessed"
+        site = self.three_prime_end(read, strand="-" if left else "+")
+        if site.matching_clip_bases is not None and site.matching_clip_bases >= (boundary - lo if left else hi - boundary):
+            return "templated"
+        return site.context

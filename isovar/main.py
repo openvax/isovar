@@ -922,8 +922,16 @@ def run_isovar(
         if normal_alignment is not None:
             from .normal_rna import NormalRNAEvidence
 
-            for result in results:
-                result.normal_rna = NormalRNAEvidence.collect(
-                    result, normal_alignment, read_collector, sv_options=sv_options,
-                    vcf_info=sv_record_info.get(result.variant))
+            results = [
+                result.clone_with_updates(
+                    normal_rna=NormalRNAEvidence.collect(
+                        result,
+                        normal_alignment,
+                        read_collector,
+                        sv_options=sv_options,
+                        vcf_info=sv_record_info.get(result.variant),
+                    )
+                )
+                for result in results
+            ]
         return results

@@ -280,9 +280,35 @@ def annotate_cpx_proteins(path, models, cdna, budget):
                                 if unresolved or path["unassessed_reference_ids"] else "unchanged"))
 
 
+_UNSET = object()
+
+
+class PrefetchedTranscript(Transcript):
+    """Transcript subclass initialized with preselected cDNA/protein sequences."""
+
+    def __init__(self, transcript: Transcript, *, sequence=_UNSET, protein_sequence=_UNSET):
+        super().__init__(
+            transcript.transcript_id,
+            transcript.transcript_name,
+            transcript.contig,
+            transcript.start,
+            transcript.end,
+            transcript.strand,
+            transcript.biotype,
+            transcript.gene_id,
+            transcript.genome,
+            support_level=transcript.support_level,
+            ccds_id=transcript.ccds_id,
+            tags=getattr(transcript, "_tags", None),
+        )
+        if sequence is not _UNSET:
+            self.sequence = sequence
+        if protein_sequence is not _UNSET:
+            self.protein_sequence = protein_sequence
+
+
 def local_reference_panel(models, cdna, budget):
     """Use preselected cDNA for comparison without loading a transcriptome."""
-    from copy import copy
     from varcode import RealizedTranscriptProduct, transcript_product
     from varcode.product_comparison import NormalPanel
 
@@ -308,17 +334,18 @@ def local_reference_panel(models, cdna, budget):
     for tid, tx in models:
         budget.check()
         try:
-            if tid in cdna or tid in pending_ids:
-                tx = copy(tx)
-                if tid in cdna:
-                    tx.sequence = cdna[tid]
-                if tid in pending_ids:
-                    tx.protein_sequence = proteins.get(tid)
-                    if not tx.protein_sequence:
-                        products.append(RealizedTranscriptProduct(tx, None, None))
-                        continue
-            if getattr(tx, "genome", None) is not None and tx.sequence:
-                products.append(transcript_product(tx))
+            overrides = {}
+            if tid in cdna:
+                overrides["sequence"] = cdna[tid]
+            if tid in pending_ids:
+                protein_sequence = proteins.get(tid)
+                if not protein_sequence:
+                    products.append(RealizedTranscriptProduct(tx, None, None))
+                    continue
+                overrides["protein_sequence"] = protein_sequence
+            transcript_view = PrefetchedTranscript(tx, **overrides) if overrides else tx
+            if getattr(transcript_view, "genome", None) is not None and transcript_view.sequence:
+                products.append(transcript_product(transcript_view))
                 continue
         except (ValueError, FileNotFoundError):
             # A partial model cannot establish absence from this isoform.

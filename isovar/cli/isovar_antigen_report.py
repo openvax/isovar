@@ -6,38 +6,42 @@ from .help import HelpArgumentParser
 from .input_args import add_sample_id_arg
 from .output_args import add_log_level_arg, add_output_file_arg
 from ..logging import configure_cli_logging
-from .commands import parser_for_program
 from .validation import CommandInputError, check_outputs, input_error
 
 
-parser = HelpArgumentParser(description=__doc__)
-add_sample_id_arg(
-    parser,
-    required=True,
-    help="Report sample/group; inputs must match unless explicitly mapped with --input-sample-id",
-)
-add_output_file_arg(parser, required=True, type=Path, help="Output PDF file")
-parser.add_argument("--output-json", dest="summary_json", type=Path, metavar="FILE",
-                    help="Full source-separated summary JSON file (default: --output with .json)")
-parser.add_argument("--small-variant-tsv", type=Path, action="append", default=[],
-                    help="Per-call TSV from isovar evidence-report; repeat per source")
-parser.add_argument("--input-sample-id", nargs=2, action="append", default=[], metavar=("INPUT", "SAMPLE"),
-                    help="Expected sample ID inside one supplied export; repeat to group sources without pooling their counts")
-parser.add_argument("--sv-result", type=Path, action="append", default=[],
-                    help="Versioned isovar sv-rna JSON; repeat per nominated event")
-parser.add_argument("--sv-callset-result", type=Path, action="append", default=[],
-                    help="Versioned isovar.sv_callset_support.v1 JSON; repeat per complete SV call set")
-parser.add_argument("--fusion-result", type=Path, action="append", default=[],
-                    help="Versioned isovar fusion JSON; repeat per supplied transcript")
-parser.add_argument("--viral-result", type=Path, action="append", default=[],
-                    help="Versioned isovar viral JSON; repeat per RNA panel/run")
-parser.add_argument("--isoforms-result", type=Path, action="append", default=[],
-                    help="Versioned isovar isoforms JSON; repeat per target panel/run")
-add_log_level_arg(parser)
+def make_parser(prog=None):
+    p = HelpArgumentParser(prog=prog, description=__doc__)
+    add_sample_id_arg(
+        p,
+        required=True,
+        help="Report sample/group; inputs must match unless explicitly mapped with --input-sample-id",
+    )
+    add_output_file_arg(p, required=True, type=Path, help="Output PDF file")
+    p.add_argument("--output-json", dest="summary_json", type=Path, metavar="FILE",
+                   help="Full source-separated summary JSON file (default: --output with .json)")
+    p.add_argument("--small-variant-tsv", type=Path, action="append", default=[],
+                   help="Per-call TSV from isovar evidence-report; repeat per source")
+    p.add_argument("--input-sample-id", nargs=2, action="append", default=[], metavar=("INPUT", "SAMPLE"),
+                   help="Expected sample ID inside one supplied export; repeat to group sources without pooling their counts")
+    p.add_argument("--sv-result", type=Path, action="append", default=[],
+                   help="Versioned isovar sv-rna JSON; repeat per nominated event")
+    p.add_argument("--sv-callset-result", type=Path, action="append", default=[],
+                   help="Versioned isovar.sv_callset_support.v1 JSON; repeat per complete SV call set")
+    p.add_argument("--fusion-result", type=Path, action="append", default=[],
+                   help="Versioned isovar fusion JSON; repeat per supplied transcript")
+    p.add_argument("--viral-result", type=Path, action="append", default=[],
+                   help="Versioned isovar viral JSON; repeat per RNA panel/run")
+    p.add_argument("--isoforms-result", type=Path, action="append", default=[],
+                   help="Versioned isovar isoforms JSON; repeat per target panel/run")
+    add_log_level_arg(p)
+    return p
+
+
+parser = make_parser()
 
 
 def run(args=None, *, prog=None):
-    command = parser_for_program(parser, prog)
+    command = make_parser(prog)
     parsed = command.parse_args(args)
     configure_cli_logging(parsed.log_level)
     if parsed.output.suffix.lower() != ".pdf":

@@ -34,6 +34,7 @@ from .default_parameters import (
     RNA_PATH_READ_COLLECTOR_DEFAULTS,
 )
 from .soft_clip_screening import (
+    MIN_CLIP_BASE_QUALITY,
     MIN_CLIP_CONSENSUS_BASES,
     SOFT_CLIP_POLICIES,
     PendingSoftClip,
@@ -717,6 +718,24 @@ class ReadCollector:
         if profile is None or not profile.adapters:
             return ()
         return tuple(adapter.sequence for adapter in profile.adapters if adapter.sequence)
+
+    def screened_query_bounds(self, read, min_base_quality=MIN_CLIP_BASE_QUALITY):
+        """Return half-open original query bounds after screening both soft clips."""
+        sequence = read.query_sequence
+        if not sequence:
+            return 0, 0
+        start, end = read.query_alignment_start, read.query_alignment_end
+        if start == 0 and end == len(sequence):
+            return start, end
+        adapters = self._extra_adapter_sequences(read)
+        qualities = read.query_qualities
+        lo, _ = screen_terminal_soft_clip(
+            sequence, qualities, 0, start, side="left", extra_adapters=adapters,
+            min_base_quality=min_base_quality, clip_reference=self.clip_reference)
+        _, hi = screen_terminal_soft_clip(
+            sequence, qualities, end, len(sequence), side="right", extra_adapters=adapters,
+            min_base_quality=min_base_quality, clip_reference=self.clip_reference)
+        return lo, hi
 
     def _try_soft_clip_variant_rescue(
         self,

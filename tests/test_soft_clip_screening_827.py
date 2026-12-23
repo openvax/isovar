@@ -446,3 +446,11 @@ def test_consensus_soft_clip_preserves_paired_mate_merging(tmp_path):
         assert by_name["pair1"].suffix.endswith(exon_right)
         assert by_name["other1"].suffix.endswith(exon_right[:12])
         assert by_name["other2"].suffix.endswith(exon_right[:12])
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+@pytest.mark.parametrize("length", [5, 7, 24, 100])
+def test_mixed_clip_preserves_sequence_next_to_a_tail(side, length):
+    clip = "CGTAGG" + "A" * length if side == "right" else "T" * length + "CCTACG"
+    lo, hi = screen_terminal_soft_clip(clip, None, 0, len(clip), side=side)
+    assert (lo, hi) == ((0, 6) if side == "right" else (length, length+6))

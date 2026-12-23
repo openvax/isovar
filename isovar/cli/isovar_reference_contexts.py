@@ -22,11 +22,16 @@ from .reference_context_args import (
     reference_contexts_dataframe_from_args,
 )
 
-parser = add_output_args(
-    make_reference_context_arg_parser(description=__doc__),
-    filename="isovar-reference-contexts.csv",
-    description="Output table of reference contexts")
+def make_parser(prog=None):
+    return add_output_args(
+        make_reference_context_arg_parser(prog=prog, description=__doc__),
+        filename="isovar-reference-contexts.csv",
+        description="Output table of reference contexts",
+    )
+
+
+parser = make_parser()
 
 
 def run(args=None, *, prog=None):
-    run_dataframe_command(parser, reference_contexts_dataframe_from_args, args, prog)
+    run_dataframe_command(make_parser(prog), reference_contexts_dataframe_from_args, args)

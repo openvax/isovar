@@ -19,10 +19,15 @@ from .output_args import add_output_args
 from .rna_args import read_evidence_generator_from_args
 from .variant_sequences_args import make_variant_sequences_arg_parser
 
-parser = add_output_args(
-    make_variant_sequences_arg_parser(add_sequence_length_arg=True, description=__doc__),
-    filename="isovar-variant-sequences.csv",
-    description="Output table of assembled cDNA sequences")
+def make_parser(prog=None):
+    return add_output_args(
+        make_variant_sequences_arg_parser(add_sequence_length_arg=True, prog=prog, description=__doc__),
+        filename="isovar-variant-sequences.csv",
+        description="Output table of assembled cDNA sequences",
+    )
+
+
+parser = make_parser()
 
 
 def variant_sequences_generator_from_args(args):
@@ -60,4 +65,4 @@ def variant_sequences_dataframe_from_args(args):
 
 
 def run(args=None, *, prog=None):
-    run_dataframe_command(parser, variant_sequences_dataframe_from_args, args, prog)
+    run_dataframe_command(make_parser(prog), variant_sequences_dataframe_from_args, args)

@@ -22,11 +22,16 @@ from .protein_sequence_args import (
     protein_sequences_dataframe_from_args,
 )
 
-parser = add_output_args(
-    make_protein_sequences_arg_parser(description=__doc__),
-    filename="isovar-protein-sequences.csv",
-    description="Output table of candidate protein sequences")
+def make_parser(prog=None):
+    return add_output_args(
+        make_protein_sequences_arg_parser(prog=prog, description=__doc__),
+        filename="isovar-protein-sequences.csv",
+        description="Output table of candidate protein sequences",
+    )
+
+
+parser = make_parser()
 
 
 def run(args=None, *, prog=None):
-    run_dataframe_command(parser, protein_sequences_dataframe_from_args, args, prog)
+    run_dataframe_command(make_parser(prog), protein_sequences_dataframe_from_args, args)

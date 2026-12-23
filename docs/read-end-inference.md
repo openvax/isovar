@@ -6,8 +6,8 @@ or an A-rich run does not establish technical origin. Isovar marks supplied
 technical motifs and candidate tails over unchanged reads and can optionally
 trim eligible terminal sequence or mark internal barriers in a derived view.
 
-- Both are **off by default**, and marking (annotation) and trimming are
-  separate choices.
+- Read-end annotation and profile-based trimming are opt-in. Variant
+  reconstruction separately screens soft clips by default.
 - Terminal trimming preserves aligned bases and CIGAR insertions. Explicit
   internal profiles can additionally withhold a spanning inference across an
   unresolved technical motif; the original bases and insertion hypothesis remain.
@@ -45,8 +45,10 @@ isovar run --vcf variants.vcf --bam rna.bam --output results.csv \
 | `--trim-adapters` | Trim eligible terminal adapters and apply internal-motif barriers; needs an explicit profile |
 | `--trim-poly-a` | Trim candidate poly-A/T tails from terminal soft clips; turns on annotation |
 
-Soft clips are still excluded unless you also pass `--use-soft-clipped-bases`.
-With it, whatever remains of a clip after trimming is used.
+For variant reconstruction, keep the default `--soft-clip-policy screened`
+to exclude candidate tails from clip rescue and SV assembly.
+`--use-soft-clipped-bases` selects `keep`, which admits clips remaining
+after any explicit trimming. Use `--soft-clip-policy drop` to exclude clips.
 
 ## The profile
 
@@ -322,7 +324,7 @@ the caller's settings.
 
 ## Independent clip competition
 
-Isovar 2.14.0, 2026-12-19
+Isovar 2.27.0, 2026-12-22
 
 Use one batch of nominated reads for a regional audit. Supply a local indexed
 FASTA, its expected SHA-256 and its release name. Reopen the BAM or repeat
@@ -372,6 +374,49 @@ or an upstream AATAAA or ATTAAA motif supports a polyadenylation candidate.
 These are review flags. They cannot establish the library's priming chemistry
 or validate a cleavage site. An upstream `pt` length or failed estimate is
 kept separately.
+
+### Check for internal priming after tail removal
+
+An oligo(dT) primer can bind a genomic A-rich tract in fragmented precursor
+RNA. This can make an intronic fragment look like the end of a mature
+transcript even when library processing removed the entire tail. Genuine
+[intronic cleavage](https://pmc.ncbi.nlm.nih.gov/articles/PMC10227441/)
+is also possible. Review nominated ends in transcript orientation.
+A read's SAM reverse flag alone cannot identify the transcript strand.
+
+```python
+from isovar import ClipReference
+
+reference = ClipReference(
+    fasta_path, (), name="GRCh38.115", sha256sum=expected_sha256, genome=genome,
+)
+site = reference.three_prime_end(read, strand="+")
+if site.intronic and site.context == "internal_priming_risk":
+    print(read.query_name, site.position, site.downstream_a_count)
+```
+
+An empty query set skips the whole-genome clip search. The indexed FASTA
+provides local sequence. Position is the last aligned genomic base in
+transcript order, one-based. `intronic` is true only when the site is inside
+same-strand transcripts and outside all their annotated exons.
+
+`context` reports the genomic site even for a fully aligned read.
+`matching_clip_bases` counts the exact genomic prefix of the adjacent clip.
+`candidate_tail_bases` counts the remaining clip if it has at least five
+pure As or at least eight bases with 85% As overall and in the eight
+bases closest to the cut. This is a heuristic informed
+by [short soft-clipped tails](https://pmc.ncbi.nlm.nih.gov/articles/PMC10495540/).
+A zero means no visible candidate survived that comparison. Missing context
+leaves counts unavailable. An internal priming flag calls for caution when
+interpreting the end. It leaves aligned bases and variant evidence intact.
+
+In COLO829 tumor Kinnex RNA, 13 selected reads ended at chr1 position
+224597152, immediately before a tract with 16 As in 20 bases. All 13
+raised the internal priming flag with Ensembl 87. Four reads carrying SV3
+ended near an AATAAA signal with no visible tail. Four separate Illumina
+reads from SRR8615617 carried 5–7 clipped As at 224598772. The short reads
+support a candidate site without establishing linkage to the mutant allele.
+These selected examples do not estimate a library-wide error rate.
 
 ### Real-read checks
 

@@ -22,6 +22,7 @@ from .dna import reverse_complement_dna
 from .read_end_inference import ReadSequenceView, uncovered_intervals
 from .read_identity import sam_record_id, segment_identity, source_alignments_from_pysam
 from .read_lineage import ReadLineage
+from .soft_clip_screening import is_poly_at_tail
 from .rna_path_geometry import (
     PathPositions,
     PlacementIndex,
@@ -280,7 +281,15 @@ class _SegmentPath(NamedTuple):
     qualities: tuple[int | None, ...]
 
 
-def _segment_path(records, collector, intern, cache=None, views=None):
+def admits_soft_clips(collector, include_screened_soft_clips: bool = False) -> bool:
+    """Whether ``collector`` admits soft-clipped bases under the requested observation mode."""
+    return bool(
+        collector.use_soft_clipped_bases
+        or (include_screened_soft_clips and collector.soft_clip_policy == "screened")
+    )
+
+
+def _segment_path(records, collector, intern, cache=None, views=None, *, keep_clips=None):
     """Join one segment's linked records by original query offset.
 
     Returns (sequence, positions, breaks, query interval, qualities), where each
@@ -288,7 +297,9 @@ def _segment_path(records, collector, intern, cache=None, views=None):
     """
     if views is None:
         views = [collector.read_sequence_view(read) for read in records]
-    key = (collector.use_soft_clipped_bases, tuple(
+    if keep_clips is None:
+        keep_clips = collector.use_soft_clipped_bases
+    key = (keep_clips, tuple(
         (read.reference_name, read.reference_start, read.is_reverse, read.cigarstring,
          view.sequence if len(records) > 1 else None,
          view.sequenced_interval(0, len(view.sequence))) for read, view in zip(records, views)))
@@ -297,7 +308,7 @@ def _segment_path(records, collector, intern, cache=None, views=None):
         start, end = view.sequenced_interval(0, len(view.sequence))
         geometry = cache.get(key) if cache is not None else None
         if geometry is None:
-            built = _single_record_geometry(read, view, collector.use_soft_clipped_bases, intern)
+            built = _single_record_geometry(read, view, keep_clips, intern)
             if built is None:
                 return 'no_unique_placement'
             geometry = (None, *built)
@@ -351,7 +362,7 @@ def _segment_path(records, collector, intern, cache=None, views=None):
     unique = {q: next(iter(p)) for q, p in placements.items() if len(p) == 1}
     if not unique:
         return "no_unique_placement"
-    lo, hi = (min(bases), max(bases) + 1) if collector.use_soft_clipped_bases else (min(unique), max(unique) + 1)
+    lo, hi = (min(bases), max(bases) + 1) if keep_clips else (min(unique), max(unique) + 1)
     if any(q not in bases for q in range(lo, hi)):
         return "unavailable_query_bases"
     sequence = "".join(bases[q] for q in range(lo, hi))
@@ -438,7 +449,16 @@ def _oriented_observations(part: _SegmentPath, identity, members, intern, cache,
     return observations
 
 
-def build_segment_observations(identity, records, collector, reasons, intern, cache=None):
+def build_segment_observations(
+    identity,
+    records,
+    collector,
+    reasons,
+    intern,
+    cache=None,
+    *,
+    include_screened_soft_clips: bool = False,
+):
     """Build original-segment observation alternatives in both orientations.
 
     Parameters
@@ -456,6 +476,11 @@ def build_segment_observations(identity, records, collector, reasons, intern, ca
         Batch-local placement tuple interner; may be cleared between batches.
     cache : ObservationGeometryCache, optional
         Batch-local geometry reuse. Does not cache read metadata or count reads.
+    include_screened_soft_clips : bool, optional
+        When True and ``collector.soft_clip_policy == "screened"``, retain
+        terminal soft clips after removing technical adapters, poly(A/T) tails
+        and low-quality overhangs. Explicit ``"drop"`` and ``"keep"`` policies
+        are unaffected.
 
     Returns
     -------
@@ -464,12 +489,27 @@ def build_segment_observations(identity, records, collector, reasons, intern, ca
         Both views have the same original segment identity; technical barriers
         produce separate eligible intervals, never synthetic spanning reads.
     """
+    screen_clips = bool(include_screened_soft_clips and collector.soft_clip_policy == "screened")
+    keep_clips = bool(collector.use_soft_clipped_bases or screen_clips)
     observations = []
     for members in _segment_groupings(sorted(records, key=sam_record_id), reasons):
         if len(records) > 1 and len(members) == 1 and members[0].has_tag("SA"):
             reasons["SA_declared_piece_not_linked"] += 1
         views = [collector.read_sequence_view(read) for read in members]
-        built = _segment_path(members, collector, intern, cache, views)
+        if screen_clips:
+            for i, (read, view) in enumerate(zip(members, views)):
+                lo, hi = collector.screened_query_bounds(read)
+                if lo > view.start or hi < view.end:
+                    removed = (
+                        view.original_sequence[view.start:lo].upper(),
+                        view.original_sequence[hi:view.end][::-1].upper(),
+                    )
+                    tail = any(is_poly_at_tail(part) for part in removed)
+                    reasons["poly_a_or_t_clip_screened" if tail else "terminal_soft_clip_screened"] += 1
+                    # Exclude only this placement's overhang. A reciprocal
+                    # record can still supply aligned bases at those offsets.
+                    views[i] = view._replace(start=max(lo, view.start), end=min(hi, view.end))
+        built = _segment_path(members, collector, intern, cache, views, keep_clips=keep_clips)
         if isinstance(built, str):
             reasons[built] += 1
             continue
@@ -711,9 +751,25 @@ class RnaObservationStore:
     A discovery cap cannot be interpreted as a complete-input support count.
     """
 
-    def __init__(self, records, collector, cap, header, sample_id, source, *, geometry_cache=None, prebuilt=None):
+    def __init__(
+        self,
+        records,
+        collector,
+        cap,
+        header,
+        sample_id,
+        source,
+        *,
+        geometry_cache=None,
+        prebuilt=None,
+        include_screened_soft_clips: bool = False,
+        sequence_overlaps: bool = False,
+        lineage=None,
+        cell_umi=None,
+    ):
         self.collector, self.cap, self.limited = collector, cap, False
-        self.sequence_overlaps = False
+        self.include_screened_soft_clips = bool(include_screened_soft_clips)
+        self.sequence_overlaps = bool(sequence_overlaps)
         self.groups, self.excluded, self.reasons = defaultdict(list), Counter(), Counter()
         self.extent, self.bins = defaultdict(dict), defaultdict(list)
         self.built, self.observations, self.joins, self.runs = {}, {}, defaultdict(list), {}
@@ -733,12 +789,20 @@ class RnaObservationStore:
             low, high = self.extent[identity].get(contig, (read.reference_start, read.reference_end))
             self.extent[identity][contig] = (min(low, read.reference_start), max(high, read.reference_end))
         self.placement_groups = None
-        self.lineage = ReadLineage(self.groups, header)
-        self.cell_umi = CellUmiEvidence(self.groups, header, sample_id, source,
-                                        headers_by_library=header.get("headers_by_library"))
+        self.lineage = ReadLineage(self.groups, header) if lineage is None else lineage
+        self.cell_umi = (
+            CellUmiEvidence(self.groups, header, sample_id, source,
+                            headers_by_library=header.get("headers_by_library"))
+            if cell_umi is None else cell_umi
+        )
         if prebuilt is not None:
             for identity, observations in prebuilt.items():
                 self._register(identity, observations)
+
+    @property
+    def admits_soft_clips(self) -> bool:
+        """Whether soft-clipped bases are retained in observations built by this store."""
+        return admits_soft_clips(self.collector, self.include_screened_soft_clips)
 
     def _register(self, identity, observations):
         self.built[identity] = observations
@@ -749,8 +813,18 @@ class RnaObservationStore:
 
     def build(self, identity):
         if identity not in self.built:
-            self._register(identity, build_segment_observations(identity, self.groups[identity], self.collector, self.reasons,
-                                                    self.intern, self.geometry_cache))
+            self._register(
+                identity,
+                build_segment_observations(
+                    identity,
+                    self.groups[identity],
+                    self.collector,
+                    self.reasons,
+                    self.intern,
+                    self.geometry_cache,
+                    include_screened_soft_clips=self.include_screened_soft_clips,
+                ),
+            )
         return self.built[identity]
 
     def observation_runs(self, observation):

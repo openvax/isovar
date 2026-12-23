@@ -59,4 +59,4 @@ def cpx_dataframe(args):
 
 
 def run(args=None, *, prog=None):
-    run_dataframe_command(make_parser(prog), cpx_dataframe, args, prog)
+    run_dataframe_command(make_parser(prog), cpx_dataframe, args)

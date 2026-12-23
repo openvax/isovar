@@ -15,7 +15,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Mapping, Set
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 import os
 from pathlib import Path
@@ -81,11 +81,7 @@ from .variant_helpers import (
 
 logger = get_logger(__name__)
 
-_DEFAULT_SV_MAX_RECORDS = SV_MAX_RECORDS
-_DEFAULT_SV_MAX_QUERIES = SV_MAX_QUERIES
-_DEFAULT_SV_MAX_PATHS = SV_MAX_PATHS
-_DEFAULT_SV_ANNOTATION_FLANK = 10000
-_DEFAULT_SV_REGION_FLANK = SV_BREAKPOINT_WINDOW
+SV_ANNOTATION_FLANK = 10000
 
 
 @dataclass(frozen=True)
@@ -470,19 +466,22 @@ def load_sv_source_records(
     return records, resolved_genome
 
 
-def _adapt_contig(contig: str, bam_refs: Set[str], has_chr: bool) -> str:
-    if contig in bam_refs:
+def build_bam_contig_resolver(alignment_file, genome) -> ContigResolver | None:
+    """Build a ``ContigResolver`` over ``alignment_file.references`` when available."""
+    references = getattr(alignment_file, "references", None)
+    if not references:
+        return None
+    return ContigResolver(
+        [str(ref) for ref in references],
+        reference_name=getattr(genome, "reference_name", None),
+    )
+
+
+def resolve_bam_contig(contig: str, bam_resolver: ContigResolver | None) -> str | None:
+    """Resolve ``contig`` to a BAM header contig name, or None when absent."""
+    if bam_resolver is None:
         return contig
-    if has_chr and not contig.startswith("chr"):
-        candidate = "chr" + ("M" if contig == "MT" else contig)
-        if candidate in bam_refs:
-            return candidate
-    if not has_chr and contig.startswith("chr"):
-        stripped = contig[3:]
-        candidate = "MT" if stripped == "M" else stripped
-        if candidate in bam_refs:
-            return candidate
-    return contig
+    return resolve_reference_contig(bam_resolver, contig).resolved_name
 
 
 def _observation_to_allele_read(obs_key: str, obs: dict[str, Any]) -> AlleleRead:
@@ -551,36 +550,6 @@ def _sv_variant_for_result(record: SVSourceRecord, genome, resolver: ContigResol
         return record.for_annotation(genome, resolver)
     except Exception:
         return record.variant
-
-
-def _sv_read_collector_for_sv_rna(read_collector):
-    """Enable breakpoint-screened soft-clips for SV-RNA under default ``soft_clip_policy='screened'``.
-
-    Explicit ``soft_clip_policy='drop'`` / ``use_soft_clipped_bases=False`` is
-    always honored. Under ``'screened'``, ``OrientedAdjacency.clips`` restricts
-    clip seeding strictly to reads whose placed alignment ends at exact distance
-    zero from the nominated breakpoint.
-    """
-    if (
-        isinstance(read_collector, ReadCollector)
-        and getattr(read_collector, "soft_clip_policy", None) == "screened"
-    ):
-        return ReadCollector(
-            use_secondary_alignments=read_collector.use_secondary_alignments,
-            use_duplicate_reads=read_collector.use_duplicate_reads,
-            min_mapping_quality=read_collector.min_mapping_quality,
-            soft_clip_policy="keep",
-            merge_overlapping_fragments=read_collector.merge_overlapping_fragments,
-            use_reads_without_base_qualities=read_collector.use_reads_without_base_qualities,
-            infer_read_ends=read_collector.infer_read_ends,
-            read_end_profile=read_collector.read_end_profile,
-            trim_adapters=read_collector.trim_adapters,
-            trim_poly_a=read_collector.trim_poly_a,
-            read_filter=read_collector.read_filter,
-            match_mitochondrion_by_length=read_collector.match_mitochondrion_by_length,
-            rescue_annotated_splice_clips=read_collector.rescue_annotated_splice_clips,
-        )
-    return read_collector
 
 
 def _local_allele(record, geometry, genome, resolver, vcf_info):
@@ -1043,6 +1012,245 @@ def _limit_sv_proteins(ranked, limit):
     return [p for p in ranked if id(p) in keep]
 
 
+def group_and_rank_sv_proteins(
+    sv_translations: list[SVTranslation],
+    max_protein_sequences: int,
+) -> list[ProteinSequence]:
+    """Group equivalent SV translations into ranked, frame-diverse ``ProteinSequence`` objects."""
+    grouped: OrderedDict[tuple, list[SVTranslation]] = OrderedDict()
+    for tr in sv_translations:
+        key = (
+            tr.amino_acids,
+            tr.contains_mutation,
+            tr.mutation_start_idx,
+            tr.mutation_end_idx,
+            tr.ends_with_stop_codon,
+            tr.frameshift,
+        )
+        grouped.setdefault(key, []).append(tr)
+
+    protein_sequences = [
+        ProteinSequence.from_translations(trs)
+        for trs in grouped.values()
+    ]
+    protein_sequences.sort(
+        key=lambda p: (
+            -p.num_supporting_fragments,
+            -p.num_supporting_reads,
+            -len(p.amino_acids),
+            p.amino_acids,
+        )
+    )
+    return _limit_sv_proteins(protein_sequences, max_protein_sequences)
+
+
+def collect_exploratory_sv_translations(
+    sv_rna_result: dict[str, Any],
+    *,
+    record_id: str,
+    view_id: str,
+) -> tuple[dict[str, Any], list[SVTranslation]]:
+    """Export exploratory ORFs for one SV view and wrap them as ``SVTranslation`` objects."""
+    observations = sv_rna_result.get("observations") or {}
+    export = export_sv_rna_orfs(sv_rna_result)
+    translations: list[SVTranslation] = []
+    for cand in export.get("candidates") or ():
+        aa = (cand.get("amino_acids") or "").strip().upper().rstrip("*")
+        if not aa:
+            continue
+        dna = cand.get("nucleotide_sequence") or ""
+        obs_set: OrderedDict[tuple, AlleleRead] = OrderedDict()
+        for occ in cand.get("occurrences") or ():
+            for w in occ.get("witnesses") or ():
+                ok = w.get("observation")
+                if ok and ok in observations:
+                    rd = _observation_to_allele_read(ok, observations[ok])
+                    obs_set.setdefault(rd.source_alignments, rd)
+        translations.append(
+            SVTranslation(
+                amino_acids=aa,
+                contains_mutation=True,
+                mutation_start_idx=0,
+                mutation_end_idx=len(aa),
+                ends_with_stop_codon=bool(cand.get("ends_with_stop_codon", False)),
+                frameshift=True,
+                cdna_sequence=dna,
+                reads=list(obs_set.values()),
+                reference_context=SVReferenceContext(transcripts=()),
+                event_id=record_id,
+                view_id=view_id,
+                path_id="",
+                departure_relations=("exploratory_orf",),
+                source_kind="sv_rna_exploratory_orf",
+            )
+        )
+    return export, translations
+
+
+def reconstruct_literal_sv_allele(
+    record: SVSourceRecord,
+    variant,
+    geometry,
+    literal_variant,
+    alignment_file,
+    *,
+    genome,
+    read_collector,
+    protein_sequence_creator,
+    transcript_id_whitelist=None,
+    rescue_unmapped_oea: bool = True,
+    rescue_unmapped_tail: bool = False,
+    local_evidence=None,
+):
+    """Attempt local allele assembly (plus optional unmapped insertion rescue) for a bounded indel.
+
+    Returns ``(literal_read_evidence, literal_rescue_reports, assembled_result)`` where
+    ``assembled_result`` is ``(variant, read_evidence, proteins, summary)`` when local
+    assembly yields protein sequences, or ``None`` to fall back to SV-RNA reconstruction.
+    """
+    literal_read_evidence = local_evidence
+    literal_rescue_reports = None
+    literal_proteins: list[ProteinSequence] = []
+    try:
+        if literal_read_evidence is None:
+            literal_read_evidence = read_collector.read_evidence_for_variant(
+                variant=literal_variant,
+                alignment_file=alignment_file,
+            )
+        bam_resolver = build_bam_contig_resolver(alignment_file, genome)
+        if (
+            geometry.literal_insertion_sequence
+            and (rescue_unmapped_oea or rescue_unmapped_tail)
+            and bam_resolver is not None
+        ):
+            bam_c = resolve_bam_contig(literal_variant.contig, bam_resolver) or literal_variant.contig
+            ins_targets = _insertion_rescue_targets_for_variant(
+                literal_variant,
+                geometry.literal_insertion_sequence,
+                record_id=record.record_id,
+                bam_contig=bam_c,
+                transcript_id_whitelist=transcript_id_whitelist,
+            )
+            rescued_ins, literal_rescue_reports = _run_unmapped_rescue_for_targets(
+                alignment_file,
+                ins_targets,
+                rescue_unmapped_oea=rescue_unmapped_oea,
+                rescue_unmapped_tail=rescue_unmapped_tail,
+            )
+            if rescued_ins:
+                targets_by_id = {t.target_id: t for t in ins_targets}
+                existing_segs = {
+                    sa[0]
+                    for r in literal_read_evidence.alt_reads
+                    for sa in (getattr(r, "source_alignments", ()) or ())
+                }
+                extra_reads: list[AlleleRead] = []
+                for rr in rescued_ins:
+                    if rr.segment_identity in existing_segs:
+                        continue
+                    converted = _rescued_insertion_read_to_allele_read(
+                        rr, targets_by_id[rr.target_id]
+                    )
+                    if converted is not None:
+                        existing_segs.add(rr.segment_identity)
+                        extra_reads.append(converted)
+                if extra_reads:
+                    literal_read_evidence = ReadEvidence(
+                        trimmed_base1_start=literal_read_evidence.trimmed_base1_start,
+                        trimmed_ref=literal_read_evidence.trimmed_ref,
+                        trimmed_alt=literal_read_evidence.trimmed_alt,
+                        ref_reads=literal_read_evidence.ref_reads,
+                        alt_reads=tuple(literal_read_evidence.alt_reads) + tuple(extra_reads),
+                        other_reads=literal_read_evidence.other_reads,
+                    )
+        # A failed local assembly has already run in run_isovar.
+        # Reassemble only if insertion rescue added new molecules.
+        if local_evidence is None or literal_read_evidence is not local_evidence:
+            assessment = protein_sequence_creator.assess_variant_reads(
+                literal_variant,
+                literal_read_evidence.alt_reads,
+                transcript_id_whitelist,
+            )
+            literal_proteins = list(
+                protein_sequence_creator.protein_sequences_from_assessment(assessment)
+            )
+    except Exception as error:
+        logger.debug(
+            "Local indel reconstruction for %s fell back to SV-RNA: %s",
+            record.record_id,
+            error,
+        )
+        literal_proteins = []
+
+    if not literal_proteins:
+        return literal_read_evidence, literal_rescue_reports, None
+
+    gene_names = sorted(
+        {g for p in literal_proteins for g in getattr(p, "gene_names", ()) if g}
+    )
+    if not gene_names:
+        try:
+            gene_names = sorted(
+                {
+                    g.name
+                    for g in genome.genes_at_locus(
+                        literal_variant.contig,
+                        max(1, literal_variant.start - 1),
+                        literal_variant.start + 1,
+                    )
+                    if g.name
+                }
+            )
+        except Exception:
+            gene_names = []
+    sv_rna_summary = dict(
+        event_id=record.record_id,
+        sv_type=getattr(variant, "sv_type", None),
+        resolution_mode="literal_alt_assembly",
+        inserted_sequence=geometry.literal_insertion_sequence,
+        gene_names=gene_names,
+        limitations=list(geometry.limitations),
+        views=[],
+        exploratory_orfs=None,
+    )
+    if literal_rescue_reports is not None:
+        sv_rna_summary["unmapped_rescue"] = literal_rescue_reports
+    return (
+        literal_read_evidence,
+        literal_rescue_reports,
+        (variant, literal_read_evidence, literal_proteins, sv_rna_summary),
+    )
+
+
+def adapt_prepared_references(
+    prepared_references,
+    bam_resolver: ContigResolver | None,
+    transcript_id_whitelist=None,
+) -> list[FusionReference]:
+    """Resolve prepared reference transcript contigs to BAM header names once per event."""
+    refs: list[FusionReference] = []
+    for model in prepared_references:
+        if transcript_id_whitelist is not None and model.transcript_id not in transcript_id_whitelist:
+            continue
+        bam_contig = resolve_bam_contig(model.contig, bam_resolver)
+        if bam_contig is None:
+            continue
+        refs.append(
+            FusionReference(
+                transcript_id=model.transcript_id,
+                reference_name=model.reference_name,
+                annotation=model.annotation,
+                contig=bam_contig,
+                strand=model.strand,
+                exons=model.exons,
+                sequence=model.sequence,
+                cds_start=model.cds_start,
+                cds_end=model.cds_end,
+            )
+        )
+    return refs
+
+
 def reconstruct_sv_protein_sequences(
     record: SVSourceRecord,
     alignment_file,
@@ -1054,11 +1262,11 @@ def reconstruct_sv_protein_sequences(
     transcript_id_whitelist=None,
     sample_id="sample",
     source="rna",
-    annotation_flank=_DEFAULT_SV_ANNOTATION_FLANK,
-    region_flank=_DEFAULT_SV_REGION_FLANK,
-    max_records=_DEFAULT_SV_MAX_RECORDS,
-    max_queries=_DEFAULT_SV_MAX_QUERIES,
-    max_paths=_DEFAULT_SV_MAX_PATHS,
+    annotation_flank=SV_ANNOTATION_FLANK,
+    region_flank=SV_BREAKPOINT_WINDOW,
+    max_records=SV_MAX_RECORDS,
+    max_queries=SV_MAX_QUERIES,
+    max_paths=SV_MAX_PATHS,
     max_scanned_records=SV_MAX_SCANNED_RECORDS,
     max_read_groups=SV_MAX_READ_GROUPS,
     max_query_bases=SV_MAX_QUERY_BASES,
@@ -1100,114 +1308,31 @@ def reconstruct_sv_protein_sequences(
     literal_rescue_reports = None
     literal_variant = _local_allele(record, geometry, genome, resolver, vcf_info)
     if literal_variant is not None:
-        try:
-            if literal_read_evidence is None:
-                literal_read_evidence = read_collector.read_evidence_for_variant(
-                    variant=literal_variant,
-                    alignment_file=alignment_file,
-                )
-            if (geometry.literal_insertion_sequence and (rescue_unmapped_oea or rescue_unmapped_tail)
-                    and getattr(alignment_file, "references", None)):
-                bam_refs_ins = {str(ref) for ref in alignment_file.references}
-                has_chr_ins = any(ref.startswith("chr") for ref in bam_refs_ins)
-                bam_c = _adapt_contig(literal_variant.contig, bam_refs_ins, has_chr_ins)
-                ins_targets = _insertion_rescue_targets_for_variant(
-                    literal_variant,
-                    geometry.literal_insertion_sequence,
-                    record_id=record.record_id,
-                    bam_contig=bam_c,
-                    transcript_id_whitelist=transcript_id_whitelist,
-                )
-                rescued_ins, literal_rescue_reports = _run_unmapped_rescue_for_targets(
-                    alignment_file,
-                    ins_targets,
-                    rescue_unmapped_oea=rescue_unmapped_oea,
-                    rescue_unmapped_tail=rescue_unmapped_tail,
-                )
-                if rescued_ins:
-                    targets_by_id = {t.target_id: t for t in ins_targets}
-                    existing_segs = {
-                        sa[0]
-                        for r in literal_read_evidence.alt_reads
-                        for sa in (getattr(r, "source_alignments", ()) or ())
-                    }
-                    extra_reads: list[AlleleRead] = []
-                    for rr in rescued_ins:
-                        if rr.segment_identity in existing_segs:
-                            continue
-                        converted = _rescued_insertion_read_to_allele_read(
-                            rr, targets_by_id[rr.target_id]
-                        )
-                        if converted is not None:
-                            existing_segs.add(rr.segment_identity)
-                            extra_reads.append(converted)
-                    if extra_reads:
-                        literal_read_evidence = ReadEvidence(
-                            trimmed_base1_start=literal_read_evidence.trimmed_base1_start,
-                            trimmed_ref=literal_read_evidence.trimmed_ref,
-                            trimmed_alt=literal_read_evidence.trimmed_alt,
-                            ref_reads=literal_read_evidence.ref_reads,
-                            alt_reads=tuple(literal_read_evidence.alt_reads) + tuple(extra_reads),
-                            other_reads=literal_read_evidence.other_reads,
-                        )
-            # A failed local assembly has already run in run_isovar.
-            # Reassemble only if insertion rescue added new molecules.
-            literal_proteins = []
-            if local_evidence is None or literal_read_evidence is not local_evidence:
-                assessment = protein_sequence_creator.assess_variant_reads(
-                    literal_variant,
-                    literal_read_evidence.alt_reads,
-                    transcript_id_whitelist,
-                )
-                literal_proteins = list(
-                    protein_sequence_creator.protein_sequences_from_assessment(assessment)
-                )
-        except Exception as error:
-            logger.debug(
-                "Local indel reconstruction for %s fell back to SV-RNA: %s",
-                record.record_id,
-                error,
-            )
-            literal_proteins = []
-        if literal_proteins:
-            gene_names = sorted(
-                {g for p in literal_proteins for g in getattr(p, "gene_names", ()) if g}
-            )
-            if not gene_names:
-                try:
-                    gene_names = sorted(
-                        {
-                            g.name
-                            for g in genome.genes_at_locus(
-                                literal_variant.contig,
-                                max(1, literal_variant.start - 1),
-                                literal_variant.start + 1,
-                            )
-                            if g.name
-                        }
-                    )
-                except Exception:
-                    gene_names = []
-            sv_rna_summary = dict(
-                event_id=record.record_id,
-                sv_type=getattr(variant, "sv_type", None),
-                resolution_mode="literal_alt_assembly",
-                inserted_sequence=geometry.literal_insertion_sequence,
-                gene_names=gene_names,
-                limitations=list(geometry.limitations),
-                views=[],
-                exploratory_orfs=None,
-            )
-            if literal_rescue_reports is not None:
-                sv_rna_summary["unmapped_rescue"] = literal_rescue_reports
-            return variant, literal_read_evidence, literal_proteins, sv_rna_summary
+        literal_read_evidence, literal_rescue_reports, assembled = reconstruct_literal_sv_allele(
+            record,
+            variant,
+            geometry,
+            literal_variant,
+            alignment_file,
+            genome=genome,
+            read_collector=read_collector,
+            protein_sequence_creator=protein_sequence_creator,
+            transcript_id_whitelist=transcript_id_whitelist,
+            rescue_unmapped_oea=rescue_unmapped_oea,
+            rescue_unmapped_tail=rescue_unmapped_tail,
+            local_evidence=local_evidence,
+        )
+        if assembled is not None:
+            return assembled
 
     if pooled:
         alignment_file = PooledIndexedAlignments(alignment_file, record.variant, read_collector)
     budget = SVSearchBudget(
         flank=max(annotation_flank, region_flank, SV_BREAKPOINT_WINDOW),
-        max_scanned_records=max_scanned_records, max_read_groups=max_read_groups,
-        max_query_bases=max_query_bases, timeout_seconds=timeout_seconds,
+        max_scanned_records=max_scanned_records,
+        max_read_groups=max_read_groups,
+        max_query_bases=max_query_bases,
+        timeout_seconds=timeout_seconds,
     )
     prepared = prepare_sv_source_record(
         record,
@@ -1220,12 +1345,19 @@ def reconstruct_sv_protein_sequences(
         include_hypotheses=False,
     )
 
-    bam_refs: set[str] = {str(ref) for ref in (getattr(alignment_file, "references", ()) or ())}
-    has_chr = any(ref.startswith("chr") for ref in bam_refs)
-
-    sv_read_collector = _sv_read_collector_for_sv_rna(read_collector)
-    # Ensure SV read collector tolerates clipped/long-read alignments cleanly while honoring caller config.
-    use_exon_clips = bool(exon_anchored_clips and getattr(sv_read_collector, "use_soft_clipped_bases", False))
+    bam_resolver = build_bam_contig_resolver(alignment_file, genome)
+    refs = adapt_prepared_references(prepared.references, bam_resolver, transcript_id_whitelist)
+    include_screened_soft_clips = (
+        isinstance(read_collector, ReadCollector)
+        and read_collector.soft_clip_policy == "screened"
+    )
+    use_exon_clips = bool(
+        exon_anchored_clips
+        and (
+            getattr(read_collector, "use_soft_clipped_bases", False)
+            or include_screened_soft_clips
+        )
+    )
 
     results_by_view = {}
     exploratory_exports = []
@@ -1234,26 +1366,36 @@ def reconstruct_sv_protein_sequences(
     sv_rescue_targets: list[RescueTarget] = []
 
     def unassessed(reason):
-        logger.warning("Stopped SV RNA reconstruction for %s (%s): %s",
-                       record.record_id, reason, budget.summary())
+        logger.warning(
+            "Stopped SV RNA reconstruction for %s (%s): %s",
+            record.record_id,
+            reason,
+            budget.summary(),
+        )
         evidence = ReadEvidence(variant.start, variant.ref or "", variant.alt or "", (), (), ())
         return variant, evidence, [], dict(
-            event_id=record.record_id, sv_type=variant.sv_type, gene_names=list(prepared.gene_names),
-            status="unassessed", budget_exceeded=str(reason), budget=budget.summary(),
-            limitations=[*prepared.limitations, str(reason)], views=[], exploratory_orfs=None,
+            event_id=record.record_id,
+            sv_type=variant.sv_type,
+            gene_names=list(prepared.gene_names),
+            status="unassessed",
+            budget_exceeded=str(reason),
+            budget=budget.summary(),
+            limitations=[*prepared.limitations, str(reason)],
+            views=[],
+            exploratory_orfs=None,
         )
 
     for view in prepared.views:
         if view.donor is not None:
-            donor_c = _adapt_contig(view.donor.contig, bam_refs, has_chr)
-            if bam_refs and donor_c not in bam_refs:
+            donor_c = resolve_bam_contig(view.donor.contig, bam_resolver)
+            if donor_c is None:
                 continue
             donor = FusionBreakpoint(donor_c, view.donor.position, view.donor.strand)
         else:
             donor = None
         if view.acceptor is not None:
-            acc_c = _adapt_contig(view.acceptor.contig, bam_refs, has_chr)
-            if bam_refs and acc_c not in bam_refs:
+            acc_c = resolve_bam_contig(view.acceptor.contig, bam_resolver)
+            if acc_c is None:
                 continue
             acceptor = FusionBreakpoint(acc_c, view.acceptor.position, view.acceptor.strand)
         else:
@@ -1261,27 +1403,11 @@ def reconstruct_sv_protein_sequences(
         if donor is None and acceptor is None:
             continue
 
-        regions = [
-            (_adapt_contig(c, bam_refs, has_chr), s, e)
-            for c, s, e in view.regions
-            if not bam_refs or _adapt_contig(c, bam_refs, has_chr) in bam_refs
-        ]
-        refs = [
-            FusionReference(
-                transcript_id=m.transcript_id,
-                reference_name=m.reference_name,
-                annotation=m.annotation,
-                contig=_adapt_contig(m.contig, bam_refs, has_chr),
-                strand=m.strand,
-                exons=m.exons,
-                sequence=m.sequence,
-                cds_start=m.cds_start,
-                cds_end=m.cds_end,
-            )
-            for m in prepared.references
-            if (not bam_refs or _adapt_contig(m.contig, bam_refs, has_chr) in bam_refs)
-            and (transcript_id_whitelist is None or m.transcript_id in transcript_id_whitelist)
-        ]
+        regions = []
+        for contig, start, end in view.regions:
+            resolved_c = resolve_bam_contig(contig, bam_resolver)
+            if resolved_c is not None:
+                regions.append((resolved_c, start, end))
 
         try:
             res = reconstruct_sv_rna(
@@ -1294,9 +1420,13 @@ def reconstruct_sv_protein_sequences(
                 references=refs,
                 sample_id=sample_id,
                 source=source,
-                event_provenance={"record_id": record.record_id, "view_id": view.view_id,
-                                  "sv_type": variant.sv_type},
-                read_collector=sv_read_collector,
+                event_provenance={
+                    "record_id": record.record_id,
+                    "view_id": view.view_id,
+                    "sv_type": variant.sv_type,
+                },
+                read_collector=read_collector,
+                include_screened_soft_clips=include_screened_soft_clips,
                 max_records=max_records,
                 max_queries=max_queries,
                 max_paths=max_paths,
@@ -1336,43 +1466,23 @@ def reconstruct_sv_protein_sequences(
                 for rd in path_reads:
                     all_event_reads.setdefault(rd.source_alignments, rd)
 
-            sv_translations.extend(_annotated_sv_translations(
-                path, path_reads, record.record_id, view.view_id, genome, include_retained_introns,
-            ))
+            sv_translations.extend(
+                _annotated_sv_translations(
+                    path,
+                    path_reads,
+                    record.record_id,
+                    view.view_id,
+                    genome,
+                    include_retained_introns,
+                )
+            )
 
         if include_exploratory_orfs:
-            exp = export_sv_rna_orfs(res)
+            exp, exp_translations = collect_exploratory_sv_translations(
+                res, record_id=record.record_id, view_id=view.view_id
+            )
             exploratory_exports.append(exp)
-            for cand in exp.get("candidates") or ():
-                aa = (cand.get("amino_acids") or "").strip().upper().rstrip("*")
-                if not aa:
-                    continue
-                dna = cand.get("nucleotide_sequence") or ""
-                obs_set: OrderedDict[tuple, AlleleRead] = OrderedDict()
-                for occ in cand.get("occurrences") or ():
-                    for w in occ.get("witnesses") or ():
-                        ok = w.get("observation")
-                        if ok and ok in observations:
-                            rd = _observation_to_allele_read(ok, observations[ok])
-                            obs_set.setdefault(rd.source_alignments, rd)
-                sv_translations.append(
-                    SVTranslation(
-                        amino_acids=aa,
-                        contains_mutation=True,
-                        mutation_start_idx=0,
-                        mutation_end_idx=len(aa),
-                        ends_with_stop_codon=bool(cand.get("ends_with_stop_codon", False)),
-                        frameshift=True,
-                        cdna_sequence=dna,
-                        reads=list(obs_set.values()),
-                        reference_context=SVReferenceContext(transcripts=()),
-                        event_id=record.record_id,
-                        view_id=view.view_id,
-                        path_id="",
-                        departure_relations=("exploratory_orf",),
-                        source_kind="sv_rna_exploratory_orf",
-                    )
-                )
+            sv_translations.extend(exp_translations)
 
     sv_rescue_reports = literal_rescue_reports
     if sv_rescue_targets and (rescue_unmapped_oea or rescue_unmapped_tail):
@@ -1393,39 +1503,16 @@ def reconstruct_sv_protein_sequences(
                 rescued_sv, sv_rescue_targets, refs, all_event_reads, budget, max_paths,
             ):
                 results_by_view[view_id].setdefault("rescued_paths", []).append(path)
-                sv_translations.extend(_annotated_sv_translations(
-                    path, reads, record.record_id, view_id, genome, False,
-                ))
+                sv_translations.extend(
+                    _annotated_sv_translations(
+                        path, reads, record.record_id, view_id, genome, False
+                    )
+                )
         except SVBudgetExceeded as error:
             return unassessed(error)
 
-    # Group equivalent SV translations into ProteinSequence objects
-    grouped: OrderedDict[tuple, list[SVTranslation]] = OrderedDict()
-    for tr in sv_translations:
-        key = (
-            tr.amino_acids,
-            tr.contains_mutation,
-            tr.mutation_start_idx,
-            tr.mutation_end_idx,
-            tr.ends_with_stop_codon,
-            tr.frameshift,
-        )
-        grouped.setdefault(key, []).append(tr)
-
-    protein_sequences = [
-        ProteinSequence.from_translations(trs)
-        for trs in grouped.values()
-    ]
-    protein_sequences.sort(
-        key=lambda p: (
-            -p.num_supporting_fragments,
-            -p.num_supporting_reads,
-            -len(p.amino_acids),
-            p.amino_acids,
-        )
-    )
     max_prots = getattr(protein_sequence_creator, "max_protein_sequences_per_variant", 0)
-    protein_sequences = _limit_sv_proteins(protein_sequences, max_prots)
+    protein_sequences = group_and_rank_sv_proteins(sv_translations, max_prots)
 
     if not all_event_reads and not protein_sequences and literal_read_evidence is not None:
         read_evidence = literal_read_evidence
@@ -1450,6 +1537,68 @@ def reconstruct_sv_protein_sequences(
     if sv_rescue_reports is not None:
         sv_rna_summary["unmapped_rescue"] = sv_rescue_reports
     return variant, read_evidence, protein_sequences, sv_rna_summary
+
+
+def iter_sv_reconstructions(
+    sv_variants,
+    alignment_file,
+    *,
+    genome=None,
+    reference_name=None,
+    sv_source_profile="standard",
+    transcript_id_whitelist=None,
+    read_collector=None,
+    protein_sequence_creator=None,
+    sample_id="sample",
+    source="rna",
+    sv_options=None,
+    record_ids=None,
+    record_info=None,
+    local_evidence=None,
+):
+    """Yield ``(record, variant, read_evidence, protein_sequences, sv_rna_summary)`` per resolved SV."""
+    records, resolved_genome, per_record_info = _load_sv_source_records_with_info(
+        sv_variants,
+        genome=genome,
+        reference_name=reference_name,
+        sv_source_profile=sv_source_profile,
+        record_ids=record_ids,
+        record_info=record_info,
+    )
+    if not records:
+        return
+    if resolved_genome is None:
+        raise ValueError(
+            "SV RNA reconstruction requires a genome (pass --genome or variants with a genome)."
+        )
+
+    collector = ReadCollector() if read_collector is None else read_collector
+    creator = (
+        ProteinSequenceCreator()
+        if protein_sequence_creator is None
+        else protein_sequence_creator
+    )
+    resolver = ContigResolver(
+        resolved_genome.contigs(), reference_name=resolved_genome.reference_name
+    )
+    opts = dict(sv_options or {})
+    local_map = local_evidence or {}
+    for record in records:
+        variant, read_evidence, protein_sequences, sv_rna_summary = reconstruct_sv_protein_sequences(
+            record,
+            alignment_file,
+            genome=resolved_genome,
+            resolver=resolver,
+            read_collector=collector,
+            protein_sequence_creator=creator,
+            transcript_id_whitelist=transcript_id_whitelist,
+            sample_id=sample_id,
+            source=source,
+            vcf_info=per_record_info.get(record),
+            local_evidence=local_map.get(record.literal_variant),
+            **opts,
+        )
+        yield record, variant, read_evidence, protein_sequences, sv_rna_summary, creator
 
 
 def run_sv_variants(
@@ -1477,47 +1626,28 @@ def run_sv_variants(
     maps failed local assemblies to their collected reads. Reuse those
     observations without collecting or counting the same molecule twice.
     """
-    records, resolved_genome, per_record_info = _load_sv_source_records_with_info(
+    junction_thresholds = {
+        key: value
+        for key, value in (filter_thresholds or {}).items()
+        if key in ("min_num_alt_reads", "min_num_alt_fragments")
+    }
+    results: list[IsovarResult] = []
+    for record, variant, read_evidence, protein_sequences, sv_rna_summary, creator in iter_sv_reconstructions(
         sv_variants,
+        alignment_file,
         genome=genome,
         reference_name=reference_name,
         sv_source_profile=sv_source_profile,
+        transcript_id_whitelist=transcript_id_whitelist,
+        read_collector=read_collector,
+        protein_sequence_creator=protein_sequence_creator,
+        sample_id=sample_id,
+        source=source,
+        sv_options=sv_options,
         record_ids=record_ids,
         record_info=record_info,
-    )
-    if not records:
-        return []
-    if resolved_genome is None:
-        raise ValueError(
-            "SV RNA reconstruction requires a genome (pass --genome or variants with a genome)."
-        )
-
-    if read_collector is None:
-        read_collector = ReadCollector()
-    if protein_sequence_creator is None:
-        protein_sequence_creator = ProteinSequenceCreator()
-
-    resolver = ContigResolver(
-        resolved_genome.contigs(), reference_name=resolved_genome.reference_name
-    )
-    opts = dict(sv_options or {})
-    results: list[IsovarResult] = []
-    for record in records:
-        rec_info = per_record_info.get(record)
-        variant, read_evidence, protein_sequences, sv_rna_summary = reconstruct_sv_protein_sequences(
-            record,
-            alignment_file,
-            genome=resolved_genome,
-            resolver=resolver,
-            read_collector=read_collector,
-            protein_sequence_creator=protein_sequence_creator,
-            transcript_id_whitelist=transcript_id_whitelist,
-            sample_id=sample_id,
-            source=source,
-            vcf_info=rec_info,
-            local_evidence=(local_evidence or {}).get(record.literal_variant),
-            **opts,
-        )
+        local_evidence=local_evidence,
+    ):
         literal_fallback = None
         if sv_rna_summary.get("resolution_mode") == "literal_alt_assembly":
             literal_fallback = protein_sequences[0].translations[0].reference_context.variant
@@ -1527,25 +1657,23 @@ def run_sv_variants(
             literal_fallback=literal_fallback,
         )
         # Retain the actual per-run minima for optional junction-level review.
-        sv_rna_summary["junction_thresholds"] = {
-            key: value for key, value in (filter_thresholds or {}).items()
-            if key in ("min_num_alt_reads", "min_num_alt_fragments")
-        }
+        summary_with_thresholds = dict(sv_rna_summary, junction_thresholds=junction_thresholds)
         isovar_result = IsovarResult(
             variant=record.literal_variant or variant,
             predicted_effect=predicted_effect,
             read_evidence=read_evidence,
             sorted_protein_sequences=protein_sequences,
-            protein_sequence_settings=protein_sequence_creator.settings(),
-            sv_rna_result=sv_rna_summary,
+            protein_sequence_settings=creator.settings(),
+            sv_rna_result=summary_with_thresholds,
         )
         isovar_result = apply_filters(
             isovar_result,
             filter_thresholds=filter_thresholds,
             filter_flags=filter_flags,
         )
-        isovar_result.filter_values["sv_rna_within_budget"] = not sv_rna_summary.get("budget_exceeded")
-        results.append(isovar_result)
+        filter_values = OrderedDict(isovar_result.filter_values.items())
+        filter_values["sv_rna_within_budget"] = not summary_with_thresholds.get("budget_exceeded")
+        results.append(isovar_result.clone_with_updates(filter_values=filter_values))
     return results
 
 
@@ -1566,42 +1694,19 @@ def sv_protein_sequences_generator(
     record_info=None,
 ):
     """Yield ``(StructuralVariant, list[ProteinSequence])`` pairs for ``protein-sequences``."""
-    records, resolved_genome, per_record_info = _load_sv_source_records_with_info(
+    for record, variant, _read_evidence, protein_sequences, _summary, _creator in iter_sv_reconstructions(
         sv_variants,
+        alignment_file,
         genome=genome,
         reference_name=reference_name,
         sv_source_profile=sv_source_profile,
+        transcript_id_whitelist=transcript_id_whitelist,
+        read_collector=read_collector,
+        protein_sequence_creator=protein_sequence_creator,
+        sample_id=sample_id,
+        source=source,
+        sv_options=sv_options,
         record_ids=record_ids,
         record_info=record_info,
-    )
-    if not records:
-        return
-    if resolved_genome is None:
-        raise ValueError(
-            "SV RNA reconstruction requires a genome (pass --genome or variants with a genome)."
-        )
-
-    if read_collector is None:
-        read_collector = ReadCollector()
-    if protein_sequence_creator is None:
-        protein_sequence_creator = ProteinSequenceCreator()
-
-    resolver = ContigResolver(
-        resolved_genome.contigs(), reference_name=resolved_genome.reference_name
-    )
-    opts = dict(sv_options or {})
-    for record in records:
-        variant, _read_evidence, protein_sequences, _summary = reconstruct_sv_protein_sequences(
-            record,
-            alignment_file,
-            genome=resolved_genome,
-            resolver=resolver,
-            read_collector=read_collector,
-            protein_sequence_creator=protein_sequence_creator,
-            transcript_id_whitelist=transcript_id_whitelist,
-            sample_id=sample_id,
-            source=source,
-            vcf_info=per_record_info.get(record),
-            **opts,
-        )
+    ):
         yield record.literal_variant or variant, protein_sequences

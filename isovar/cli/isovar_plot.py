@@ -16,7 +16,6 @@ from ..default_parameters import (
     PLOT_VIEWS,
 )
 from ..logging import configure_cli_logging
-from .commands import parser_for_program
 from .output_args import add_log_level_arg, add_output_dir_arg
 from .rna_args import alignment_file_from_args, read_collector_from_args
 from .translation_args import (
@@ -36,32 +35,41 @@ from .validation import (
 # Lazily resolved on first use; kept as a module attribute for test monkeypatching.
 save_variant_figures = None
 
-parser = make_translation_arg_parser(description=(
-    "Plot the protein context, read overlap and local transcript models around one mutation. "
-    "Writes white-background SVG/PNG figures and evidence JSON into a new UTC-stamped directory."))
-parser.add_argument("--variant-index", type=positive_int,
-                    help="Select the 1-based position among loaded literal variants (default: require exactly one variant).")
-parser.add_argument("--view", choices=PLOT_VIEWS, default=PLOT_VIEW,
-                    help="Figure panels (default %(default)s).")
-parser.add_argument("--compare-assembly", action="store_true", default=PLOT_COMPARE_ASSEMBLY,
-                    help="Compare assembly on/off with the same collected reads and all other settings unchanged.")
-add_output_dir_arg(
-    parser,
-    default=PLOT_OUTPUT_DIRECTORY,
-    help="Parent of new UTC-stamped run directories (default %(default)s).",
-)
-parser.add_argument("--max-rows", type=int, default=PLOT_MAX_ROWS,
-                    help="Maximum displayed span/model rows; never limits analysis (default %(default)s).")
-parser.add_argument("--dpi", type=dpi, default=PLOT_DPI, help="PNG resolution (default %(default)s); SVG is vector.")
-parser.add_argument("--all-proteins", action="store_true", default=PLOT_ALL_PROTEINS,
-                    help="Also write paginated protein/frame alternatives; removes only the protein result cap.")
-parser.add_argument("--sample-label", help="Explicit sample/technology label for figures (default: BAM filename).")
-add_protein_selection_args(parser)
-add_log_level_arg(parser)
+def make_parser(prog=None):
+    p = make_translation_arg_parser(
+        prog=prog,
+        description=(
+            "Plot the protein context, read overlap and local transcript models around one mutation. "
+            "Writes white-background SVG/PNG figures and evidence JSON into a new UTC-stamped directory."
+        ),
+    )
+    p.add_argument("--variant-index", type=positive_int,
+                   help="Select the 1-based position among loaded literal variants (default: require exactly one variant).")
+    p.add_argument("--view", choices=PLOT_VIEWS, default=PLOT_VIEW,
+                   help="Figure panels (default %(default)s).")
+    p.add_argument("--compare-assembly", action="store_true", default=PLOT_COMPARE_ASSEMBLY,
+                   help="Compare assembly on/off with the same collected reads and all other settings unchanged.")
+    add_output_dir_arg(
+        p,
+        default=PLOT_OUTPUT_DIRECTORY,
+        help="Parent of new UTC-stamped run directories (default %(default)s).",
+    )
+    p.add_argument("--max-rows", type=int, default=PLOT_MAX_ROWS,
+                   help="Maximum displayed span/model rows; never limits analysis (default %(default)s).")
+    p.add_argument("--dpi", type=dpi, default=PLOT_DPI, help="PNG resolution (default %(default)s); SVG is vector.")
+    p.add_argument("--all-proteins", action="store_true", default=PLOT_ALL_PROTEINS,
+                   help="Also write paginated protein/frame alternatives; removes only the protein result cap.")
+    p.add_argument("--sample-label", help="Explicit sample/technology label for figures (default: BAM filename).")
+    add_protein_selection_args(p)
+    add_log_level_arg(p)
+    return p
+
+
+parser = make_parser()
 
 
 def run(args=None, *, prog=None):
-    command_parser = parser_for_program(parser, prog)
+    command_parser = make_parser(prog)
     args = command_parser.parse_args(sys.argv[1:] if args is None else args)
     if args.max_rows < 2:
         command_parser.error("--max-rows must be >= 2")

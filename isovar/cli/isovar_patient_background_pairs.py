@@ -6,7 +6,6 @@ from pathlib import Path
 
 from ..default_parameters import PATIENT_BACKGROUND_BASELINES as BASELINES
 from ..logging import configure_cli_logging, get_logger
-from .commands import parser_for_program
 from .filter_args import filter_threshold_dict_from_args
 from .input_args import add_sample_id_arg, add_source_arg
 from .main_args import make_isovar_arg_parser, run_isovar_from_parsed_args
@@ -16,19 +15,25 @@ from .validation import check_outputs, input_error
 
 logger = get_logger(__name__)
 
-parser = make_isovar_arg_parser(description=__doc__)
-parser.set_defaults(max_protein_sequences_per_variant=0)
-add_log_level_arg(parser)
-add_sample_id_arg(parser, required=True)
-add_source_arg(parser, help='Original RNA read-set identity; defaults to --bam')
-parser.add_argument('--baseline', choices=BASELINES, default='focal',
-                    help='Somatic edits to revert; germline and unexplained edits are retained '
-                         '(default: %(default)s)')
-add_output_file_arg(parser, required=True, help='Paired-window JSON or JSON.gz output file')
+
+def make_parser(prog=None):
+    p = make_isovar_arg_parser(prog=prog, description=__doc__)
+    p.set_defaults(max_protein_sequences_per_variant=0)
+    add_log_level_arg(p)
+    add_sample_id_arg(p, required=True)
+    add_source_arg(p, help='Original RNA read-set identity; defaults to --bam')
+    p.add_argument('--baseline', choices=BASELINES, default='focal',
+                   help='Somatic edits to revert; germline and unexplained edits are retained '
+                        '(default: %(default)s)')
+    add_output_file_arg(p, required=True, help='Paired-window JSON or JSON.gz output file')
+    return p
+
+
+parser = make_parser()
 
 
 def run(args=None, *, prog=None):
-    command = parser_for_program(parser, prog)
+    command = make_parser(prog)
     options = command.parse_args(args)
     configure_cli_logging(options.log_level)
     try:

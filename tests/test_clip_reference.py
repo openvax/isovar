@@ -153,3 +153,82 @@ def test_reference_chunk_boundary_and_query_scope(tmp_path):
     unsearched = alignment(BODY+MOTIF[:8]+"T"+MOTIF[9:], "12M33S")
     hit, = collector.read_sequence_view(unsearched).annotations
     assert hit.origin == "reference_unavailable"
+
+
+@pytest.mark.parametrize("strand", ["+", "-"])
+def test_three_prime_end_after_library_trimming(tmp_path, strand):
+    # GRCh38 chr1, contexts ending at 224597152 and 224598772 in COLO829.
+    # Use short local coordinates and mirror them to test both strands.
+    class Annotation:
+        reference_name = "GRCh38"
+
+        def contigs(self):
+            return ["1"]
+
+        def transcripts_at_locus(self, contig, position):
+            assert contig == "1"
+            exons = [SimpleNamespace(start=1, end=30), SimpleNamespace(start=800, end=990)]
+            return [SimpleNamespace(strand=strand, exons=exons, start=1, end=990)]
+
+    contexts = [
+        "TTGCACTCCAGCCTGGGCAAAAAGAGTGAAGCTCTGTCTCAAAAACAAACAAACAAACAA",
+        "ACTGTTAGCATTTTTTAGCAATAAAGTATTTTCAAATTAAGGTTTGTACATTATTATTTT",
+    ]
+    reverse = strand == "-"
+    sequence = list("C" * 1000)
+    for start, context in zip([100, 300], contexts):
+        offset = start - 20 if reverse else start
+        sequence[offset:offset+60] = reverse_complement_dna(context) if reverse else context
+    ref = reference(tmp_path, {"chr1": "".join(sequence)}, [], Annotation())
+    # A read with no residual tail and no pt tag can end at a priming site.
+    read = alignment(contexts[0][:40], "40M", reverse, 100)
+    read.flag ^= 16  # SAM orientation need not match transcript strand.
+    original = read.to_string()
+    site = ref.three_prime_end(read, strand=strand)
+    assert site.context == "internal_priming_risk"
+    assert site.position == (101 if reverse else 140)
+    assert site.intronic and not site.annotated_end
+    assert (site.downstream_a_count, site.longest_a_run) == (16, 5)
+    assert site.candidate_tail_bases == site.matching_clip_bases == 0
+    assert read.to_string() == original
+    with pytest.raises(ValueError, match="strand"):
+        ref.three_prime_end(read, strand="?")
+
+    read = alignment(contexts[1][:40] + "AAAAAA", "6S40M" if reverse else "40M6S", reverse, 300)
+    site = ref.three_prime_end(read, strand=strand)
+    assert site.intronic and site.context == "polyadenylation_candidate"
+    assert site.signal == "AATAAA" and site.candidate_tail_bases == 6
+    assert site.matching_clip_bases == 0
+    # A genomic A-run can explain the entire visible clip.
+    read = alignment(contexts[0][:40] + "AAAAA", "5S40M" if reverse else "40M5S", reverse, 100)
+    site = ref.three_prime_end(read, strand=strand)
+    assert site.matching_clip_bases == 5 and site.candidate_tail_bases == 0
+    assert site.context == "internal_priming_risk"
+
+
+def test_three_prime_end_requires_a_known_boundary_and_reference(tmp_path):
+    annotation = SimpleNamespace(reference_name="GRCh38", transcripts_at_locus=lambda *args: [])
+    ref = reference(tmp_path, {"1": "A" * 1000}, [], annotation)
+    for cigar in ("11M1I", "12M2D", "12M1H"):
+        site = ref.three_prime_end(alignment(BODY, cigar), strand="+")
+        assert site.context == "unassessed" and site.position is None
+    site = ref.three_prime_end(alignment(BODY, "12M"), strand="+")
+    assert site.context == "unassessed" and site.intronic is None
+    site = ref.three_prime_end(alignment(BODY, "12M", start=987), strand="+")
+    assert site.context == "reference_unavailable" and site.candidate_tail_bases is None
+
+
+def test_colo829_short_soft_clipped_tails_do_not_enter_consensus():
+    source = Path(__file__).parent / "data/colo829_whole_run/SRR8615617.cnih3_source_candidates.grch38.bam"
+    clips = []
+    collector = ReadCollector()
+    with pysam.AlignmentFile(source) as bam:
+        for read in bam:
+            if read.reference_end != 224598772:
+                continue
+            clip = read.query_sequence[read.query_alignment_end:]
+            if not clip or clip.strip("A"):
+                continue
+            assert collector.screened_query_bounds(read) == (0, read.query_alignment_end)
+            clips.append(len(clip))
+    assert sorted(clips) == [5, 6, 7, 7]
