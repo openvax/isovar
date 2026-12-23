@@ -173,6 +173,9 @@ def run_isovar_from_parsed_args(args, *, alignment_file=None, read_collector=Non
     from .rna_args import cram_reference_from_args, normal_rna_kwargs_from_args
 
     extra.update(normal_rna_kwargs_from_args(args))
+    sample_id = getattr(args, "sample_id", None)
+    if sample_id is not None:
+        extra["sample_id"] = sample_id
     cram_ref = cram_reference_from_args(args)
     if cram_ref is not None:
         extra["reference_filename"] = cram_ref
