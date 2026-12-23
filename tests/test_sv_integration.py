@@ -1082,7 +1082,7 @@ def test_retained_unannotated_sv_does_not_block_mixed_export(tmp_path, monkeypat
 
 def test_sv_cap_preserves_annotated_departure_phases_in_rank_order():
     from isovar.protein_sequence_helpers import distinct_reading_frame_protein_sequences
-    from isovar.sv_integration import _limit_sv_proteins
+    from isovar.sv_integration import limit_sv_proteins
 
     def protein(*phases):
         translation = SimpleNamespace(
@@ -1091,9 +1091,9 @@ def test_sv_cap_preserves_annotated_departure_phases_in_rank_order():
 
     first, redundant, second = protein(0), protein(0), protein(1)
     ranked = [first, redundant, second]
-    assert _limit_sv_proteins(ranked, 1) == [first, second]
-    assert _limit_sv_proteins(ranked, 2) == [first, second]
-    assert _limit_sv_proteins(ranked, 0) == ranked
+    assert limit_sv_proteins(ranked, 1) == [first, second]
+    assert limit_sv_proteins(ranked, 2) == [first, second]
+    assert limit_sv_proteins(ranked, 0) == ranked
     unknown, both = protein(), protein(0, 1)
     assert distinct_reading_frame_protein_sequences([unknown, both, *ranked]) == [unknown, both]
 
@@ -1284,16 +1284,16 @@ def test_indel_junction_equivalence(tmp_path, monkeypatch, cigar):
 ])
 def test_unavailable_local_allele_never_queries_deleted_sequence(monkeypatch, kwargs):
     from varcode import ContigResolver
-    from isovar import sv_integration
     from isovar.sv_source_preparation import resolve_sv_adjacencies
+    from isovar.variant_nomination import local_allele_for_nomination, wrap_structural_variant
 
     genome, *_ = _make_single_contig_multi_exon_genome()
     opts = {"end": 1050, **kwargs}
     call = StructuralVariant("1", 1030, "DEL", genome=genome, **opts)
     resolver = ContigResolver(genome.contigs(), reference_name=genome.reference_name)
     monkeypatch.setattr("isovar.variant_helpers.reference_range", lambda *args: pytest.fail("unexpected REF lookup"))
-    record = sv_integration._wrap_structural_variant(call, 1)
-    assert sv_integration._local_allele(record, resolve_sv_adjacencies(call), genome, resolver, {}) is None
+    record = wrap_structural_variant(call, 1)
+    assert local_allele_for_nomination(record, resolve_sv_adjacencies(call), genome, resolver, {}) is None
 
 
 @pytest.mark.parametrize("clip", ["A" * 4, "A" * 6, "A" * 24, "T" * 24, "AAAC" + "A" * 16, "A" * 12 + "C" + "A" * 10])

@@ -56,7 +56,8 @@ from .phasing import (
 )
 from .protein_sequence_creator import ProteinSequenceCreator
 from .read_collector import ReadCollector
-from .variant_helpers import reconstruction_inputs, require_literal_variant
+from .variant_helpers import require_literal_variant
+from .variant_nomination import nominate_sv_inputs, nominate_variants
 
 logger = get_logger(__name__)
 
@@ -621,21 +622,39 @@ def run_isovar(
     elif isinstance(variants, (str, os.PathLike)):
         variants = load_vcf(os.fspath(variants), parse_structural_variants=True)
 
-    all_variants = tuple(variants)
-    small_variants, partitioned_sv_variants = reconstruction_inputs(all_variants)
+    primary_nominations, primary_genome = nominate_variants(variants, genome=sv_genome)
+    effective_sv_genome = primary_genome
+    if sv_variants is not None:
+        extra_sv_nominations, resolved_sv_genome = nominate_sv_inputs(
+            sv_variants,
+            genome=effective_sv_genome,
+            sv_source_profile=sv_source_profile,
+        )
+    else:
+        extra_sv_nominations, resolved_sv_genome = (), effective_sv_genome
+    nominations = primary_nominations + extra_sv_nominations
+    sv_effective_genome = (
+        resolved_sv_genome if resolved_sv_genome is not None else effective_sv_genome
+    )
 
-    genome = next(
-        (getattr(v, "genome", None) for v in small_variants if getattr(v, "genome", None) is not None),
+    small_variants = tuple(
+        n.local_variant
+        for n in primary_nominations
+        if n.from_literal and n.local_variant is not None
+    )
+    small_genome = next(
+        (
+            getattr(v, "genome", None)
+            for v in small_variants
+            if getattr(v, "genome", None) is not None
+        ),
         None,
     )
-    if genome is None:
-        genome = next(
-            (getattr(v, "genome", None) for v in partitioned_sv_variants if getattr(v, "genome", None) is not None),
-            None,
-        )
+    genome = small_genome if small_genome is not None else sv_effective_genome
+    all_primary_variants = tuple(n.variant for n in primary_nominations)
 
     germline_context = matched_germline_context(
-        germline_variants, all_variants, genome,
+        germline_variants, all_primary_variants, genome,
         window_bp=germline_window_bp, overlap_policy=germline_overlap)
     # Varcode can annotate exact overlap. The RNA edit index requires one
     # origin per allele, and a variant cannot be phased against itself.
@@ -840,35 +859,33 @@ def run_isovar(
                     if result.variant in refined_effects else result
                     for result in results
                 ]
-        sv_record_info = {}
-        if partitioned_sv_variants or sv_variants is not None:
-            from varcode import Variant
-            from .sv_integration import extract_vcf_record_ids, extract_vcf_record_info, run_sv_variants
-            from .sv_sources import SVSourceRecord
+        nomination_info = {n.variant: n.vcf_info for n in nominations if n.vcf_info}
+        pooled = isinstance(alignment_file, PooledAlignmentFiles)
+        local_by_variant = {r.variant: r for r in results}
+        junction_nominations = tuple(
+            n
+            for n in nominations
+            if n.supports_junction_reconstruction
+            and (
+                n.variant not in local_by_variant
+                or (
+                    not local_by_variant[n.variant].sorted_protein_sequences
+                    and (not pooled or n.variant.is_deletion)
+                )
+            )
+        )
+        if junction_nominations:
+            from .sv_integration import run_nomination_junctions
 
-            # Retry eligible deletions across all libraries together. Keep
-            # successful local translations and the pooled insertion route.
-            pooled = isinstance(alignment_file, PooledAlignmentFiles)
-            junctions = set(partitioned_sv_variants)
-            local = {r.variant: r for r in results if r.variant in junctions}
-            combined_sv_inputs = [
-                v for v in partitioned_sv_variants
-                if v not in local or (not local[v].sorted_protein_sequences and (not pooled or v.is_deletion))
-            ]
-            sv_record_ids = extract_vcf_record_ids(variants)
-            sv_record_info = extract_vcf_record_info(variants)
-            if sv_variants is not None:
-                sv_record_ids.update(extract_vcf_record_ids(sv_variants))
-                sv_record_info.update(extract_vcf_record_info(sv_variants))
-                if isinstance(sv_variants, (str, os.PathLike, SVSourceRecord, Variant)):
-                    combined_sv_inputs.append(sv_variants)
-                else:
-                    combined_sv_inputs.extend(sv_variants)
-            sv_results = run_sv_variants(
-                combined_sv_inputs,
+            local_for_junctions = {
+                n.variant: local_by_variant[n.variant]
+                for n in junction_nominations
+                if n.variant in local_by_variant
+            }
+            sv_results = run_nomination_junctions(
+                junction_nominations,
                 alignment_file,
-                genome=sv_genome if sv_genome is not None else genome,
-                sv_source_profile=sv_source_profile,
+                genome=sv_effective_genome,
                 transcript_id_whitelist=transcript_id_whitelist,
                 read_collector=read_collector,
                 protein_sequence_creator=protein_sequence_creator,
@@ -877,9 +894,7 @@ def run_isovar(
                 sample_id=effective_sample_id,
                 source=rna_source_name,
                 sv_options=sv_options,
-                record_ids=sv_record_ids or None,
-                record_info=sv_record_info or None,
-                local_evidence={v: r.read_evidence for v, r in local.items()},
+                local_evidence={v: r.read_evidence for v, r in local_for_junctions.items()},
             )
             if (
                 resolved_sample_id is not None
@@ -903,9 +918,9 @@ def run_isovar(
                 sv_results = updated_sv_results
             # Each nomination contributes one result. A successful junction
             # replaces its local attempt in place, never summing evidence.
-            positions = {r.variant: i for i, r in enumerate(results) if r.variant in local}
+            positions = {r.variant: i for i, r in enumerate(results) if r.variant in local_for_junctions}
             for result in sv_results:
-                previous = local.get(result.variant)
+                previous = local_for_junctions.get(result.variant)
                 if previous is None:
                     results.append(result)
                     continue
@@ -913,7 +928,7 @@ def run_isovar(
                     # No new evidence. Preserve the phased local assessment,
                     # including any noncanonical ORFs, and the junction audit.
                     result = previous.clone_with_updates(sv_rna_result=result.sv_rna_result)
-                elif not result.sv_rna_result.get("budget_exceeded"):
+                elif not (result.sv_rna_result or {}).get("budget_exceeded"):
                     result = result.clone_with_updates(
                         nc_orf_result=previous.nc_orf_result,
                         germline_read_evidence=previous.germline_read_evidence,
@@ -929,7 +944,7 @@ def run_isovar(
                         normal_alignment,
                         read_collector,
                         sv_options=sv_options,
-                        vcf_info=sv_record_info.get(result.variant),
+                        vcf_info=nomination_info.get(result.variant),
                     )
                 )
                 for result in results

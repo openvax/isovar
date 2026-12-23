@@ -127,15 +127,18 @@ def protein_sequences_generator_from_args(args):
     """
     protein_sequence_creator = protein_sequence_creator_from_args(args)
     variants = variant_collection_from_args(args, allow_structural=True)
-    from ..variant_helpers import reconstruction_inputs
+    from ..variant_nomination import nominate_variants
 
-    local, sv_variants = reconstruction_inputs(variants)
-    # The integrated generator handles both local and junction assembly.
-    junctions = set(sv_variants)
-    small_variants = tuple(v for v in local if v not in junctions)
+    nominations, resolved_genome = nominate_variants(variants)
+    small_variants = tuple(
+        n.local_variant
+        for n in nominations
+        if n.from_literal and not n.supports_junction_reconstruction and n.local_variant is not None
+    )
+    junction_nominations = tuple(n for n in nominations if n.supports_junction_reconstruction)
     read_collector = read_collector_from_args(args)
 
-    if not sv_variants:
+    if not junction_nominations:
         def _generate_small():
             with alignment_file_from_args(args) as alignment_file:
                 read_evidence_gen = read_collector.read_evidence_generator(
@@ -148,19 +151,9 @@ def protein_sequences_generator_from_args(args):
 
         return _generate_small()
 
-    from ..sv_integration import (
-        extract_vcf_record_ids,
-        extract_vcf_record_info,
-        sv_protein_sequences_generator,
-    )
+    from ..sv_integration import iter_nomination_proteins
 
     sv_kwargs = sv_kwargs_from_args(args, variants)
-    sv_record_ids = extract_vcf_record_ids(variants)
-    sv_record_info = extract_vcf_record_info(variants)
-    sv_genome = next(
-        (getattr(v, "genome", None) for v in variants if getattr(v, "genome", None) is not None),
-        None,
-    )
 
     def _generate():
         with alignment_file_from_args(args) as alignment_file:
@@ -172,16 +165,14 @@ def protein_sequences_generator_from_args(args):
                 yield from protein_sequence_creator.protein_sequences_from_read_evidence_generator(
                     read_evidence_gen
                 )
-            yield from sv_protein_sequences_generator(
-                sv_variants,
+            yield from iter_nomination_proteins(
+                junction_nominations,
                 alignment_file,
-                genome=sv_genome,
+                genome=resolved_genome,
                 read_collector=read_collector,
                 protein_sequence_creator=protein_sequence_creator,
                 source=getattr(args, "bam", "rna") or "rna",
                 sv_options=sv_kwargs.get("sv_options"),
-                record_ids=sv_record_ids or None,
-                record_info=sv_record_info or None,
             )
 
     return _generate()

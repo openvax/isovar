@@ -373,7 +373,10 @@ class ProteinSequence(TranslationKey):
             "unexplained": set(),
         }
         for translation in self.translations:
-            if getattr(translation, "is_sv_translation", False):
+            if (
+                getattr(translation, "is_sv_translation", False)
+                or getattr(translation, "variant_orf", None) is None
+            ):
                 continue
             for transcript in getattr(translation.reference_context, "transcripts", ()) or ():
                 translation_edits = (

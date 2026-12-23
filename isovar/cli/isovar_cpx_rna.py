@@ -36,7 +36,7 @@ def cpx_dataframe(args):
     import pandas as pd
 
     from ..cpx_rna import cpx_path_rows, reconstruct_cpx_rna
-    from ..sv_integration import extract_vcf_record_ids
+    from ..variant_nomination import extract_vcf_record_ids
 
     variants = variant_collection_from_args(args, allow_structural=True)
     ids = extract_vcf_record_ids(variants)

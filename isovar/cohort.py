@@ -628,7 +628,7 @@ def cohort_cpx_rows(task, source, files, bam, collector):
     from varcode import load_vcf
 
     from .cpx_rna import cpx_path_rows, reconstruct_cpx_rna
-    from .sv_integration import extract_vcf_record_ids
+    from .variant_nomination import extract_vcf_record_ids
 
     genome = EnsemblRelease(task["ensembl_release"])
     _reference_declaration(source, genome)
