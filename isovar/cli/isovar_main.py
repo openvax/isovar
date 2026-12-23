@@ -40,7 +40,9 @@ def isovar_results_dataframe_from_args(args):
     from .protein_sequence_args import protein_sequence_creator_from_args, sv_kwargs_from_args
     from .validation import (
         CommandInputError,
+        check_outputs,
         germline_variants_from_args,
+        protected_input_paths,
         variant_collection_from_args,
     )
 
@@ -53,6 +55,13 @@ def isovar_results_dataframe_from_args(args):
     library_cache = getattr(args, "library_cache", None)
     scratch_dir = getattr(args, "scratch_dir", None)
     manifest = sample_manifest_from_args(args)
+    if getattr(args, "output", None) is not None:
+        check_outputs(
+            args,
+            "output",
+            extra_inputs=protected_input_paths(args, manifest=manifest),
+            allow_stdout=True,
+        )
     if manifest is not None:
         if library_cpm is not None:
             raise CommandInputError(

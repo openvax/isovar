@@ -17,7 +17,7 @@ from .input_args import add_sample_id_arg, add_source_arg
 from .main_args import make_isovar_arg_parser, run_isovar_from_parsed_args
 from .output_args import add_log_level_arg, add_output_file_arg
 from .rna_args import add_normal_rna_args, alignment_file_from_args, read_collector_from_args
-from .validation import CommandInputError, check_outputs, input_error
+from .validation import CommandInputError, check_outputs, input_error, protected_input_paths
 
 logger = get_logger(__name__)
 
@@ -81,7 +81,12 @@ def run(args=None, *, prog=None):
 
         tsv = protein_hypotheses_tsv_path(args.output)
         table_only = tsv == Path(args.output).expanduser()
-        check_outputs(args, "output", None if table_only else tsv)
+        check_outputs(
+            args,
+            "output",
+            None if table_only else tsv,
+            extra_inputs=protected_input_paths(args),
+        )
         quality_policy = base_quality_policy_from_args(args)
         if table_only and (args.cell_reconstruction or args.include_reference_completion or quality_policy):
             raise ValueError("--cell-reconstruction, --include-reference-completion and --min-base-quality "

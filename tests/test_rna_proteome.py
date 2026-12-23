@@ -212,7 +212,7 @@ def test_cli_rejects_collisions_and_reference_mismatch_before_writing(tmp_path, 
     with pytest.raises(SystemExit):
         commands.run(['rna-proteome', '--input', str(input_path), '--reference-context', str(reference),
                       '--output', str(input_path)])
-    assert 'distinct' in capsys.readouterr().err
+    assert 'would overwrite an input file' in capsys.readouterr().err
     assert input_path.read_bytes() == before
     output = tmp_path / 'output.json.gz'
     with pytest.raises(SystemExit):

@@ -223,3 +223,283 @@ def test_a_failed_isoform_reconstruction_leaves_no_output_directory(tmp_path, ca
             run(command)
         assert error.value.code == 2 and "File exists" not in capsys.readouterr().err
         assert not output.exists()
+
+
+@pytest.mark.parametrize("subcommand", ["allele-counts", "run"])
+def test_manifest_commands_refuse_to_overwrite_manifest_inputs_indexes_and_normals(
+    subcommand, tmp_path, capsys
+):
+    """Regression for #923: --sample-manifest libraries, references, indexes and normals stay intact."""
+    import os
+    import shutil
+    from pathlib import Path
+
+    fixture_bam = Path(__file__).parent / "data" / "primary.chr1.bam"
+    fixture_bai = Path(__file__).parent / "data" / "primary.chr1.bam.bai"
+    case_bam = tmp_path / "case.bam"
+    case_bai = tmp_path / "case.bam.bai"
+    shutil.copy2(fixture_bam, case_bam)
+    shutil.copy2(fixture_bai, case_bai)
+    ref_fasta = tmp_path / "ref.fa"
+    ref_fasta.write_text(">1\nACGT\n")
+    ref_fai = tmp_path / "ref.fa.fai"
+    ref_fai.write_text("1\t4\t3\t4\t5\n")
+    normal_bam = tmp_path / "S.normal.bam"
+    normal_bai = tmp_path / "S.normal.bam.bai"
+    shutil.copy2(fixture_bam, normal_bam)
+    shutil.copy2(fixture_bai, normal_bai)
+
+    vcf = tmp_path / "case.vcf"
+    vcf.write_text(
+        "##fileformat=VCFv4.2\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        "1\t100\t.\tA\tG\t.\tPASS\t.\n"
+    )
+    manifest = tmp_path / "samples.tsv"
+    manifest.write_text(
+        "sample_id\tpath\treference_filename\n"
+        f"S\t{case_bam.name}\t{ref_fasta.name}\n"
+    )
+
+    symlink_bam = tmp_path / "symlink.bam"
+    symlink_bam.symlink_to(case_bam)
+    hardlink_bam = tmp_path / "hardlink.bam"
+    os.link(case_bam, hardlink_bam)
+    hardlink_bai = tmp_path / "hardlink.bai"
+    os.link(case_bai, hardlink_bai)
+
+    protected = [case_bam, case_bai, ref_fasta, ref_fai, normal_bam, normal_bai]
+    snapshots = {path: path.read_bytes() for path in protected}
+
+    base_cmd = [subcommand, "--vcf", str(vcf), "--genome", "GRCh37", "--sample-manifest", str(manifest)]
+    targets = [case_bam, symlink_bam, hardlink_bam, case_bai, hardlink_bai, ref_fasta, ref_fai]
+    if subcommand == "run":
+        base_cmd += ["--normal-bam", str(tmp_path / "{sample_id}.normal.bam")]
+        targets.extend([normal_bam, normal_bai])
+
+    for target in targets:
+        with pytest.raises(SystemExit) as error:
+            run(base_cmd + ["-o", str(target)])
+        assert error.value.code == 2
+        assert "would overwrite an input file" in capsys.readouterr().err
+        for path, expected_bytes in snapshots.items():
+            assert path.read_bytes() == expected_bytes
+
+
+def test_rna_candidates_uses_file_identity_checks_for_all_inputs_and_outputs(tmp_path, capsys):
+    """Regression for #930: rna-candidates protects JSON, BAM, CRAM ref, derived TSV and FASTA."""
+    import os
+    import shutil
+    from pathlib import Path
+    from isovar import write_rna_candidates
+    from .test_proteome_adapter import exported
+
+    candidate_json = tmp_path / "input.json"
+    write_rna_candidates(exported(), candidate_json, write_tsv=False)
+    json_bytes = candidate_json.read_bytes()
+
+    fixture_bam = Path(__file__).parent / "data" / "primary.chr1.bam"
+    fixture_bai = Path(__file__).parent / "data" / "primary.chr1.bam.bai"
+    case_bam = tmp_path / "case.bam"
+    case_bai = tmp_path / "case.bam.bai"
+    shutil.copy2(fixture_bam, case_bam)
+    shutil.copy2(fixture_bai, case_bai)
+    bam_bytes = case_bam.read_bytes()
+    bai_bytes = case_bai.read_bytes()
+
+    cram_ref = tmp_path / "ref.fa"
+    cram_ref.write_text(">1\nACGT\n")
+    ref_bytes = cram_ref.read_bytes()
+
+    # 1. Direct table output hardlinked to input JSON.
+    hard_tsv = tmp_path / "hard_out.tsv"
+    os.link(candidate_json, hard_tsv)
+    with pytest.raises(SystemExit) as error:
+        run(["rna-candidates", "--input", str(candidate_json), "-o", str(hard_tsv)])
+    assert error.value.code == 2
+    assert "would overwrite an input file" in capsys.readouterr().err
+    assert candidate_json.read_bytes() == json_bytes
+
+    # 2. Derived companion TSV hardlinked to input JSON when writing JSON output.
+    derived_tsv = tmp_path / "derived.tsv"
+    os.link(candidate_json, derived_tsv)
+    derived_json = tmp_path / "derived.json"
+    with pytest.raises(SystemExit) as error:
+        run(["rna-candidates", "--input", str(candidate_json), "-o", str(derived_json)])
+    assert error.value.code == 2
+    assert "would overwrite an input file" in capsys.readouterr().err
+    assert candidate_json.read_bytes() == json_bytes
+    assert not derived_json.exists()
+
+    # 3. Output aliasing --bam, --bam index, or --cram-reference (direct, symlink, hardlink).
+    symlink_bam = tmp_path / "link.bam"
+    symlink_bam.symlink_to(case_bam)
+    hard_bam = tmp_path / "hard.bam"
+    os.link(case_bam, hard_bam)
+    for target in (case_bam, symlink_bam, hard_bam, case_bai, cram_ref):
+        with pytest.raises(SystemExit) as error:
+            run([
+                "rna-candidates",
+                "--input", str(candidate_json),
+                "--bam", str(case_bam),
+                "--cram-reference", str(cram_ref),
+                "-o", str(target),
+            ])
+        assert error.value.code == 2
+        assert "would overwrite an input file" in capsys.readouterr().err
+        assert case_bam.read_bytes() == bam_bytes
+        assert case_bai.read_bytes() == bai_bytes
+        assert cram_ref.read_bytes() == ref_bytes
+        assert candidate_json.read_bytes() == json_bytes
+
+    # 4. Hardlinked output pair (--output JSON and --output-fasta, or derived TSV and FASTA).
+    out_json = tmp_path / "pair.json"
+    out_json.write_text("{}")
+    out_tsv = tmp_path / "pair.tsv"
+    out_tsv.write_text("old")
+    fasta_hard_json = tmp_path / "fasta_hard_json.fa"
+    os.link(out_json, fasta_hard_json)
+    fasta_hard_tsv = tmp_path / "fasta_hard_tsv.fa"
+    os.link(out_tsv, fasta_hard_tsv)
+    for fasta_target in (fasta_hard_json, fasta_hard_tsv):
+        with pytest.raises(SystemExit) as error:
+            run([
+                "rna-candidates",
+                "--input", str(candidate_json),
+                "-o", str(out_json),
+                "--output-fasta", str(fasta_target),
+            ])
+        assert error.value.code == 2
+        assert "must be distinct" in capsys.readouterr().err
+        assert out_json.read_text() == "{}"
+        assert out_tsv.read_text() == "old"
+
+    # 5. rna-proteome also rejects hardlinked input/output pairs.
+    ref_ctx = tmp_path / "ref_ctx.json"
+    ref_ctx.write_text("{}")
+    hard_proteome_out = tmp_path / "hard_proteome.json"
+    os.link(candidate_json, hard_proteome_out)
+    with pytest.raises(SystemExit) as error:
+        run([
+            "rna-proteome",
+            "--input", str(candidate_json),
+            "--reference-context", str(ref_ctx),
+            "-o", str(hard_proteome_out),
+        ])
+    assert error.value.code == 2
+    assert "would overwrite an input file" in capsys.readouterr().err
+    assert candidate_json.read_bytes() == json_bytes
+
+
+def test_reports_allow_rerunning_explicit_sidecars_while_guarding_inputs(tmp_path, capsys):
+    """Regression for #939: explicit --output-tsv/--output-json may be overwritten on rerun."""
+    import os
+    from pathlib import Path
+    pytest.importorskip("reportlab")
+
+    data = Path(__file__).parent / "data" / "somatic-variant-with-2-supporting-rna-reads"
+    vcf = data / "single_variant.vcf"
+    bam = data / "rna.14.105849746.G.A.2-alt.sorted.bam"
+
+    # Evidence report: default sidecars rerun cleanly.
+    default_pdf = tmp_path / "default.pdf"
+    base_ev = [
+        "evidence-report",
+        "--vcf", str(vcf),
+        "--bam", str(bam),
+        "--no-merge-overlapping-fragments",
+        "--sample-id", "fixture",
+        "--output", str(default_pdf),
+    ]
+    run(base_ev)
+    run(base_ev)
+    assert default_pdf.is_file()
+    assert default_pdf.with_suffix(".tsv").is_file()
+    assert default_pdf.with_suffix(".json").is_file()
+
+    # Evidence report: explicit existing sidecars rerun cleanly.
+    custom_pdf = tmp_path / "custom.pdf"
+    custom_tsv = tmp_path / "custom.tsv"
+    custom_json = tmp_path / "custom.json"
+    custom_tsv.write_text("stale tsv")
+    custom_json.write_text("stale json")
+    custom_ev = [
+        "evidence-report",
+        "--vcf", str(vcf),
+        "--bam", str(bam),
+        "--no-merge-overlapping-fragments",
+        "--sample-id", "fixture",
+        "--output", str(custom_pdf),
+        "--output-tsv", str(custom_tsv),
+        "--output-json", str(custom_json),
+    ]
+    run(custom_ev)
+    run(custom_ev)
+    assert "sample_id" in custom_tsv.read_text()
+    assert json.loads(custom_json.read_text())["schema"] == "isovar.evidence_report.v1"
+
+    # Evidence report still refuses hardlink to an input file or to another output.
+    vcf_copy = tmp_path / "calls.vcf"
+    vcf_copy.write_text(vcf.read_text())
+    hard_vcf = tmp_path / "hard_vcf.tsv"
+    os.link(vcf_copy, hard_vcf)
+    with pytest.raises(SystemExit) as error:
+        run([
+            "evidence-report",
+            "--vcf", str(vcf_copy),
+            "--bam", str(bam),
+            "--sample-id", "fixture",
+            "--output", str(tmp_path / "bad.pdf"),
+            "--output-tsv", str(hard_vcf),
+        ])
+    assert error.value.code == 2
+    assert "would overwrite an input file" in capsys.readouterr().err
+    assert vcf_copy.read_text() == vcf.read_text()
+
+    hard_pdf = tmp_path / "hard_pdf.json"
+    os.link(custom_pdf, hard_pdf)
+    with pytest.raises(SystemExit) as error:
+        run([
+            "evidence-report",
+            "--vcf", str(vcf),
+            "--bam", str(bam),
+            "--sample-id", "fixture",
+            "--output", str(custom_pdf),
+            "--output-json", str(hard_pdf),
+        ])
+    assert error.value.code == 2
+    assert "must be distinct" in capsys.readouterr().err
+
+    # Antigen report: default and explicit existing --output-json rerun cleanly.
+    ag_pdf = tmp_path / "antigen.pdf"
+    ag_json = tmp_path / "antigen_custom.json"
+    ag_json.write_text("stale")
+    ag_default = [
+        "antigen-report",
+        "--sample-id", "fixture",
+        "--small-variant-tsv", str(custom_tsv),
+        "--output", str(ag_pdf),
+    ]
+    run(ag_default)
+    run(ag_default)
+    assert ag_pdf.with_suffix(".json").is_file()
+
+    ag_explicit = ag_default + ["--output-json", str(ag_json)]
+    run(ag_explicit)
+    run(ag_explicit)
+    assert json.loads(ag_json.read_text())["sample_id"] == "fixture"
+
+    # Antigen report still refuses hardlinked input overwrite via --output-json.
+    hard_ag_in = tmp_path / "hard_ag_in.json"
+    os.link(custom_tsv, hard_ag_in)
+    with pytest.raises(SystemExit) as error:
+        run([
+            "antigen-report",
+            "--sample-id", "fixture",
+            "--small-variant-tsv", str(custom_tsv),
+            "--output", str(tmp_path / "bad_ag.pdf"),
+            "--output-json", str(hard_ag_in),
+        ])
+    assert error.value.code == 2
+    assert "would overwrite an input file" in capsys.readouterr().err
+    assert "sample_id" in custom_tsv.read_text()

@@ -234,5 +234,5 @@ def write_dataframe(df, args):
                 ", ".join(missing), ", ".join(df.columns)))
         df = df[args.output_columns]
     sep = table_separator_for_path(args.output)
-    target = sys.stdout if str(args.output) == "-" else args.output
+    target = sys.stdout if str(args.output) == "-" else Path(args.output).expanduser()
     df.to_csv(target, sep=sep, index=False, float_format="%.6g", lineterminator="\n")

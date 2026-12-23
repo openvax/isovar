@@ -105,44 +105,155 @@ def germline_variants_from_args(args, variants):
     return context
 
 
+def _expand_path(path):
+    return os.path.expanduser(os.fspath(path))
+
+
+def alignment_index_paths(path):
+    """Return existing index files associated with an alignment, VCF, or FASTA input.
+
+    Checks standard htslib/samtools sidecar conventions (``.bai``, ``.crai``,
+    ``.csi``, ``.tbi``, ``.fai``, ``.gzi``) beside both the given path and its
+    symlink target so outputs cannot clobber required indexes.
+    """
+    expanded = _expand_path(path)
+    bases = [expanded]
+    resolved = os.path.realpath(expanded)
+    if resolved != expanded:
+        bases.append(resolved)
+    found = []
+    seen = set()
+    for base in bases:
+        lower = base.lower()
+        candidates = [base + suffix for suffix in (".bai", ".crai", ".csi", ".tbi", ".fai", ".gzi")]
+        if lower.endswith(".bam"):
+            stem = base[:-4]
+            candidates.extend((stem + ".bai", stem + ".csi"))
+        elif lower.endswith(".cram"):
+            stem = base[:-5]
+            candidates.extend((stem + ".crai", stem + ".csi"))
+        for candidate in candidates:
+            if candidate not in seen and os.path.isfile(candidate):
+                seen.add(candidate)
+                found.append(candidate)
+    return found
+
+
+def protected_input_paths(args, *, manifest=None, sample_ids=None):
+    """Resolve indirect input files not directly visible as plain paths on ``args``.
+
+    Includes alignment libraries and CRAM references declared inside a
+    :class:`SampleManifest`, expanded ``--normal-bam`` and
+    ``--normal-cram-reference`` templates, and their associated index files.
+    """
+    paths = []
+    if manifest is not None:
+        for group in manifest.samples:
+            for lib in group.libraries:
+                if lib.path is not None:
+                    paths.append(os.fspath(lib.path))
+                if lib.reference_filename is not None:
+                    paths.append(os.fspath(lib.reference_filename))
+
+    normal_bam = getattr(args, "normal_bam", None)
+    normal_cram_ref = getattr(args, "normal_cram_reference", None)
+    if normal_bam is not None or normal_cram_ref is not None:
+        if sample_ids is not None:
+            resolved_sample_ids = tuple(sample_ids)
+        elif manifest is not None:
+            resolved_sample_ids = manifest.sample_ids
+        else:
+            explicit = getattr(args, "sample_id", None)
+            resolved_sample_ids = (explicit,) if explicit else ("sample",)
+        for sid in resolved_sample_ids:
+            if normal_bam is not None:
+                paths.append(_expand_path(normal_bam).replace("{sample_id}", str(sid)))
+            if normal_cram_ref is not None:
+                paths.append(_expand_path(normal_cram_ref).replace("{sample_id}", str(sid)))
+
+    existing = [p for p in paths if isinstance(p, (str, os.PathLike)) and os.path.isfile(_expand_path(p))]
+    expanded_existing = [_expand_path(p) for p in existing]
+    for path in list(expanded_existing):
+        expanded_existing.extend(alignment_index_paths(path))
+    return expanded_existing
+
+
 def check_output_path(path, *, allow_stdout=False):
-    if allow_stdout and str(path) == "-":
+    text = str(path)
+    if allow_stdout and text == "-":
         return
-    directory = os.path.dirname(os.path.abspath(path))
+    expanded = _expand_path(text)
+    directory = os.path.dirname(os.path.abspath(expanded))
     if not os.path.isdir(directory):
         raise CommandInputError("Output directory does not exist: %s" % directory)
-    if os.path.isdir(path):
+    if os.path.isdir(expanded):
         raise CommandInputError("Output is a directory, not a file: %s" % path)
 
 
 def _named_files(value):
-    values = value if isinstance(value, (list, tuple)) else [value]
-    return [str(v) for v in values if isinstance(v, (str, os.PathLike)) and os.path.isfile(v)]
+    if isinstance(value, (list, tuple, set)):
+        found = []
+        for item in value:
+            found.extend(_named_files(item))
+        return found
+    if isinstance(value, (str, os.PathLike)):
+        expanded = _expand_path(value)
+        if os.path.isfile(expanded):
+            return [expanded]
+    return []
 
 
 def _output_identity(path):
     """Canonical destination identity catching symlinks, aliased parents, and hardlinks."""
-    if os.path.exists(path):
-        st = os.stat(path)
+    expanded = _expand_path(path)
+    if os.path.exists(expanded):
+        st = os.stat(expanded)
         return ("inode", st.st_dev, st.st_ino)
-    return ("path", os.path.normcase(os.path.realpath(os.path.abspath(path))))
+    return ("path", os.path.normcase(os.path.realpath(os.path.abspath(expanded))))
 
 
-def check_outputs(args, *outputs, directories=(), allow_stdout=False):
+def check_outputs(
+    args,
+    *outputs,
+    directories=(),
+    output_attrs=(),
+    extra_inputs=(),
+    allow_stdout=False,
+):
     """Check output paths before any work, so a run never fails or clobbers at the end.
 
-    ``outputs`` are file paths (or ``args`` attribute names holding them) and
-    ``directories`` output directories. Each file's directory must exist, no
-    output may be an existing directory (or a directory an existing file), the
-    outputs must be distinct, and none may be a file given in any other option.
-    When ``allow_stdout`` is True, ``"-"`` is accepted as standard output.
+    Parameters
+    ----------
+    args : argparse.Namespace
+        Parsed command arguments scanned for existing input file paths.
+    *outputs : str or os.PathLike or None
+        Output file paths or ``args`` attribute names holding them.
+    directories : iterable of str or os.PathLike, optional
+        Output directories or ``args`` attribute names holding them.
+    output_attrs : iterable of str, optional
+        Explicit ``args`` attribute names that represent output destinations
+        (excluded from the input scan even when resolved ``Path`` objects are
+        passed in ``outputs``).
+    extra_inputs : iterable of str or os.PathLike, optional
+        Additional resolved input paths (for example from a sample manifest or
+        expanded path templates) that must not be overwritten.
+    allow_stdout : bool, optional
+        When True, ``"-"`` is accepted as standard output.
     """
     def resolve(value):
         return getattr(args, value) if isinstance(value, str) and hasattr(args, value) else value
 
-    names = {name for name in outputs + tuple(directories) if isinstance(name, str) and hasattr(args, name)}
-    files = [str(path) for path in map(resolve, outputs) if path is not None]
-    folders = [str(path) for path in map(resolve, directories) if path is not None]
+    names = {
+        name
+        for name in outputs + tuple(directories) + tuple(output_attrs)
+        if isinstance(name, str) and hasattr(args, name)
+    }
+    raw_files = [path for path in map(resolve, outputs) if path is not None]
+    files = [
+        "-" if (allow_stdout and str(path) == "-") else _expand_path(path)
+        for path in raw_files
+    ]
+    folders = [_expand_path(path) for path in map(resolve, directories) if path is not None]
     for path in files:
         check_output_path(path, allow_stdout=allow_stdout)
     for path in folders:
@@ -153,8 +264,17 @@ def check_outputs(args, *outputs, directories=(), allow_stdout=False):
     identities = [_output_identity(path) for path in all_outputs]
     if len(set(identities)) != len(identities):
         raise CommandInputError("Outputs must be distinct files: %s" % ", ".join(all_outputs))
-    inputs = [path for name, value in sorted(vars(args).items()) if name not in names
-              for path in _named_files(value)]
+    inputs = [
+        path
+        for name, value in sorted(vars(args).items())
+        if name not in names
+        for path in _named_files(value)
+    ]
+    inputs.extend(_named_files(list(extra_inputs)))
+    index_inputs = []
+    for path in inputs:
+        index_inputs.extend(alignment_index_paths(path))
+    inputs.extend(index_inputs)
     for output in disk_files:
         if os.path.exists(output) and any(os.path.samefile(output, path) for path in inputs):
             raise CommandInputError("Output %s would overwrite an input file" % output)
