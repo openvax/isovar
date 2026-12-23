@@ -24,7 +24,8 @@ import sys
 
 from pysam import AlignmentFile
 from varcode import GermlineContext, VariantCollection, load_vcf
-from varcode.germline import DEFAULT_GERMLINE_WINDOW_BP, detect_germline_overlap
+from varcode import DEFAULT_GERMLINE_OVERLAP, DEFAULT_GERMLINE_WINDOW_BP, DEFAULT_ONLY_PASSING
+from varcode.germline import detect_germline_overlap
 
 from .alignment_open import open_alignment_file, resolve_cram_reference
 from .default_parameters import (
@@ -34,6 +35,9 @@ from .default_parameters import (
     DEFAULT_FILTER_THRESHOLDS as DEFAULT_FILTER_THRESHOLDS,
 )
 from .default_parameters import (
+    DEFAULT_NC_ORF_CATALOG,
+    DEFAULT_NUM_WORKERS,
+    DEFAULT_SV_SOURCE_PROFILE,
     MAX_P_VALUE_FOR_PHASING,
     MIN_SHARED_FRAGMENTS_FOR_PHASING,
     NUM_RNA_DECOMPRESSION_THREADS,
@@ -393,7 +397,7 @@ def matched_germline_context(normal, variants, genome, *, window_bp, overlap_pol
         if items and all(isinstance(item, (str, os.PathLike)) for item in items):
             return GermlineContext.from_germline_vcf(
                 items, genome=genome, somatic_variants=variants, window_bp=window_bp,
-                overlap_policy=overlap_policy, only_passing=True)
+                overlap_policy=overlap_policy, only_passing=DEFAULT_ONLY_PASSING)
         context = GermlineContext.from_variants(items)
     return context.resolve_overlaps(variants, overlap_policy)
 
@@ -412,19 +416,19 @@ def run_isovar(
         phasing_error_rate=PHASING_ERROR_RATE,
         max_p_value_for_phasing=MAX_P_VALUE_FOR_PHASING,
         phasing_error_rates=None,
-        nc_orf_catalog="bundled",
+        nc_orf_catalog=DEFAULT_NC_ORF_CATALOG,
         sv_variants=None,
-        sv_source_profile="standard",
+        sv_source_profile=DEFAULT_SV_SOURCE_PROFILE,
         sv_genome=None,
         sv_options=None,
         sample_id=None,
         library_ids=None,
-        num_workers=1,
+        num_workers=DEFAULT_NUM_WORKERS,
         reference_filename=None,
         library_counts=None,
         *,
         germline_window_bp=DEFAULT_GERMLINE_WINDOW_BP,
-        germline_overlap="keep",
+        germline_overlap=DEFAULT_GERMLINE_OVERLAP,
         retain_rna_assessment=True,
         normal_bam=None,
         normal_cram_reference=None):

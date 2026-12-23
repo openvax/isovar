@@ -9,7 +9,7 @@ import json
 from pathlib import Path
 import sys
 
-from ..default_parameters import CELL_RECONSTRUCTION_MODES as MODES
+from ..default_parameters import ALL_PROTEIN_SEQUENCES, CELL_RECONSTRUCTION_MODES as MODES
 from ..logging import configure_cli_logging, get_logger
 from .base_quality_args import add_base_quality_args, base_quality_policy_from_args
 from .filter_args import filter_threshold_dict_from_args
@@ -25,7 +25,7 @@ def make_parser(prog=None):
     p = make_isovar_arg_parser(prog=prog, description=__doc__)
     add_base_quality_args(p)
     add_normal_rna_args(p)
-    p.set_defaults(max_protein_sequences_per_variant=0)
+    p.set_defaults(max_protein_sequences_per_variant=ALL_PROTEIN_SEQUENCES)
     add_log_level_arg(p)
     group = p.add_argument_group("Protein hypothesis export")
     add_sample_id_arg(p, required=True, group=group)

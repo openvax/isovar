@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.29.0
+
+- Expose RNA reconstruction defaults and reusable CLI options for downstream callers. Use Varcode’s public germline defaults and support --nc-orf-catalog on live runs.
+
 ## 2.28.0
 
 - Introduce `VariantNomination` and `nominate_variants` (`isovar.variant_nomination`) as one immutable internal representation for variants of any size (SNVs, MNVs, short indels, bounded and long literal indels, symbolic structural variants, breakends, `SVSourceRecord` entries, and SV VCF paths), eliminating duplicate VCF ID/INFO extraction and ad-hoc small-variant vs SV partitioning across `run_isovar` and CLI entrypoints.

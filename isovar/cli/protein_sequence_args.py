@@ -54,9 +54,7 @@ def protein_sequence_creator_from_args(args):
     """
     from ..protein_sequence_creator import ProteinSequenceCreator
 
-    return ProteinSequenceCreator(
-        **protein_sequence_creator_kwargs_from_args(args),
-        max_protein_sequences_per_variant=args.max_protein_sequences_per_variant)
+    return ProteinSequenceCreator(**protein_sequence_creator_kwargs_from_args(args))
 
 
 def add_sv_args(parser):

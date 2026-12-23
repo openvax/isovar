@@ -4,7 +4,7 @@ import gzip
 import json
 from pathlib import Path
 
-from ..default_parameters import PATIENT_BACKGROUND_BASELINES as BASELINES
+from ..default_parameters import ALL_PROTEIN_SEQUENCES, PATIENT_BACKGROUND_BASELINES as BASELINES
 from ..logging import configure_cli_logging, get_logger
 from .filter_args import filter_threshold_dict_from_args
 from .input_args import add_sample_id_arg, add_source_arg
@@ -18,7 +18,7 @@ logger = get_logger(__name__)
 
 def make_parser(prog=None):
     p = make_isovar_arg_parser(prog=prog, description=__doc__)
-    p.set_defaults(max_protein_sequences_per_variant=0)
+    p.set_defaults(max_protein_sequences_per_variant=ALL_PROTEIN_SEQUENCES)
     add_log_level_arg(p)
     add_sample_id_arg(p, required=True)
     add_source_arg(p, help='Original RNA read-set identity; defaults to --bam')

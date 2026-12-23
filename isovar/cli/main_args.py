@@ -16,7 +16,13 @@ Create parser and run Isovar from parsed args
 
 import json
 
-from ..default_parameters import MAX_P_VALUE_FOR_PHASING, PHASING_ERROR_RATE
+from ..default_parameters import (
+    DEFAULT_NC_ORF_CATALOG,
+    DEFAULT_NUM_WORKERS,
+    MAX_P_VALUE_FOR_PHASING,
+    PHASING_ERROR_RATE,
+    PROTEIN_SEQUENCE_DEFAULTS,
+)
 from .filter_args import add_filter_args, filter_threshold_dict_from_args
 from .protein_sequence_args import (
     make_protein_sequences_arg_parser,
@@ -36,19 +42,73 @@ from .validation import (
 run_isovar = None
 
 
-def make_isovar_arg_parser(**kwargs):
+def _defer_defaults(parser, names):
+    """Keep upstream help while distinguishing omission from explicit defaults."""
+    for action in parser._actions:
+        if action.dest in names and action.help and action.default is not None:
+            action.help = action.help.replace("%(default)s", str(action.default))
+    parser.set_defaults(**dict.fromkeys(names))
+
+
+def add_reconstruction_args(parser):
+    """Add RNA protein reconstruction to a parser that also accepts DNA-only input.
+
+    Return the destinations so consumers can reject explicit RNA flags without
+    RNA input. Omitted options remain None until reconstruction_kwargs_from_args.
+    """
+    from .protein_sequence_args import add_protein_sequence_args
+    from .translation_args import add_translation_args
+    from .variant_sequences_args import add_variant_sequence_args
+
+    start = len(parser._actions)
+    add_variant_sequence_args(parser)
+    add_translation_args(parser)
+    add_protein_sequence_args(parser)
+    names = tuple(action.dest for action in parser._actions[start:])
+    _defer_defaults(parser, names)
+    return names
+
+
+def add_nc_orf_catalog_arg(parser):
+    """Add the live RNA catalog option to a consuming parser."""
+    parser.add_argument(
+        "--nc-orf-catalog", default=DEFAULT_NC_ORF_CATALOG, metavar="CATALOG",
+        help="ORFdata ncORF/uORF catalog for RNA reconstruction (default %(default)s). "
+             "Pass none or false to disable, or a catalog JSON/JSON.gz path.")
+
+
+def nc_orf_catalog_from_args(args):
+    """Resolve the shared live RNA catalog choice, including explicit opt-out."""
+    value = getattr(args, "nc_orf_catalog", DEFAULT_NC_ORF_CATALOG)
+    if isinstance(value, str) and value.strip().lower() in ("none", "false"):
+        return None
+    return value
+
+
+def make_isovar_arg_parser(*, defer_defaults=(), **kwargs):
     """
     Create argument parser with all options required to run Isovar
 
     Parameters
     ----------
+    defer_defaults : iterable of str
+        Reconstruction destinations resolved by a downstream configuration
+        layer. Keep their help text but use None to signal omission.
     **kwargs : dict
         Passed directly to argparse.ArgumentParser
     """
-    from varcode.cli.variant_args import add_germline_args
+    from varcode.cli import add_germline_args
 
     parser = make_protein_sequences_arg_parser(**kwargs)
     add_filter_args(parser)
+    add_nc_orf_catalog_arg(parser)
+    if defer_defaults:
+        names = set(defer_defaults)
+        unknown = names.difference(PROTEIN_SEQUENCE_DEFAULTS).union(
+            names.difference(action.dest for action in parser._actions))
+        if unknown:
+            raise ValueError(f"Unknown reconstruction arguments: {sorted(unknown)}")
+        _defer_defaults(parser, names)
     germline = add_germline_args(parser)
     germline.description = (
         "Normal DNA calls for annotation and phasing. Exact shared alleles can "
@@ -70,7 +130,7 @@ def make_isovar_arg_parser(**kwargs):
     perf_group.add_argument(
         "--num-workers",
         type=positive_int,
-        default=1,
+        default=DEFAULT_NUM_WORKERS,
         help="Maximum worker processes for parallel per-variant read collection, "
              "assembly, and translation (default %(default)s, serial; preserves exact "
              "input order and cross-variant phasing). Linux may reduce the pool for available memory.",
@@ -166,8 +226,11 @@ def run_isovar_from_parsed_args(args, *, alignment_file=None, read_collector=Non
             alignment_file = alignment_file_from_args(args, genome=genome)
         else:
             alignment_file = alignment_file_from_args(args)
-    num_workers = getattr(args, "num_workers", 1)
-    extra = {"num_workers": num_workers} if num_workers != 1 else {}
+    num_workers = getattr(args, "num_workers", DEFAULT_NUM_WORKERS)
+    extra = {"num_workers": num_workers} if num_workers != DEFAULT_NUM_WORKERS else {}
+    catalog = nc_orf_catalog_from_args(args)
+    if catalog != DEFAULT_NC_ORF_CATALOG:
+        extra["nc_orf_catalog"] = catalog
     if not retain_rna_assessment:
         extra["retain_rna_assessment"] = False
     from .rna_args import cram_reference_from_args, normal_rna_kwargs_from_args

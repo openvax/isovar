@@ -34,7 +34,7 @@ from varcode.structural_variant import StructuralVariant
 from varcode.sv_allele_parser import parse_symbolic_alt
 
 from .contig_resolution import resolve_reference_contig
-from .default_parameters import SV_BREAKPOINT_WINDOW
+from .default_parameters import DEFAULT_SV_SOURCE_PROFILE, SV_BREAKPOINT_WINDOW
 from .file_identity import file_sha256
 from .logging import get_logger
 from .sv_source_preparation import ResolvedSVGeometry, resolve_sv_adjacencies
@@ -351,7 +351,7 @@ def nominate_sv_inputs(
     *,
     genome=None,
     reference_name=None,
-    sv_source_profile: SourceProfile = "standard",
+    sv_source_profile: SourceProfile = DEFAULT_SV_SOURCE_PROFILE,
     record_ids: Mapping[Any, str] | None = None,
     record_info: Mapping[Any, Mapping[str, Any]] | None = None,
 ) -> tuple[tuple[VariantNomination, ...], Any]:
@@ -487,7 +487,7 @@ def nominate_variants(
     sv_variants=None,
     genome=None,
     reference_name=None,
-    sv_source_profile: SourceProfile = "standard",
+    sv_source_profile: SourceProfile = DEFAULT_SV_SOURCE_PROFILE,
     record_ids: Mapping[Any, str] | None = None,
     record_info: Mapping[Any, Mapping[str, Any]] | None = None,
 ) -> tuple[tuple[VariantNomination, ...], Any]:
@@ -616,7 +616,7 @@ def load_sv_source_records(
     *,
     genome=None,
     reference_name=None,
-    sv_source_profile: SourceProfile = "standard",
+    sv_source_profile: SourceProfile = DEFAULT_SV_SOURCE_PROFILE,
     record_ids: Mapping[Any, str] | None = None,
     record_info: Mapping[Any, Mapping[str, Any]] | None = None,
 ) -> tuple[tuple[SVSourceRecord, ...], Any]:

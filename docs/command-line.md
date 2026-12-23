@@ -135,6 +135,36 @@ The CLI applies the same default filters as `run_isovar`. Filters only set the
 
 ## Changing options
 
+### Inheriting reconstruction settings
+
+`isovar.PROTEIN_SEQUENCE_DEFAULTS` is a read-only mapping of constructor
+keywords. A length of `None` asks Isovar to derive the target. Inspect
+`isovar.ProteinSequenceCreator().settings()` for the effective values.
+
+```python
+from argparse import ArgumentParser
+
+from isovar import ProteinSequenceCreator
+from isovar.cli import add_reconstruction_args, reconstruction_kwargs_from_args
+
+parser = ArgumentParser()
+add_reconstruction_args(parser)
+args = parser.parse_args(["--min-variant-sequence-coverage", "0"])
+creator = ProteinSequenceCreator(**reconstruction_kwargs_from_args(args))
+```
+
+For a complete RNA CLI, use `isovar.cli.make_isovar_arg_parser()`.
+Pass `defer_defaults=("min_variant_sequence_coverage",)`, for example, to
+distinguish omission from an explicit value while merging configuration.
+Resolve omitted settings from the mapping after applying user overrides.
+Use `isovar.cli.sv_kwargs_from_args` to forward search limits and
+`isovar.cli.nc_orf_catalog_from_args` to resolve the RNA catalog.
+
+`isovar run` uses `isovar.DEFAULT_NC_ORF_CATALOG` when omitted. Pass
+`--nc-orf-catalog none` to disable the catalog or supply a JSON path.
+The evidence report, protein hypotheses and patient background pairs
+commands explicitly retain all proteins by default for inspection.
+
 For example, to use only primary alignments, include soft-clipped bases,
 require at least three reads at every retained cDNA base, and decompress the BAM
 with four threads:

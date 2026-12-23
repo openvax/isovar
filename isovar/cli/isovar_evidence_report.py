@@ -10,6 +10,7 @@ import hashlib
 import json
 from pathlib import Path
 
+from ..default_parameters import ALL_PROTEIN_SEQUENCES, DEFAULT_NC_ORF_CATALOG
 from .input_args import add_sample_id_arg
 from .output_args import add_log_level_arg, add_output_file_arg
 from ..logging import configure_cli_logging
@@ -20,7 +21,7 @@ from .validation import CommandInputError, check_outputs, input_error, variant_c
 
 def make_parser(prog=None):
     p = make_protein_sequences_arg_parser(prog=prog, description=__doc__)
-    p.set_defaults(max_protein_sequences_per_variant=0)
+    p.set_defaults(max_protein_sequences_per_variant=ALL_PROTEIN_SEQUENCES)
     add_sample_id_arg(p, required=True, help="Identity of the RNA sample")
     add_output_file_arg(p, required=True, type=Path, help="Output PDF file")
     p.add_argument("--output-tsv", dest="per_call", type=Path, metavar="FILE",
@@ -217,7 +218,7 @@ def run(args=None, *, prog=None):
 
         catalog_spec = (
             None if parsed.no_nc_orf_catalog
-            else (parsed.nc_orf_catalog if parsed.nc_orf_catalog is not None else "bundled")
+            else (parsed.nc_orf_catalog if parsed.nc_orf_catalog is not None else DEFAULT_NC_ORF_CATALOG)
         )
         catalog, _ = resolve_nc_orf_catalog(catalog_spec, genome=variants[0].genome)
         with alignment:

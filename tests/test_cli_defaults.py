@@ -306,3 +306,59 @@ def test_isovar_cli_inherits_repeatable_germline_vcf_and_retires_sv_vcf(capsys):
             parser.parse_args(["--bam", "unused.bam", flag, "val"])
         assert error.value.code == 2
         assert f"unrecognized arguments: {flag}" in capsys.readouterr().err
+
+
+def test_public_defaults_match_signatures_and_inherited_groups():
+    from argparse import ArgumentParser
+
+    import isovar
+    import varcode
+    from isovar.cli import add_reconstruction_args, reconstruction_kwargs_from_args
+
+    assert isovar.PROTEIN_SEQUENCE_DEFAULTS == {
+        k: p.default for k, p in signature(ProteinSequenceCreator).parameters.items()
+    }
+    with pytest.raises(TypeError):
+        isovar.PROTEIN_SEQUENCE_DEFAULTS["min_variant_sequence_coverage"] = 0
+    params = signature(run_isovar).parameters
+    assert params["nc_orf_catalog"].default == isovar.DEFAULT_NC_ORF_CATALOG
+    assert params["germline_window_bp"].default == varcode.DEFAULT_GERMLINE_WINDOW_BP
+    assert params["germline_overlap"].default == varcode.DEFAULT_GERMLINE_OVERLAP
+    assert params["num_workers"].default == isovar.DEFAULT_NUM_WORKERS
+    assert params["sv_source_profile"].default == isovar.DEFAULT_SV_SOURCE_PROFILE
+    parent = ArgumentParser(add_help=False)
+    add_reconstruction_args(parent)
+    parser = ArgumentParser(parents=[parent])
+    assert reconstruction_kwargs_from_args(parser.parse_args([])) == {}
+    flags = ["--disable-variant-sequence-assembly", "--min-variant-sequence-coverage", "0",
+             "--max-reference-transcript-mismatches", "0", "--max-protein-sequences-per-variant", "0"]
+    options = reconstruction_kwargs_from_args(parser.parse_args(flags))
+    assert options == dict(variant_sequence_assembly=False, min_variant_sequence_coverage=0,
+                           max_transcript_mismatches=0, max_protein_sequences_per_variant=0)
+    full = make_isovar_arg_parser().parse_args(["--bam", "unused", *flags])
+    assert ProteinSequenceCreator(**options).settings() == protein_sequence_creator_from_args(full).settings()
+
+
+@pytest.mark.parametrize("choice, expected", [(None, defaults.DEFAULT_NC_ORF_CATALOG),
+                                             ("none", None), ("FALSE", None), ("a.json", "a.json")])
+def test_catalog_override_reaches_live_run(monkeypatch, choice, expected):
+    from isovar.cli import main_args
+
+    monkeypatch.setattr(main_args, "variant_collection_from_args", lambda *a, **kw: [])
+    monkeypatch.setattr(main_args, "run_isovar", lambda **kwargs: kwargs)
+    flags = [] if choice is None else ["--nc-orf-catalog", choice]
+    args = make_isovar_arg_parser().parse_args(["--bam", "unused", *flags])
+    result = main_args.run_isovar_from_parsed_args(args, alignment_file=object())
+    assert result.get("nc_orf_catalog", signature(run_isovar).parameters["nc_orf_catalog"].default) == expected
+
+
+def test_defer_preserves_help_and_explicit_default():
+    name = "min_variant_sequence_coverage"
+    parser = make_isovar_arg_parser(defer_defaults=[name])
+    assert parser.format_help() == make_isovar_arg_parser().format_help()
+    assert parser.parse_args(["--bam", "x"]).min_variant_sequence_coverage is None
+    value = defaults.MIN_VARIANT_SEQUENCE_COVERAGE
+    args = parser.parse_args(["--bam", "x", "--min-variant-sequence-coverage", str(value)])
+    assert args.min_variant_sequence_coverage == value
+    with pytest.raises(ValueError, match="typo"):
+        make_isovar_arg_parser(defer_defaults=["typo"])

@@ -15,10 +15,12 @@ Run the complete pipeline: collect RNA reads overlapping each variant, assemble
 and translate mutant protein sequences, and evaluate result filters.
 """
 
+from ..default_parameters import DEFAULT_NUM_WORKERS
 from .commands import run_dataframe_command
 from .input_args import add_library_cache_arg, add_scratch_dir_arg
 from .main_args import (
     make_isovar_arg_parser,
+    nc_orf_catalog_from_args,
     phasing_parameters_from_args,
     run_isovar_from_parsed_args,
 )
@@ -79,7 +81,8 @@ def isovar_results_dataframe_from_args(args):
                 filter_thresholds=filter_threshold_dict_from_args(args),
                 germline_variants=germline_variants,
                 decompression_threads=args.num_rna_decompression_threads,
-                num_workers=getattr(args, "num_workers", 1),
+                num_workers=getattr(args, "num_workers", DEFAULT_NUM_WORKERS),
+                nc_orf_catalog=nc_orf_catalog_from_args(args),
                 **cram_kwargs,
                 **normal_rna_kwargs_from_args(args),
                 **phasing_parameters_from_args(args, variants),

@@ -23,6 +23,7 @@ from varcode import ContigResolver
 from .allele_read import AlleleRead
 from .contig_resolution import resolve_reference_contig
 from .default_parameters import (
+    DEFAULT_SV_SOURCE_PROFILE,
     SV_BREAKPOINT_WINDOW,
     SV_MAX_PATHS,
     SV_MAX_QUERIES,
@@ -960,7 +961,7 @@ def run_sv_variants(
     *,
     genome=None,
     reference_name=None,
-    sv_source_profile="standard",
+    sv_source_profile=DEFAULT_SV_SOURCE_PROFILE,
     transcript_id_whitelist=None,
     read_collector=None,
     protein_sequence_creator=None,
@@ -1004,7 +1005,7 @@ def sv_protein_sequences_generator(
     *,
     genome=None,
     reference_name=None,
-    sv_source_profile="standard",
+    sv_source_profile=DEFAULT_SV_SOURCE_PROFILE,
     transcript_id_whitelist=None,
     read_collector=None,
     protein_sequence_creator=None,
