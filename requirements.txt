@@ -9,7 +9,7 @@ pyahocorasick>=2,<3
 
 # Shared species-scoped ORF models and reference MS observations
 # Preserve ties when identical initiation windows incur float32 roundoff.
-orfdata>=0.76.1,<1
+orfdata>=0.77.0,<1
 
 # Versioned human CTA nomination with policy, reference and source provenance.
 oncoref>=1.21.0,<2
