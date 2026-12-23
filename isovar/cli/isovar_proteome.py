@@ -7,13 +7,13 @@ well as per-family JSON written by `isovar protein-hypotheses`, `isovar sv-rna`,
 release when the input records it, must match what produced the input.
 """
 
-from pathlib import Path
+import os
 
 from ..logging import configure_cli_logging, get_logger
 from .help import HelpArgumentParser
 from .input_args import add_input_arg
 from .output_args import add_log_level_arg, add_output_file_arg
-from .validation import check_output_path, input_error
+from .validation import CommandInputError, check_outputs, input_error
 
 logger = get_logger(__name__)
 
@@ -44,14 +44,7 @@ def run(args=None, *, prog=None):
         from ..json_files import read_json
         from ..rna_proteome import from_rna_result
 
-        inputs = {Path(path).resolve() for path in options.input + [options.reference_context]}
-        outputs = [Path(options.output).resolve()]
-        if options.fasta:
-            outputs.append(Path(options.fasta).resolve())
-        if len(set(outputs)) != len(outputs) or inputs.intersection(outputs):
-            raise ValueError('Output paths must be distinct from each other and the input/reference paths')
-        for output in outputs:
-            check_output_path(output)
+        check_outputs(options, "output", "fasta", output_attrs=("output", "fasta"))
         reference = ReferenceContext(**read_json(options.reference_context))
         proteome = None
         for path in options.input:
@@ -65,9 +58,9 @@ def run(args=None, *, prog=None):
                                  'input a distinct --source when it is produced') from error
         if proteome is None:
             raise ValueError('At least one input is required')
-        proteome.save(options.output)
+        proteome.save(os.path.expanduser(options.output))
         if options.fasta:
-            proteome.write_fasta(options.fasta)
+            proteome.write_fasta(os.path.expanduser(options.fasta))
         logger.info("Wrote %s%s", options.output, " and " + str(options.fasta) if options.fasta else "")
-    except (ValueError, TypeError, OSError) as error:
+    except (CommandInputError, ValueError, TypeError, OSError) as error:
         input_error(parser, error)

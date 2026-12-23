@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.28.1
+
+- Prevent `isovar run`, `isovar allele-counts`, and `isovar protein-hypotheses` from overwriting alignment files, CRAM references, sidecar alignment/VCF/FASTA indexes, or expanded `--normal-bam` / `--normal-cram-reference` files referenced directly or through `--sample-manifest`, catching direct paths, symlinks, and hardlinks (#923).
+- Route `isovar rna-candidates` (and `isovar rna-proteome`) through shared file-identity checks in `isovar.cli.validation.check_outputs` so exports, derived TSVs, and `--output-fasta` cannot overwrite `--input`, `--bam`, `--cram-reference`, or hardlinked output pairs (#930).
+- Separate explicit output attribute names (`output_attrs`) from literal/derived output paths in `check_outputs` so rerunning `isovar evidence-report` or `isovar antigen-report` with existing `--output-tsv` or `--output-json` sidecars succeeds while retaining input/symlink/hardlink safeguards (#939).
+
 ## 2.28.0
 
 - Introduce `VariantNomination` and `nominate_variants` (`isovar.variant_nomination`) as one immutable internal representation for variants of any size (SNVs, MNVs, short indels, bounded and long literal indels, symbolic structural variants, breakends, `SVSourceRecord` entries, and SV VCF paths), eliminating duplicate VCF ID/INFO extraction and ad-hoc small-variant vs SV partitioning across `run_isovar` and CLI entrypoints.

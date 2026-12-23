@@ -25,7 +25,12 @@ from .rna_args import (
     read_collector_from_args,
     sample_manifest_from_args,
 )
-from .validation import CommandInputError, variant_collection_from_args
+from .validation import (
+    CommandInputError,
+    check_outputs,
+    protected_input_paths,
+    variant_collection_from_args,
+)
 from .base_quality_args import add_base_quality_args
 
 def make_parser(prog=None):
@@ -56,6 +61,13 @@ def _counts(args):
     if not args.cell_umi_labels and (args.sample_id or args.source):
         raise CommandInputError("--sample-id and --source only apply with --cell-umi-labels")
     manifest = sample_manifest_from_args(args)
+    if getattr(args, "output", None) is not None:
+        check_outputs(
+            args,
+            "output",
+            extra_inputs=protected_input_paths(args, manifest=manifest),
+            allow_stdout=True,
+        )
     if manifest is not None:
         if args.cell_umi_labels:
             raise CommandInputError(

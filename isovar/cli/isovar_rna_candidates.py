@@ -13,7 +13,7 @@ from ..logging import configure_cli_logging, get_logger
 from .help import HelpArgumentParser
 from .input_args import add_input_arg
 from .output_args import add_log_level_arg, add_output_file_arg
-from .validation import check_output_path, input_error, positive_int
+from .validation import CommandInputError, check_outputs, input_error, positive_int
 
 logger = get_logger(__name__)
 
@@ -78,20 +78,18 @@ def run(args=None, *, prog=None):
             write_rna_candidates,
         )
 
-        inputs = {Path(path).resolve() for path in options.input}
-        out_path = Path(options.output).resolve()
-        outputs = [out_path]
+        out_path = Path(options.output).expanduser()
         table_only = out_path.suffix.lower() in (".csv", ".tsv")
         if table_only and options.no_tsv:
             raise ValueError("--no-tsv applies only to a JSON output")
-        if not table_only and not options.no_tsv:
-            outputs.append(rna_candidates_tsv_path(out_path).resolve())
-        if options.fasta:
-            outputs.append(Path(options.fasta).resolve())
-        if len(set(outputs)) != len(outputs) or inputs.intersection(outputs):
-            raise ValueError("Output paths must be distinct from each other and the input paths")
-        for output in outputs:
-            check_output_path(output)
+        derived_tsv = None if (table_only or options.no_tsv) else rna_candidates_tsv_path(out_path)
+        check_outputs(
+            options,
+            "output",
+            derived_tsv,
+            "fasta",
+            output_attrs=("output", "fasta"),
+        )
 
         combined = None
         for path in options.input:
@@ -124,5 +122,5 @@ def run(args=None, *, prog=None):
                     seq = cand.amino_acids
                     handle.write("\n".join(seq[i : i + 80] for i in range(0, len(seq), 80)) + "\n")
         logger.info("Wrote %s", ", ".join(str(p) for p in written.values()))
-    except (ValueError, TypeError, OSError) as error:
+    except (CommandInputError, ValueError, TypeError, OSError) as error:
         input_error(parser, error)
