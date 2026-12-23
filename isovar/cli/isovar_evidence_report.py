@@ -200,11 +200,18 @@ def run(args=None, *, prog=None):
     if parsed.output.suffix.lower() != ".pdf":
         command.error("--output must end in .pdf")
     try:
-        per_call = parsed.per_call or parsed.output.with_suffix(".tsv")
-        evidence_json = parsed.evidence_json or parsed.output.with_suffix(".json")
-        for path in (parsed.output, per_call, evidence_json):
+        output = parsed.output.expanduser()
+        per_call = (parsed.per_call or output.with_suffix(".tsv")).expanduser()
+        evidence_json = (parsed.evidence_json or output.with_suffix(".json")).expanduser()
+        for path in (output, per_call, evidence_json):
             path.parent.mkdir(parents=True, exist_ok=True)
-        check_outputs(parsed, "output", per_call, evidence_json)
+        check_outputs(
+            parsed,
+            output,
+            per_call,
+            evidence_json,
+            output_attrs=("output", "per_call", "evidence_json"),
+        )
         for option, path in (("--self-fasta", parsed.self_fasta), ("--nc-orf-catalog", parsed.nc_orf_catalog)):
             if path is not None and not Path(path).is_file():
                 raise CommandInputError("%s %s does not exist" % (option, path))
@@ -248,10 +255,10 @@ def run(args=None, *, prog=None):
                            annotations=annotations, proteins=proteins), stream, sort_keys=True)
             stream.write("\n")
         from ..evidence_pdf import write_generic_report
-        write_generic_report(parsed.output, calls, annotations, summary, sources,
+        write_generic_report(output, calls, annotations, summary, sources,
                              self_scores, catalog_assessed=catalog is not None)
     except (OSError, ValueError, CommandInputError) as error:
         input_error(command, error)
-    print(parsed.output)
+    print(output)
     print(per_call)
     print(evidence_json)

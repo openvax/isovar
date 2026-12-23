@@ -127,7 +127,7 @@ def run(args=None, prog=None):
 
         orf_outputs = (sv_rna_orf_output_paths(options.orf_output_prefix).values()
                        if options.orf_output_prefix else ())
-        check_outputs(options, "output", *orf_outputs)
+        check_outputs(options, "output", *orf_outputs, output_attrs=("orf_output_prefix",))
         inputs = input_loader(read_json(options.input))
         predictions = read_json(options.predictions) if options.predictions else None
         with alignment_file_from_args(options) as bam:

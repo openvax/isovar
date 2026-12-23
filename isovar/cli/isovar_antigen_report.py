@@ -46,11 +46,17 @@ def run(args=None, *, prog=None):
     configure_cli_logging(parsed.log_level)
     if parsed.output.suffix.lower() != ".pdf":
         command.error("--output must end in .pdf")
-    summary_json = parsed.summary_json or parsed.output.with_suffix(".json")
+    output = parsed.output.expanduser()
+    summary_json = (parsed.summary_json or output.with_suffix(".json")).expanduser()
     try:
-        for path in (parsed.output, summary_json):
+        for path in (output, summary_json):
             path.parent.mkdir(parents=True, exist_ok=True)
-        check_outputs(parsed, "output", summary_json)
+        check_outputs(
+            parsed,
+            output,
+            summary_json,
+            output_attrs=("output", "summary_json"),
+        )
         mappings = {}
         for path, sample in parsed.input_sample_id:
             key = Path(path).resolve()
@@ -65,9 +71,9 @@ def run(args=None, *, prog=None):
             sv=parsed.sv_result, sv_callsets=parsed.sv_callset_result, fusion=parsed.fusion_result,
             viral=parsed.viral_result, isoforms=parsed.isoforms_result, input_sample_ids=mappings)
         from ..antigen_evidence_pdf import write_antigen_report
-        write_antigen_report(parsed.output, inventory)
+        write_antigen_report(output, inventory)
         write_json(summary_json, inventory, sort_keys=True)
     except (CommandInputError, OSError, ValueError, KeyError, TypeError) as error:
         input_error(command, error)
-    print(parsed.output)
+    print(output)
     print(summary_json)
