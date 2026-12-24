@@ -580,6 +580,11 @@ def run_isovar(
         ``IsovarResult`` (inferred automatically when ``alignment_file`` is a
         ``SampleGroup`` or ``PooledAlignmentFiles``).
 
+    source : str or None
+        Optional RNA alignment/library source label scoping attached ncORF and
+        SV evidence records (defaults to the alignment file's filename or
+        ``"rna"``).
+
     library_ids : sequence of str or None
         Optional technical-library provenance labels attached to each returned
         ``IsovarResult`` (inferred automatically when ``alignment_file`` is a

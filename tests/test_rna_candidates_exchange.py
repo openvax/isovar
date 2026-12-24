@@ -372,18 +372,21 @@ def test_merge_preserves_provenance_order_independently():
     from dataclasses import replace
 
     s = candidates_from_result(exported_hypotheses())
+    current_release = str(REFERENCE.annotation_version)
+    other_release = str(int(current_release) - 1)
+    expected_releases = sorted([other_release, current_release])
     a = replace(
         s,
         candidates=s.candidates[:1],
-        metadata={**s.metadata, "ensembl_releases": ["114"]},
+        metadata={**s.metadata, "ensembl_releases": [other_release]},
     )
     b = replace(s, candidates=s.candidates[1:])
 
-    # Both merge orders retain both releases and reject against Ensembl 115.
+    # Both merge orders retain both releases and reject against REFERENCE.
     ab = a.merge(b)
     ba = b.merge(a)
-    assert ab.metadata["ensembl_releases"] == ["114", "115"]
-    assert ba.metadata["ensembl_releases"] == ["114", "115"]
+    assert ab.metadata["ensembl_releases"] == expected_releases
+    assert ba.metadata["ensembl_releases"] == expected_releases
     for merged in (ab, ba):
         with pytest.raises(ValueError, match="Ensembl release"):
             merged.to_proteome(reference=REFERENCE)
@@ -394,7 +397,7 @@ def test_merge_preserves_provenance_order_independently():
         metadata={k: v for k, v in b.metadata.items() if k != "ensembl_releases"},
     )
     for merged in (a.merge(b_missing), b_missing.merge(a)):
-        assert merged.metadata["ensembl_releases"] == ["114"]
+        assert merged.metadata["ensembl_releases"] == [other_release]
         with pytest.raises(ValueError, match="Ensembl release"):
             merged.to_proteome(reference=REFERENCE)
 
@@ -412,7 +415,7 @@ def test_merge_preserves_provenance_order_independently():
 
     # Model reference contexts are unioned deterministically in both orders.
     ctx_a = REFERENCE.to_dict()
-    ctx_b = replace(REFERENCE, annotation_version="114").to_dict()
+    ctx_b = replace(REFERENCE, annotation_version=other_release).to_dict()
     m_a = replace(s, candidates=s.candidates[:1], metadata={"model_reference_contexts": [ctx_a]})
     m_b = replace(s, candidates=s.candidates[1:], metadata={"model_reference_contexts": [ctx_b]})
     assert m_a.merge(m_b).metadata["model_reference_contexts"] == m_b.merge(m_a).metadata["model_reference_contexts"]
