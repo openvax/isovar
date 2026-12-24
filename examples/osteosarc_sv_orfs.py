@@ -2,7 +2,7 @@
 
 Run from a repository checkout: python -m examples.osteosarc_sv_orfs output.json
 Only reference/event metadata comes from tests/data; the RNA is exported from
-Isovar's packaged Sid reads (openvax-v1 members), through isovar.sid_data.
+Isovar's packaged Sid reads (openvax-v1 members), through tests.sid_data.
 """
 
 import argparse
@@ -13,10 +13,10 @@ import tempfile
 
 import pysam
 
-from isovar.sid_data import restore_records
+from tests.sid_data import restore_records
 from isovar import __version__, annotate_sv_orf_evidence
 from pyensembl import cached_release
-from isovar.sid_data import export
+from tests.sid_data import export
 from isovar.sv_rna import reconstruct_sv_rna, sv_rna_input_from_dict
 
 

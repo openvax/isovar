@@ -18,7 +18,7 @@ import pysam
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[2]))
-from isovar.sid_data import extract_regions, fetch_metadata  # noqa: E402
+from tests.sid_data import extract_regions, fetch_metadata  # noqa: E402
 METADATA = {
     "bams.json": "https://osteosarc.com/bams/bams.json",
     "vafs.tsv": "https://osteosarc.com/variants/variant_vafs_long.tsv",

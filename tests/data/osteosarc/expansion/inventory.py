@@ -15,7 +15,7 @@ from pathlib import Path
 import re
 import shutil
 
-from isovar.sid_data import fetch_metadata
+from tests.sid_data import fetch_metadata
 
 
 BUCKET = "https://sid-sijbrandij-osteosarc-dataset.s3.us-west-2.amazonaws.com/"

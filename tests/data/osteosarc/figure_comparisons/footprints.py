@@ -13,7 +13,7 @@ from collections import Counter, defaultdict
 import pysam
 from pyensembl import EnsemblRelease
 from varcode import Variant
-from isovar.sid_data import extract_regions
+from tests.sid_data import extract_regions
 from isovar import ReadCollector
 from isovar.read_identity import fragment_ids
 from isovar.visualization import collect_visualization_data

@@ -9,8 +9,8 @@ from pathlib import Path
 import pysam
 import tempfile
 
-from isovar.sid_data import restore_records
-from isovar.sid_data import extract_regions
+from tests.sid_data import restore_records
+from tests.sid_data import extract_regions
 from pyensembl import EnsemblRelease
 
 from .build_osteosarc import blocks, extract, references

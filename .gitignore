@@ -69,5 +69,5 @@ target/
 vcs.xml
 .claude/
 
-# osteosarc's lock beside a bundle built in place (python -m isovar.sid_data build)
+# osteosarc's lock beside a bundle built in place (python -m tests.sid_data build)
 isovar/data/.*.lock

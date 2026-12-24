@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pysam
 import pytest
 
-from isovar import sid_data
+from tests import sid_data
 
 DATA = Path(__file__).parent / "data"
 

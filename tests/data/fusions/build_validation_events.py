@@ -12,7 +12,7 @@ import json
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from isovar.sid_data import open_dataset
+from tests.sid_data import open_dataset
 
 RECIPE = Path(__file__).with_name("validation-events.json")
 

@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 import pysam
-from isovar import sid_data
+from tests import sid_data
 import pytest
 from varcode import Variant
 

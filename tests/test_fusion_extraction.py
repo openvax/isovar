@@ -3,7 +3,7 @@
 
 import pysam
 import pytest
-from isovar import sid_data
+from tests import sid_data
 
 from tests.data.fusions.build_osteosarc import extract, query_mapping, blocks
 from tests.test_chimeric_phasing import link, record

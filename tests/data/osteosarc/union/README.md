@@ -76,7 +76,7 @@ From the repository root, after installing development dependencies:
 
 ```sh
 python -m pytest tests/test_osteosarc_union.py tests/test_sid_data.py
-python -m isovar.sid_data check --from isovar/data/sid-reads
+python -m tests.sid_data check --from isovar/data/sid-reads
 python -m tests.data.osteosarc.union.build
 ```
 

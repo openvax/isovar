@@ -18,7 +18,7 @@ from osteosarc import bundle_file
 import pysam
 from varcode import Variant
 
-from isovar import sid_data
+from tests import sid_data
 from tests.data.osteosarc.expansion.references import (
     apply_variant, build_reference, load_reference, reference_genome,
 )

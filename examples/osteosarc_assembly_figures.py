@@ -13,7 +13,8 @@ import tempfile
 import pysam
 from varcode import Variant
 
-from isovar import ProteinSequenceCreator, ReadCollector, sid_data
+from isovar import ProteinSequenceCreator, ReadCollector
+from tests import sid_data
 from isovar.default_parameters import PLOT_DPI
 from isovar.protein_comparison import save_protein_comparison
 from isovar.variant_helpers import base0_interval_for_variant

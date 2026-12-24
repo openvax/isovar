@@ -17,7 +17,7 @@ from examples.sid_sv_audit.inventory import (
 )
 from examples.sid_sv_audit.report import coverage
 from examples.sid_sv_audit.reconstruct import reconstruct_one, summarize
-from isovar import sid_data
+from tests import sid_data
 
 from examples.sid_sv_audit import acquisition, inventory, reconstruct, report
 from examples.sid_sv_audit.inventory import digest, identity, read_json, write_json

@@ -7,7 +7,7 @@ from pathlib import Path
 import pysam
 import pytest
 
-from isovar.sid_data import restore_records
+from tests.sid_data import restore_records
 from isovar.fusion import fusion_from_dict, reconstruct_fusion
 from tests.testing_helpers import fusion_input
 from tests.data.osteosarc.expansion.references import translate

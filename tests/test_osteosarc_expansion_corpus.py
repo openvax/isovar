@@ -14,7 +14,7 @@ from tests.data.osteosarc.expansion.references import apply_variant, load_refere
 from tests.data.osteosarc.expansion.runner import audit_mode, independent_counts, PRIMARY_EXCLUDE_FLAGS
 from tests.real_rna_helpers import record_digest
 from tests.test_shared_support_index import patch_exhaustive_trim
-from isovar import sid_data
+from tests import sid_data
 
 
 CORPUS = Path(__file__).parent / "data/osteosarc/expansion/corpus"

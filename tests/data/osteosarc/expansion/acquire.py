@@ -16,7 +16,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(ROOT))
 from tests.data.osteosarc.expansion.inventory import digest, write_json  # noqa: E402
-from isovar.sid_data import open_dataset, extract_regions  # noqa: E402
+from tests.sid_data import open_dataset, extract_regions  # noqa: E402
 
 
 ASSEMBLY_LENGTHS = {
