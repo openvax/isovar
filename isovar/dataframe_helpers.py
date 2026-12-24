@@ -90,14 +90,66 @@ def protein_sequences_generator_to_dataframe(variant_and_protein_sequences_gener
             num_supporting_fragments=lambda _, x: x.num_supporting_fragments))
 
 
-def allele_counts_dataframe(read_evidence_generator):
+def attach_allele_base_quality_columns(df, evidence, policy, *, include_cell_columns=False):
+    """Attach focal-allele base-quality summary columns for ``policy`` onto ``df``."""
+    from .base_quality import STATUSES
+    from .cell_evidence import ALLELES
+    from .rna_evidence import SUPPORT_COLUMNS
+
+    if policy is None:
+        return df
+    df["min_base_quality"] = policy.min_base_quality
+    fields = SUPPORT_COLUMNS if include_cell_columns else ("reads", "fragments")
+    for allele in ALLELES:
+        for status in STATUSES:
+            for field in fields:
+                df["%s_base_quality_%s_%s" % (allele, status, field)] = [
+                    e["alleles"][allele]["base_quality"][status][field] for e in evidence
+                ]
+    return df
+
+
+def allele_counts_dataframe(read_evidence_generator, *, base_quality_policy=None):
     """
     Creates a DataFrame containing number of reads supporting the
     ref vs. alt alleles for each variant.
+
+    When ``base_quality_policy`` is provided, also attaches the reported
+    base-quality summary columns (``min_base_quality`` and per-allele
+    ``{allele}_base_quality_{status}_{reads|fragments}``) without altering
+    raw counts.
     """
-    return dataframe_from_generator(
+    evidence = []
+    if base_quality_policy is not None:
+        from .cell_evidence import ALLELES
+        from .rna_evidence import EvidenceSets
+
+        quality = EvidenceSets([], base_quality_policy)
+
+        def tracked_pairs():
+            for variant, read_evidence in read_evidence_generator:
+                evidence.append(
+                    dict(
+                        alleles={
+                            allele: dict(
+                                base_quality=quality.quality_support(
+                                    getattr(read_evidence, allele + "_reads"),
+                                    store_sets=False,
+                                )
+                            )
+                            for allele in ALLELES
+                        }
+                    )
+                )
+                yield variant, read_evidence
+
+        source = tracked_pairs()
+    else:
+        source = read_evidence_generator
+
+    df = dataframe_from_generator(
         element_class=ReadEvidence,
-        variant_and_elements_generator=read_evidence_generator,
+        variant_and_elements_generator=source,
         converters={
             "ref_reads": count_reads,
             "alt_reads": count_reads,
@@ -114,6 +166,9 @@ def allele_counts_dataframe(read_evidence_generator):
             "num_alt_fragments": lambda _, x: len(fragment_ids(x.alt_reads)),
             "num_other_fragments": lambda _, x: len(fragment_ids(x.other_reads))
         })
+    return attach_allele_base_quality_columns(
+        df, evidence, base_quality_policy, include_cell_columns=False
+    )
 
 
 def read_evidence_to_allele_reads_dataframe(

@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.32.2
+
+- Make `isovar allele-counts` validate and apply `--min-base-quality` and forward `--cram-reference` consistently across direct BAM, `--sample-manifest`, `--rna-multiple-samples`, and `--rna-combine-alignment-files` modes while preserving explicit per-library manifest CRAM references (#926).
+- Reject repeated `--bam` options on every single-library CLI command with exit status 2 instead of silently keeping the last file, replacing runtime argparse `action.__class__` mutation with an explicit `BamPathAction(allow_multiple=...)` while preserving `enable_multi_bam_args` compatibility for `isovar run`, `isovar allele-counts`, and Vaxrank (#936).
+
 ## 2.32.1
 
 - Restore genuinely independent exhaustive differential tests for read-support trimming, adaptive contexts, conflict-free and conflicting-segment index paths, and the real-read osteosarcoma expansion corpus with execution assertions and a discrepancy self-test, then remove the unused `_variant_sequences_with_shared_read_support` wrapper and `_FlankIndex` / `flank_index_class` test aliases (#938).

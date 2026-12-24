@@ -1291,6 +1291,7 @@ def sample_allele_counts_to_dataframe(
     read_collector=None,
     decompression_threads: int = NUM_RNA_DECOMPRESSION_THREADS,
     reference_filename: str | os.PathLike[str] | None = None,
+    base_quality_policy=None,
 ) -> pd.DataFrame:
     """Collect allele read/fragment counts per sample in ``manifest``.
 
@@ -1298,7 +1299,9 @@ def sample_allele_counts_to_dataframe(
     and ``library_ids``; technical libraries within the same ``sample_id`` are
     pooled with library-scoped fragment provenance. Raw counts are preserved
     without cross-sample normalization (see :class:`VariantLibraryCounts` for
-    explicit denominator-matched CPM).
+    explicit denominator-matched CPM). When ``base_quality_policy`` is given,
+    attaches the same reported base-quality summary columns as single-BAM
+    ``allele-counts``.
     """
     from .dataframe_helpers import allele_counts_dataframe
     from .read_collector import ReadCollector
@@ -1322,7 +1325,7 @@ def sample_allele_counts_to_dataframe(
                 variants=variants,
                 alignment_file=alignments,
             )
-            df = allele_counts_dataframe(gen)
+            df = allele_counts_dataframe(gen, base_quality_policy=base_quality_policy)
         df.insert(0, "library_ids", ";".join(group.library_ids))
         df.insert(0, "sample_id", group.sample_id)
         frames.append(df)

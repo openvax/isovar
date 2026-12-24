@@ -50,10 +50,19 @@ def read_end_profile_argument(filename):
         raise ArgumentTypeError(str(error)) from error
 
 
-class _CollectBamAction(Action):
-    """Record every ``--bam`` occurrence in ``args.bams`` while keeping ``args.bam`` as a str."""
+class BamPathAction(Action):
+    """Record ``--bam`` once on single-library parsers, or repeatedly when enabled."""
+
+    def __init__(self, option_strings, dest, allow_multiple=False, **kwargs):
+        self.allow_multiple = bool(allow_multiple)
+        super().__init__(option_strings, dest, **kwargs)
 
     def __call__(self, parser, namespace, values, option_string=None):
+        if not self.allow_multiple:
+            if getattr(namespace, self.dest, None) is not None:
+                parser.error(f"Specify {option_string} once.")
+            setattr(namespace, self.dest, values)
+            return
         bams = list(getattr(namespace, "bams", None) or [])
         bams.append(values)
         setattr(namespace, "bams", bams)
@@ -106,9 +115,14 @@ def enable_multi_bam_args(parser):
     """
     for action in parser._actions:
         if "--bam" in action.option_strings:
+            if not isinstance(action, BamPathAction):
+                raise TypeError(
+                    "enable_multi_bam_args expects '--bam' to use BamPathAction, "
+                    f"got {type(action).__name__}"
+                )
+            action.allow_multiple = True
             action.required = False
             action.default = None
-            action.__class__ = _CollectBamAction
             break
     parser.set_defaults(bams=[])
 
@@ -203,7 +217,7 @@ def sample_manifest_from_args(args):
         raise CommandInputError(str(error)) from error
 
 
-def add_rna_args(parser, *, include_fragment_merging=True):
+def add_rna_args(parser, *, include_fragment_merging=True, allow_multiple_bams=False):
     """
     Extends an ArgumentParser instance with the following commandline arguments:
         --bam
@@ -222,8 +236,13 @@ def add_rna_args(parser, *, include_fragment_merging=True):
     rna_group = parser.add_argument_group("RNA")
     rna_group.add_argument(
         "--bam",
-        required=True,
+        action=BamPathAction,
+        allow_multiple=allow_multiple_bams,
+        required=not allow_multiple_bams,
+        default=None,
         help="BAM/CRAM file containing RNAseq reads")
+    if allow_multiple_bams:
+        parser.set_defaults(bams=[])
 
     rna_group.add_argument(
         "--cram-reference",
@@ -367,10 +386,12 @@ def rna_path_context(args, *, reference_name=None):
         yield bam, collector, library
 
 
-def make_rna_reads_arg_parser(**kwargs):
+def make_rna_reads_arg_parser(*, allow_multiple_bams=False, **kwargs):
     """
     Parameters
     ----------
+    allow_multiple_bams : bool
+        When True, register ``--bam`` as repeatable for multi-BAM workflows.
     **kwargs : dict
         Passed directly to HelpArgumentParser
 
@@ -381,7 +402,7 @@ def make_rna_reads_arg_parser(**kwargs):
 
     parser = HelpArgumentParser(**kwargs)
     add_variant_args(parser)
-    add_rna_args(parser)
+    add_rna_args(parser, allow_multiple_bams=allow_multiple_bams)
     return parser
 
 
@@ -505,9 +526,9 @@ def allele_counts_dataframe_from_args(args):
     Collect read and fragment counts for each variant and turn them into a
     DataFrame, with cell/UMI label counts when ``--cell-umi-labels`` is given.
     """
-    from ..base_quality import STATUSES
     from ..cell_evidence import ALLELES, CellUmiAlleles, warn_if_unlabelled
-    from ..rna_evidence import SUPPORT_COLUMNS, EvidenceSets
+    from ..dataframe_helpers import attach_allele_base_quality_columns
+    from ..rna_evidence import EvidenceSets
     from .base_quality_args import base_quality_policy_from_args
 
     policy = base_quality_policy_from_args(args)
@@ -542,14 +563,9 @@ def allele_counts_dataframe_from_args(args):
                 column = ("%s_%s" if field.endswith("_complete") else "num_%s_%s") % (allele, field)
                 df[column] = [e["alleles"][allele][field] for e in evidence]
         df["num_cells_with_ref_and_alt"] = [e["cells_with_ref_and_alt"] for e in evidence]
-    if policy is not None:
-        df["min_base_quality"] = policy.min_base_quality
-        for allele in ALLELES:
-            for status in STATUSES:
-                for field in SUPPORT_COLUMNS if cell_labels else ("reads", "fragments"):
-                    df["%s_base_quality_%s_%s" % (allele, status, field)] = [
-                        e["alleles"][allele]["base_quality"][status][field] for e in evidence]
-    return df
+    return attach_allele_base_quality_columns(
+        df, evidence, policy, include_cell_columns=bool(cell_labels)
+    )
 
 
 def allele_reads_dataframe_from_args(args):
