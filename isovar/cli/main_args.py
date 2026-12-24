@@ -87,6 +87,51 @@ def nc_orf_catalog_from_args(args):
     return value
 
 
+def add_live_export_args(parser):
+    """Attach shared replayable live-run RNA candidate export options (#947).
+
+    Registers ``--output-rna-candidates`` (plus optional ``--sample-id`` and
+    ``--source`` when not already declared on ``parser``) so standalone
+    ``isovar run`` and downstream CLIs (Topiary, Vaxrank) share identical flags
+    and semantics.
+    """
+    from .input_args import add_sample_id_arg, add_source_arg
+
+    group = parser.add_argument_group("Replayable RNA export")
+    group.add_argument(
+        "--output-rna-candidates",
+        metavar="FILE",
+        default=None,
+        help="Write a replayable RNACandidateSet (.json or .json.gz) from this live "
+             "run, preserving small variants, ncORFs, SVs, unresolved/empty events, "
+             "evidence scope, and effective retention settings. For multi-sample "
+             "manifests include '{sample_id}' in the path.",
+    )
+    existing = getattr(parser, "_option_string_actions", {})
+    if "--sample-id" not in existing:
+        add_sample_id_arg(
+            parser,
+            required=False,
+            help="Sample identifier scoping live RNA exports (default: 'sample' or --library-cpm)",
+            group=group,
+        )
+    if "--source" not in existing:
+        add_source_arg(
+            parser,
+            required=False,
+            help="Read-set source identifier scoping live RNA exports (default: --bam)",
+            group=group,
+        )
+    return group
+
+
+def run_config_from_args(args, variants=None):
+    """Build a reusable :class:`isovar.IsovarRunConfig` from parsed CLI arguments."""
+    from ..live_export import IsovarRunConfig
+
+    return IsovarRunConfig.from_args(args, variants=variants)
+
+
 def add_dna_annotation_args(parser):
     """Attach Varcode's shared pre-selection DNA annotation and export options.
 
@@ -306,6 +351,9 @@ def run_isovar_from_parsed_args(args, *, alignment_file=None, read_collector=Non
     sample_id = getattr(args, "sample_id", None)
     if sample_id is not None:
         extra["sample_id"] = sample_id
+    source = getattr(args, "source", None)
+    if source is not None:
+        extra["source"] = source
     cram_ref = cram_reference_from_args(args)
     if cram_ref is not None:
         extra["reference_filename"] = cram_ref

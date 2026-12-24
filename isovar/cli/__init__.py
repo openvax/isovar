@@ -23,6 +23,8 @@ _LAZY_EXPORTS = {
     "nc_orf_catalog_from_args": (".main_args", "nc_orf_catalog_from_args"),
     "add_dna_annotation_args": (".main_args", "add_dna_annotation_args"),
     "dna_annotation_options_from_args": (".main_args", "dna_annotation_options_from_args"),
+    "add_live_export_args": (".main_args", "add_live_export_args"),
+    "run_config_from_args": (".main_args", "run_config_from_args"),
     "phasing_parameters_from_args": (".main_args", "phasing_parameters_from_args"),
     "sv_kwargs_from_args": (".protein_sequence_args", "sv_kwargs_from_args"),
     "filter_threshold_dict_from_args": (".filter_args", "filter_threshold_dict_from_args"),

@@ -14,7 +14,7 @@
 
 from importlib import import_module
 
-__version__ = "2.30.0"
+__version__ = "2.31.0"
 
 # Lazily resolved top-level public API so importing ``isovar`` (or its CLI)
 # stays fast and avoids loading heavy runtime dependencies until needed.
@@ -72,6 +72,11 @@ _LAZY_EXPORTS = {
     "annotate_phase_refined_dna_effects": (".dna_annotation", "annotate_phase_refined_dna_effects"),
     "catalog_comparison_summary": (".dna_annotation", "catalog_comparison_summary"),
     "run_isovar_with_dna_effects": (".dna_annotation", "run_isovar_with_dna_effects"),
+    "IsovarRunConfig": (".live_export", "IsovarRunConfig"),
+    "IsovarLiveExport": (".live_export", "IsovarLiveExport"),
+    "build_live_candidate_set": (".live_export", "build_live_candidate_set"),
+    "write_live_exports": (".live_export", "write_live_exports"),
+    "run_isovar_with_exports": (".live_export", "run_isovar_with_exports"),
     "NormalRNAEvidence": (".normal_rna", "NormalRNAEvidence"),
     "normal_rna_paths": (".normal_rna", "normal_rna_paths"),
     "LibraryInput": (".sample_manifest", "LibraryInput"),
