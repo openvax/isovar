@@ -15,11 +15,13 @@ Count reads and fragments supporting the ref, alt and other alleles at each
 variant locus.
 """
 
+from .base_quality_args import add_base_quality_args, base_quality_policy_from_args
 from .commands import run_dataframe_command
 from .input_args import add_sample_id_arg, add_source_arg
 from .output_args import add_output_args
 from .rna_args import (
     allele_counts_dataframe_from_args,
+    cram_reference_from_args,
     enable_multi_bam_args,
     make_rna_reads_arg_parser,
     read_collector_from_args,
@@ -31,11 +33,11 @@ from .validation import (
     protected_input_paths,
     variant_collection_from_args,
 )
-from .base_quality_args import add_base_quality_args
+
 
 def make_parser(prog=None):
     p = add_output_args(
-        make_rna_reads_arg_parser(prog=prog, description=__doc__),
+        make_rna_reads_arg_parser(prog=prog, description=__doc__, allow_multiple_bams=True),
         filename="isovar-allele-counts.csv",
         description="Output table of read and fragment counts",
     )
@@ -60,6 +62,7 @@ def _counts(args):
         raise CommandInputError("--cell-umi-labels needs --sample-id")
     if not args.cell_umi_labels and (args.sample_id or args.source):
         raise CommandInputError("--sample-id and --source only apply with --cell-umi-labels")
+    policy = base_quality_policy_from_args(args)
     manifest = sample_manifest_from_args(args)
     if getattr(args, "output", None) is not None:
         check_outputs(
@@ -75,12 +78,16 @@ def _counts(args):
             )
         from ..sample_manifest import sample_allele_counts_to_dataframe
 
+        variants = variant_collection_from_args(args)
+        cram_ref = cram_reference_from_args(args, genome=getattr(variants, "genome", None))
         try:
             return sample_allele_counts_to_dataframe(
-                variants=variant_collection_from_args(args),
+                variants=variants,
                 manifest=manifest,
                 read_collector=read_collector_from_args(args),
                 decompression_threads=args.num_rna_decompression_threads,
+                reference_filename=cram_ref,
+                base_quality_policy=policy,
             )
         except (OSError, ValueError) as error:
             raise CommandInputError(str(error)) from error

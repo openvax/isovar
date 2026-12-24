@@ -13,6 +13,7 @@ from ..logging import configure_cli_logging, get_logger
 from .help import HelpArgumentParser
 from .input_args import add_input_arg
 from .output_args import add_log_level_arg, add_output_file_arg
+from .rna_args import BamPathAction
 from .validation import CommandInputError, check_outputs, input_error, positive_int
 
 logger = get_logger(__name__)
@@ -45,6 +46,7 @@ def make_parser(prog="isovar rna-candidates"):
     )
     parser.add_argument(
         "--bam",
+        action=BamPathAction,
         metavar="FILE",
         default=None,
         help="Optional whole-library BAM/CRAM used to compute fast htslib flagstat "

@@ -265,7 +265,7 @@ def isovar_results_dataframe_from_args(args):
 
 
 def make_parser(prog=None):
-    parser = make_isovar_arg_parser(prog=prog, description=__doc__)
+    parser = make_isovar_arg_parser(prog=prog, description=__doc__, allow_multiple_bams=True)
     parser.add_argument(
         "--sv-review", action="store_true",
         help="Report SV paths with an unresolved DNA effect and a directly supported coding change. "
