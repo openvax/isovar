@@ -765,11 +765,12 @@ def test_mitochondrial_colo829_mt_nd5_frameshift_and_hcc1395_mt_nd6_end_to_end(t
     assert nd6_hyps[0]["full_protein_sequence"][141] == "V"
 
 
-def test_top_phased_effect_fails_closed_on_unresolved_cis_haplotype():
-    """Known-cis haplotypes that are Unresolved/Failure must replace single-SNV ghosts."""
+def test_refine_predicted_effects_fails_closed_on_unresolved_cis_haplotype(monkeypatch):
+    """Live refine_predicted_effects_with_phasing must fail closed on Unresolved cis haplotypes (#944)."""
+    from types import SimpleNamespace
     from varcode import EffectCollection
     from varcode.effects import Unresolved
-    from isovar.effect_prediction import _top_phased_effect_for_variant
+    import isovar.effect_prediction as ep
 
     v1 = Variant("9", 112297849, "G", "A", genome=grch38)
     v2 = Variant("9", 112297850, "G", "A", genome=grch38)
@@ -780,18 +781,44 @@ def test_top_phased_effect_fails_closed_on_unresolved_cis_haplotype():
     unresolved = Unresolved(v1, tx, mechanism="unsupported_haplotype", reason="test")
     unresolved.variants = (v1, v2)
 
-    effects = EffectCollection([ghost1, ghost2, unresolved])
-    for v in (v1, v2):
-        selected = _top_phased_effect_for_variant(v, effects, transcript_id_whitelist={tid})
-        assert isinstance(selected, Unresolved)
-        assert set(selected.variants) == {v1, v2}
+    raw_effects = EffectCollection([ghost1, ghost2, unresolved])
+    seen_collapse = []
 
-    # Distinct equivalent Variant instance (including untrimmed allele form) for
-    # the non-first cis member resolves via Varcode 14.5.0's effects_for_variant().
+    def fake_vc_effects(self, *args, collapse_cis=False, **kwargs):
+        seen_collapse.append(collapse_cis)
+        return raw_effects.collapse_cis_haplotypes() if collapse_cis else raw_effects
+
+    monkeypatch.setattr(ep.VariantCollection, "effects", fake_vc_effects)
+
+    def make_stub(var, partner, initial):
+        return SimpleNamespace(
+            variant=var,
+            predicted_effect=initial,
+            phased_variants_in_supporting_reads={partner},
+            co_somatic_variants_in_top_protein_sequence=set(),
+            germline_read_evidence={},
+            germline_variants_in_top_protein_sequence=set(),
+            num_alt_fragments=4,
+        )
+
+    refined = ep.refine_predicted_effects_with_phasing(
+        [make_stub(v1, v2, ghost1), make_stub(v2, v1, ghost2)],
+        transcript_id_whitelist={tid},
+    )
+    assert seen_collapse == [True]
+    for v in (v1, v2):
+        assert isinstance(refined[v], Unresolved)
+        assert set(refined[v].variants) == {v1, v2}
+
+    # Distinct equivalent untrimmed Variant instance for the non-first cis member
+    # also resolves to the Unresolved cis haplotype through the live refinement path.
     v2_copy = Variant("9", 112297850, "GA", "AA", genome=grch38)
-    selected_copy = _top_phased_effect_for_variant(v2_copy, effects, transcript_id_whitelist={tid})
-    assert isinstance(selected_copy, Unresolved)
-    assert set(selected_copy.variants) == {v1, v2}
+    refined_copy = ep.refine_predicted_effects_with_phasing(
+        [make_stub(v1, v2_copy, ghost1), make_stub(v2_copy, v1, ghost2)],
+        transcript_id_whitelist={tid},
+    )
+    assert isinstance(refined_copy[v2_copy], Unresolved)
+    assert set(refined_copy[v2_copy].variants) == {v1, v2}
 
 
 def test_refine_predicted_effects_uses_effect_refine_for_germline_singleton(monkeypatch):

@@ -363,22 +363,6 @@ def _select_top_effect_for_variant(variant, effects, transcript_id_whitelist=Non
     return collection.top_priority_effect()
 
 
-def _top_phased_effect_for_variant(variant, effects, transcript_id_whitelist=None):
-    """Select the top effect for ``variant`` after collapsing cis haplotypes.
-
-    Delegates cis-haplotype deduplication to Varcode's
-    :meth:`EffectCollection.collapse_cis_haplotypes` (idempotent, keyed per
-    ``(transcript_id, orf_id)``, and fail-closed on ``Failure`` / ``Unresolved``
-    joint haplotypes rather than falling back to single-variant ghosts).
-    """
-    collapsed = effects.collapse_cis_haplotypes()
-    return _select_top_effect_for_variant(
-        variant,
-        collapsed,
-        transcript_id_whitelist=transcript_id_whitelist,
-    )
-
-
 def _connected_phased_clusters(results):
     """Partition eligible results into cis-phased somatic clusters and germline-phased singletons."""
     # Identify variants with any somatic/germline phasing evidence BEFORE reading
