@@ -14,7 +14,7 @@
 
 from importlib import import_module
 
-__version__ = "2.31.0"
+__version__ = "2.32.0"
 
 # Lazily resolved top-level public API so importing ``isovar`` (or its CLI)
 # stays fast and avoids loading heavy runtime dependencies until needed.
@@ -116,6 +116,33 @@ _LAZY_EXPORTS = {
     "export_rna_candidates": (".rna_candidates", "export_rna_candidates"),
     "load_rna_candidates": (".rna_candidates", "load_rna_candidates"),
     "write_rna_candidates": (".rna_candidates", "write_rna_candidates"),
+    "ObservedTranscriptPath": (".transcript_path_evidence", "ObservedTranscriptPath"),
+    "ScopedRNAObservation": (".transcript_path_evidence", "ScopedRNAObservation"),
+    "DNAHypothesisLink": (".transcript_path_evidence", "DNAHypothesisLink"),
+    "LinkedProductConsequence": (".transcript_path_evidence", "LinkedProductConsequence"),
+    "TranscriptPathRecord": (".transcript_path_evidence", "TranscriptPathRecord"),
+    "observed_path_id": (".transcript_path_evidence", "observed_path_id"),
+    "make_scoped_observation": (".transcript_path_evidence", "make_scoped_observation"),
+    "nomination_strategy": (".transcript_path_evidence", "nomination_strategy"),
+    "match_nominations_to_path": (".transcript_path_evidence", "match_nominations_to_path"),
+    "reconcile_observed_path_hypotheses": (
+        ".transcript_path_evidence",
+        "reconcile_observed_path_hypotheses",
+    ),
+    "assess_path_consequence_with_varcode": (
+        ".transcript_path_evidence",
+        "assess_path_consequence_with_varcode",
+    ),
+    "link_fusion_to_nominations": (".transcript_path_evidence", "link_fusion_to_nominations"),
+    "observed_path_from_varcode_product": (
+        ".transcript_path_evidence",
+        "observed_path_from_varcode_product",
+    ),
+    "merge_transcript_path_records": (
+        ".transcript_path_evidence",
+        "merge_transcript_path_records",
+    ),
+    "attach_transcript_paths": (".transcript_path_evidence", "attach_transcript_paths"),
     "export_patient_background_pairs": (".patient_background", "export_patient_background_pairs"),
     "reconstruct_cell_groups": (".cell_reconstruction", "reconstruct_cell_groups"),
     "reconstruct_cell_groups_for_samples": (".cell_reconstruction", "reconstruct_cell_groups_for_samples"),

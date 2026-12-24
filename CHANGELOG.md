@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.32.0
+
+- Add unified transcript-path evidence linking (`isovar.transcript_path_evidence`: `ObservedTranscriptPath`, `ScopedRNAObservation`, `DNAHypothesisLink`, `LinkedProductConsequence`, `TranscriptPathRecord`, `match_nominations_to_path`, `reconcile_observed_path_hypotheses`, `assess_path_consequence_with_varcode`, `link_fusion_to_nominations`, `observed_path_from_varcode_product`, `attach_transcript_paths`) and persist validated `transcript_paths` through live and saved `RNACandidateSet` exports (#948).
+- Separate path structure from sample/library-scoped RNA observations (distinguishing junction vs assembled-sequence support, zero vs missing counts, and uncovered gaps vs reference-completed sequence), competitively classify covered regions as `supported`, `contradicted`, `indistinguishable`, `no_coverage`, or `unexamined` in order- and duplicate-invariant form, delegate protein consequences to `varcode.path_consequence.transcript_consequence` while keeping frame-unresolved paths for review, and document all four OpenVax library roles (`Varcode`, `Isovar`, `Topiary`, `Vaxrank`) in `docs/library-responsibilities.md` (#948).
+
 ## 2.31.0
 
 - Add reusable live-run configuration (`IsovarRunConfig`, `IsovarLiveExport`, `build_live_candidate_set`, `write_live_exports`, `run_isovar_with_exports`) and shared CLI flags (`add_live_export_args`, `run_config_from_args`, `--output-rna-candidates`, `--sample-id`, `--source`) on `isovar run` so standalone CLI and embedded downstream callers write one replayable `RNACandidateSet` alongside the variant table from the same execution (#947).
