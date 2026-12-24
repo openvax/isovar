@@ -116,8 +116,95 @@ def _header_contig_maps(alignment_file: Any) -> tuple[dict[str, int], dict[str, 
             canon = cname[3:]
         else:
             canon = cname
-        canonical.setdefault(canon, clen)
+        existing = canonical.get(canon)
+        if existing is not None and existing != clen:
+            raise ValueError(
+                f"Alignment header declares conflicting lengths for canonical contig "
+                f"{canon!r} ({existing} vs {clen})"
+            )
+        canonical[canon] = clen
     return exact, canonical
+
+
+def alignment_source_identities(
+    *,
+    path: str | os.PathLike[str] | None = None,
+    alignment_file: Any = None,
+) -> tuple[tuple[Any, ...], ...]:
+    """Return physical-file and open-handle identity keys for a pooled library source.
+
+    Uses ``(st_dev, st_ino)`` whenever a backing file exists on disk so
+    symlinks, hardlinks, two separate open handles to one file, and mixed
+    path/handle inputs all resolve to the same physical file identity, while
+    also tracking ``id(alignment_file)`` for anonymous or in-memory handles.
+    """
+    keys: list[tuple[Any, ...]] = []
+    if alignment_file is not None:
+        keys.append(("handle", id(alignment_file)))
+
+    raw_paths: list[Any] = []
+    if path is not None:
+        raw_paths.append(path)
+    if alignment_file is not None:
+        handle_filename = getattr(alignment_file, "filename", None)
+        if handle_filename is not None:
+            raw_paths.append(handle_filename)
+    for raw_path in raw_paths:
+        if isinstance(raw_path, bytes):
+            raw_path = os.fsdecode(raw_path)
+        if isinstance(raw_path, (str, os.PathLike)):
+            text = os.fspath(raw_path)
+            if text:
+                expanded = os.path.expanduser(text)
+                if os.path.exists(expanded):
+                    st = os.stat(expanded)
+                    keys.append(("inode", st.st_dev, st.st_ino))
+                else:
+                    keys.append(("path", os.path.normcase(os.path.realpath(os.path.abspath(expanded)))))
+    return tuple(dict.fromkeys(keys))
+
+
+def validate_unique_pooled_sources(
+    sample_id: str,
+    entries: Sequence[tuple[str, str | os.PathLike[str] | None, Any]],
+) -> None:
+    """Reject pooling the same physical file or open alignment handle twice.
+
+    Parameters
+    ----------
+    sample_id : str
+        Biological sample identifier for error context.
+    entries : sequence of (library_id, path, alignment_file)
+        Libraries being pooled into one sample.
+
+    Raises
+    ------
+    ValueError
+        If two libraries reference the same open alignment handle, the same
+        backing file (including symlinks, hardlinks, or separate open handles
+        to one file), or mixed path and open-handle aliases of one file.
+    """
+    seen: dict[tuple[Any, ...], tuple[str, str]] = {}
+    for lib_id, path, alignment_file in entries:
+        label = (
+            os.fspath(path)
+            if path is not None
+            else str(getattr(alignment_file, "filename", None) or lib_id)
+        )
+        for key in alignment_source_identities(path=path, alignment_file=alignment_file):
+            previous = seen.get(key)
+            if previous is not None:
+                prev_lib_id, _ = previous
+                if key[0] == "handle":
+                    raise ValueError(
+                        f"Duplicate alignment handle pooled twice in sample {sample_id!r} "
+                        f"under libraries {prev_lib_id!r} and {lib_id!r}"
+                    )
+                raise ValueError(
+                    f"Duplicate alignment path {label} pooled twice in sample {sample_id!r} "
+                    f"under libraries {prev_lib_id!r} and {lib_id!r}"
+                )
+            seen[key] = (lib_id, label)
 
 
 def validate_compatible_references(
@@ -127,9 +214,10 @@ def validate_compatible_references(
 ) -> None:
     """Validate that pooled technical libraries share a compatible reference.
 
-    Checks both declared reference assembly labels (when supplied) and BAM/CRAM
-    header contig lengths so incompatible assemblies (for example GRCh37 vs.
-    GRCh38, or different species) cannot be silently pooled.
+    Checks declared reference assembly labels (when supplied) and compares
+    every pair of non-empty BAM/CRAM headers order-independently so
+    incompatible assemblies or contig-length conflicts cannot depend on input
+    order.
 
     Parameters
     ----------
@@ -141,8 +229,9 @@ def validate_compatible_references(
     Raises
     ------
     ValueError
-        If declared references conflict, shared contigs disagree in length, or
-        two non-empty headers share no compatible contigs.
+        If declared references conflict, any shared exact or canonical contigs
+        disagree in length across any pair of libraries, or any pair of
+        non-empty headers shares no compatible contigs.
     """
     if len(libraries) <= 1:
         return
@@ -164,32 +253,34 @@ def validate_compatible_references(
                 f"Cannot pool libraries with incompatible declared references: {details}"
             )
 
-    maps = [(lib_id, *_header_contig_maps(bam)) for lib_id, bam in libraries]
-    first_id, first_exact, first_canon = maps[0]
-    for other_id, other_exact, other_canon in maps[1:]:
-        if not first_exact or not other_exact:
-            continue
-        shared_exact = sorted(set(first_exact) & set(other_exact))
-        for contig in shared_exact:
-            if first_exact[contig] != other_exact[contig]:
+    maps = [
+        (lib_id, *_header_contig_maps(bam))
+        for lib_id, bam in libraries
+    ]
+    non_empty = [(lib_id, exact, canon) for lib_id, exact, canon in maps if exact]
+    for idx, (left_id, left_exact, left_canon) in enumerate(non_empty):
+        for right_id, right_exact, right_canon in non_empty[idx + 1 :]:
+            shared_exact = sorted(set(left_exact) & set(right_exact))
+            for contig in shared_exact:
+                if left_exact[contig] != right_exact[contig]:
+                    raise ValueError(
+                        f"Cannot pool libraries {left_id!r} and {right_id!r}: contig "
+                        f"{contig!r} has incompatible lengths "
+                        f"({left_exact[contig]} vs {right_exact[contig]})"
+                    )
+            shared_canon = sorted(set(left_canon) & set(right_canon))
+            if not shared_exact and not shared_canon:
                 raise ValueError(
-                    f"Cannot pool libraries {first_id!r} and {other_id!r}: contig "
-                    f"{contig!r} has incompatible lengths "
-                    f"({first_exact[contig]} vs {other_exact[contig]})"
+                    f"Cannot pool libraries {left_id!r} and {right_id!r}: headers share "
+                    f"no compatible contigs"
                 )
-        shared_canon = sorted(set(first_canon) & set(other_canon))
-        if not shared_exact and not shared_canon:
-            raise ValueError(
-                f"Cannot pool libraries {first_id!r} and {other_id!r}: headers share "
-                f"no compatible contigs"
-            )
-        for contig in shared_canon:
-            if first_canon[contig] != other_canon[contig]:
-                raise ValueError(
-                    f"Cannot pool libraries {first_id!r} and {other_id!r}: canonical "
-                    f"contig {contig!r} has incompatible lengths "
-                    f"({first_canon[contig]} vs {other_canon[contig]})"
-                )
+            for contig in shared_canon:
+                if left_canon[contig] != right_canon[contig]:
+                    raise ValueError(
+                        f"Cannot pool libraries {left_id!r} and {right_id!r}: canonical "
+                        f"contig {contig!r} has incompatible lengths "
+                        f"({left_canon[contig]} vs {right_canon[contig]})"
+                    )
 
 
 @dataclass(frozen=True)
@@ -263,6 +354,10 @@ class PooledAlignmentFiles:
         self.libraries = pairs
         self.reference_names = dict(reference_names or {})
         self._owned_handles = tuple(owned_handles)
+        validate_unique_pooled_sources(
+            self.sample_id,
+            [(lib_id, None, bam) for lib_id, bam in self.libraries],
+        )
         validate_compatible_references(self.libraries, declared_references=self.reference_names)
 
     @cached_property
@@ -351,7 +446,6 @@ class SampleGroup:
         object.__setattr__(self, "libraries", libs)
 
         seen_ids: set[str] = set()
-        seen_paths: set[Path] = set()
         declared_refs: dict[str, str] = {}
         raw_refs: dict[str, str] = {}
         group_ref_norm = _normalize_reference_label(self.reference_name)
@@ -370,17 +464,15 @@ class SampleGroup:
                     f"Duplicate library_id {lib.library_id!r} in sample {sid!r}"
                 )
             seen_ids.add(lib.library_id)
-            if lib.path is not None:
-                resolved = lib.path.resolve()
-                if resolved in seen_paths:
-                    raise ValueError(
-                        f"Duplicate alignment path {lib.path} pooled twice in sample {sid!r}"
-                    )
-                seen_paths.add(resolved)
             norm = _normalize_reference_label(lib.reference_name)
             if norm is not None:
                 declared_refs[lib.library_id] = norm
                 raw_refs[lib.library_id] = str(lib.reference_name).strip()
+
+        validate_unique_pooled_sources(
+            sid,
+            [(lib.library_id, lib.path, lib.alignment_file) for lib in libs],
+        )
 
         if len(set(declared_refs.values())) > 1:
             details = ", ".join(f"{k}={raw_refs[k]!r}" for k in sorted(raw_refs))
@@ -610,14 +702,6 @@ class SampleManifest:
         return cls._load_delimited(manifest_path, base_dir)
 
     @classmethod
-    def _resolve_manifest_path(cls, raw_path: Any, base_dir: Path, field_name: str) -> Path:
-        text = _clean_label(raw_path, field_name)
-        candidate = Path(text)
-        if not candidate.is_absolute():
-            candidate = (base_dir / candidate).resolve()
-        return candidate
-
-    @classmethod
     def _load_json(cls, manifest_path: Path, base_dir: Path) -> "SampleManifest":
         payload = json.loads(manifest_path.read_text(encoding="utf-8"))
         if isinstance(payload, dict):
@@ -625,94 +709,130 @@ class SampleManifest:
                 raise ValueError(
                     f"JSON sample manifest {manifest_path} must contain a 'samples' list"
                 )
-            groups: list[SampleGroup] = []
-            for entry in payload["samples"]:
+            if not payload["samples"]:
+                raise ValueError(f"JSON sample manifest {manifest_path} contains no samples")
+            rows: list[ManifestRow] = []
+            seen_samples: set[str] = set()
+            for sample_idx, entry in enumerate(payload["samples"], 1):
                 if not isinstance(entry, dict):
-                    raise ValueError("Each sample entry in JSON manifest must be an object")
-                sid = _clean_label(entry.get("sample_id"), "sample_id")
-                sample_ref = entry.get("reference") or entry.get("reference_name")
-                raw_libs = entry.get("libraries")
-                if not isinstance(raw_libs, list) or not raw_libs:
-                    raise ValueError(f"Sample {sid!r} must declare a non-empty 'libraries' list")
-                default_ids = _default_labels_from_inputs(
-                    [lib.get("path") or lib.get("bam") or "" for lib in raw_libs], "library"
+                    raise ValueError(
+                        f"JSON sample manifest {manifest_path} sample entry {sample_idx} "
+                        f"must be an object, got {type(entry).__name__}"
+                    )
+                sample_ctx = f"JSON sample manifest {manifest_path} sample entry {sample_idx}"
+                try:
+                    sid = _clean_label(entry.get("sample_id"), "sample_id")
+                except ValueError as error:
+                    raise ValueError(f"{sample_ctx}: {error}") from error
+                if sid in seen_samples:
+                    raise ValueError(f"Duplicate sample_id in manifest: {sid!r}")
+                seen_samples.add(sid)
+                sample_ref = (
+                    entry.get("reference")
+                    if entry.get("reference") is not None
+                    else entry.get("reference_name")
                 )
-                libs = []
                 sample_ref_fasta = (
                     entry.get("reference_filename")
-                    or entry.get("cram_reference")
-                    or entry.get("genome_fasta")
+                    if entry.get("reference_filename") is not None
+                    else (
+                        entry.get("cram_reference")
+                        if entry.get("cram_reference") is not None
+                        else entry.get("genome_fasta")
+                    )
                 )
-                for idx, lib in enumerate(raw_libs):
+                raw_libs = entry.get("libraries")
+                if not isinstance(raw_libs, list) or not raw_libs:
+                    raise ValueError(
+                        f"{sample_ctx} (sample {sid!r}) must declare a non-empty 'libraries' list"
+                    )
+                for lib_idx, lib in enumerate(raw_libs, 1):
+                    lib_ctx = (
+                        f"JSON sample manifest {manifest_path} sample {sid!r} "
+                        f"library entry {lib_idx}"
+                    )
                     if not isinstance(lib, dict):
-                        raise ValueError(f"Library entry in sample {sid!r} must be an object")
+                        raise ValueError(
+                            f"{lib_ctx} must be an object, got {type(lib).__name__}"
+                        )
                     raw_path = lib.get("path") if lib.get("path") is not None else lib.get("bam")
-                    resolved = cls._resolve_manifest_path(raw_path, base_dir, "path")
-                    lib_id = lib.get("library_id") or lib.get("source_id") or default_ids[idx]
-                    lib_ref = lib.get("reference") or lib.get("reference_name") or sample_ref
+                    raw_lib_id = (
+                        lib.get("library_id")
+                        if lib.get("library_id") is not None
+                        else lib.get("source_id")
+                    )
+                    lib_ref = (
+                        lib.get("reference")
+                        if lib.get("reference") is not None
+                        else lib.get("reference_name")
+                    )
                     raw_ref_fasta = (
                         lib.get("reference_filename")
-                        or lib.get("cram_reference")
-                        or lib.get("genome_fasta")
-                        or sample_ref_fasta
-                    )
-                    resolved_ref_fasta = (
-                        cls._resolve_manifest_path(raw_ref_fasta, base_dir, "reference_filename")
-                        if raw_ref_fasta is not None and str(raw_ref_fasta).strip()
-                        else None
-                    )
-                    libs.append(
-                        LibraryInput(
-                            sample_id=sid,
-                            library_id=lib_id,
-                            path=resolved,
-                            reference_name=lib_ref,
-                            reference_filename=resolved_ref_fasta,
+                        if lib.get("reference_filename") is not None
+                        else (
+                            lib.get("cram_reference")
+                            if lib.get("cram_reference") is not None
+                            else (
+                                lib.get("genome_fasta")
+                                if lib.get("genome_fasta") is not None
+                                else sample_ref_fasta
+                            )
                         )
                     )
-                groups.append(
-                    SampleGroup(sample_id=sid, libraries=tuple(libs), reference_name=sample_ref)
-                )
-            return cls(samples=tuple(groups))
+                    rows.append(
+                        normalize_manifest_row(
+                            sample_id=sid,
+                            raw_path=raw_path,
+                            base_dir=base_dir,
+                            context=lib_ctx,
+                            library_id=raw_lib_id,
+                            reference_name=lib_ref,
+                            reference_filename=raw_ref_fasta,
+                            sample_reference_name=sample_ref,
+                        )
+                    )
+            return manifest_from_rows(rows)
 
         if isinstance(payload, list):
             if not payload:
                 raise ValueError(f"JSON sample manifest {manifest_path} is empty")
-            raw_paths = [
-                row.get("path") if isinstance(row, dict) and row.get("path") is not None
-                else (row.get("bam") if isinstance(row, dict) else "")
-                for row in payload
-            ]
-            default_ids = _default_labels_from_inputs(raw_paths, "library")
-            libs = []
-            for idx, row in enumerate(payload):
+            rows = []
+            for row_idx, row in enumerate(payload, 1):
+                row_ctx = f"JSON sample manifest {manifest_path} row {row_idx}"
                 if not isinstance(row, dict):
-                    raise ValueError("Each entry in flat JSON sample manifest must be an object")
-                sid = _clean_label(row.get("sample_id"), "sample_id")
+                    raise ValueError(f"{row_ctx} must be an object, got {type(row).__name__}")
                 raw_path = row.get("path") if row.get("path") is not None else row.get("bam")
-                resolved = cls._resolve_manifest_path(raw_path, base_dir, "path")
-                lib_id = row.get("library_id") or row.get("source_id") or default_ids[idx]
-                ref = row.get("reference") or row.get("reference_name")
+                raw_lib_id = (
+                    row.get("library_id")
+                    if row.get("library_id") is not None
+                    else row.get("source_id")
+                )
+                ref = (
+                    row.get("reference")
+                    if row.get("reference") is not None
+                    else row.get("reference_name")
+                )
                 raw_ref_fasta = (
                     row.get("reference_filename")
-                    or row.get("cram_reference")
-                    or row.get("genome_fasta")
-                )
-                resolved_ref_fasta = (
-                    cls._resolve_manifest_path(raw_ref_fasta, base_dir, "reference_filename")
-                    if raw_ref_fasta is not None and str(raw_ref_fasta).strip()
-                    else None
-                )
-                libs.append(
-                    LibraryInput(
-                        sample_id=sid,
-                        library_id=lib_id,
-                        path=resolved,
-                        reference_name=ref,
-                        reference_filename=resolved_ref_fasta,
+                    if row.get("reference_filename") is not None
+                    else (
+                        row.get("cram_reference")
+                        if row.get("cram_reference") is not None
+                        else row.get("genome_fasta")
                     )
                 )
-            return cls.from_libraries(libs)
+                rows.append(
+                    normalize_manifest_row(
+                        sample_id=row.get("sample_id"),
+                        raw_path=raw_path,
+                        base_dir=base_dir,
+                        context=row_ctx,
+                        library_id=raw_lib_id,
+                        reference_name=ref,
+                        reference_filename=raw_ref_fasta,
+                    )
+                )
+            return manifest_from_rows(rows)
 
         raise ValueError(
             f"JSON sample manifest {manifest_path} must be an object with 'samples' or a list"
@@ -725,8 +845,8 @@ class SampleManifest:
         if not non_empty_lines:
             raise ValueError(f"Sample manifest {manifest_path} is empty")
         delimiter = "\t" if "\t" in non_empty_lines[0] else ","
-        rows = list(csv.reader(non_empty_lines, delimiter=delimiter))
-        header = [col.strip() for col in rows[0]]
+        raw_rows = list(csv.reader(non_empty_lines, delimiter=delimiter))
+        header = [col.strip() for col in raw_rows[0]]
         if len(set(header)) != len(header):
             raise ValueError(f"Sample manifest {manifest_path} contains duplicate headers: {header}")
         col_index = {name: idx for idx, name in enumerate(header)}
@@ -754,42 +874,132 @@ class SampleManifest:
                   else ("genome_fasta" if "genome_fasta" in col_index else None))
         )
 
-        data_rows = rows[1:]
+        data_rows = raw_rows[1:]
         if not data_rows:
             raise ValueError(f"Sample manifest {manifest_path} contains no library rows")
+
+        rows: list[ManifestRow] = []
         for line_num, row in enumerate(data_rows, 2):
+            row_ctx = f"Sample manifest {manifest_path} row {line_num}"
             if len(row) != len(header):
                 raise ValueError(
-                    f"Sample manifest {manifest_path} row {line_num} has {len(row)} columns, "
-                    f"expected {len(header)}"
+                    f"{row_ctx} has {len(row)} columns, expected {len(header)}"
                 )
+            rows.append(
+                normalize_manifest_row(
+                    sample_id=row[col_index["sample_id"]],
+                    raw_path=row[col_index[path_col]],
+                    base_dir=base_dir,
+                    context=row_ctx,
+                    library_id=row[col_index[lib_col]] if lib_col is not None else None,
+                    reference_name=row[col_index[ref_col]] if ref_col is not None else None,
+                    reference_filename=(
+                        row[col_index[ref_fasta_col]] if ref_fasta_col is not None else None
+                    ),
+                )
+            )
+        return manifest_from_rows(rows)
 
-        default_ids = _default_labels_from_inputs(
-            [row[col_index[path_col]].strip() for row in data_rows], "library"
+
+@dataclass(frozen=True)
+class ManifestRow:
+    """Validated intermediate row shared across JSON, TSV, and CSV manifest loaders."""
+
+    sample_id: str
+    raw_path: str
+    path: Path
+    library_id: str | None = None
+    reference_name: str | None = None
+    reference_filename: Path | None = None
+    sample_reference_name: str | None = None
+
+
+def normalize_manifest_row(
+    *,
+    sample_id: Any,
+    raw_path: Any,
+    base_dir: Path,
+    context: str,
+    library_id: Any = None,
+    reference_name: Any = None,
+    reference_filename: Any = None,
+    sample_reference_name: Any = None,
+) -> ManifestRow:
+    """Validate and resolve one raw manifest entry into a :class:`ManifestRow`."""
+    def optional_text(value: Any, field_name: str) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError(
+                f"{context}: {field_name} must be a string, got {type(value).__name__}"
+            )
+        stripped = value.strip()
+        return stripped or None
+
+    try:
+        sid = _clean_label(sample_id, "sample_id")
+        path_text = _clean_label(raw_path, "path")
+    except ValueError as error:
+        raise ValueError(f"{context}: {error}") from error
+    candidate = Path(path_text)
+    resolved_path = candidate if candidate.is_absolute() else (base_dir / candidate).resolve()
+    explicit_lib = optional_text(library_id, "library_id")
+    ref_name = optional_text(reference_name, "reference")
+    sample_ref = optional_text(sample_reference_name, "reference")
+    ref_fasta_text = optional_text(reference_filename, "reference_filename")
+    if ref_fasta_text is not None:
+        ref_candidate = Path(ref_fasta_text)
+        resolved_ref_fasta: Path | None = (
+            ref_candidate if ref_candidate.is_absolute() else (base_dir / ref_candidate).resolve()
         )
-        libs: list[LibraryInput] = []
-        for idx, row in enumerate(data_rows):
-            sid = _clean_label(row[col_index["sample_id"]], "sample_id")
-            resolved = cls._resolve_manifest_path(row[col_index[path_col]], base_dir, path_col)
-            raw_lib = row[col_index[lib_col]].strip() if lib_col is not None else ""
-            lib_id = raw_lib or default_ids[idx]
-            raw_ref = row[col_index[ref_col]].strip() if ref_col is not None else ""
-            raw_ref_fasta = row[col_index[ref_fasta_col]].strip() if ref_fasta_col is not None else ""
-            resolved_ref_fasta = (
-                cls._resolve_manifest_path(raw_ref_fasta, base_dir, ref_fasta_col)
-                if ref_fasta_col is not None and raw_ref_fasta
-                else None
+    else:
+        resolved_ref_fasta = None
+    return ManifestRow(
+        sample_id=sid,
+        raw_path=path_text,
+        path=resolved_path,
+        library_id=explicit_lib,
+        reference_name=ref_name or sample_ref,
+        reference_filename=resolved_ref_fasta,
+        sample_reference_name=sample_ref,
+    )
+
+
+def manifest_from_rows(rows: Sequence[ManifestRow]) -> "SampleManifest":
+    """Group validated manifest rows by sample and derive implicit library IDs per sample."""
+    if not rows:
+        raise ValueError("Sample manifest contains no library rows")
+    grouped: OrderedDict[str, list[ManifestRow]] = OrderedDict()
+    sample_refs: dict[str, str | None] = {}
+    for row in rows:
+        grouped.setdefault(row.sample_id, []).append(row)
+        if row.sample_reference_name is not None:
+            sample_refs.setdefault(row.sample_id, row.sample_reference_name)
+
+    groups: list[SampleGroup] = []
+    for sid, group_rows in grouped.items():
+        default_ids = _default_labels_from_inputs(
+            [row.raw_path for row in group_rows],
+            "library",
+        )
+        libs = tuple(
+            LibraryInput(
+                sample_id=sid,
+                library_id=row.library_id or default_ids[idx],
+                path=row.path,
+                reference_name=row.reference_name,
+                reference_filename=row.reference_filename,
             )
-            libs.append(
-                LibraryInput(
-                    sample_id=sid,
-                    library_id=lib_id,
-                    path=resolved,
-                    reference_name=raw_ref or None,
-                    reference_filename=resolved_ref_fasta,
-                )
+            for idx, row in enumerate(group_rows)
+        )
+        groups.append(
+            SampleGroup(
+                sample_id=sid,
+                libraries=libs,
+                reference_name=sample_refs.get(sid),
             )
-        return cls.from_libraries(libs)
+        )
+    return SampleManifest(samples=tuple(groups))
 
 
 def normalize_reusable_variant_input(value: Any) -> Any:

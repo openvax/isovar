@@ -909,3 +909,215 @@ def test_run_isovar_samples_replays_one_shot_germline_iterators_and_preserves_co
                 == from_ctx[sid][0].germline_variants_in_top_protein_sequence
                 == {germline}
             )
+
+
+def test_pooling_rejects_duplicate_physical_bams_and_handles_while_allowing_independent_bams(
+    tmp_path,
+):
+    """Regression for #929: duplicate handles, hardlinks, symlinks, and path+handle cannot double evidence."""
+    import os
+    from types import SimpleNamespace
+
+    header = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": 100}]}
+    # 28M read at 0-based 10 carrying chr1:22 A>T (1-based pos 22 -> read offset 11).
+    seq = "A" * 11 + "T" + "A" * 16
+    bam_1 = _write_indexed_bam(
+        tmp_path / "lib1.bam", header, [{"qname": "r1", "seq": seq, "start": 10}]
+    )
+    bam_independent = _write_indexed_bam(
+        tmp_path / "lib2.bam", header, [{"qname": "r1", "seq": seq, "start": 10}]
+    )
+    hardlink = tmp_path / "lib1_hard.bam"
+    os.link(bam_1, hardlink)
+    os.link(bam_1.with_suffix(".bam.bai"), hardlink.with_suffix(".bam.bai"))
+    symlink = tmp_path / "lib1_sym.bam"
+    symlink.symlink_to(bam_1)
+    symlink.with_suffix(".bam.bai").symlink_to(bam_1.with_suffix(".bam.bai"))
+
+    variant = Variant("chr1", 22, "A", "T", normalize_contig_names=False)
+    collector = ReadCollector()
+    with pysam.AlignmentFile(str(bam_1)) as handle_a:
+        single = collector.read_evidence_for_variant(variant, handle_a)
+        assert len(single.alt_reads) == 1
+
+        # Same open handle twice -> rejected.
+        with pytest.raises(ValueError, match="Duplicate alignment"):
+            PooledAlignmentFiles("S", [("L1", handle_a), ("L2", handle_a)])
+        with pytest.raises(ValueError, match="Duplicate alignment"):
+            SampleManifest.from_pooled_libraries("S", [handle_a, handle_a], library_ids=["L1", "L2"])
+
+        # Two separate handles opened on the same physical file -> rejected.
+        with pysam.AlignmentFile(str(bam_1)) as handle_b:
+            with pytest.raises(ValueError, match="Duplicate alignment"):
+                PooledAlignmentFiles("S", [("L1", handle_a), ("L2", handle_b)])
+
+        # Open handle + path alias (direct, hardlink, symlink) -> rejected.
+        for alias in (bam_1, hardlink, symlink):
+            with pytest.raises(ValueError, match="Duplicate alignment"):
+                SampleManifest.from_pooled_libraries("S", [alias, handle_a], library_ids=["L1", "L2"])
+            with pysam.AlignmentFile(str(alias)) as alias_handle:
+                with pytest.raises(ValueError, match="Duplicate alignment"):
+                    PooledAlignmentFiles("S", [("L1", handle_a), ("L2", alias_handle)])
+
+    # Path-level hardlink and symlink aliases -> rejected before opening.
+    for alias in (hardlink, symlink):
+        with pytest.raises(ValueError, match="Duplicate alignment"):
+            SampleManifest.from_pooled_libraries("S", [bam_1, alias], library_ids=["L1", "L2"])
+
+    # Anonymous/in-memory handle repeated twice -> rejected via handle identity.
+    anon = SimpleNamespace(references=("chr1",), lengths=(100,))
+    with pytest.raises(ValueError, match="Duplicate alignment handle"):
+        PooledAlignmentFiles("S", [("L1", anon), ("L2", anon)])
+
+    # Positive control: two independent physical BAMs legitimately sharing QNAME 'r1'.
+    with (
+        pysam.AlignmentFile(str(bam_1)) as h1,
+        pysam.AlignmentFile(str(bam_independent)) as h2,
+    ):
+        pooled = PooledAlignmentFiles("S", [("L1", h1), ("L2", h2)])
+        ev = collector.read_evidence_for_variant(variant, pooled)
+        assert len(ev.alt_reads) == 2
+
+
+def test_reference_validation_is_order_independent_across_all_permutations(tmp_path):
+    """Regression for #928: contig-length conflicts and disjoint headers fail in every permutation."""
+    from itertools import permutations
+    from types import SimpleNamespace
+
+    bam_a = _write_indexed_bam(
+        tmp_path / "a.bam",
+        {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": 100}]},
+        [],
+    )
+    bam_b = _write_indexed_bam(
+        tmp_path / "b.bam",
+        {
+            "HD": {"VN": "1.6", "SO": "coordinate"},
+            "SQ": [{"SN": "chr1", "LN": 100}, {"SN": "chr2", "LN": 120}],
+        },
+        [],
+    )
+    bam_c_conflict = _write_indexed_bam(
+        tmp_path / "c_conflict.bam",
+        {
+            "HD": {"VN": "1.6", "SO": "coordinate"},
+            "SQ": [{"SN": "chr1", "LN": 100}, {"SN": "chr2", "LN": 125}],
+        },
+        [],
+    )
+    bam_c_compat = _write_indexed_bam(
+        tmp_path / "c_compat.bam",
+        {
+            "HD": {"VN": "1.6", "SO": "coordinate"},
+            "SQ": [{"SN": "1", "LN": 100}, {"SN": "2", "LN": 120}, {"SN": "MT", "LN": 16569}],
+        },
+        [],
+    )
+    bam_disjoint = _write_indexed_bam(
+        tmp_path / "disjoint.bam",
+        {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chrUn", "LN": 50}]},
+        [],
+    )
+    empty_header = SimpleNamespace(references=(), lengths=())
+
+    with (
+        pysam.AlignmentFile(str(bam_a)) as a,
+        pysam.AlignmentFile(str(bam_b)) as b,
+        pysam.AlignmentFile(str(bam_c_conflict)) as c_bad,
+        pysam.AlignmentFile(str(bam_c_compat)) as c_ok,
+        pysam.AlignmentFile(str(bam_disjoint)) as disjoint,
+    ):
+        # Conflict only between B and C must fail in ALL 6 permutations (even with A first).
+        for perm in permutations([("A", a), ("B", b), ("C", c_bad)]):
+            with pytest.raises(ValueError, match="incompatible lengths"):
+                PooledAlignmentFiles("S", perm)
+
+        # Disjoint library must fail in ALL 6 permutations.
+        for perm in permutations([("A", a), ("B", b), ("D", disjoint)]):
+            with pytest.raises(ValueError, match="no compatible contigs"):
+                validate_compatible_references(perm)
+
+        # Matching subsets, canonical aliases (chr1/1, chr2/2), and empty headers succeed in ALL permutations.
+        for perm in permutations([("A", a), ("B", b), ("C", c_ok), ("E", empty_header)]):
+            validate_compatible_references(perm)
+        for perm in permutations([("A", a), ("B", b), ("C", c_ok)]):
+            pooled = PooledAlignmentFiles("S", perm)
+            assert len(pooled.libraries) == 3
+
+
+def test_sample_manifest_normalizes_rows_once_with_stable_per_sample_library_ids(
+    tmp_path, capsys
+):
+    """Regression for #941: CSV, TSV, flat JSON, and nested JSON derive identical per-sample IDs."""
+    for sub in ("a", "b"):
+        (tmp_path / sub).mkdir()
+        (tmp_path / sub / "data.bam").write_bytes(b"")
+
+    csv_one = tmp_path / "one.csv"
+    csv_one.write_text("sample_id,path\nA,a/data.bam\n", encoding="utf-8")
+    csv_two = tmp_path / "two.csv"
+    csv_two.write_text("sample_id,path\nA,a/data.bam\nB,b/data.bam\n", encoding="utf-8")
+    tsv_two = tmp_path / "two.tsv"
+    tsv_two.write_text("sample_id\tpath\nA\ta/data.bam\nB\tb/data.bam\n", encoding="utf-8")
+    flat_json = tmp_path / "flat.json"
+    flat_json.write_text(
+        json.dumps([{"sample_id": "A", "path": "a/data.bam"}, {"sample_id": "B", "path": "b/data.bam"}]),
+        encoding="utf-8",
+    )
+    nested_json = tmp_path / "nested.json"
+    nested_json.write_text(
+        json.dumps(
+            {
+                "samples": [
+                    {"sample_id": "A", "libraries": [{"path": "a/data.bam"}]},
+                    {"sample_id": "B", "libraries": [{"path": "b/data.bam"}]},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    m_one = SampleManifest.load(csv_one)
+    manifests = [SampleManifest.load(p) for p in (csv_two, tsv_two, flat_json, nested_json)]
+    for manifest in manifests:
+        assert manifest == manifests[0]
+        assert manifest.sample_ids == ("A", "B")
+        assert manifest.samples[0].library_ids == ("data",)
+        assert manifest.samples[1].library_ids == ("data",)
+    # Adding unrelated sample B leaves A's implicit library_id unchanged.
+    assert m_one.samples[0].library_ids == manifests[0].samples[0].library_ids == ("data",)
+
+    # Duplicate basenames within the SAME sample still disambiguate consistently across formats.
+    same_csv = tmp_path / "same.csv"
+    same_csv.write_text("sample_id,path\nA,a/data.bam\nA,b/data.bam\n", encoding="utf-8")
+    same_nested = tmp_path / "same.json"
+    same_nested.write_text(
+        json.dumps({"samples": [{"sample_id": "A", "libraries": [{"path": "a/data.bam"}, {"path": "b/data.bam"}]}]}),
+        encoding="utf-8",
+    )
+    assert SampleManifest.load(same_csv) == SampleManifest.load(same_nested)
+    assert SampleManifest.load(same_csv).samples[0].library_ids == ("a_data", "b_data")
+
+    # Explicit library_id overrides implicit stem identically across formats.
+    exp_csv = tmp_path / "exp.csv"
+    exp_csv.write_text("sample_id,library_id,path\nA,custom_lib,a/data.bam\n", encoding="utf-8")
+    exp_json = tmp_path / "exp.json"
+    exp_json.write_text(
+        json.dumps({"samples": [{"sample_id": "A", "libraries": [{"library_id": "custom_lib", "path": "a/data.bam"}]}]}),
+        encoding="utf-8",
+    )
+    assert SampleManifest.load(exp_csv) == SampleManifest.load(exp_json)
+    assert SampleManifest.load(exp_csv).samples[0].library_ids == ("custom_lib",)
+
+    # Malformed nested entry (null library) raises ValueError with sample/entry context and CLI exit 2.
+    bad_nested = tmp_path / "bad.json"
+    bad_nested.write_text(json.dumps({"samples": [{"sample_id": "S", "libraries": [None]}]}), encoding="utf-8")
+    with pytest.raises(ValueError, match="sample 'S' library entry 1"):
+        SampleManifest.load(bad_nested)
+
+    vcf = tmp_path / "empty.vcf"
+    vcf.write_text("##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n")
+    with pytest.raises(SystemExit) as err:
+        isovar_main.run(["--vcf", str(vcf), "--genome", "GRCh37", "--sample-manifest", str(bad_nested)])
+    assert err.value.code == 2
+    assert "sample 'S' library entry 1" in capsys.readouterr().err

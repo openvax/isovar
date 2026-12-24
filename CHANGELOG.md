@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.29.2
+
+- Reject pooling the same physical alignment file or open handle twice under different library IDs across `SampleGroup` and `PooledAlignmentFiles`, catching repeated handles, two handles to one file, symlinks, hardlinks, and mixed path/handle aliases while keeping independent BAMs sharing read names supported (#929).
+- Validate technical-library reference compatibility order-independently across all pairs of non-empty BAM/CRAM headers in `validate_compatible_references`, catching contig-length conflicts regardless of input order (#928).
+- Normalize nested JSON, flat JSON, CSV, and TSV sample manifests through one validated row pipeline grouped by `sample_id` before deriving implicit `library_id` stems per sample, keeping IDs stable across formats and unrelated sample additions while reporting sample/row context on malformed entries (#941).
+
 ## 2.29.1
 
 - Preserve metadata-bearing `VariantCollection` (VCF record `ID` and `INFO`) and `GermlineContext` objects across `run_isovar_samples`, `sample_allele_counts_to_dataframe`, and manifest-based CLI runs instead of flattening them into tuples (#924).
