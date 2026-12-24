@@ -24,7 +24,7 @@ provenance so repeated QNAMEs across files never collide.
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 import csv
 from dataclasses import dataclass
@@ -792,6 +792,37 @@ class SampleManifest:
         return cls.from_libraries(libs)
 
 
+def normalize_reusable_variant_input(value: Any) -> Any:
+    """Keep scalar and metadata-bearing inputs intact; materialize one-shot iterables once.
+
+    Parameters
+    ----------
+    value : Any
+        Somatic, structural-variant, or germline input passed to a multi-sample
+        workflow.
+
+    Returns
+    -------
+    Any
+        ``value`` unchanged when it is ``None``, a path, a single variant/record,
+        a metadata-bearing collection (such as ``VariantCollection`` or
+        ``GermlineContext``), or a sequence; otherwise a ``tuple`` materialized
+        once so every sample receives identical inputs.
+    """
+    if value is None or isinstance(value, (str, bytes, os.PathLike, list, tuple)):
+        return value
+    if isinstance(value, Iterator):
+        return tuple(value)
+    if (
+        hasattr(value, "source_to_metadata_dict")
+        or hasattr(value, "variants_in_window")
+        or isinstance(value, (Sequence, Mapping))
+        or not isinstance(value, Iterable)
+    ):
+        return value
+    return tuple(value)
+
+
 def run_isovar_samples(
     variants,
     manifest: SampleManifest | str | os.PathLike[str],
@@ -898,9 +929,17 @@ def run_isovar_samples(
                 "sample_id to VariantLibraryCounts, or None"
             )
 
-    # Materialize iterable variants once so every sample sees the exact same variant set.
-    if variants is not None and not isinstance(variants, (str, os.PathLike, list, tuple)):
-        variants = tuple(variants)
+    # Preserve metadata-bearing collections and scalar paths; materialize one-shot iterators once.
+    variants = normalize_reusable_variant_input(variants)
+    for replay_key in ("sv_variants", "germline_variants"):
+        if replay_key in kwargs:
+            kwargs[replay_key] = normalize_reusable_variant_input(kwargs[replay_key])
+    if "transcript_id_whitelist" in kwargs and isinstance(
+        kwargs["transcript_id_whitelist"], Iterator
+    ):
+        kwargs["transcript_id_whitelist"] = frozenset(kwargs["transcript_id_whitelist"])
+    if "filter_flags" in kwargs and isinstance(kwargs["filter_flags"], Iterator):
+        kwargs["filter_flags"] = tuple(kwargs["filter_flags"])
 
     from .normal_rna import normal_rna_paths
 
@@ -1001,8 +1040,7 @@ def sample_allele_counts_to_dataframe(
 
     if read_collector is None:
         read_collector = ReadCollector()
-    if variants is not None and not isinstance(variants, (list, tuple)):
-        variants = tuple(variants)
+    variants = normalize_reusable_variant_input(variants)
 
     frames: list[pd.DataFrame] = []
     for group in manifest.samples:
