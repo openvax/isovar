@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.29.3
+
+- Validate supplied `sample_id` and `source` labels against all recorded scopes (including `IsovarResult.sample_id`, attached SV views, attached ncORF assessments, and library counts) before merging or writing an `RNACandidateSet`, infer consistent recorded scopes when omitted, and forward `sample_id`/`source` from `reconstruct_candidates` into `run_isovar` (#931, #954).
+- Enforce order-independent provenance merging in `RNACandidateSet.merge`: reject conflicting non-empty `species`, `reference_name`, `isovar_version`, and single-valued metadata fields while taking deterministic unions of `declared_builds`, `ensembl_releases`, `model_reference_contexts`, and `selected_contigs` (#932).
+- Require every non-null `rna_support.evidence_set_id` to resolve in `evidence_sets` across `RNACandidateSet.__post_init__`, `RNACandidateSet.from_dict`, and `rna_proteome` conversion while continuing to accept counts-only exports where `evidence_set_id` is `None` (#933).
+
 ## 2.29.2
 
 - Reject pooling the same physical alignment file or open handle twice under different library IDs across `SampleGroup` and `PooledAlignmentFiles`, catching repeated handles, two handles to one file, symlinks, hardlinks, and mixed path/handle aliases while keeping independent BAMs sharing read names supported (#929).

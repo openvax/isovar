@@ -223,9 +223,10 @@ def test_run_isovar_with_sv_vcf_produces_unified_isovar_result(tmp_path, monkeyp
     assert res.top_protein_sequence.mutation_end_idx == len(EXPECTED_CHIMERIC_AA)
     assert res.top_protein_sequence.gene_names == ["DONOR1"]
     assert res.top_protein_sequence.transcript_ids == ["ENST_DONOR1"]
-    from isovar import candidates_from_result
-    native = candidates_from_result(res, sample_id="sample", source=bam_path.name)
+    from isovar import RNACandidateSet, candidates_from_result
+    native = candidates_from_result(res, sample_id="sample", source=str(bam_path))
     assert any(c.amino_acids == EXPECTED_CHIMERIC_AA for c in native)
+    assert RNACandidateSet.from_dict(native.to_dict()) == native
 
     df = isovar_results_to_dataframe(results)
     assert len(df) == 1
@@ -975,13 +976,14 @@ def test_reciprocal_sv_views_share_segment_builds_but_not_evidence_counts(tmp_pa
     result, = run_isovar(
         variants=(), alignment_file=str(_write_chimeric_bam(tmp_path)),
         sv_variants=_write_sv_vcf(tmp_path), sv_genome=_make_fake_genome(),
-        sv_options={"max_read_groups": 3}, nc_orf_catalog=None,
+        sv_options={"max_read_groups": 3}, nc_orf_catalog=None, source="library",
     )
     summary = result.sv_rna_result
     assert [v["observation_counts"]["built_reads"] for v in summary["views"]] == [3, 3]
-    from isovar import candidates_from_result, sv_path_rows
+    from isovar import RNACandidateSet, candidates_from_result, sv_path_rows
 
     replay = candidates_from_result(result, sample_id="sample", source="library")
+    assert RNACandidateSet.from_dict(replay.to_dict()) == replay
     assert replay.sv_path_rows == tuple(
         row for view in summary["views"] for row in sv_path_rows(view) if row["row_type"] == "junction"
     )

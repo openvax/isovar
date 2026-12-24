@@ -431,7 +431,8 @@ def run_isovar(
         germline_overlap=DEFAULT_GERMLINE_OVERLAP,
         retain_rna_assessment=True,
         normal_bam=None,
-        normal_cram_reference=None):
+        normal_cram_reference=None,
+        source=None):
     """
     This is the main entrypoint into the Isovar library, which collects
     RNA reads supporting variants and translates their coding sequence
@@ -804,10 +805,15 @@ def run_isovar(
         if protein_sequence_creator is None:
             protein_sequence_creator = ProteinSequenceCreator()
 
-        raw_bam_name = getattr(alignment_file, "filename", None)
-        if isinstance(raw_bam_name, bytes):
-            raw_bam_name = raw_bam_name.decode("utf-8", errors="replace")
-        rna_source_name = str(raw_bam_name) if raw_bam_name else "rna"
+        if source is not None:
+            if not isinstance(source, str) or not source.strip():
+                raise ValueError(f"source must be a nonempty string or None, got {source!r}")
+            rna_source_name = source.strip()
+        else:
+            raw_bam_name = getattr(alignment_file, "filename", None)
+            if isinstance(raw_bam_name, bytes):
+                raw_bam_name = raw_bam_name.decode("utf-8", errors="replace")
+            rna_source_name = str(raw_bam_name) if raw_bam_name else "rna"
         effective_sample_id = resolved_sample_id or "sample"
 
         results = None
