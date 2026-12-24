@@ -698,13 +698,40 @@ def run_isovar(
 
     with ExitStack() as stack:
 
-        resolved_sample_id = sample_id
-        resolved_library_ids = tuple(library_ids) if library_ids is not None else None
+        if sample_id is not None and (not isinstance(sample_id, str) or not sample_id.strip()):
+            raise ValueError(f"sample_id must be a nonempty string or None, got {sample_id!r}")
+        resolved_sample_id = sample_id.strip() if sample_id is not None else None
+        if library_ids is not None:
+            if isinstance(library_ids, (str, bytes)):
+                raise ValueError(
+                    f"library_ids must be a sequence of strings, not a single string: {library_ids!r}"
+                )
+            cleaned_libs = []
+            for lib_id in library_ids:
+                if not isinstance(lib_id, str) or not lib_id.strip():
+                    raise ValueError(
+                        f"library_ids entries must be nonempty strings, got {lib_id!r}"
+                    )
+                cleaned_libs.append(lib_id.strip())
+            resolved_library_ids = tuple(cleaned_libs)
+        else:
+            resolved_library_ids = None
         if isinstance(alignment_file, SampleGroup):
-            if resolved_sample_id is None:
-                resolved_sample_id = alignment_file.sample_id
-            if resolved_library_ids is None:
-                resolved_library_ids = alignment_file.library_ids
+            if resolved_sample_id is not None and resolved_sample_id != alignment_file.sample_id:
+                raise ValueError(
+                    f"sample_id {resolved_sample_id!r} conflicts with SampleGroup "
+                    f"sample_id {alignment_file.sample_id!r}"
+                )
+            if (
+                resolved_library_ids is not None
+                and resolved_library_ids != alignment_file.library_ids
+            ):
+                raise ValueError(
+                    f"library_ids {resolved_library_ids!r} conflicts with SampleGroup "
+                    f"library_ids {alignment_file.library_ids!r}"
+                )
+            resolved_sample_id = alignment_file.sample_id
+            resolved_library_ids = alignment_file.library_ids
             open_kwargs = {"decompression_threads": decompression_threads}
             if effective_reference_filename is not None:
                 open_kwargs["reference_filename"] = effective_reference_filename
@@ -712,10 +739,21 @@ def run_isovar(
                 alignment_file.open_alignments(**open_kwargs)
             )
         elif isinstance(alignment_file, PooledAlignmentFiles):
-            if resolved_sample_id is None:
-                resolved_sample_id = alignment_file.sample_id
-            if resolved_library_ids is None:
-                resolved_library_ids = alignment_file.library_ids
+            if resolved_sample_id is not None and resolved_sample_id != alignment_file.sample_id:
+                raise ValueError(
+                    f"sample_id {resolved_sample_id!r} conflicts with PooledAlignmentFiles "
+                    f"sample_id {alignment_file.sample_id!r}"
+                )
+            if (
+                resolved_library_ids is not None
+                and resolved_library_ids != alignment_file.library_ids
+            ):
+                raise ValueError(
+                    f"library_ids {resolved_library_ids!r} conflicts with PooledAlignmentFiles "
+                    f"library_ids {alignment_file.library_ids!r}"
+                )
+            resolved_sample_id = alignment_file.sample_id
+            resolved_library_ids = alignment_file.library_ids
         elif isinstance(alignment_file, (str, os.PathLike)):
             alignment_file = open_alignment_file(
                 os.fspath(alignment_file),
@@ -727,6 +765,16 @@ def run_isovar(
                 alignment_file = stack.enter_context(alignment_file)
             elif hasattr(alignment_file, "close"):
                 stack.callback(alignment_file.close)
+
+        if (
+            library_counts is not None
+            and resolved_sample_id is not None
+            and library_counts.sample_id != resolved_sample_id
+        ):
+            raise ValueError(
+                f"library_counts sample_id {library_counts.sample_id!r} disagrees with "
+                f"sample_id {resolved_sample_id!r}"
+            )
 
         normal_alignment = None
         if normal_bam is not None or normal_cram_reference is not None:

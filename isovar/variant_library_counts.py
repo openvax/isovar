@@ -7,6 +7,8 @@ from collections.abc import Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
 import json
+import math
+from numbers import Integral, Real
 import os
 from os import fsdecode
 from pathlib import Path
@@ -37,6 +39,30 @@ def _validate_sample_id(sample_id) -> str:
             "A nonempty sample ID without leading or trailing whitespace is required for library CPM"
         )
     return sample_id
+
+
+def _validate_nonnegative_int(value: Any, field_name: str, *, allow_none: bool = False) -> int | None:
+    if value is None:
+        if allow_none:
+            return None
+        raise ValueError(f"{field_name} must be a nonnegative integer, got None")
+    if isinstance(value, bool) or not isinstance(value, Integral):
+        raise ValueError(f"{field_name} must be a nonnegative integer, got {value!r}")
+    count = int(value)
+    if count < 0:
+        raise ValueError(f"{field_name} must be a nonnegative integer, got {value!r}")
+    return count
+
+
+def _validate_mapping_rate(value: Any) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, Real):
+        raise ValueError(f"mapping_rate must be a finite number in [0, 1], got {value!r}")
+    rate = float(value)
+    if not math.isfinite(rate) or rate < 0.0 or rate > 1.0:
+        raise ValueError(f"mapping_rate must be a finite number in [0, 1], got {value!r}")
+    return rate
 
 
 def _validate_read_groups(groups, sample_id: str) -> list[dict]:
@@ -335,6 +361,48 @@ class VariantLibraryCounts:
     library_layout: str | None = None
     count_method: str = "exact_scan"
     denominator_basis: str = "aligned"
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "sample_id", _validate_sample_id(self.sample_id))
+        if not isinstance(self.source, str):
+            raise ValueError(f"source must be a string, got {self.source!r}")
+        if not isinstance(self.read_groups_json, str):
+            raise ValueError("read_groups_json must be a JSON string")
+        if not isinstance(self.count_policy_json, str):
+            raise ValueError("count_policy_json must be a JSON string")
+        object.__setattr__(self, "reads", _validate_nonnegative_int(self.reads, "reads"))
+        object.__setattr__(self, "fragments", _validate_nonnegative_int(self.fragments, "fragments"))
+        for field_name in (
+            "total_reads",
+            "total_fragments",
+            "aligned_reads",
+            "aligned_fragments",
+            "unmapped_reads",
+            "primary_duplicates",
+        ):
+            object.__setattr__(
+                self,
+                field_name,
+                _validate_nonnegative_int(getattr(self, field_name), field_name, allow_none=True),
+            )
+        object.__setattr__(self, "mapping_rate", _validate_mapping_rate(self.mapping_rate))
+        if (
+            self.unmapped_records_unavailable is not None
+            and not isinstance(self.unmapped_records_unavailable, bool)
+        ):
+            raise ValueError(
+                "unmapped_records_unavailable must be a bool or None, "
+                f"got {self.unmapped_records_unavailable!r}"
+            )
+        if self.library_layout is not None and not isinstance(self.library_layout, str):
+            raise ValueError(f"library_layout must be a string or None, got {self.library_layout!r}")
+        if not isinstance(self.count_method, str) or not self.count_method.strip():
+            raise ValueError(f"count_method must be a nonempty string, got {self.count_method!r}")
+        if self.denominator_basis not in _VALID_DENOMINATOR_BASES:
+            raise ValueError(
+                f"denominator_basis must be one of {sorted(_VALID_DENOMINATOR_BASES)}, "
+                f"got {self.denominator_basis!r}"
+            )
 
     @property
     def effective_aligned_reads(self) -> int:
@@ -751,6 +819,9 @@ class VariantLibraryCounts:
         """Restore a :class:`VariantLibraryCounts` from :meth:`to_dict`."""
         if not isinstance(data, Mapping):
             raise ValueError("VariantLibraryCounts payload must be a mapping")
+        for required in ("sample_id", "reads", "fragments"):
+            if required not in data:
+                raise ValueError(f"VariantLibraryCounts payload missing required field {required!r}")
         read_groups = data.get("read_groups")
         count_policy = data.get("count_policy")
         read_groups_json = (
@@ -763,38 +834,27 @@ class VariantLibraryCounts:
             if "count_policy_json" in data
             else json.dumps(count_policy if count_policy is not None else {}, sort_keys=True)
         )
+        source = data.get("source", "")
+        if source is None:
+            source = ""
         return cls(
-            sample_id=_validate_sample_id(data["sample_id"]),
-            source=str(data.get("source", "")),
+            sample_id=data["sample_id"],
+            source=source,
             read_groups_json=read_groups_json,
             count_policy_json=count_policy_json,
-            reads=int(data["reads"]),
-            fragments=int(data["fragments"]),
-            total_reads=None if data.get("total_reads") is None else int(data["total_reads"]),
-            total_fragments=(
-                None if data.get("total_fragments") is None else int(data["total_fragments"])
-            ),
-            aligned_reads=(
-                None if data.get("aligned_reads") is None else int(data["aligned_reads"])
-            ),
-            aligned_fragments=(
-                None if data.get("aligned_fragments") is None else int(data["aligned_fragments"])
-            ),
-            unmapped_reads=(
-                None if data.get("unmapped_reads") is None else int(data["unmapped_reads"])
-            ),
-            primary_duplicates=(
-                None
-                if data.get("primary_duplicates") is None
-                else int(data["primary_duplicates"])
-            ),
-            mapping_rate=(
-                None if data.get("mapping_rate") is None else float(data["mapping_rate"])
-            ),
+            reads=data["reads"],
+            fragments=data["fragments"],
+            total_reads=data.get("total_reads"),
+            total_fragments=data.get("total_fragments"),
+            aligned_reads=data.get("aligned_reads"),
+            aligned_fragments=data.get("aligned_fragments"),
+            unmapped_reads=data.get("unmapped_reads"),
+            primary_duplicates=data.get("primary_duplicates"),
+            mapping_rate=data.get("mapping_rate"),
             unmapped_records_unavailable=data.get("unmapped_records_unavailable"),
             library_layout=data.get("library_layout"),
-            count_method=str(data.get("count_method", "exact_scan")),
-            denominator_basis=str(data.get("denominator_basis", "aligned")),
+            count_method=data.get("count_method", "exact_scan"),
+            denominator_basis=data.get("denominator_basis", "aligned"),
         )
 
     def to_sampling_profile(
@@ -871,7 +931,7 @@ class VariantLibraryCounts:
                 column = f"num_{allele}_{unit}"
                 if column in frame.columns:
                     frame[f"{allele}_{unit}_per_million"] = (
-                        frame[column] * (1e6 / total) if total else float("nan")
+                        frame[column] * (1e6 / total) if total > 0 else float("nan")
                     )
         frame["library_total_reads"] = self.total_reads
         frame["library_total_fragments"] = self.total_fragments
@@ -888,7 +948,7 @@ class VariantLibraryCounts:
                 column = f"num_{allele}_{unit}"
                 if column in frame.columns:
                     frame[f"{allele}_aligned_{unit}_per_million"] = (
-                        frame[column] * (1e6 / aligned_total) if aligned_total else float("nan")
+                        frame[column] * (1e6 / aligned_total) if aligned_total > 0 else float("nan")
                     )
         return frame
 

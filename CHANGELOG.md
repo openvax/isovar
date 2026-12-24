@@ -4,6 +4,12 @@
 
 - Expose RNA reconstruction defaults and reusable CLI options for downstream callers. Use Varcode’s public germline defaults and support --nc-orf-catalog on live runs.
 
+## 2.28.2
+
+- Enforce `SampleManifest` / `SampleGroup` / `PooledAlignmentFiles` sample and library identity authority in `run_isovar`, `run_isovar_samples`, and `sample_results_to_dataframe`: reject conflicting `sample_id` or `library_ids`, reject bare strings passed as `library_ids`, prevent reusing one `VariantLibraryCounts` across multiple independent samples, validate `library_counts.sample_id`, and share row-matched denominator/RPM/FPM export across `isovar_results_to_dataframe` and `sample_results_to_dataframe` (#934).
+- Validate `VariantLibraryCounts` invariants once in `__post_init__` (and without silent `int()`/`float()` coercion in `from_dict`) so negative, boolean, or non-integer denominators are rejected consistently while preserving `0` as a valid count with unavailable rates across scalar and DataFrame APIs (#935).
+- Forward `--sample-id` in `run_isovar_from_parsed_args` before resolving `--normal-bam` and `--normal-cram-reference` `{sample_id}` templates so `isovar protein-hypotheses` (and `isovar patient-background-pairs`) selects the requested sample's matched normal rather than falling back to `"sample"` (#937).
+
 ## 2.28.1
 
 - Prevent `isovar run`, `isovar allele-counts`, and `isovar protein-hypotheses` from overwriting alignment files, CRAM references, sidecar alignment/VCF/FASTA indexes, or expanded `--normal-bam` / `--normal-cram-reference` files referenced directly or through `--sample-manifest`, catching direct paths, symlinks, and hardlinks (#923).

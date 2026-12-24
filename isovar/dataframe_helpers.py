@@ -281,6 +281,37 @@ def translations_generator_to_dataframe(translations_generator):
         })
 
 
+def attach_library_counts_to_dataframe(frame, results):
+    """Enrich a results DataFrame with row-matched whole-library denominators and rates.
+
+    Parameters
+    ----------
+    frame : pandas.DataFrame
+        Tabular variant results with one row per element of ``results``.
+    results : sequence of IsovarResult
+        Matching results whose optional ``library_counts`` attributes supply
+        per-sample denominators.
+
+    Returns
+    -------
+    pandas.DataFrame
+        ``frame`` unchanged when no result carries ``library_counts``, or
+        enriched with library denominator and RPM/FPM columns.
+    """
+    counts_list = [getattr(res, "library_counts", None) for res in results]
+    non_null_counts = [c for c in counts_list if c is not None]
+    if not non_null_counts:
+        return frame
+    first = non_null_counts[0]
+    if len(non_null_counts) == len(results) and all(c == first for c in non_null_counts):
+        return first.add_to_dataframe(frame)
+    rows = []
+    for idx, counts in enumerate(counts_list):
+        sub = frame.iloc[[idx]]
+        rows.append(counts.add_to_dataframe(sub) if counts is not None else sub)
+    return pd.concat(rows, ignore_index=True)
+
+
 def isovar_results_to_dataframe(isovar_results):
     """
     Create a DataFrame from a sequence of IsovarResult objects.
@@ -297,19 +328,7 @@ def isovar_results_to_dataframe(isovar_results):
         return pd.DataFrame(columns=IsovarResult.record_columns())
     records = [isovar_result.to_record() for isovar_result in results]
     frame = pd.DataFrame.from_records(records)
-    counts_list = [getattr(res, "library_counts", None) for res in results]
-    non_null_counts = [c for c in counts_list if c is not None]
-    if not non_null_counts:
-        return frame
-    first = non_null_counts[0]
-    if len(non_null_counts) == len(results) and all(c == first for c in non_null_counts):
-        return first.add_to_dataframe(frame)
-    # Mixed libraries or partially attached library_counts: enrich row-by-row.
-    rows = []
-    for idx, counts in enumerate(counts_list):
-        sub = frame.iloc[[idx]]
-        rows.append(counts.add_to_dataframe(sub) if counts is not None else sub)
-    return pd.concat(rows, ignore_index=True)
+    return attach_library_counts_to_dataframe(frame, results)
 
 
 def sv_review_dataframe(results):

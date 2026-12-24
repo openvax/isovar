@@ -233,3 +233,101 @@ def test_rna_library_cache_reuse_matches_direct_scan(tmp_path):
         if col == "library_source":
             continue
         pd.testing.assert_series_equal(cached_df[col], direct_df[col])
+
+
+def test_variant_library_counts_validates_invariants_on_init_and_from_dict():
+    """Regression for #935: reject malformed/negative counts without silent coercion."""
+    for bad in (-2, -1, True, False, 1.7, 1.0, "2", None):
+        with pytest.raises(ValueError):
+            VariantLibraryCounts("A", "a.bam", "[]", "{}", bad, 1)
+        with pytest.raises(ValueError):
+            VariantLibraryCounts("A", "a.bam", "[]", "{}", 1, bad)
+        with pytest.raises(ValueError):
+            VariantLibraryCounts.from_dict({"sample_id": "A", "reads": bad, "fragments": 1})
+        with pytest.raises(ValueError):
+            VariantLibraryCounts.from_dict({"sample_id": "A", "reads": 1, "fragments": bad})
+
+    for optional_field in (
+        "total_reads",
+        "total_fragments",
+        "aligned_reads",
+        "aligned_fragments",
+        "unmapped_reads",
+        "primary_duplicates",
+    ):
+        for bad in (-1, True, 1.5, "3"):
+            with pytest.raises(ValueError):
+                VariantLibraryCounts("A", "a.bam", "[]", "{}", 10, 5, **{optional_field: bad})
+            with pytest.raises(ValueError):
+                VariantLibraryCounts.from_dict(
+                    {"sample_id": "A", "reads": 10, "fragments": 5, optional_field: bad}
+                )
+
+    for bad_rate in (-0.1, 1.1, float("nan"), float("inf"), True, "0.5"):
+        with pytest.raises(ValueError):
+            VariantLibraryCounts("A", "a.bam", "[]", "{}", 10, 5, mapping_rate=bad_rate)
+        with pytest.raises(ValueError):
+            VariantLibraryCounts.from_dict(
+                {"sample_id": "A", "reads": 10, "fragments": 5, "mapping_rate": bad_rate}
+            )
+
+    with pytest.raises(ValueError):
+        VariantLibraryCounts("A", "a.bam", "[]", "{}", 10, 5, denominator_basis="bogus")
+
+    # Zero is a valid count with unavailable rates and lossless JSON round-trip.
+    zero = VariantLibraryCounts.from_dict(
+        {
+            "sample_id": "A",
+            "reads": 0,
+            "fragments": 0,
+            "total_reads": None,
+            "total_fragments": None,
+            "aligned_reads": 0,
+            "aligned_fragments": 0,
+            "mapping_rate": None,
+        }
+    )
+    assert zero.normalize_counts(reads=1, fragments=1) == {
+        "reads_per_million": None,
+        "fragments_per_million": None,
+        "aligned_reads_per_million": None,
+        "aligned_fragments_per_million": None,
+    }
+    df = zero.add_to_dataframe(pd.DataFrame([{"num_alt_reads": 1, "num_alt_fragments": 1}]))
+    assert pd.isna(df["alt_reads_per_million"].iloc[0])
+    assert pd.isna(df["alt_fragments_per_million"].iloc[0])
+    assert pd.isna(df["alt_aligned_reads_per_million"].iloc[0])
+    assert pd.isna(df["alt_aligned_fragments_per_million"].iloc[0])
+
+    roundtrip = VariantLibraryCounts.from_dict(json.loads(json.dumps(zero.to_dict())))
+    assert roundtrip == zero
+
+    # Positive counts match across scalar, table, and JSON round-trip.
+    valid = VariantLibraryCounts.from_dict(
+        {
+            "sample_id": "A",
+            "source": "a.bam",
+            "reads": 10,
+            "fragments": 5,
+            "total_reads": 10,
+            "total_fragments": 5,
+            "aligned_reads": 8,
+            "aligned_fragments": 4,
+            "unmapped_reads": 2,
+            "mapping_rate": 0.8,
+            "unmapped_records_unavailable": False,
+            "denominator_basis": "total",
+        }
+    )
+    restored = VariantLibraryCounts.from_dict(json.loads(json.dumps(valid.to_dict())))
+    assert restored == valid
+    scalar = restored.normalize_counts(reads=2, fragments=1)
+    table = restored.add_to_dataframe(pd.DataFrame([{"num_alt_reads": 2, "num_alt_fragments": 1}]))
+    assert table["alt_reads_per_million"].iloc[0] == pytest.approx(scalar["reads_per_million"])
+    assert table["alt_fragments_per_million"].iloc[0] == pytest.approx(scalar["fragments_per_million"])
+    assert table["alt_aligned_reads_per_million"].iloc[0] == pytest.approx(
+        scalar["aligned_reads_per_million"]
+    )
+    assert table["alt_aligned_fragments_per_million"].iloc[0] == pytest.approx(
+        scalar["aligned_fragments_per_million"]
+    )
