@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.29.1
+
+- Preserve metadata-bearing `VariantCollection` (VCF record `ID` and `INFO`) and `GermlineContext` objects across `run_isovar_samples`, `sample_allele_counts_to_dataframe`, and manifest-based CLI runs instead of flattening them into tuples (#924).
+- Materialize one-shot iterators passed as `variants`, `sv_variants`, `germline_variants`, `transcript_id_whitelist`, or `filter_flags` once at the `run_isovar_samples` boundary so every sample receives identical inputs regardless of sample order (#927).
+
 ## 2.29.0
 
 - Expose RNA reconstruction defaults and reusable CLI options for downstream callers. Use Varcode’s public germline defaults and support --nc-orf-catalog on live runs.

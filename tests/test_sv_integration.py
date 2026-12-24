@@ -1348,3 +1348,143 @@ def test_reciprocal_placement_preserves_genomic_a_rich_sequence():
     )
     assert not collector.use_soft_clipped_bases
     assert any(o.sequence == bases and all(o.positions) for o in observations)
+
+
+def test_run_isovar_samples_and_manifest_cli_preserve_vcf_ids_and_info(tmp_path, monkeypatch):
+    """Regression for #924: VariantCollection metadata survives run_isovar_samples and manifest CLI."""
+    import shutil
+    from varcode import load_vcf
+    from isovar import SampleManifest, run_isovar_samples
+    from isovar.variant_nomination import extract_vcf_record_ids, extract_vcf_record_info
+
+    bam_a = _write_chimeric_bam(tmp_path)
+    bam_b = tmp_path / "sv_sorted_b.bam"
+    shutil.copy2(bam_a, bam_b)
+    shutil.copy2(bam_a.with_suffix(".bam.bai"), bam_b.with_suffix(".bam.bai"))
+    sv_vcf = tmp_path / "sv_with_info.vcf"
+    sv_vcf.write_text(
+        "##fileformat=VCFv4.2\n"
+        "##reference=GRCh38\n"
+        "##INFO=<ID=SVTYPE,Number=1,Type=String,Description=\"SV type\">\n"
+        "##INFO=<ID=MATEID,Number=.,Type=String,Description=\"Mate breakend ID\">\n"
+        "##INFO=<ID=CUSTOM_TAG,Number=1,Type=String,Description=\"Record metadata\">\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        "1\t1030\tBND_DONOR1_ACC2\tT\tT[2:2001[\t.\tPASS\tSVTYPE=BND;MATEID=BND_ACC2;CUSTOM_TAG=keep_me\n"
+    )
+    genome = _make_fake_genome()
+    monkeypatch.setattr(StructuralVariant, "effects", lambda self: [])
+    monkeypatch.setattr("varcode.reference.infer_genome", lambda name: (genome, False))
+    monkeypatch.setattr("varcode.vcf.infer_genome", lambda name: (genome, False))
+
+    loaded_svs = load_vcf(str(sv_vcf), genome=genome, parse_structural_variants=True)
+    assert extract_vcf_record_ids(loaded_svs) == {loaded_svs[0]: "BND_DONOR1_ACC2"}
+    assert extract_vcf_record_info(loaded_svs)[loaded_svs[0]]["CUSTOM_TAG"] == "keep_me"
+
+    seen_infos = []
+    from isovar import main as main_mod
+
+    orig_nominate = main_mod.nominate_variants
+
+    def spy_nominate(variants, *args, **kwargs):
+        noms, g = orig_nominate(variants, *args, **kwargs)
+        seen_infos.append([dict(n.vcf_info) for n in noms])
+        return noms, g
+
+    monkeypatch.setattr(main_mod, "nominate_variants", spy_nominate)
+    opts = dict(
+        read_collector=ReadCollector(use_soft_clipped_bases=True),
+        protein_sequence_creator=ProteinSequenceCreator(),
+        nc_orf_catalog=None,
+    )
+
+    direct = run_isovar(loaded_svs, str(bam_a), **opts)
+    one_sample = run_isovar_samples(
+        loaded_svs,
+        SampleManifest.from_separate_samples([bam_a], sample_ids=["A"]),
+        **opts,
+    )
+    two_sample = run_isovar_samples(
+        loaded_svs,
+        SampleManifest.from_separate_samples([bam_a, bam_b], sample_ids=["A", "B"]),
+        **opts,
+    )
+
+    assert direct[0].sv_rna_result["event_id"] == "BND_DONOR1_ACC2"
+    assert one_sample["A"][0].sv_rna_result["event_id"] == "BND_DONOR1_ACC2"
+    assert two_sample["A"][0].sv_rna_result["event_id"] == "BND_DONOR1_ACC2"
+    assert two_sample["B"][0].sv_rna_result["event_id"] == "BND_DONOR1_ACC2"
+    assert len(seen_infos) == 4
+    for info_list in seen_infos:
+        assert info_list[0].get("CUSTOM_TAG") == "keep_me"
+        assert info_list[0].get("MATEID") == ["BND_ACC2"]
+
+    # Manifest-based CLI preserves the VCF record ID too.
+    manifest_tsv = tmp_path / "samples.tsv"
+    manifest_tsv.write_text(f"sample_id\tpath\nA\t{bam_a.name}\nB\t{bam_b.name}\n")
+    review_out = tmp_path / "manifest_sv_review.csv"
+    commands.run(
+        [
+            "run",
+            "--vcf", str(sv_vcf),
+            "--genome", "GRCh38",
+            "--sample-manifest", str(manifest_tsv),
+            "--use-soft-clipped-bases",
+            "--sv-review",
+            "--output", str(review_out),
+            "--log-level", "ERROR",
+        ]
+    )
+    review_df = pd.read_csv(review_out)
+    assert list(review_df["sample_id"]) == ["A", "B"]
+    assert list(review_df["sv_event_id"]) == ["BND_DONOR1_ACC2", "BND_DONOR1_ACC2"]
+
+
+def test_run_isovar_samples_replays_one_shot_sv_and_variant_iterators(tmp_path, monkeypatch):
+    """Regression for #927: one-shot iterators passed to run_isovar_samples replay for every sample."""
+    import shutil
+    from varcode import load_vcf
+    from isovar import SampleManifest, run_isovar_samples
+
+    bam_a = _write_chimeric_bam(tmp_path)
+    bam_b = tmp_path / "sv_sorted_b.bam"
+    shutil.copy2(bam_a, bam_b)
+    shutil.copy2(bam_a.with_suffix(".bam.bai"), bam_b.with_suffix(".bam.bai"))
+    sv_vcf = _write_sv_vcf(tmp_path)
+    genome = _make_fake_genome()
+    monkeypatch.setattr(StructuralVariant, "effects", lambda self: [])
+
+    loaded_svs = load_vcf(str(sv_vcf), genome=genome, parse_structural_variants=True)
+    opts = dict(
+        read_collector=ReadCollector(use_soft_clipped_bases=True),
+        protein_sequence_creator=ProteinSequenceCreator(),
+        sv_genome=genome,
+        nc_orf_catalog=None,
+    )
+
+    for order in (["A", "B"], ["B", "A"]):
+        bams = [bam_a, bam_b] if order == ["A", "B"] else [bam_b, bam_a]
+        manifest = SampleManifest.from_separate_samples(bams, sample_ids=order)
+
+        from_list = run_isovar_samples([], manifest, sv_variants=list(loaded_svs), **opts)
+        from_iter = run_isovar_samples([], manifest, sv_variants=iter(loaded_svs), **opts)
+        from_primary_iter = run_isovar_samples(iter(loaded_svs), manifest, **opts)
+
+        assert list(from_iter.keys()) == order
+        assert {sid: len(res) for sid, res in from_iter.items()} == {"A": 1, "B": 1}
+        assert {sid: len(res) for sid, res in from_primary_iter.items()} == {"A": 1, "B": 1}
+        for sid in order:
+            assert (
+                from_iter[sid][0].top_protein_sequence.amino_acids
+                == from_list[sid][0].top_protein_sequence.amino_acids
+                == EXPECTED_CHIMERIC_AA
+            )
+            assert (
+                from_primary_iter[sid][0].top_protein_sequence.amino_acids
+                == EXPECTED_CHIMERIC_AA
+            )
+
+    # Scalar VCF path input to sv_variants stays intact across all samples.
+    manifest_ab = SampleManifest.from_separate_samples([bam_a, bam_b], sample_ids=["A", "B"])
+    from_path = run_isovar_samples([], manifest_ab, sv_variants=sv_vcf, **opts)
+    assert {sid: len(res) for sid, res in from_path.items()} == {"A": 1, "B": 1}
+    assert all(res[0].sv_rna_result["event_id"] == "BND_DONOR1_ACC2" for res in from_path.values())

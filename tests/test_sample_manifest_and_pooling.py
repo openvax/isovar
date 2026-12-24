@@ -850,3 +850,62 @@ def test_protein_hypotheses_resolves_normal_templates_with_requested_sample_id(t
     cram_df = pd.read_csv(cram_out, sep="\t")
     assert set(cram_df["normal_rna_source"]) == {a_normal.name}
     assert set(cram_df["num_normal_alt_reads"]) == {2}
+
+
+def test_run_isovar_samples_replays_one_shot_germline_iterators_and_preserves_context(tmp_path):
+    """Regression for #927: one-shot germline_variants iterators replay for every sample."""
+    from varcode import GermlineContext
+
+    tx, exon, seq, idx1, idx2, somatic, germline = _tp53_exon_fixture()
+    header = {"SQ": [{"SN": str(tx.contig), "LN": 81195210}]}
+    both_seq = _mutate(seq, {idx1: somatic.alt, idx2: germline.alt})
+    start0 = exon.start - 1
+
+    bam_a = _write_indexed_bam(
+        tmp_path / "a.bam",
+        header,
+        [
+            {"qname": "r1", "seq": both_seq, "start": start0},
+            {"qname": "r2", "seq": both_seq, "start": start0},
+        ],
+    )
+    bam_b = _write_indexed_bam(
+        tmp_path / "b.bam",
+        header,
+        [
+            {"qname": "r1", "seq": both_seq, "start": start0},
+            {"qname": "r2", "seq": both_seq, "start": start0},
+        ],
+    )
+
+    for order in (["A", "B"], ["B", "A"]):
+        bams = [bam_a, bam_b] if order == ["A", "B"] else [bam_b, bam_a]
+        manifest = SampleManifest.from_separate_samples(bams, sample_ids=order)
+        from_list = run_isovar_samples(
+            [somatic],
+            manifest,
+            germline_variants=[germline],
+            nc_orf_catalog=False,
+        )
+        from_gen = run_isovar_samples(
+            [somatic],
+            manifest,
+            germline_variants=(v for v in [germline]),
+            nc_orf_catalog=False,
+        )
+        from_ctx = run_isovar_samples(
+            [somatic],
+            manifest,
+            germline_variants=GermlineContext.from_variants([germline]),
+            nc_orf_catalog=False,
+        )
+        for sid in order:
+            assert germline in from_list[sid][0].germline_read_evidence
+            assert germline in from_gen[sid][0].germline_read_evidence
+            assert germline in from_ctx[sid][0].germline_read_evidence
+            assert (
+                from_gen[sid][0].germline_variants_in_top_protein_sequence
+                == from_list[sid][0].germline_variants_in_top_protein_sequence
+                == from_ctx[sid][0].germline_variants_in_top_protein_sequence
+                == {germline}
+            )
