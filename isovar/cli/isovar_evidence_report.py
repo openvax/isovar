@@ -11,7 +11,6 @@ import json
 from pathlib import Path
 
 from ..default_parameters import ALL_PROTEIN_SEQUENCES, DEFAULT_NC_ORF_CATALOG
-from ..variant_read_assessment import resolve_assembly_route
 from .input_args import add_sample_id_arg
 from .output_args import add_log_level_arg, add_output_file_arg
 from ..logging import configure_cli_logging
@@ -96,6 +95,7 @@ def collect(variants, alignment, collector, creator, *, sample_id, source, catal
     from ..isovar_result import IsovarResult
     from ..protein_hypotheses import export_protein_hypotheses
     from ..protein_reporting import protein_report_record
+    from ..variant_read_assessment import resolve_assembly_route
 
     calls, annotations, proteins = [], {}, []
     index = catalog_coding_index(catalog.records) if catalog is not None else None
