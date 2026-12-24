@@ -19,6 +19,7 @@ from ..default_parameters import DEFAULT_NUM_WORKERS
 from .commands import run_dataframe_command
 from .input_args import add_library_cache_arg, add_scratch_dir_arg
 from .main_args import (
+    dna_annotation_options_from_args,
     make_isovar_arg_parser,
     nc_orf_catalog_from_args,
     phasing_parameters_from_args,
@@ -57,10 +58,12 @@ def isovar_results_dataframe_from_args(args):
     library_cache = getattr(args, "library_cache", None)
     scratch_dir = getattr(args, "scratch_dir", None)
     manifest = sample_manifest_from_args(args)
-    if getattr(args, "output", None) is not None:
+    if getattr(args, "output", None) is not None or getattr(args, "output_effects_json", None) is not None:
         check_outputs(
             args,
             "output",
+            "output_effects_json",
+            output_attrs=("output", "output_effects_json"),
             extra_inputs=protected_input_paths(args, manifest=manifest),
             allow_stdout=True,
         )
@@ -77,9 +80,20 @@ def isovar_results_dataframe_from_args(args):
             raise CommandInputError("--scratch-dir on 'isovar run' requires --library-cpm")
         variants = variant_collection_from_args(args, allow_structural=True)
         germline_variants = germline_variants_from_args(args, variants)
+        dna_options, output_varcode_effects = dna_annotation_options_from_args(args, variants)
         sv_kwargs = sv_kwargs_from_args(args, variants)
         cram_ref = cram_reference_from_args(args)
         cram_kwargs = {"reference_filename": cram_ref} if cram_ref is not None else {}
+        dna_kwargs = {}
+        if (
+            dna_options.extra_orfs is not None
+            or dna_options.annotator is not None
+            or dna_options.raise_on_error is not None
+            or output_varcode_effects is not None
+        ):
+            dna_kwargs["dna_annotation_options"] = dna_options
+        if output_varcode_effects is not None:
+            dna_kwargs["output_varcode_effects"] = output_varcode_effects
         try:
             results_by_sample = run_isovar_samples(
                 variants=variants,
@@ -92,6 +106,7 @@ def isovar_results_dataframe_from_args(args):
                 decompression_threads=args.num_rna_decompression_threads,
                 num_workers=getattr(args, "num_workers", DEFAULT_NUM_WORKERS),
                 nc_orf_catalog=nc_orf_catalog_from_args(args),
+                **dna_kwargs,
                 **cram_kwargs,
                 **normal_rna_kwargs_from_args(args),
                 **phasing_parameters_from_args(args, variants),
@@ -110,9 +125,9 @@ def isovar_results_dataframe_from_args(args):
             raise CommandInputError("--scratch-dir on 'isovar run' requires --library-cpm")
         try:
             results = run_isovar_from_parsed_args(args, retain_rna_assessment=False)
+            return sv_review_dataframe(results) if review else isovar_results_to_dataframe(results)
         except (OSError, ValueError) as error:
             raise CommandInputError(str(error)) from error
-        return sv_review_dataframe(results) if review else isovar_results_to_dataframe(results)
 
     from ..variant_library_counts import VariantLibraryCounts
     from .rna_args import alignment_file_from_args

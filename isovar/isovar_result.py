@@ -23,6 +23,7 @@ from itertools import chain
 
 from functools import cached_property
 
+from varcode.effects import Failure
 from varcode.errors import InvalidContigError
 
 from .common import safediv
@@ -78,6 +79,8 @@ class IsovarResult:
     library_ids = None
     library_counts = None
     normal_rna = None
+    dna_predicted_effect = None
+    varcode_effects = None
 
     # Varcode effect properties exported with a "predicted_effect_" prefix.
     _PREDICTED_EFFECT_FIELDS = (
@@ -185,7 +188,9 @@ class IsovarResult:
             library_ids=None,
             library_counts=None,
             _predicted_effect_loader=None,
-            normal_rna=None):
+            normal_rna=None,
+            dna_predicted_effect=None,
+            varcode_effects=None):
         """
         Parameters
         ----------
@@ -261,6 +266,8 @@ class IsovarResult:
             self.library_ids = None
         self.library_counts = library_counts
         self.normal_rna = normal_rna
+        self.dna_predicted_effect = dna_predicted_effect
+        self.varcode_effects = varcode_effects
         self.phasing_settings = phasing_settings
         self.variant = variant
         self.read_evidence = read_evidence
@@ -320,6 +327,22 @@ class IsovarResult:
         self.__dict__.pop("predicted_effect", None)
 
     @property
+    def original_dna_predicted_effect(self):
+        """Top Varcode effect selected from DNA before any RNA-phase refinement."""
+        if self.dna_predicted_effect is not None:
+            return self.dna_predicted_effect
+        return self.predicted_effect
+
+    @property
+    def predicted_effect_stage(self):
+        """Whether ``predicted_effect`` is from DNA (``'dna'``) or RNA phasing (``'rna_phase_refined'``)."""
+        if self.dna_predicted_effect is not None:
+            return "rna_phase_refined"
+        if self._predicted_effect is not None or self._has_deferred_predicted_effect:
+            return "dna"
+        return None
+
+    @property
     def fields(self):
         """
         List of field names used to construct an IsovarResult instance.
@@ -344,6 +367,8 @@ class IsovarResult:
             "library_ids",
             "library_counts",
             "normal_rna",
+            "dna_predicted_effect",
+            "varcode_effects",
         ]
 
     @property
@@ -407,9 +432,11 @@ class IsovarResult:
 
         Returns dict
         """
+        optional_omit_when_none = {"normal_rna", "dna_predicted_effect", "varcode_effects"}
         return OrderedDict([
             (k, getattr(self, k))
-            for k in self.fields if k != "normal_rna" or self.normal_rna is not None
+            for k in self.fields
+            if k not in optional_omit_when_none or getattr(self, k) is not None
         ])
 
     def clone_with_updates(self, **kwargs):
@@ -470,7 +497,7 @@ class IsovarResult:
             )
             counts = {key: getattr(self, key) for key in overlap_counts}
         except InvalidContigError:
-            if self.sv_rna_result is None:
+            if self.sv_rna_result is None and not isinstance(self.predicted_effect, Failure):
                 raise
             annotation_status = "unavailable_contig"
             overlaps = dict.fromkeys(("overlapping_gene_names", "overlapping_gene_ids",
@@ -1274,9 +1301,19 @@ class IsovarResult:
         transcript_set = set([])
         for p in self.sorted_protein_sequences[:max_num_protein_sequences]:
             transcript_set.update(p.transcripts)
-        # Transcripts at one locus are tied; sorting by ID first keeps them
-        # in a stable order (sorted() is stable), not set iteration order.
-        return sorted(sorted(transcript_set, key=lambda t: t.id))
+        # Transcripts at one locus are tied; sorting by coordinates + ID keeps
+        # canonical Transcript and non-comparable ORF views in a stable order.
+        return sorted(
+            transcript_set,
+            key=lambda t: (
+                getattr(t, "contig", ""),
+                getattr(t, "start", 0),
+                getattr(t, "end", 0),
+                getattr(t, "strand", ""),
+                getattr(t, "id", ""),
+                getattr(t, "orf_id", None) or "",
+            ),
+        )
 
     def transcript_ids_from_protein_sequences(self, max_num_protein_sequences=None):
         """

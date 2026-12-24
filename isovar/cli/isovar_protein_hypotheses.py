@@ -85,6 +85,8 @@ def run(args=None, *, prog=None):
             args,
             "output",
             None if table_only else tsv,
+            "output_effects_json",
+            output_attrs=("output", "output_effects_json"),
             extra_inputs=protected_input_paths(args),
         )
         quality_policy = base_quality_policy_from_args(args)

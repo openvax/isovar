@@ -14,6 +14,7 @@
 Create parser and run Isovar from parsed args
 """
 
+from argparse import Namespace
 import json
 
 from ..default_parameters import (
@@ -86,6 +87,69 @@ def nc_orf_catalog_from_args(args):
     return value
 
 
+def add_dna_annotation_args(parser):
+    """Attach Varcode's shared pre-selection DNA annotation and export options.
+
+    Registers ``--extra-orfs`` and ``--output-effects-json`` via
+    :func:`varcode.cli.add_annotation_args` inside a dedicated ``DNA annotation``
+    argument group so Isovar and downstream callers share exact Varcode
+    annotation and archive semantics.
+    """
+    from varcode.cli import add_annotation_args
+
+    group = parser.add_argument_group("DNA annotation")
+    add_annotation_args(group)
+    return group
+
+
+def dna_annotation_options_from_args(args, variants):
+    """Resolve Varcode's shared DNA annotation options and optional archive path.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        Parsed CLI arguments containing variant and DNA annotation flags.
+    variants : varcode.VariantCollection or iterable
+        Loaded somatic calls used to validate ``--extra-orfs`` placements.
+
+    Returns
+    -------
+    tuple[DNAAnnotationOptions, str | None]
+        Resolved :class:`isovar.DNAAnnotationOptions` and the optional
+        ``--output-effects-json`` archive path.
+    """
+    from varcode.cli import annotation_kwargs_from_args
+
+    from ..dna_annotation import DNAAnnotationOptions, coerce_variant_collection
+
+    # Avoid reloading --germline-vcf inside Varcode's helper when Isovar loads
+    # it separately through germline_variants_from_args, while still checking
+    # germline VCF paths against output collisions.
+    raw = vars(args).copy()
+    raw.setdefault("extra_orfs", None)
+    raw.setdefault("output_effects_json", None)
+    raw.setdefault("include_filtered", False)
+    raw.setdefault("interval_list", None)
+    raw.setdefault("interval_mode", None)
+    raw.setdefault("skip_unannotated_contigs", False)
+    raw.setdefault("skip_errors", False)
+    germline_paths = list(raw.get("germline_vcf") or ())
+    raw["germline_vcf"] = []
+    # Include germline VCFs in vcf collision scan without re-reading them as germline context.
+    raw["vcf"] = [*list(raw.get("vcf") or ()), *germline_paths]
+    probe = Namespace(**raw)
+    try:
+        resolved = annotation_kwargs_from_args(probe, coerce_variant_collection(variants))
+    except (OSError, ValueError, ImportError) as error:
+        raise CommandInputError(str(error)) from error
+    options = DNAAnnotationOptions(
+        extra_orfs=resolved["extra_orfs"],
+        raise_on_error=resolved["raise_on_error"],
+        input_settings=resolved["input_settings"],
+    )
+    return options, resolved["output_effects_json"]
+
+
 def make_isovar_arg_parser(*, defer_defaults=(), **kwargs):
     """
     Create argument parser with all options required to run Isovar
@@ -103,6 +167,7 @@ def make_isovar_arg_parser(*, defer_defaults=(), **kwargs):
     parser = make_protein_sequences_arg_parser(**kwargs)
     add_filter_args(parser)
     add_nc_orf_catalog_arg(parser)
+    add_dna_annotation_args(parser)
     if defer_defaults:
         names = set(defer_defaults)
         unknown = names.difference(PROTEIN_SEQUENCE_DEFAULTS).union(
@@ -210,6 +275,7 @@ def run_isovar_from_parsed_args(args, *, alignment_file=None, read_collector=Non
     filter_thresholds = filter_threshold_dict_from_args(args)
     variants = variant_collection_from_args(args, allow_structural=True)
     germline_variants = germline_variants_from_args(args, variants)
+    dna_options, output_varcode_effects = dna_annotation_options_from_args(args, variants)
     sv_kwargs = sv_kwargs_from_args(args, variants)
     if alignment_file is None:
         from ..alignment_open import installed_genome_fasta_path, is_cram_path
@@ -243,6 +309,15 @@ def run_isovar_from_parsed_args(args, *, alignment_file=None, read_collector=Non
     cram_ref = cram_reference_from_args(args)
     if cram_ref is not None:
         extra["reference_filename"] = cram_ref
+    if (
+        dna_options.extra_orfs is not None
+        or dna_options.annotator is not None
+        or dna_options.raise_on_error is not None
+        or output_varcode_effects is not None
+    ):
+        extra["dna_annotation_options"] = dna_options
+    if output_varcode_effects is not None:
+        extra["output_varcode_effects"] = output_varcode_effects
     return runner(
         variants=variants,
         alignment_file=alignment_file,

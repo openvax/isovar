@@ -23,8 +23,8 @@ import pickle
 import sys
 
 from pysam import AlignmentFile
-from varcode import GermlineContext, VariantCollection, load_vcf
-from varcode import DEFAULT_GERMLINE_OVERLAP, DEFAULT_GERMLINE_WINDOW_BP, DEFAULT_ONLY_PASSING
+from varcode import DNAAnnotation, GermlineContext, VariantCollection, load_vcf
+from varcode import DEFAULT_GERMLINE_OVERLAP, DEFAULT_GERMLINE_WINDOW_BP, DEFAULT_ONLY_PASSING, DEFAULT_RAISE_ON_ERROR
 from varcode.germline import detect_germline_overlap
 
 from .alignment_open import open_alignment_file, resolve_cram_reference
@@ -42,6 +42,11 @@ from .default_parameters import (
     MIN_SHARED_FRAGMENTS_FOR_PHASING,
     NUM_RNA_DECOMPRESSION_THREADS,
     PHASING_ERROR_RATE,
+)
+from .dna_annotation import (
+    DNAAnnotationOptions,
+    annotate_input_dna_effects,
+    annotate_phase_refined_dna_effects,
 )
 from .effect_prediction import (
     refine_predicted_effects_with_phasing,
@@ -69,24 +74,56 @@ logger = get_logger(__name__)
 class _LazyPredictedEffect:
     """Picklable on-demand loader for ``top_varcode_effect`` on zero-alt variants."""
 
-    __slots__ = ("variant", "transcript_id_whitelist", "germline")
+    __slots__ = (
+        "variant",
+        "transcript_id_whitelist",
+        "germline",
+        "extra_orfs",
+        "annotator",
+        "raise_on_error",
+    )
 
-    def __init__(self, variant, transcript_id_whitelist=None, germline=None):
+    def __init__(
+        self,
+        variant,
+        transcript_id_whitelist=None,
+        germline=None,
+        *,
+        extra_orfs=None,
+        annotator=None,
+        raise_on_error=DEFAULT_RAISE_ON_ERROR,
+    ):
         self.variant = variant
         self.transcript_id_whitelist = transcript_id_whitelist
         self.germline = germline
+        self.extra_orfs = extra_orfs
+        self.annotator = annotator
+        self.raise_on_error = raise_on_error
 
     def __call__(self):
         kwargs = dict(
             variant=self.variant,
             transcript_id_whitelist=self.transcript_id_whitelist,
+            raise_on_error=self.raise_on_error,
         )
         if self.germline is not None:
             kwargs["germline"] = self.germline
+        if self.extra_orfs is not None:
+            kwargs["extra_orfs"] = self.extra_orfs
+        if self.annotator is not None:
+            kwargs["annotator"] = self.annotator
         return top_varcode_effect(**kwargs)
 
 
-def _assess_and_select(creator, variant, read_evidence, transcript_id_whitelist):
+def _assess_and_select(
+    creator,
+    variant,
+    read_evidence,
+    transcript_id_whitelist,
+    *,
+    raise_on_error=DEFAULT_RAISE_ON_ERROR,
+    precomputed_effects=None,
+):
     """Keep legacy injected list-only creators authoritative about their output.
 
     Standard creators assemble once. A caller that replaces either old list
@@ -101,7 +138,19 @@ def _assess_and_select(creator, variant, read_evidence, transcript_id_whitelist)
         return None, creator.sorted_protein_sequences_for_variant(
             variant=variant, read_evidence=read_evidence,
             transcript_id_whitelist=transcript_id_whitelist)
-    assessment = creator.assess_variant_reads(variant, read_evidence.alt_reads, transcript_id_whitelist)
+    assess_fn = getattr(creator.assess_variant_reads, "__func__", None)
+    if assess_fn is ProteinSequenceCreator.assess_variant_reads:
+        assessment = creator.assess_variant_reads(
+            variant,
+            read_evidence.alt_reads,
+            transcript_id_whitelist,
+            raise_on_error=raise_on_error,
+            precomputed_effects=precomputed_effects,
+        )
+    else:
+        assessment = creator.assess_variant_reads(
+            variant, read_evidence.alt_reads, transcript_id_whitelist
+        )
     return assessment, creator.protein_sequences_from_assessment(assessment)
 
 
@@ -226,19 +275,34 @@ def _run_phase1_for_variants(
     rna_source_name,
     library_counts=None,
     retain_rna_assessment=True,
+    dna_annotation_options=None,
+    precomputed_effects=None,
+    retain_varcode_effects=False,
+    defer_dna_effects=False,
 ):
     effective_sample_id = resolved_sample_id or "sample"
+    dna_opts = DNAAnnotationOptions.coerce(dna_annotation_options)
     chunk_variants = [v for _, v in indexed_variants]
     # Table exports need every DNA effect, including zero-ALT loci. With a
     # matched normal, long-transcript haplotype enumeration has a large
     # transient working set. Finish it before retaining the cohort's RNA.
     table_effects = {}
-    if germline_context is not None and not retain_rna_assessment:
+    if (
+        not defer_dna_effects
+        and precomputed_effects is None
+        and germline_context is not None
+        and not retain_rna_assessment
+    ):
         import gc
 
         table_effects = {
             i: top_varcode_effect(
-                variant=v, transcript_id_whitelist=transcript_id_whitelist, germline=germline_context,
+                variant=v,
+                transcript_id_whitelist=transcript_id_whitelist,
+                germline=germline_context,
+                extra_orfs=dna_opts.extra_orfs,
+                annotator=dna_opts.annotator,
+                raise_on_error=dna_opts.raise_on_error,
             )
             for i, v in indexed_variants
         }
@@ -251,7 +315,12 @@ def _run_phase1_for_variants(
     chunk_results = []
     for (orig_idx, _), (variant, read_evidence) in zip(indexed_variants, read_evidence_gen):
         assessment, protein_sequences = _assess_and_select(
-            protein_sequence_creator, variant, read_evidence, transcript_id_whitelist
+            protein_sequence_creator,
+            variant,
+            read_evidence,
+            transcript_id_whitelist,
+            raise_on_error=dna_opts.raise_on_error,
+            precomputed_effects=precomputed_effects,
         )
         # Table consumers never use the full assembly, including unselected
         # translations and unmatched RNA. Release it before the next locus
@@ -287,10 +356,32 @@ def _run_phase1_for_variants(
                 nc_inner["protein_candidates"] = enriched_cands
                 nc_orf_result = dict(nc_orf_result, result=nc_inner)
         predicted_effect_loader = None
-        if orig_idx in table_effects:
+        retained_effects = None
+        if defer_dna_effects:
+            predicted_effect = None
+        elif precomputed_effects is not None:
+            predicted_effect = top_varcode_effect(
+                variant=variant,
+                transcript_id_whitelist=transcript_id_whitelist,
+                germline=germline_context,
+                extra_orfs=dna_opts.extra_orfs,
+                annotator=dna_opts.annotator,
+                raise_on_error=dna_opts.raise_on_error,
+                precomputed_effects=precomputed_effects,
+            )
+            if retain_varcode_effects:
+                retained_effects = precomputed_effects.effects_for_variant(variant)
+        elif orig_idx in table_effects:
             predicted_effect = table_effects.pop(orig_idx)
         else:
-            predicted_effect_loader = _LazyPredictedEffect(variant, transcript_id_whitelist, germline_context)
+            predicted_effect_loader = _LazyPredictedEffect(
+                variant,
+                transcript_id_whitelist,
+                germline_context,
+                extra_orfs=dna_opts.extra_orfs,
+                annotator=dna_opts.annotator,
+                raise_on_error=dna_opts.raise_on_error,
+            )
             predicted_effect = None
             if read_evidence.alt_reads:
                 predicted_effect = predicted_effect_loader()
@@ -307,12 +398,14 @@ def _run_phase1_for_variants(
             library_ids=resolved_library_ids,
             library_counts=library_counts,
             _predicted_effect_loader=predicted_effect_loader,
+            varcode_effects=retained_effects,
         )
-        isovar_result = apply_filters(
-            isovar_result,
-            filter_thresholds=filter_thresholds,
-            filter_flags=filter_flags,
-        )
+        if not defer_dna_effects:
+            isovar_result = apply_filters(
+                isovar_result,
+                filter_thresholds=filter_thresholds,
+                filter_flags=filter_flags,
+            )
         chunk_results.append((orig_idx, isovar_result))
     return chunk_results
 
@@ -338,6 +431,8 @@ def _phase1_worker_entrypoint(payload):
         rna_source_name,
         library_counts,
         retain_rna_assessment,
+        raise_on_error,
+        defer_dna_effects,
     ) = payload
 
     genome = indexed_variants[0][1].genome if indexed_variants else None
@@ -377,6 +472,8 @@ def _phase1_worker_entrypoint(payload):
             rna_source_name=rna_source_name,
             library_counts=library_counts,
             retain_rna_assessment=retain_rna_assessment,
+            dna_annotation_options=DNAAnnotationOptions(raise_on_error=raise_on_error),
+            defer_dna_effects=defer_dna_effects,
         )
 
 
@@ -432,7 +529,12 @@ def run_isovar(
         retain_rna_assessment=True,
         normal_bam=None,
         normal_cram_reference=None,
-        source=None):
+        source=None,
+        dna_annotation_options=None,
+        dna_annotation=None,
+        output_varcode_effects=None,
+        output_phase_refined_effects=None,
+        retain_varcode_effects=False):
     """
     This is the main entrypoint into the Isovar library, which collects
     RNA reads supporting variants and translates their coding sequence
@@ -603,6 +705,30 @@ def run_isovar(
         variants) so RPM/FPM rates on ``N_total`` and ``N_aligned`` are
         available without rescanning the BAM/CRAM.
 
+    dna_annotation_options : DNAAnnotationOptions, mapping, or None
+        Resolved Varcode DNA annotation options (``extra_orfs``, ``annotator``,
+        ``raise_on_error``, ``input_settings``) applied consistently across
+        initial DNA annotation and any RNA-phase-refined reannotation.
+
+    dna_annotation : varcode.DNAAnnotation or None
+        Optional pre-computed unfiltered ``stage="input"`` Varcode annotation
+        reused directly for transcript selection without recomputing DNA
+        effects.
+
+    output_varcode_effects : str, os.PathLike, or None
+        Optional path to write the complete pre-selection Varcode
+        ``varcode.dna.v1`` JSON archive (including zero-ALT loci and failures)
+        via Varcode's shared writer.
+
+    output_phase_refined_effects : str, os.PathLike, or None
+        Optional path to write a separate ``stage="phase_refined"`` Varcode
+        ``varcode.dna.v1`` JSON archive evaluated with observed RNA phasing.
+
+    retain_varcode_effects : bool
+        When True, attach each variant's unfiltered original DNA
+        ``EffectCollection`` onto ``IsovarResult.varcode_effects`` (default
+        False to avoid eager retention for callers that do not need it).
+
     Returns
     -------
     list of IsovarResult
@@ -610,6 +736,84 @@ def run_isovar(
         in input order. `sorted_protein_sequences` is empty if no sequences
         could be determined.
     """
+    results, _, _ = execute_isovar_run(
+        variants=variants,
+        alignment_file=alignment_file,
+        transcript_id_whitelist=transcript_id_whitelist,
+        read_collector=read_collector,
+        protein_sequence_creator=protein_sequence_creator,
+        filter_thresholds=filter_thresholds,
+        filter_flags=filter_flags,
+        min_shared_fragments_for_phasing=min_shared_fragments_for_phasing,
+        decompression_threads=decompression_threads,
+        germline_variants=germline_variants,
+        phasing_error_rate=phasing_error_rate,
+        max_p_value_for_phasing=max_p_value_for_phasing,
+        phasing_error_rates=phasing_error_rates,
+        nc_orf_catalog=nc_orf_catalog,
+        sv_variants=sv_variants,
+        sv_source_profile=sv_source_profile,
+        sv_genome=sv_genome,
+        sv_options=sv_options,
+        sample_id=sample_id,
+        library_ids=library_ids,
+        num_workers=num_workers,
+        reference_filename=reference_filename,
+        library_counts=library_counts,
+        germline_window_bp=germline_window_bp,
+        germline_overlap=germline_overlap,
+        retain_rna_assessment=retain_rna_assessment,
+        normal_bam=normal_bam,
+        normal_cram_reference=normal_cram_reference,
+        source=source,
+        dna_annotation_options=dna_annotation_options,
+        dna_annotation=dna_annotation,
+        output_varcode_effects=output_varcode_effects,
+        output_phase_refined_effects=output_phase_refined_effects,
+        retain_varcode_effects=retain_varcode_effects,
+        capture_dna_annotation=False,
+    )
+    return results
+
+
+def execute_isovar_run(
+        *,
+        variants,
+        alignment_file,
+        transcript_id_whitelist=None,
+        read_collector=None,
+        protein_sequence_creator=None,
+        filter_thresholds=None,
+        filter_flags=None,
+        min_shared_fragments_for_phasing=MIN_SHARED_FRAGMENTS_FOR_PHASING,
+        decompression_threads=NUM_RNA_DECOMPRESSION_THREADS,
+        germline_variants=None,
+        phasing_error_rate=PHASING_ERROR_RATE,
+        max_p_value_for_phasing=MAX_P_VALUE_FOR_PHASING,
+        phasing_error_rates=None,
+        nc_orf_catalog=DEFAULT_NC_ORF_CATALOG,
+        sv_variants=None,
+        sv_source_profile=DEFAULT_SV_SOURCE_PROFILE,
+        sv_genome=None,
+        sv_options=None,
+        sample_id=None,
+        library_ids=None,
+        num_workers=DEFAULT_NUM_WORKERS,
+        reference_filename=None,
+        library_counts=None,
+        germline_window_bp=DEFAULT_GERMLINE_WINDOW_BP,
+        germline_overlap=DEFAULT_GERMLINE_OVERLAP,
+        retain_rna_assessment=True,
+        normal_bam=None,
+        normal_cram_reference=None,
+        source=None,
+        dna_annotation_options=None,
+        dna_annotation=None,
+        output_varcode_effects=None,
+        output_phase_refined_effects=None,
+        retain_varcode_effects=False,
+        capture_dna_annotation=False):
+    """Execute one Isovar run and return ``(results, dna_annotation, phase_refined_annotation)``."""
     validate_phasing_rates(phasing_error_rate, max_p_value_for_phasing)
     phasing_error_rates = validate_locus_error_rates(phasing_error_rates)
     if isinstance(num_workers, bool) or not isinstance(num_workers, int) or num_workers < 1:
@@ -681,6 +885,44 @@ def run_isovar(
     for variant in germline_variants:
         require_literal_variant(variant)
     known_variants = KnownVariants(somatic=small_variants, germline=germline_variants)
+
+    dna_opts = DNAAnnotationOptions.coerce(dna_annotation_options).with_prepared_extra_orfs()
+    if isinstance(variants, VariantCollection) and not extra_sv_nominations:
+        all_dna_variants = variants
+    else:
+        base_variants = list(variants) if isinstance(variants, VariantCollection) else list(all_primary_variants)
+        all_dna_variants = VariantCollection([*base_variants, *(n.variant for n in extra_sv_nominations)])
+
+    need_complete_dna = (
+        dna_annotation is not None
+        or output_varcode_effects is not None
+        or retain_varcode_effects
+        or capture_dna_annotation
+    )
+    if dna_annotation is not None:
+        if not isinstance(dna_annotation, DNAAnnotation):
+            raise TypeError(
+                f"dna_annotation must be a varcode.DNAAnnotation or None, got {type(dna_annotation).__name__}"
+            )
+        resolved_dna_annotation = dna_annotation
+        if output_varcode_effects is not None:
+            Path(output_varcode_effects).write_text(resolved_dna_annotation.to_json())
+    elif need_complete_dna:
+        resolved_dna_annotation = annotate_input_dna_effects(
+            all_dna_variants,
+            options=dna_opts,
+            germline=germline_context,
+            stage="input",
+            nc_orf_catalog=nc_orf_catalog,
+            output_effects_json=output_varcode_effects,
+        )
+    else:
+        resolved_dna_annotation = None
+
+    precomputed_dna_effects = (
+        resolved_dna_annotation.effects if resolved_dna_annotation is not None else None
+    )
+    phase_refined_annotation = None
 
     from .sample_manifest import PooledAlignmentFiles, SampleGroup
 
@@ -835,6 +1077,11 @@ def run_isovar(
                     "(estimated 4 GiB per worker plus 1 GiB for the parent).", requested, workers)
             chunks = _partition_indexed_variants(small_variants, workers)
             if len(chunks) > 1:
+                defer_in_workers = (
+                    precomputed_dna_effects is not None
+                    or dna_opts.extra_orfs is not None
+                    or dna_opts.annotator is not None
+                )
                 payloads = [
                     (
                         chunk,
@@ -853,6 +1100,8 @@ def run_isovar(
                         rna_source_name,
                         library_counts,
                         retain_rna_assessment,
+                        dna_opts.raise_on_error,
+                        defer_in_workers,
                     )
                     for chunk in chunks
                 ]
@@ -874,6 +1123,49 @@ def run_isovar(
                             ordered_pairs.extend(chunk_pairs)
                     ordered_pairs.sort(key=lambda item: item[0])
                     results = [res for _, res in ordered_pairs]
+                    if defer_in_workers:
+                        completed_results = []
+                        for res in results:
+                            retained = None
+                            if precomputed_dna_effects is not None:
+                                effect = top_varcode_effect(
+                                    variant=res.variant,
+                                    transcript_id_whitelist=transcript_id_whitelist,
+                                    germline=germline_context,
+                                    extra_orfs=dna_opts.extra_orfs,
+                                    annotator=dna_opts.annotator,
+                                    raise_on_error=dna_opts.raise_on_error,
+                                    precomputed_effects=precomputed_dna_effects,
+                                )
+                                loader = None
+                                if retain_varcode_effects:
+                                    retained = precomputed_dna_effects.effects_for_variant(res.variant)
+                            else:
+                                loader = _LazyPredictedEffect(
+                                    res.variant,
+                                    transcript_id_whitelist,
+                                    germline_context,
+                                    extra_orfs=dna_opts.extra_orfs,
+                                    annotator=dna_opts.annotator,
+                                    raise_on_error=dna_opts.raise_on_error,
+                                )
+                                effect = None
+                                if res.read_evidence.alt_reads:
+                                    effect = loader()
+                                    loader = None
+                            updated = res.clone_with_updates(
+                                predicted_effect=effect,
+                                _predicted_effect_loader=loader,
+                                varcode_effects=retained,
+                            )
+                            completed_results.append(
+                                apply_filters(
+                                    updated,
+                                    filter_thresholds=filter_thresholds,
+                                    filter_flags=filter_flags,
+                                )
+                            )
+                        results = completed_results
 
         if results is None:
             resolved_nc_catalog, resolved_nc_index = resolve_nc_orf_catalog(
@@ -895,8 +1187,12 @@ def run_isovar(
                 rna_source_name=rna_source_name,
                 library_counts=library_counts,
                 retain_rna_assessment=retain_rna_assessment,
+                dna_annotation_options=dna_opts,
+                precomputed_effects=precomputed_dna_effects,
+                retain_varcode_effects=retain_varcode_effects,
             )
             results = [res for _, res in ordered_pairs]
+        refined_effects = {}
         if results:
             if germline_variants:
                 results = [
@@ -912,16 +1208,33 @@ def run_isovar(
             refined_effects = refine_predicted_effects_with_phasing(
                 results,
                 transcript_id_whitelist=transcript_id_whitelist,
-                germline=germline_context)
+                germline=germline_context,
+                extra_orfs=dna_opts.extra_orfs,
+                annotator=dna_opts.annotator,
+                raise_on_error=dna_opts.raise_on_error)
             if refined_effects:
                 results = [
                     apply_filters(
-                        result.clone_with_updates(predicted_effect=refined_effects[result.variant]),
+                        result.clone_with_updates(
+                            predicted_effect=refined_effects[result.variant],
+                            dna_predicted_effect=result.original_dna_predicted_effect,
+                        ),
                         filter_thresholds=filter_thresholds,
                         filter_flags=filter_flags)
                     if result.variant in refined_effects else result
                     for result in results
                 ]
+        if output_phase_refined_effects is not None or (
+            capture_dna_annotation and refined_effects
+        ):
+            phase_refined_annotation = annotate_phase_refined_dna_effects(
+                all_dna_variants,
+                results,
+                options=dna_opts,
+                germline=germline_context,
+                nc_orf_catalog=nc_orf_catalog,
+                output_effects_json=output_phase_refined_effects,
+            )
         nomination_info = {n.variant: n.vcf_info for n in nominations if n.vcf_info}
         pooled = isinstance(alignment_file, PooledAlignmentFiles)
         local_by_variant = {r.variant: r for r in results}
@@ -958,6 +1271,9 @@ def run_isovar(
                 source=rna_source_name,
                 sv_options=sv_options,
                 local_evidence={v: r.read_evidence for v, r in local_for_junctions.items()},
+                precomputed_effects=precomputed_dna_effects,
+                dna_annotation_options=dna_opts,
+                retain_varcode_effects=retain_varcode_effects,
             )
             if (
                 resolved_sample_id is not None
@@ -1012,4 +1328,4 @@ def run_isovar(
                 )
                 for result in results
             ]
-        return results
+        return results, resolved_dna_annotation, phase_refined_annotation
