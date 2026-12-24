@@ -20,12 +20,56 @@ if TYPE_CHECKING:
 
 
 AssemblyMode = Literal["configured", "read_contexts"]
+AssemblyRoute = Literal[
+    "overlap_assembly",
+    "direct_read_contexts_disabled",
+    "direct_read_contexts_high_depth",
+    "not_assessed",
+]
 AssemblyState = Literal["assembled", "no_alt_reads", "no_retained_rna"]
 FrameState = Literal[
     "rna_frame_candidates", "no_alt_reads", "no_coding_reference_context",
     "no_reference_path_compatible_reads", "no_retained_compatible_rna",
     "no_retained_rna_frame_match",
 ]
+DEFAULT_MAX_ALT_OBSERVATIONS_FOR_OVERLAP_ASSEMBLY = 750
+
+
+def resolve_assembly_route(
+    n_alt_reads: int,
+    *,
+    variant_sequence_assembly: bool = True,
+    max_alt_observations_for_overlap_assembly: int = DEFAULT_MAX_ALT_OBSERVATIONS_FOR_OVERLAP_ASSEMBLY,
+    assessed: bool = True,
+) -> tuple[AssemblyMode, AssemblyRoute]:
+    """Resolve effective ``(assembly_mode, assembly_route)`` from settings and assessment state.
+
+    Parameters
+    ----------
+    n_alt_reads : int
+        Number of alternate-supporting read observations at this locus.
+    variant_sequence_assembly : bool
+        Whether overlap assembly is enabled in the configured settings.
+    max_alt_observations_for_overlap_assembly : int
+        Depth ceiling above which overlap assembly switches to direct read contexts.
+    assessed : bool
+        Whether local RNA assembly was actually assessed for this branch.
+
+    Returns
+    -------
+    tuple of (AssemblyMode, AssemblyRoute)
+        ``assembly_mode`` to pass to ``assess_variant_reads`` (``"configured"``
+        or ``"read_contexts"``) and the provenance ``assembly_route``:
+        ``"not_assessed"``, ``"direct_read_contexts_disabled"``,
+        ``"direct_read_contexts_high_depth"``, or ``"overlap_assembly"``.
+    """
+    if not assessed:
+        return "configured", "not_assessed"
+    if not variant_sequence_assembly:
+        return "configured", "direct_read_contexts_disabled"
+    if n_alt_reads > max_alt_observations_for_overlap_assembly:
+        return "read_contexts", "direct_read_contexts_high_depth"
+    return "configured", "overlap_assembly"
 
 
 @dataclass(frozen=True)

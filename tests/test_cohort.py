@@ -192,3 +192,108 @@ def test_unavailable_additional_source_does_not_require_missing_inputs(tmp_path,
     write_json(path, manifest)
     with pytest.raises(ValueError, match='different samples'):
         run_cohort(path, tmp_path / 'out', render=False)
+
+
+def test_cohort_and_evidence_report_record_effective_assembly_route(tmp_path):
+    """#940: distinguish configured overlap assembly, disabled assembly, high-depth override, and unassessed branches."""
+    import pysam
+    from varcode import Variant
+
+    from isovar import ProteinSequenceCreator, ReadCollector, resolve_assembly_route
+    from isovar.cli.isovar_evidence_report import collect
+
+    # Unit matrix for resolve_assembly_route
+    assert resolve_assembly_route(0, variant_sequence_assembly=True, assessed=False) == ("configured", "not_assessed")
+    assert resolve_assembly_route(10, variant_sequence_assembly=False, assessed=True) == (
+        "configured", "direct_read_contexts_disabled"
+    )
+    assert resolve_assembly_route(10, variant_sequence_assembly=True, max_alt_observations_for_overlap_assembly=5, assessed=True) == (
+        "read_contexts", "direct_read_contexts_high_depth"
+    )
+    assert resolve_assembly_route(10, variant_sequence_assembly=True, max_alt_observations_for_overlap_assembly=750, assessed=True) == (
+        "configured", "overlap_assembly"
+    )
+
+    # Real-read COLO829 regression matching #940
+    bam = Path(data_path("data/colo829_whole_run/SRR8615617.all_sites.grch38.bam"))
+    calls = tmp_path / "calls.json"
+    write_json(calls, [dict(contig="14", start=92811641, ref="GAGA", alt="G")])
+    source = dict(sample_id="COLO829", source_id="original", bam="bam")
+    files = dict(calls=calls, bam=bam)
+
+    # 1. Disabled overlap assembly + nc_orf_catalog='none'
+    disabled_task = dict(
+        variants="calls",
+        ensembl_release=87,
+        nc_orf_catalog="none",
+        protein_settings=dict(
+            protein_sequence_length=33,
+            protein_sequence_preference="support",
+            variant_sequence_assembly=False,
+        ),
+    )
+    out_disabled = tmp_path / "disabled"
+    receipt = run_small_variant_source(disabled_task, source, files, out_disabled)
+    assert receipt["status"] == "completed"
+    with gzip.open(out_disabled / receipt["results"], "rt") as stream:
+        (row_disabled,) = [json.loads(line) for line in stream]
+    assert row_disabled["status"] == "assessed"
+    assert row_disabled["assembly_route"] == "direct_read_contexts_disabled"
+    assert row_disabled["protein_hypotheses"]["events"][0]["protein_sequence_settings"]["variant_sequence_assembly"] is False
+    assert row_disabled["nc_orfs"]["status"] == "not_assessed"
+    assert row_disabled["nc_orfs"]["assembly_route"] == "not_assessed"
+
+    # 2. High-depth override when overlap assembly is enabled but depth exceeds threshold
+    dense_task = dict(
+        variants="calls",
+        ensembl_release=87,
+        nc_orf_catalog="none",
+        max_alt_observations_for_overlap_assembly=1,
+        protein_settings=dict(
+            protein_sequence_length=33,
+            protein_sequence_preference="support",
+            variant_sequence_assembly=True,
+        ),
+    )
+    out_dense = tmp_path / "dense"
+    receipt_dense = run_small_variant_source(dense_task, source, files, out_dense)
+    with gzip.open(out_dense / receipt_dense["results"], "rt") as stream:
+        (row_dense,) = [json.loads(line) for line in stream]
+    assert row_dense["assembly_route"] == "direct_read_contexts_high_depth"
+    assert row_dense["nc_orfs"]["assembly_route"] == "not_assessed"
+
+    # 3. Configured overlap assembly
+    enabled_task = dict(
+        variants="calls",
+        ensembl_release=87,
+        nc_orf_catalog="none",
+        protein_settings=dict(
+            protein_sequence_length=33,
+            protein_sequence_preference="support",
+            variant_sequence_assembly=True,
+        ),
+    )
+    out_enabled = tmp_path / "enabled"
+    receipt_enabled = run_small_variant_source(enabled_task, source, files, out_enabled)
+    with gzip.open(out_enabled / receipt_enabled["results"], "rt") as stream:
+        (row_enabled,) = [json.loads(line) for line in stream]
+    assert row_enabled["assembly_route"] == "overlap_assembly"
+    assert row_enabled["protein_hypotheses"]["events"][0]["protein_sequence_settings"]["variant_sequence_assembly"] is True
+    assert row_enabled["nc_orfs"]["assembly_route"] == "not_assessed"
+
+    # 4. evidence-report reuses the same decision
+    variant = Variant("14", 92811641, "GAGA", "G", genome=87)
+    with pysam.AlignmentFile(bam) as handle:
+        calls_disabled, _, _ = collect(
+            [variant], handle, ReadCollector(),
+            ProteinSequenceCreator(variant_sequence_assembly=False),
+            sample_id="COLO829", source="original",
+        )
+        calls_enabled, _, _ = collect(
+            [variant], handle, ReadCollector(),
+            ProteinSequenceCreator(variant_sequence_assembly=True),
+            sample_id="COLO829", source="original",
+        )
+    assert calls_disabled[0]["assembly_route"] == "direct_read_contexts_disabled"
+    assert calls_enabled[0]["assembly_route"] == "overlap_assembly"
+

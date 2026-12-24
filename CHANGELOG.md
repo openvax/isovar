@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.32.3
+
+- Add shared `resolve_assembly_route` (`isovar.variant_read_assessment`) used by both `isovar.cohort` and `isovar evidence-report` so exported `assembly_route` provenance accurately distinguishes `overlap_assembly`, `direct_read_contexts_disabled`, `direct_read_contexts_high_depth`, and `not_assessed` for canonical variants and ncORF branches (#940).
+
 ## 2.32.2
 
 - Make `isovar allele-counts` validate and apply `--min-base-quality` and forward `--cram-reference` consistently across direct BAM, `--sample-manifest`, `--rna-multiple-samples`, and `--rna-combine-alignment-files` modes while preserving explicit per-library manifest CRAM references (#926).

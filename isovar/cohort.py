@@ -41,6 +41,10 @@ from .protein_hypotheses import export_protein_hypotheses
 from .protein_reporting import protein_comparison_status
 from .protein_sequence_creator import ProteinSequenceCreator
 from .read_collector import ReadCollector
+from .variant_read_assessment import (
+    DEFAULT_MAX_ALT_OBSERVATIONS_FOR_OVERLAP_ASSEMBLY,
+    resolve_assembly_route,
+)
 from .read_end_profiles import read_end_profile_file_id
 from .rna_evidence import canonical_json, content_identifier, input_sample_id
 from .sv_rna_audit import run_sv_rna_audit
@@ -286,8 +290,13 @@ def _evaluate(variant, nomination, bam, source, collector, creator, catalog, ind
     evidence = collector.read_evidence_for_variant(variant, bam)
     effects = variant.effects()
     effect = effects.top_priority_effect() if effects else None
-    dense = len(evidence.alt_reads) > dense_limit
-    assembly_mode = "read_contexts" if dense else "configured"
+    n_alt = len(evidence.alt_reads)
+    assembly_mode, assembly_route = resolve_assembly_route(
+        n_alt,
+        variant_sequence_assembly=bool(creator.variant_sequence_assembly),
+        max_alt_observations_for_overlap_assembly=dense_limit,
+        assessed=n_alt > 0,
+    )
     assessment = creator.assess_variant_reads(variant, evidence.alt_reads, assembly_mode=assembly_mode)
     products = creator.protein_sequences_from_assessment(assessment)
     products = [protein.with_known_variants(known) for protein in products]
@@ -311,7 +320,13 @@ def _evaluate(variant, nomination, bam, source, collector, creator, catalog, ind
     annotation = variant_effect_summary(variant, effects)
     nc = _nc_orfs(variant, evidence, catalog, index, creator, source["sample_id"], source["source_id"],
                   assembly_mode=assembly_mode, known_variants=known)
-    nc["assembly_route"] = "direct_read_contexts_high_depth" if dense else "overlap_assembly"
+    nc_assessed = nc.get("status") == "assessed" and nc.get("result") is not None
+    _, nc["assembly_route"] = resolve_assembly_route(
+        n_alt,
+        variant_sequence_assembly=bool(creator.variant_sequence_assembly),
+        max_alt_observations_for_overlap_assembly=dense_limit,
+        assessed=nc_assessed,
+    )
     return dict(status="assessed", nomination=nomination, category=annotation["category"],
                 annotation=annotation, gene_names=gene_names,
                 igv=f"{contig}:{variant.original_start}-"
@@ -319,7 +334,7 @@ def _evaluate(variant, nomination, bam, source, collector, creator, catalog, ind
                 raw_alignment_overlap_when_no_allele=raw,
                 exon_overlap=overlaps_exon(variant.genome, variant.contig, variant.original_start,
                                           variant.original_ref, variant.original_alt),
-                assembly_route="direct_read_contexts_high_depth" if dense else "overlap_assembly",
+                assembly_route=assembly_route,
                 protein_hypotheses=export, nc_orfs=nc)
 
 
@@ -400,7 +415,10 @@ def run_small_variant_source(task, source, files, output, *, resume=False):
                     continue
                 try:
                     row = _evaluate(variant, nomination, bam, source, collector, creator, catalog, index, known,
-                                    task.get("max_alt_observations_for_overlap_assembly", 750))
+                                    task.get(
+                                        "max_alt_observations_for_overlap_assembly",
+                                        DEFAULT_MAX_ALT_OBSERVATIONS_FOR_OVERLAP_ASSEMBLY,
+                                    ))
                 except UnresolvedContigError as error:
                     row = dict(status="unresolved_chromosome", nomination=nomination,
                                message=str(error), contig_resolution=error.to_dict())
