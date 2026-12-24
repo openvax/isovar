@@ -186,11 +186,12 @@ def validate_unique_pooled_sources(
     """
     seen: dict[tuple[Any, ...], tuple[str, str]] = {}
     for lib_id, path, alignment_file in entries:
-        label = (
+        raw_label = (
             os.fspath(path)
             if path is not None
-            else str(getattr(alignment_file, "filename", None) or lib_id)
+            else getattr(alignment_file, "filename", None) or lib_id
         )
+        label = os.fsdecode(raw_label) if isinstance(raw_label, (bytes, os.PathLike)) else str(raw_label)
         for key in alignment_source_identities(path=path, alignment_file=alignment_file):
             previous = seen.get(key)
             if previous is not None:
