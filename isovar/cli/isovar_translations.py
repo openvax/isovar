@@ -29,9 +29,6 @@ def make_parser(prog=None):
     )
 
 
-parser = make_parser()
-
-
 def translations_generator_from_args(args):
     """
     Given parsed commandline arguments, returns a generator whose elements

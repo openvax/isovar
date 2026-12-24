@@ -205,12 +205,12 @@ def test_variant_sequences_cli_uses_length_ladder_by_default(monkeypatch):
     evidence = ReadEvidence(50, "A", "G", ref_reads=[], alt_reads=reads, other_reads=[])
     monkeypatch.setattr(cli_vs, "read_evidence_generator_from_args", lambda args: [(variant, evidence)])
 
-    ladder_args = cli_vs.parser.parse_args(["--bam", "unused.bam"])
+    ladder_args = cli_vs.make_parser().parse_args(["--bam", "unused.bam"])
     ladder_df = cli_vs.variant_sequences_dataframe_from_args(ladder_args)
     assert len(ladder_df) >= 1
     assert any(seq in (core_left + "G" + core_right) and len(seq) == 62 for seq in ladder_df["sequence"])
 
-    fixed_args = cli_vs.parser.parse_args(["--bam", "unused.bam", "--variant-sequence-length", "90"])
+    fixed_args = cli_vs.make_parser().parse_args(["--bam", "unused.bam", "--variant-sequence-length", "90"])
     fixed_df = cli_vs.variant_sequences_dataframe_from_args(fixed_args)
     assert fixed_df.empty
 

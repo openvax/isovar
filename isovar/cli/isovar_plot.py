@@ -32,8 +32,6 @@ from .validation import (
     variant_collection_from_args,
 )
 
-# Lazily resolved on first use; kept as a module attribute for test monkeypatching.
-save_variant_figures = None
 
 def make_parser(prog=None):
     p = make_translation_arg_parser(
@@ -65,9 +63,6 @@ def make_parser(prog=None):
     return p
 
 
-parser = make_parser()
-
-
 def run(args=None, *, prog=None):
     command_parser = make_parser(prog)
     args = command_parser.parse_args(sys.argv[1:] if args is None else args)
@@ -95,11 +90,11 @@ def run(args=None, *, prog=None):
     creator_kwargs = protein_sequence_creator_kwargs_from_args(args)
     if args.all_proteins:
         creator_kwargs["max_protein_sequences_per_variant"] = None
-    from ..visualization import collect_visualization_data, timestamped_run_directory
-
-    saver = save_variant_figures
-    if saver is None:
-        from ..visualization import save_variant_figures as saver
+    from ..visualization import (
+        collect_visualization_data,
+        save_variant_figures,
+        timestamped_run_directory,
+    )
 
     data = collect_visualization_data(
         variant, evidence, creator_kwargs=creator_kwargs,
@@ -122,7 +117,7 @@ def run(args=None, *, prog=None):
             {group: asdict(profile) for group, profile in collector.read_end_profile.items()}
             if isinstance(collector.read_end_profile, Mapping) else
             asdict(collector.read_end_profile) if collector.read_end_profile is not None else None))
-    directory = saver(data, timestamped_run_directory(args.output_dir),
+    directory = save_variant_figures(data, timestamped_run_directory(args.output_dir),
                       view=args.view, max_rows=args.max_rows, dpi=args.dpi)
     if args.all_proteins:
         from ..protein_comparison import save_protein_comparison

@@ -20,8 +20,6 @@ from argparse import ArgumentTypeError
 import logging
 import os
 
-_varcode_variant_collection_from_args = None
-
 logger = logging.getLogger(__name__)
 
 
@@ -59,11 +57,10 @@ def variant_collection_from_args(args, *, allow_structural=False):
     Commands that support unified SV-RNA reconstruction (``isovar run``,
     ``isovar protein-sequences``) pass ``allow_structural=True``.
     """
-    loader = _varcode_variant_collection_from_args
-    if loader is None:
-        from varcode.cli import variant_collection_from_args as loader
+    from varcode.cli import variant_collection_from_args as load_varcode_variants
+
     try:
-        variants = loader(args)
+        variants = load_varcode_variants(args)
     except (OSError, ValueError) as error:
         message = str(error)
         if "genome" in message.lower() and "--genome" not in message:

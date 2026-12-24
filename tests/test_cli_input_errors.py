@@ -69,10 +69,10 @@ def test_genome_release_assembly_conflict_is_a_usage_error(capsys, tmp_path):
 @pytest.mark.parametrize("genome", ["GRCh38:93", "GRCh38.93"])
 def test_genome_can_choose_an_ensembl_release(genome):
     # Previously these silently gave the most recent release (#122).
-    from isovar.cli.isovar_allele_counts import parser
+    from isovar.cli.isovar_allele_counts import make_parser
     from isovar.cli.validation import variant_collection_from_args
 
-    args = parser.parse_args(["--variant", "chr9", "82927102", "G", "T", "--bam", BAM, "--genome", genome])
+    args = make_parser().parse_args(["--variant", "chr9", "82927102", "G", "T", "--bam", BAM, "--genome", genome])
     assert {v.genome.release for v in variant_collection_from_args(args)} == {93}
 
 

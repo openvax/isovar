@@ -236,12 +236,13 @@ def test_cryptic_splice_must_include_the_start_intron(strand, start_position, pr
 def test_cli_passes_inclusion_gates_to_reconstruction(tmp_path, monkeypatch, options, expected):
     from contextlib import nullcontext
 
+    from isovar import sv_rna
     from isovar.cli import isovar_sv_rna
     seen = {}
     event = tmp_path / "input.json"
     event.write_text("{}")
-    monkeypatch.setattr(isovar_sv_rna, "sv_rna_input_from_dict", lambda value: {})
+    monkeypatch.setattr(sv_rna, "sv_rna_input_from_dict", lambda value: {})
     monkeypatch.setattr(isovar_sv_rna, "alignment_file_from_args", lambda options: nullcontext(None))
-    monkeypatch.setattr(isovar_sv_rna, "reconstruct_sv_rna", lambda *args, **kwargs: seen.update(kwargs) or {})
+    monkeypatch.setattr(sv_rna, "reconstruct_sv_rna", lambda *args, **kwargs: seen.update(kwargs) or {})
     isovar_sv_rna.run(["--input", str(event), "--bam", "rna.bam", "--output", str(tmp_path / "out.json")] + options)
     assert {key: seen[key] for key in expected} == expected

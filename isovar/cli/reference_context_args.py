@@ -16,10 +16,6 @@ from ..default_parameters import REFERENCE_CONTEXT_SIZE
 from .help import HelpArgumentParser
 from .validation import positive_int, variant_collection_from_args
 
-# Lazily resolved on first use; kept as module attributes for test monkeypatching.
-reference_contexts_generator = None
-variants_to_reference_contexts_dataframe = None
-
 
 def add_reference_context_args(parser):
     """
@@ -59,15 +55,11 @@ def reference_contexts_dataframe_from_args(args):
     Generate a DataFrame for variants and their associated reference contexts
     loaded based on parsed commandline arguments.
     """
-    generator_fn = reference_contexts_generator
-    if generator_fn is None:
-        from ..reference_context_helpers import reference_contexts_generator as generator_fn
-    to_dataframe_fn = variants_to_reference_contexts_dataframe
-    if to_dataframe_fn is None:
-        from ..dataframe_helpers import variants_to_reference_contexts_dataframe as to_dataframe_fn
+    from ..dataframe_helpers import variants_to_reference_contexts_dataframe
+    from ..reference_context_helpers import reference_contexts_generator
 
     variants = variant_collection_from_args(args)
-    reference_context_gen = generator_fn(
+    reference_context_gen = reference_contexts_generator(
         variants=variants,
         context_size=args.reference_context_size)
-    return to_dataframe_fn(reference_context_gen)
+    return variants_to_reference_contexts_dataframe(reference_context_gen)

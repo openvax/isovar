@@ -26,8 +26,5 @@ def make_parser(prog=None):
     )
 
 
-parser = make_parser()
-
-
 def run(args=None, *, prog=None):
     run_dataframe_command(make_parser(prog), variant_reads_dataframe_from_args, args)

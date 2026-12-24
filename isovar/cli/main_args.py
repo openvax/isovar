@@ -39,9 +39,6 @@ from .validation import (
     variant_collection_from_args,
 )
 
-# Lazily resolved on first use; kept as a module attribute for test monkeypatching.
-run_isovar = None
-
 
 def _defer_defaults(parser, names):
     """Keep upstream help while distinguishing omission from explicit defaults."""
@@ -310,9 +307,7 @@ def run_isovar_from_parsed_args(args, *, alignment_file=None, read_collector=Non
     """
     Extract parameters from parsed arguments and use them to run Isovar
     """
-    runner = run_isovar
-    if runner is None:
-        from ..main import run_isovar as runner
+    from ..main import run_isovar
 
     if read_collector is None:
         read_collector = read_collector_from_args(args)
@@ -366,7 +361,7 @@ def run_isovar_from_parsed_args(args, *, alignment_file=None, read_collector=Non
         extra["dna_annotation_options"] = dna_options
     if output_varcode_effects is not None:
         extra["output_varcode_effects"] = output_varcode_effects
-    return runner(
+    return run_isovar(
         variants=variants,
         alignment_file=alignment_file,
         read_collector=read_collector,

@@ -92,6 +92,7 @@ def test_unlinked_translation_cannot_validate_an_event(relation):
 def test_cli_comparison_and_shared_orf_export_agree(tmp_path, monkeypatch):
     import json
     from contextlib import nullcontext
+    from isovar import sv_rna
     from isovar.cli import isovar_sv_rna
     from tests.test_sv_rna_orf_export import reconstruction
 
@@ -103,9 +104,9 @@ def test_cli_comparison_and_shared_orf_export_agree(tmp_path, monkeypatch):
     event, predicted, output = (tmp_path / name for name in ("input.json", "predictions.json", "result.json"))
     event.write_text("{}")
     predicted.write_text(json.dumps(predictions))
-    monkeypatch.setattr(isovar_sv_rna, "sv_rna_input_from_dict", lambda value: {})
+    monkeypatch.setattr(sv_rna, "sv_rna_input_from_dict", lambda value: {})
     monkeypatch.setattr(isovar_sv_rna, "alignment_file_from_args", lambda options: nullcontext(None))
-    monkeypatch.setattr(isovar_sv_rna, "reconstruct_sv_rna", lambda *args, **kwargs: result)
+    monkeypatch.setattr(sv_rna, "reconstruct_sv_rna", lambda *args, **kwargs: result)
     isovar_sv_rna.run(["--input", str(event), "--bam", "original.bam", "--output", str(output),
                        "--predictions", str(predicted), "--orf-output-prefix", str(tmp_path / "orfs")])
     row, = json.loads(output.read_text())["prediction_comparison"]["hypotheses"]

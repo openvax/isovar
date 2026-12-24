@@ -35,10 +35,6 @@ from .help import HelpArgumentParser
 from .input_args import add_library_cache_arg
 from .validation import CommandInputError, non_negative_int, positive_int, variant_collection_from_args
 
-# Lazily resolved on first use; kept as module attributes for test monkeypatching.
-AlignmentFile = None
-allele_counts_dataframe = None
-
 
 def read_end_profile_argument(filename):
     """Report explicit profile errors as argument errors, not tracebacks."""
@@ -357,11 +353,10 @@ def add_rna_path_args(parser):
 @contextmanager
 def rna_path_context(args, *, reference_name=None):
     """Open one CLI input and optional reusable index under its effective policy."""
+    from pysam import AlignmentFile
+
     from ..alignment_open import open_alignment_file
 
-    alignment_file_cls = AlignmentFile
-    if alignment_file_cls is None:
-        from pysam import AlignmentFile as alignment_file_cls
     collector = read_collector_from_args(args)
     ref_fasta = cram_reference_from_args(args)
     with ExitStack() as contexts:
@@ -369,7 +364,7 @@ def rna_path_context(args, *, reference_name=None):
             args.bam,
             reference_filename=ref_fasta,
             threads=args.num_rna_decompression_threads,
-            alignment_file_cls=alignment_file_cls))
+            alignment_file_cls=AlignmentFile))
         library = None
         if args.library_cache:
             from ..rna_library import prepare_rna_library
@@ -429,18 +424,17 @@ def alignment_file_from_args(args, *, genome=None):
 
     Raises CommandInputError if it is missing, unreadable, SAM or unindexed.
     """
+    from pysam import AlignmentFile
+
     from ..alignment_open import open_alignment_file
 
-    alignment_file_cls = AlignmentFile
-    if alignment_file_cls is None:
-        from pysam import AlignmentFile as alignment_file_cls
     ref_fasta = cram_reference_from_args(args, genome=genome)
     try:
         alignment_file = open_alignment_file(
             args.bam,
             threads=args.num_rna_decompression_threads,
             reference_filename=ref_fasta,
-            alignment_file_cls=alignment_file_cls)
+            alignment_file_cls=AlignmentFile)
     except (OSError, ValueError) as error:
         raise CommandInputError("Cannot open alignment file %s: %s" % (args.bam, error)) from error
     if not (alignment_file.is_bam or alignment_file.is_cram):
@@ -551,10 +545,9 @@ def allele_counts_dataframe_from_args(args):
                     evidence.append(dict(alleles={allele: dict(base_quality=quality.quality_support(
                         getattr(read_evidence, allele + "_reads"), store_sets=False)) for allele in ALLELES}))
                 yield variant, read_evidence
-        to_dataframe = allele_counts_dataframe
-        if to_dataframe is None:
-            from ..dataframe_helpers import allele_counts_dataframe as to_dataframe
-        df = to_dataframe(pairs())
+        from ..dataframe_helpers import allele_counts_dataframe
+
+        df = allele_counts_dataframe(pairs())
     if cell_labels:
         warn_if_unlabelled(support for e in evidence for support in e["alleles"].values())
         for allele in ALLELES:

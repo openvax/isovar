@@ -121,6 +121,7 @@ def test_main_keeps_public_default_filter_imports():
 
 @pytest.mark.parametrize("threads", [None, 4])
 def test_cli_and_api_pass_same_decompression_threads(monkeypatch, threads):
+    import pysam
     import isovar.main as main
     calls = []
 
@@ -129,7 +130,7 @@ def test_cli_and_api_pass_same_decompression_threads(monkeypatch, threads):
         return MockAlignmentFile([], [])
 
     monkeypatch.setattr(main, "AlignmentFile", alignment_file)
-    monkeypatch.setattr(rna_args, "AlignmentFile", alignment_file)
+    monkeypatch.setattr(pysam, "AlignmentFile", alignment_file)
     cli_options = ["--bam", "unused.bam"]
     api_options = {}
     if threads is not None:
@@ -197,6 +198,8 @@ def test_reference_context_command_passes_size_to_api(monkeypatch):
     assert default == defaults.REFERENCE_CONTEXT_SIZE
     for fn in (reference_contexts_for_variant, reference_contexts_generator):
         assert signature(fn).parameters["context_size"].default == default
+    from isovar import dataframe_helpers, reference_context_helpers
+
     monkeypatch.setattr(reference_context_args, "variant_collection_from_args", lambda args: ["variant"])
     calls = []
 
@@ -204,8 +207,8 @@ def test_reference_context_command_passes_size_to_api(monkeypatch):
         calls.append(kwargs)
         return []
 
-    monkeypatch.setattr(reference_context_args, "reference_contexts_generator", contexts)
-    monkeypatch.setattr(reference_context_args, "variants_to_reference_contexts_dataframe", list)
+    monkeypatch.setattr(reference_context_helpers, "reference_contexts_generator", contexts)
+    monkeypatch.setattr(dataframe_helpers, "variants_to_reference_contexts_dataframe", list)
     reference_context_args.reference_contexts_dataframe_from_args(
         parser.parse_args(["--reference-context-size", "7"]))
     assert calls == [{"variants": ["variant"], "context_size": 7}]
@@ -217,6 +220,7 @@ def test_phasing_calibration_cli(monkeypatch, tmp_path):
 
     from varcode import Variant
 
+    from isovar import main as main_mod
     from isovar.cli import main_args
     variant = Variant("1", 10, "A", "G", normalize_contig_names=False)
     profile = tmp_path / "calibration.json"
@@ -230,7 +234,7 @@ def test_phasing_calibration_cli(monkeypatch, tmp_path):
         monkeypatch.setattr(main_args, name, lambda args: None)
     monkeypatch.setattr(main_args, "variant_collection_from_args", lambda args, **_kw: [variant])
     monkeypatch.setattr(main_args, "germline_variants_from_args", lambda *args: [])
-    monkeypatch.setattr(main_args, "run_isovar", lambda **kwargs: kwargs)
+    monkeypatch.setattr(main_mod, "run_isovar", lambda **kwargs: kwargs)
     received = main_args.run_isovar_from_parsed_args(args)
     assert received["phasing_error_rate"] == 0.03
     assert received["max_p_value_for_phasing"] == 0.01
@@ -269,6 +273,7 @@ def test_phasing_probabilities_are_checked_when_parsed(option, value, capsys):
 
 
 def test_structural_variant_records_are_skipped_with_a_warning(monkeypatch, caplog):
+    import varcode.cli as varcode_cli
     from varcode import Variant, VariantCollection
     from varcode.structural_variant import StructuralVariant
 
@@ -277,13 +282,13 @@ def test_structural_variant_records_are_skipped_with_a_warning(monkeypatch, capl
     snv = Variant("7", 133274996, "G", "T", normalize_contig_names=False)
     sv = StructuralVariant("7", 133274000, end=133276000, sv_type="DEL", normalize_contig_names=False)
     collection = VariantCollection([snv, sv])
-    monkeypatch.setattr(validation, "_varcode_variant_collection_from_args", lambda args: collection)
+    monkeypatch.setattr(varcode_cli, "variant_collection_from_args", lambda args: collection)
     caplog.set_level("WARNING", logger="isovar")  # Earlier CLI tests may have raised the CLI level.
     assert list(validation.variant_collection_from_args(None, allow_structural=True)) == list(collection)
     assert list(validation.variant_collection_from_args(None)) == [snv]
     assert "Skipping 1 structural variant record(s)" in caplog.text
     assert "isovar sv-audit" in caplog.text
-    monkeypatch.setattr(validation, "_varcode_variant_collection_from_args",
+    monkeypatch.setattr(varcode_cli, "variant_collection_from_args",
                         lambda args: VariantCollection([sv]))
     with pytest.raises(validation.CommandInputError, match="All 1 input variants are structural"):
         validation.variant_collection_from_args(None)
@@ -342,10 +347,11 @@ def test_public_defaults_match_signatures_and_inherited_groups():
 @pytest.mark.parametrize("choice, expected", [(None, defaults.DEFAULT_NC_ORF_CATALOG),
                                              ("none", None), ("FALSE", None), ("a.json", "a.json")])
 def test_catalog_override_reaches_live_run(monkeypatch, choice, expected):
+    from isovar import main as main_mod
     from isovar.cli import main_args
 
     monkeypatch.setattr(main_args, "variant_collection_from_args", lambda *a, **kw: [])
-    monkeypatch.setattr(main_args, "run_isovar", lambda **kwargs: kwargs)
+    monkeypatch.setattr(main_mod, "run_isovar", lambda **kwargs: kwargs)
     flags = [] if choice is None else ["--nc-orf-catalog", choice]
     args = make_isovar_arg_parser().parse_args(["--bam", "unused", *flags])
     result = main_args.run_isovar_from_parsed_args(args, alignment_file=object())

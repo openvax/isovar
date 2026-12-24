@@ -64,9 +64,6 @@ def make_parser(prog=None):
     return p
 
 
-parser = make_parser()
-
-
 def run(args=None, *, prog=None):
     command = make_parser(prog)
     args = command.parse_args(sys.argv[1:] if args is None else args)

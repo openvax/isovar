@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.32.4
+
+- Remove 13 unused import-time `parser = make_parser()` singletons across `isovar/cli/isovar_*.py` and remove monkeypatch-only `= None` module globals in `isovar/cli/{main_args,rna_args,reference_context_args,isovar_sv_rna,isovar_plot,validation}.py`, keeping lazy local imports and preserving all public parser factories (#942).
+
 ## 2.32.3
 
 - Add shared `resolve_assembly_route` (`isovar.variant_read_assessment`) used by both `isovar.cohort` and `isovar evidence-report` so exported `assembly_route` provenance accurately distinguishes `overlap_assembly`, `direct_read_contexts_disabled`, `direct_read_contexts_high_depth`, and `not_assessed` for canonical variants and ncORF branches (#940).

@@ -62,7 +62,7 @@ def test_allele_counts_do_not_overlap_the_first_panel_title(evidence_data, view)
 def test_plot_selects_one_loaded_variant_before_collecting_rna(evidence_data, monkeypatch, tmp_path):
     from contextlib import nullcontext
     from isovar.cli import isovar_plot
-    from isovar import ReadCollector
+    from isovar import ReadCollector, visualization
 
     _, variant, evidence = evidence_data
     monkeypatch.setattr(isovar_plot, 'variant_collection_from_args', lambda args: [object(), variant])
@@ -76,7 +76,7 @@ def test_plot_selects_one_loaded_variant_before_collecting_rna(evidence_data, mo
     def save(data, *args, **kwargs):
         exported.append(data)
         return tmp_path
-    monkeypatch.setattr(isovar_plot, 'save_variant_figures', save)
+    monkeypatch.setattr(visualization, 'save_variant_figures', save)
     isovar_plot.run(['--bam', 'input.bam', '--output-dir', str(tmp_path), '--variant-index', '2'])
     assert selected == [variant]
     assert exported[0]['inputs']['variant_index'] == 2
