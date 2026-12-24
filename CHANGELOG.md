@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.32.1
+
+- Restore genuinely independent exhaustive differential tests for read-support trimming, adaptive contexts, conflict-free and conflicting-segment index paths, and the real-read osteosarcoma expansion corpus with execution assertions and a discrepancy self-test, then remove the unused `_variant_sequences_with_shared_read_support` wrapper and `_FlankIndex` / `flank_index_class` test aliases (#938).
+
 ## 2.32.0
 
 - Add unified transcript-path evidence linking (`isovar.transcript_path_evidence`: `ObservedTranscriptPath`, `ScopedRNAObservation`, `DNAHypothesisLink`, `LinkedProductConsequence`, `TranscriptPathRecord`, `match_nominations_to_path`, `reconcile_observed_path_hypotheses`, `assess_path_consequence_with_varcode`, `link_fusion_to_nominations`, `observed_path_from_varcode_product`, `attach_transcript_paths`) and persist validated `transcript_paths` through live and saved `RNACandidateSet` exports (#948).
