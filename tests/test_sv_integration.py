@@ -75,6 +75,8 @@ def _make_fake_genome(contig_donor="1", contig_acceptor="2"):
             self.stop_codon_complete = True
             self.first_start_codon_spliced_offset = 0
             self.last_stop_codon_spliced_offset = len(seq) - 1
+            self.start_codon_positions = [start_1, start_1 + 1, start_1 + 2]
+            self.stop_codon_positions = [end_1 - 2, end_1 - 1, end_1]
             self.is_protein_coding = True
 
         def __lt__(self, other):
@@ -496,6 +498,8 @@ def _make_single_contig_multi_exon_genome():
             self.last_stop_codon_spliced_offset = len(full_seq) - 1
             self.start_codon_spliced_offsets = [0, 1, 2]
             self.stop_codon_spliced_offsets = [len(full_seq) - 3, len(full_seq) - 2, len(full_seq) - 1]
+            self.start_codon_positions = [1001, 1002, 1003]
+            self.stop_codon_positions = [1425, 1426, 1427]
             self.is_protein_coding = True
 
         def spliced_offset(self, position):

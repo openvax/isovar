@@ -67,7 +67,7 @@ def test_run_isovar_defers_predicted_effect_for_zero_alt_read_variants(monkeypat
     from isovar.filtering import apply_filters
 
     # Variant on chr12 with zero alt reads in the tiny B16 mouse/chr12 BAM.
-    zero_alt_variant = Variant("12", 65857041, "G", "T", genome=ensembl_grch38)
+    zero_alt_variant = Variant("12", 65857041, "A", "T", genome=ensembl_grch38)
     bam = data_path("data/cancer-wgs-primary.chr12.bam")
 
     real_top_effect = main_mod.top_varcode_effect

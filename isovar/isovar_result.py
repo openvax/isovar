@@ -1301,9 +1301,19 @@ class IsovarResult:
         transcript_set = set([])
         for p in self.sorted_protein_sequences[:max_num_protein_sequences]:
             transcript_set.update(p.transcripts)
-        # Transcripts at one locus are tied; sorting by ID first keeps them
-        # in a stable order (sorted() is stable), not set iteration order.
-        return sorted(sorted(transcript_set, key=lambda t: t.id))
+        # Transcripts at one locus are tied; sorting by coordinates + ID keeps
+        # canonical Transcript and non-comparable ORF views in a stable order.
+        return sorted(
+            transcript_set,
+            key=lambda t: (
+                getattr(t, "contig", ""),
+                getattr(t, "start", 0),
+                getattr(t, "end", 0),
+                getattr(t, "strand", ""),
+                getattr(t, "id", ""),
+                getattr(t, "orf_id", None) or "",
+            ),
+        )
 
     def transcript_ids_from_protein_sequences(self, max_num_protein_sequences=None):
         """

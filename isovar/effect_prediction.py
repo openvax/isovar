@@ -333,7 +333,11 @@ def reference_coding_transcripts_for_variant(
         require_mutant_protein_sequence=False,
         raise_on_error=raise_on_error,
         precomputed_effects=precomputed_effects)
-    return [effect.transcript for effect in predicted_effects]
+    return [
+        effect.transcript
+        for effect in predicted_effects
+        if getattr(effect.transcript, "orf_id", None) is None
+    ]
 
 
 def _filter_effects_by_transcript_whitelist(effects, transcript_id_whitelist):
