@@ -100,8 +100,9 @@ def test_unanticipated_partner_requires_actual_supplementary_alignment(tmp_path)
     records = aligned("split", A+B, placements)
     with pysam.AlignmentFile(write_bam(tmp_path / "hint.bam", records[:1])) as bam:
         assert not reconstruct_cpx_rna(bam, four_exons())["paths"]
-    path = write_bam(tmp_path / "split.bam", records)
-    with pysam.AlignmentFile(path) as first, pysam.AlignmentFile(path) as second:
+    path_x = write_bam(tmp_path / "split_x.bam", records)
+    path_y = write_bam(tmp_path / "split_y.bam", records)
+    with pysam.AlignmentFile(path_x) as first, pysam.AlignmentFile(path_y) as second:
         pool = PooledAlignmentFiles("sample", [("x", first), ("y", second)])
         result = reconstruct_cpx_rna(pool, four_exons())
         assert len(result["acquisition"]["hop_queries"]) == 1
