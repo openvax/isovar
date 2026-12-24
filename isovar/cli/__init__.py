@@ -21,6 +21,8 @@ _LAZY_EXPORTS = {
     "reconstruction_kwargs_from_args": (".translation_args", "reconstruction_kwargs_from_args"),
     "add_nc_orf_catalog_arg": (".main_args", "add_nc_orf_catalog_arg"),
     "nc_orf_catalog_from_args": (".main_args", "nc_orf_catalog_from_args"),
+    "add_dna_annotation_args": (".main_args", "add_dna_annotation_args"),
+    "dna_annotation_options_from_args": (".main_args", "dna_annotation_options_from_args"),
     "phasing_parameters_from_args": (".main_args", "phasing_parameters_from_args"),
     "sv_kwargs_from_args": (".protein_sequence_args", "sv_kwargs_from_args"),
     "filter_threshold_dict_from_args": (".filter_args", "filter_threshold_dict_from_args"),

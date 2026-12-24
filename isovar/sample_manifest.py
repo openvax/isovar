@@ -1154,6 +1154,65 @@ def run_isovar_samples(
 
     from .normal_rna import normal_rna_paths
 
+    output_varcode_effects = kwargs.pop("output_varcode_effects", None)
+    if output_varcode_effects is not None and kwargs.get("dna_annotation") is None:
+        from varcode import DEFAULT_GERMLINE_OVERLAP, DEFAULT_GERMLINE_WINDOW_BP, load_vcf
+
+        from .default_parameters import DEFAULT_NC_ORF_CATALOG, DEFAULT_SV_SOURCE_PROFILE
+        from .dna_annotation import annotate_input_dna_effects
+        from .main import matched_germline_context
+        from .variant_nomination import nominate_sv_inputs, nominate_variants
+
+        loaded_variants = (
+            load_vcf(os.fspath(variants), parse_structural_variants=True)
+            if isinstance(variants, (str, os.PathLike))
+            else variants
+        )
+        primary_noms, primary_genome = nominate_variants(
+            loaded_variants,
+            genome=kwargs.get("sv_genome"),
+        )
+        extra_sv_noms, sv_genome_resolved = (
+            nominate_sv_inputs(
+                kwargs["sv_variants"],
+                genome=primary_genome,
+                sv_source_profile=kwargs.get("sv_source_profile", DEFAULT_SV_SOURCE_PROFILE),
+            )
+            if kwargs.get("sv_variants") is not None
+            else ((), primary_genome)
+        )
+        all_primary = tuple(n.variant for n in primary_noms)
+        effective_genome = primary_genome if primary_genome is not None else sv_genome_resolved
+        shared_germline = matched_germline_context(
+            kwargs.get("germline_variants"),
+            all_primary,
+            effective_genome,
+            window_bp=kwargs.get("germline_window_bp", DEFAULT_GERMLINE_WINDOW_BP),
+            overlap_policy=kwargs.get("germline_overlap", DEFAULT_GERMLINE_OVERLAP),
+        )
+        from varcode import VariantCollection
+
+        if isinstance(loaded_variants, VariantCollection) and not extra_sv_noms:
+            shared_dna_variants = loaded_variants
+        else:
+            base = (
+                list(loaded_variants)
+                if isinstance(loaded_variants, VariantCollection)
+                else list(all_primary)
+            )
+            shared_dna_variants = VariantCollection([*base, *(n.variant for n in extra_sv_noms)])
+        kwargs["dna_annotation"] = annotate_input_dna_effects(
+            shared_dna_variants,
+            options=kwargs.get("dna_annotation_options"),
+            germline=shared_germline,
+            stage="input",
+            nc_orf_catalog=kwargs.get("nc_orf_catalog", DEFAULT_NC_ORF_CATALOG),
+            output_effects_json=output_varcode_effects,
+        )
+        variants = loaded_variants
+    elif output_varcode_effects is not None:
+        Path(output_varcode_effects).write_text(kwargs["dna_annotation"].to_json())
+
     controls = normal_rna_paths(
         normal_bam, normal_cram_reference, sample_ids=manifest.sample_ids,
         tumor_paths=(lib.path or getattr(lib.alignment_file, "filename", None)

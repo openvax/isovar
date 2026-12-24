@@ -171,11 +171,21 @@ def sv_variant_for_result(record: SVSourceRecord, genome, resolver: ContigResolv
         return record.variant
 
 
-def top_sv_effect(variant, transcript_id_whitelist=None, *, literal_fallback=None):
+def top_sv_effect(
+    variant,
+    transcript_id_whitelist=None,
+    *,
+    literal_fallback=None,
+    precomputed_effects=None,
+    dna_annotation_options=None,
+):
     """Select the highest-priority Varcode effect for an SV or bounded literal fallback."""
     effect = None
     try:
-        effects = variant.effects()
+        if precomputed_effects is not None:
+            effects = precomputed_effects.effects_for_variant(variant)
+        else:
+            effects = variant.effects()
         if transcript_id_whitelist is not None:
             filtered = effects.filter(
                 lambda e: getattr(e, "transcript_id", None) in transcript_id_whitelist
@@ -190,9 +200,18 @@ def top_sv_effect(variant, transcript_id_whitelist=None, *, literal_fallback=Non
         effect is None or getattr(effect, "mutant_protein_sequence", None) is None
     ):
         try:
+            literal_kwargs = {}
+            if dna_annotation_options is not None:
+                literal_kwargs = {
+                    "extra_orfs": dna_annotation_options.extra_orfs,
+                    "annotator": dna_annotation_options.annotator,
+                    "raise_on_error": dna_annotation_options.raise_on_error,
+                }
             literal_effect = top_varcode_effect(
                 variant=literal_fallback,
                 transcript_id_whitelist=transcript_id_whitelist,
+                precomputed_effects=precomputed_effects,
+                **literal_kwargs,
             )
             if literal_effect is not None:
                 return literal_effect
@@ -875,6 +894,9 @@ def run_nomination_junctions(
     source="rna",
     sv_options=None,
     local_evidence=None,
+    precomputed_effects=None,
+    dna_annotation_options=None,
+    retain_varcode_effects=False,
 ) -> list[IsovarResult]:
     """Reconstruct junctions for pre-normalized :class:`VariantNomination` objects."""
     junction_thresholds = {
@@ -902,6 +924,8 @@ def run_nomination_junctions(
             variant,
             transcript_id_whitelist=transcript_id_whitelist,
             literal_fallback=literal_fallback,
+            precomputed_effects=precomputed_effects,
+            dna_annotation_options=dna_annotation_options,
         )
         summary_with_thresholds = dict(sv_rna_summary, junction_thresholds=junction_thresholds)
         result_variant = (
@@ -909,6 +933,9 @@ def run_nomination_junctions(
             if nomination.from_literal
             else variant
         )
+        retained_effects = None
+        if retain_varcode_effects and precomputed_effects is not None:
+            retained_effects = precomputed_effects.effects_for_variant(result_variant)
         isovar_result = IsovarResult(
             variant=result_variant,
             predicted_effect=predicted_effect,
@@ -916,6 +943,7 @@ def run_nomination_junctions(
             sorted_protein_sequences=protein_sequences,
             protein_sequence_settings=creator.settings(),
             sv_rna_result=summary_with_thresholds,
+            varcode_effects=retained_effects,
         )
         isovar_result = apply_filters(
             isovar_result,

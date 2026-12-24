@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.30.0
+
+- Adopt Varcode 15.16.0's shared pre-selection DNA annotation options (`--extra-orfs`, `--output-effects-json`, `--skip-errors`) and `varcode.annotate_variants` / `DNAAnnotation` writer across the Python API (`DNAAnnotationOptions`, `annotate_input_dna_effects`, `annotate_phase_refined_dna_effects`, `catalog_comparison_summary`, `run_isovar_with_dna_effects`, `run_isovar(..., dna_annotation_options=..., dna_annotation=..., output_varcode_effects=..., output_phase_refined_effects=..., retain_varcode_effects=...)`) and `isovar run` CLI (#946).
+- Preserve original pre-phasing DNA effects (`IsovarResult.dna_predicted_effect`, `original_dna_predicted_effect`, `predicted_effect_stage`) separately from RNA-phase-refined effects, reuse the same annotation options during phase refinement, report explicit differences between Varcode's DNA `extra_orfs` catalog and Isovar's RNA `nc_orf_catalog`, and require `varcode>=15.16.0` (#946).
+
 ## 2.29.3
 
 - Validate supplied `sample_id` and `source` labels against all recorded scopes (including `IsovarResult.sample_id`, attached SV views, attached ncORF assessments, and library counts) before merging or writing an `RNACandidateSet`, infer consistent recorded scopes when omitted, and forward `sample_id`/`source` from `reconstruct_candidates` into `run_isovar` (#931, #954).

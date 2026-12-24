@@ -15,8 +15,10 @@
 from collections.abc import Iterator
 
 from varcode import (
+    DEFAULT_RAISE_ON_ERROR,
     MolecularPhaseResolver,
     MutationEffect,
+    Variant,
     VariantCollection,
     iter_candidate_effects,
     iter_candidate_paths,
@@ -27,6 +29,7 @@ from varcode.effects import (
     FrameShift,
     Insertion,
 )
+from varcode.structural_variant import StructuralVariant
 from varcode import effect_hypotheses as _effect_hypotheses
 
 from .logging import get_logger
@@ -123,7 +126,12 @@ def predicted_effects_for_variant(
         only_coding_transcripts=False,
         only_coding_effects=False,
         require_mutant_protein_sequence=False,
-        germline=None):
+        germline=None,
+        *,
+        extra_orfs=None,
+        annotator=None,
+        raise_on_error=DEFAULT_RAISE_ON_ERROR,
+        precomputed_effects=None):
     """
     For a given variant, return its set of predicted effects. Optionally
     filter to transcripts where this variant results in a non-synonymous
@@ -153,12 +161,44 @@ def predicted_effects_for_variant(
         ``variant.effects(..., germline=germline)`` so predicted outcomes
         include cis/trans germline hypotheses.
 
+    extra_orfs : optional
+        Optional Varcode extra-ORF catalog or evidence selection.
+
+    annotator : str or varcode.EffectAnnotator or None, optional
+        Optional Varcode annotator override.
+
+    raise_on_error : bool or None, optional
+        Varcode error handling policy (default ``varcode.DEFAULT_RAISE_ON_ERROR``:
+        missing contigs yield ``Failure`` while reference mismatches and other
+        annotation errors propagate; ``False`` retains all failures; ``True``
+        raises on every error).
+
+    precomputed_effects : varcode.EffectCollection or None, optional
+        Optional pre-selection ``EffectCollection`` from which to slice
+        ``variant`` without recomputing DNA effects.
+
     Returns a varcode.EffectCollection object
     """
-    effect_kwargs = {"raise_on_error": False}
-    if germline is not None:
-        effect_kwargs["germline"] = germline
-    effects = variant.effects(**effect_kwargs)
+    if precomputed_effects is not None:
+        effects = precomputed_effects.effects_for_variant(variant)
+    elif isinstance(variant, (Variant, StructuralVariant)):
+        effects = VariantCollection([variant]).effects(
+            raise_on_error=raise_on_error,
+            germline=germline,
+            extra_orfs=extra_orfs,
+            annotator=annotator,
+        )
+    else:
+        effect_kwargs: dict[str, object] = {
+            "raise_on_error": False if raise_on_error is None else raise_on_error
+        }
+        if germline is not None:
+            effect_kwargs["germline"] = germline
+        if extra_orfs is not None:
+            effect_kwargs["extra_orfs"] = extra_orfs
+        if annotator is not None:
+            effect_kwargs["annotator"] = annotator
+        effects = variant.effects(**effect_kwargs)
     n_total_effects = len(effects)
     logger.debug("Predicted total %d effects for variant %s", n_total_effects, variant)
 
@@ -218,7 +258,15 @@ def predicted_effects_for_variant(
     return effects
 
 
-def top_varcode_effect(variant, transcript_id_whitelist=None, germline=None):
+def top_varcode_effect(
+        variant,
+        transcript_id_whitelist=None,
+        germline=None,
+        *,
+        extra_orfs=None,
+        annotator=None,
+        raise_on_error=DEFAULT_RAISE_ON_ERROR,
+        precomputed_effects=None):
     """
     Find the best predicted effect for the given variant. If we have a
     transcript whitelist (based on filtering bulk expression) then use
@@ -230,7 +278,11 @@ def top_varcode_effect(variant, transcript_id_whitelist=None, germline=None):
     effects = predicted_effects_for_variant(
         variant,
         transcript_id_whitelist=transcript_id_whitelist,
-        germline=germline)
+        germline=germline,
+        extra_orfs=extra_orfs,
+        annotator=annotator,
+        raise_on_error=raise_on_error,
+        precomputed_effects=precomputed_effects)
     if len(effects) == 0 and transcript_id_whitelist is not None:
         # if everything got filtered due to the transcript whitelist,
         # we still need to return some kind of "top" effect so look
@@ -238,7 +290,11 @@ def top_varcode_effect(variant, transcript_id_whitelist=None, germline=None):
         effects = predicted_effects_for_variant(
             variant,
             transcript_id_whitelist=None,
-            germline=germline)
+            germline=germline,
+            extra_orfs=extra_orfs,
+            annotator=annotator,
+            raise_on_error=raise_on_error,
+            precomputed_effects=precomputed_effects)
     if len(effects) == 0:
         raise ValueError(
             "Could not determine top effect prediction for %s" % variant)
@@ -247,7 +303,10 @@ def top_varcode_effect(variant, transcript_id_whitelist=None, germline=None):
 
 def reference_coding_transcripts_for_variant(
         variant,
-        transcript_id_whitelist=None):
+        transcript_id_whitelist=None,
+        *,
+        raise_on_error=DEFAULT_RAISE_ON_ERROR,
+        precomputed_effects=None):
     """
     For a given variant, find all the transcripts which overlap the
     variant and for which it can affect the coding sequence, including
@@ -258,13 +317,22 @@ def reference_coding_transcripts_for_variant(
     variant : varcode.Variant
 
     transcript_id_whitelist : set or None
+
+    raise_on_error : bool or None, optional
+        Varcode error handling policy forwarded to
+        :func:`predicted_effects_for_variant`.
+
+    precomputed_effects : varcode.EffectCollection or None, optional
+        Optional pre-selection ``EffectCollection`` reused without recomputing.
     """
     predicted_effects = predicted_effects_for_variant(
         variant=variant,
         transcript_id_whitelist=transcript_id_whitelist,
         only_coding_transcripts=True,
         only_coding_effects=True,
-        require_mutant_protein_sequence=False)
+        require_mutant_protein_sequence=False,
+        raise_on_error=raise_on_error,
+        precomputed_effects=precomputed_effects)
     return [effect.transcript for effect in predicted_effects]
 
 
@@ -381,7 +449,11 @@ def _connected_phased_clusters(results):
 def refine_predicted_effects_with_phasing(
         results,
         transcript_id_whitelist=None,
-        germline=None):
+        germline=None,
+        *,
+        extra_orfs=None,
+        annotator=None,
+        raise_on_error=DEFAULT_RAISE_ON_ERROR):
     """Re-evaluate ``predicted_effect`` for phased somatic clusters and germline-phased loci.
 
     Uses Varcode's ``MolecularPhaseResolver(IsovarReadPhasing(results))`` so:
@@ -403,6 +475,11 @@ def refine_predicted_effects_with_phasing(
     resolver = MolecularPhaseResolver(IsovarReadPhasing(results))
     by_variant = {r.variant: r for r in results}
     refined = {}
+    shared_kwargs = {}
+    if extra_orfs is not None:
+        shared_kwargs["extra_orfs"] = extra_orfs
+    if annotator is not None:
+        shared_kwargs["annotator"] = annotator
 
     for cluster in somatic_clusters:
         # Preserve input ordering within each cluster for deterministic ranking.
@@ -421,11 +498,12 @@ def refine_predicted_effects_with_phasing(
             else None
         )
         effects = VariantCollection(ordered).effects(
-            raise_on_error=False,
+            raise_on_error=raise_on_error,
             phase_resolver=resolver,
             germline=germline,
             transcript_filter=transcript_filter,
             collapse_cis=True,
+            **shared_kwargs,
         )
         for variant in ordered:
             top = _select_top_effect_for_variant(
@@ -440,7 +518,7 @@ def refine_predicted_effects_with_phasing(
         for variant in germline_singletons:
             predicted_effect = by_variant[variant].predicted_effect
             reference_transcript = getattr(predicted_effect, "reference_transcript", None)
-            if reference_transcript is not None:
+            if reference_transcript is not None and extra_orfs is None and annotator is None:
                 refine_fn = getattr(predicted_effect, "refine", None)
                 if callable(refine_fn):
                     refined[variant] = refine_fn(
@@ -465,11 +543,12 @@ def refine_predicted_effects_with_phasing(
                     else None
                 )
                 effects = VariantCollection([variant]).effects(
-                    raise_on_error=False,
+                    raise_on_error=raise_on_error,
                     phase_resolver=resolver,
                     germline=germline,
                     transcript_filter=transcript_filter,
                     collapse_cis=True,
+                    **shared_kwargs,
                 )
                 top = _select_top_effect_for_variant(
                     variant,
