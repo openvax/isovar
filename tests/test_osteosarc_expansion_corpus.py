@@ -13,7 +13,7 @@ from varcode import Variant
 from tests.data.osteosarc.expansion.references import apply_variant, load_reference, reference_genome, translate
 from tests.data.osteosarc.expansion.runner import audit_mode, independent_counts, PRIMARY_EXCLUDE_FLAGS
 from tests.real_rna_helpers import record_digest
-from tests.test_shared_support_index import exhaustive_support
+from tests.test_shared_support_index import patch_exhaustive_trim
 from isovar import sid_data
 
 
@@ -117,8 +117,10 @@ def test_all_original_read_rankings_match_exhaustive_support(case, mode, cohort_
     expected = {tid: apply_variant(record, models[tid]) for tid in manifest["variant_transcripts"][record["variant_id"]]}
     path = corpus_bam(case["bam" if mode == "defaults" else "primary_bam"])
     actual = audit_mode(path, variant, expected, capture_all_ranked=True)
-    with patch("isovar.variant_sequence_helpers._variant_sequences_with_shared_read_support", exhaustive_support):
+    with patch_exhaustive_trim() as calls:
         baseline = audit_mode(path, variant, expected, capture_all_ranked=True)
+    if actual["counts"]["reads"]["alt"] > 0:
+        assert calls[0] > 0
     for result in (actual, baseline):
         assert result["status"] == "ok"
         for protein in result["uncapped_ranked_proteins"]:

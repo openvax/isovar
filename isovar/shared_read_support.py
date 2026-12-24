@@ -79,8 +79,6 @@ class SharedReadSupportIndex:
     grouping or binary-search indexing.
     """
 
-    flank_index_class = _FlankIndex
-
     def __init__(self, read_groups, max_prefix, max_suffix, *, extra_reads=()):
         self.max_prefix = max_prefix
         self.max_suffix = max_suffix

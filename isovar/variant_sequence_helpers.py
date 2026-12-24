@@ -26,8 +26,6 @@ from .variant_sequence import VariantSequence
 
 logger = get_logger(__name__)
 
-_FlankIndex = SharedReadSupportIndex.flank_index_class
-
 
 def _group_unique_sequences_and_transcript_paths(
         allele_reads,
@@ -86,29 +84,6 @@ def initial_variant_sequences_from_reads(
         in unique_sequence_groups.items()
         for compatible_reads in partition_read_alignments(reads)
     ]
-
-
-def _variant_sequences_with_shared_read_support(variant_sequences, read_groups):
-    """Assign compatible original reads to each retained candidate.
-
-    Compatibility is checked against the reads themselves, not transitively
-    through other candidates: a short core can match two conflicting longer
-    branches without either branch supporting the other. Overhangs outside a
-    candidate are irrelevant, and coverage still uses each read's real bounds.
-    No sequence is extended or invented here. Reads may support more than one
-    alternative; downstream aggregation deduplicates them by set union.
-    ``read_groups`` is the canonical partition from ``group_unique_sequences``.
-    """
-    variant_sequences = list(variant_sequences)
-    if not variant_sequences:
-        return []
-    max_prefix = max(len(s.prefix) for s in variant_sequences)
-    max_suffix = max(len(s.suffix) for s in variant_sequences)
-    extra_reads = [read for seq in variant_sequences for read in seq.reads]
-    index = SharedReadSupportIndex(
-        read_groups, max_prefix=max_prefix, max_suffix=max_suffix, extra_reads=extra_reads
-    )
-    return index.support_sequences(variant_sequences)
 
 
 def trim_variant_sequences(
