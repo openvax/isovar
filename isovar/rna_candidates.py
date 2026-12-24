@@ -293,6 +293,187 @@ class RNACandidate:
         )
 
 
+def merge_candidate_metadata(
+    left: Mapping[str, Any],
+    right: Mapping[str, Any],
+    *,
+    left_reference: str | None = None,
+    right_reference: str | None = None,
+) -> dict[str, Any]:
+    """Deterministically merge provenance metadata from two candidate sets.
+
+    Retains every distinct reference constraint (`declared_builds`,
+    `ensembl_releases`, `model_reference_contexts`) and family-specific
+    provenance regardless of merge order, while rejecting conflicting
+    single-valued declarations.
+    """
+    merged: dict[str, Any] = {}
+    handled: set[str] = set()
+
+    if "declared_builds" in left or "declared_builds" in right:
+        handled.add("declared_builds")
+        builds: set[str] = set()
+        for src in (left.get("declared_builds"), right.get("declared_builds")):
+            for item in src or ():
+                if isinstance(item, str) and item:
+                    builds.add(item)
+        for ref_name in (left_reference, right_reference):
+            if isinstance(ref_name, str) and ref_name:
+                builds.add(ref_name)
+        if builds:
+            merged["declared_builds"] = sorted(builds)
+
+    if "ensembl_releases" in left or "ensembl_releases" in right:
+        handled.add("ensembl_releases")
+        releases = sorted(
+            {
+                str(r)
+                for src in (left.get("ensembl_releases"), right.get("ensembl_releases"))
+                for r in (src or ())
+                if r
+            }
+        )
+        if releases:
+            merged["ensembl_releases"] = releases
+
+    if "model_reference_contexts" in left or "model_reference_contexts" in right:
+        handled.add("model_reference_contexts")
+        by_key: dict[str, dict[str, Any]] = {}
+        for src in (left.get("model_reference_contexts"), right.get("model_reference_contexts")):
+            for ctx in src or ():
+                if isinstance(ctx, Mapping):
+                    by_key[canonical_json(ctx)] = deepcopy(dict(ctx))
+        if by_key:
+            merged["model_reference_contexts"] = [by_key[k] for k in sorted(by_key)]
+
+    if "selected_contigs" in left or "selected_contigs" in right:
+        handled.add("selected_contigs")
+        contigs = sorted(
+            {
+                c
+                for src in (left.get("selected_contigs"), right.get("selected_contigs"))
+                for c in (src or ())
+                if isinstance(c, str) and c
+            }
+        )
+        merged["selected_contigs"] = contigs
+
+    if "library_counts" in left or "library_counts" in right:
+        handled.add("library_counts")
+        lc_left = left.get("library_counts")
+        lc_right = right.get("library_counts")
+        if lc_left is not None and lc_right is not None and lc_left != lc_right:
+            raise ValueError("Conflicting library_counts in RNACandidateSet.merge")
+        if lc_left is not None or lc_right is not None:
+            merged["library_counts"] = deepcopy(lc_left if lc_left is not None else lc_right)
+
+    if "isovar_version" in left or "isovar_version" in right:
+        handled.add("isovar_version")
+        lv = left.get("isovar_version")
+        rv = right.get("isovar_version")
+        if lv and rv and lv != rv:
+            raise ValueError(
+                f"Conflicting isovar_version in RNACandidateSet.merge: {lv!r} vs {rv!r}"
+            )
+        merged["isovar_version"] = lv or rv
+
+    for singular, plural in (
+        ("event_id", "event_ids"),
+        ("status", "statuses"),
+        ("assembly_state", "assembly_states"),
+    ):
+        if any(k in left or k in right for k in (singular, plural)):
+            handled.update((singular, plural))
+            values: set[str] = set()
+            for mapping in (left, right):
+                single = mapping.get(singular)
+                if isinstance(single, str) and single:
+                    values.add(single)
+                many = mapping.get(plural)
+                if isinstance(many, (list, tuple, set)):
+                    for item in many:
+                        if isinstance(item, str) and item:
+                            values.add(item)
+            if len(values) == 1:
+                merged[singular] = next(iter(values))
+            elif len(values) > 1:
+                merged[plural] = sorted(values)
+            elif singular in left or singular in right:
+                merged[singular] = None
+
+    if "quantification_attached" in left or "quantification_attached" in right:
+        handled.add("quantification_attached")
+        ql = left.get("quantification_attached")
+        qr = right.get("quantification_attached")
+        if ql is None:
+            merged["quantification_attached"] = qr
+        elif qr is None:
+            merged["quantification_attached"] = ql
+        elif ql == qr:
+            merged["quantification_attached"] = ql
+        else:
+            merged["quantification_attached"] = "partial"
+
+    for key in sorted((set(left) | set(right)) - handled):
+        in_left = key in left and left[key] is not None
+        in_right = key in right and right[key] is not None
+        if in_left and in_right:
+            if left[key] != right[key]:
+                raise ValueError(
+                    f"Conflicting metadata field {key!r} in RNACandidateSet.merge: "
+                    f"{left[key]!r} vs {right[key]!r}"
+                )
+            merged[key] = deepcopy(left[key])
+        elif in_left:
+            merged[key] = deepcopy(left[key])
+        elif in_right:
+            merged[key] = deepcopy(right[key])
+        else:
+            merged[key] = None
+
+    return merged
+
+
+def recorded_scopes_for_results(results: Sequence[IsovarResult]) -> tuple[set[str], set[str]]:
+    """Collect all recorded ``sample_id`` and ``source`` scopes across live ``IsovarResult`` objects."""
+    recorded_samples: set[str] = set()
+    recorded_sources: set[str] = set()
+    for item in results:
+        item_sample = getattr(item, "sample_id", None)
+        if item_sample is not None:
+            recorded_samples.add(item_sample)
+        item_counts = getattr(item, "library_counts", None)
+        if isinstance(item_counts, VariantLibraryCounts):
+            recorded_samples.add(item_counts.sample_id)
+        sv_res = getattr(item, "sv_rna_result", None)
+        if isinstance(sv_res, Mapping):
+            if "views" in sv_res and "schema" not in sv_res:
+                for view in sv_res.get("views") or ():
+                    if isinstance(view, Mapping):
+                        if view.get("sample_id"):
+                            recorded_samples.add(view["sample_id"])
+                        if view.get("source"):
+                            recorded_sources.add(view["source"])
+            else:
+                if sv_res.get("sample_id"):
+                    recorded_samples.add(sv_res["sample_id"])
+                if sv_res.get("source"):
+                    recorded_sources.add(sv_res["source"])
+        nc_res = getattr(item, "nc_orf_result", None)
+        if isinstance(nc_res, Mapping):
+            nc_payload = (
+                nc_res.get("result")
+                if "schema" not in nc_res and isinstance(nc_res.get("result"), Mapping)
+                else nc_res
+            )
+            if isinstance(nc_payload, Mapping) and "schema" in nc_payload:
+                if nc_payload.get("sample_id"):
+                    recorded_samples.add(nc_payload["sample_id"])
+                if nc_payload.get("source"):
+                    recorded_sources.add(nc_payload["source"])
+    return recorded_samples, recorded_sources
+
+
 @dataclass(frozen=True)
 class RNACandidateSet:
     """Source-scoped collection of unified :class:`RNACandidate` records.
@@ -316,6 +497,9 @@ class RNACandidateSet:
     def __post_init__(self) -> None:
         validate_evidence_scope(self.sample_id, self.source)
         candidates = tuple(self.candidates)
+        evidence_sets = deepcopy(dict(self.evidence_sets))
+        for eid, payload in evidence_sets.items():
+            validate_rna_evidence_set(eid, payload, self.sample_id, self.source)
         seen: set[str] = set()
         for candidate in candidates:
             if not isinstance(candidate, RNACandidate):
@@ -323,6 +507,25 @@ class RNACandidateSet:
             if candidate.candidate_id in seen:
                 raise ValueError(f"Duplicate RNACandidate.candidate_id: {candidate.candidate_id!r}")
             seen.add(candidate.candidate_id)
+            eid = candidate.rna_support.evidence_set_id
+            if eid is not None:
+                if eid not in evidence_sets:
+                    raise ValueError(
+                        f"RNACandidate {candidate.candidate_id!r} references missing "
+                        f"RNA evidence set {eid!r}"
+                    )
+                ev = evidence_sets[eid]
+                if (
+                    candidate.rna_support.reads is not None
+                    and candidate.rna_support.reads != ev["reads"]
+                ) or (
+                    candidate.rna_support.fragments is not None
+                    and candidate.rna_support.fragments != ev["fragments"]
+                ):
+                    raise ValueError(
+                        f"RNACandidate {candidate.candidate_id!r} support disagrees "
+                        f"with evidence set {eid!r}"
+                    )
         # A path ID hashes sequence and placement, so reciprocal views may share it.
         junctions = {}
         for row in self.sv_path_rows:
@@ -338,7 +541,7 @@ class RNACandidateSet:
             junctions[key] = row
         object.__setattr__(self, "sv_path_rows", tuple(deepcopy(dict(r)) for r in junctions.values()))
         object.__setattr__(self, "candidates", candidates)
-        object.__setattr__(self, "evidence_sets", deepcopy(dict(self.evidence_sets)))
+        object.__setattr__(self, "evidence_sets", evidence_sets)
         object.__setattr__(self, "unresolved", tuple(deepcopy(dict(u)) for u in self.unresolved))
         object.__setattr__(self, "limitations", tuple(dict.fromkeys(self.limitations)))
         object.__setattr__(self, "metadata", deepcopy(dict(self.metadata)))
@@ -398,23 +601,28 @@ class RNACandidateSet:
             by_id[candidate.candidate_id] = candidate
             merged_candidates.append(candidate)
 
-        if (
-            "library_counts" in self.metadata
-            and "library_counts" in other.metadata
-            and self.metadata["library_counts"] != other.metadata["library_counts"]
-        ):
-            raise ValueError("Conflicting library_counts in RNACandidateSet.merge")
+        if self.species and other.species and self.species != other.species:
+            raise ValueError(
+                f"Conflicting species in RNACandidateSet.merge: "
+                f"{self.species!r} vs {other.species!r}"
+            )
+        merged_metadata = merge_candidate_metadata(
+            self.metadata,
+            other.metadata,
+            left_reference=self.reference_name,
+            right_reference=other.reference_name,
+        )
 
         return RNACandidateSet(
             candidates=tuple(merged_candidates),
             sample_id=self.sample_id,
             source=self.source,
             reference_name=self.reference_name or other.reference_name,
-            species=self.species if self.species == other.species else (self.species or other.species),
+            species=self.species or other.species,
             evidence_sets=merged_evidence,
             unresolved=self.unresolved + other.unresolved,
             limitations=self.limitations + other.limitations,
-            metadata={**self.metadata, **other.metadata},
+            metadata=merged_metadata,
             sv_path_rows=self.sv_path_rows + other.sv_path_rows,
         )
 
@@ -484,7 +692,12 @@ class RNACandidateSet:
         candidates = tuple(RNACandidate.from_dict(row) for row in raw_candidates)
         for candidate in candidates:
             eid = candidate.rna_support.evidence_set_id
-            if eid is not None and eid in evidence_sets:
+            if eid is not None:
+                if eid not in evidence_sets:
+                    raise ValueError(
+                        f"RNACandidate {candidate.candidate_id!r} references missing "
+                        f"RNA evidence set {eid!r}"
+                    )
                 ev = evidence_sets[eid]
                 if (
                     candidate.rna_support.reads is not None
@@ -1564,11 +1777,41 @@ def _from_isovar_results(
     source: str | None = None,
     **export_options: Any,
 ) -> RNACandidateSet:
-    inferred_samples = {r.sample_id for r in results if getattr(r, "sample_id", None)}
-    effective_sample = sample_id
-    if effective_sample is None and len(inferred_samples) == 1:
-        effective_sample = next(iter(inferred_samples))
-    effective_source = source
+    recorded_samples, recorded_sources = recorded_scopes_for_results(results)
+    if len(recorded_samples) > 1:
+        raise ValueError(
+            "Cannot combine IsovarResult objects from multiple samples: "
+            + ", ".join(repr(s) for s in sorted(recorded_samples))
+        )
+    if len(recorded_sources) > 1:
+        raise ValueError(
+            "Cannot combine IsovarResult objects from multiple RNA sources: "
+            + ", ".join(repr(s) for s in sorted(recorded_sources))
+        )
+    if recorded_samples:
+        recorded_sample = next(iter(recorded_samples))
+        if sample_id is not None and sample_id != recorded_sample:
+            raise ValueError(
+                f"Supplied sample_id {sample_id!r} disagrees with recorded scope "
+                f"sample_id {recorded_sample!r}; supply matching sample_id at "
+                "reconstruction time or omit sample_id to use the recorded scope"
+            )
+        effective_sample: str | None = recorded_sample
+    else:
+        effective_sample = sample_id
+
+    if recorded_sources:
+        recorded_source = next(iter(recorded_sources))
+        if source is not None and source != recorded_source:
+            raise ValueError(
+                f"Supplied source {source!r} disagrees with recorded scope "
+                f"source {recorded_source!r}; supply matching source at "
+                "reconstruction time or omit source to use the recorded scope"
+            )
+        effective_source: str | None = recorded_source
+    else:
+        effective_source = source
+
     if effective_sample is None or effective_source is None:
         raise ValueError("sample_id and source are required when adapting IsovarResult objects")
     validate_evidence_scope(effective_sample, effective_source)
@@ -1612,8 +1855,6 @@ def _from_isovar_results(
     )
     combined = _from_protein_hypotheses(export)
     for extra in attached_sets:
-        if extra.sample_id != effective_sample or extra.source != effective_source:
-            extra = replace(extra, sample_id=effective_sample, source=effective_source)
         combined = combined.merge(extra)
     if attached_library_counts:
         first_counts = attached_library_counts[0]
@@ -1792,6 +2033,16 @@ def reconstruct_candidates(
         from .main import run_isovar
 
         kwargs: dict[str, Any] = dict(run_isovar_kwargs or {})
+        if "sample_id" in kwargs and kwargs["sample_id"] is not None and kwargs["sample_id"] != sample_id:
+            raise ValueError(
+                f"run_isovar_kwargs sample_id {kwargs['sample_id']!r} disagrees with sample_id {sample_id!r}"
+            )
+        if "source" in kwargs and kwargs["source"] is not None and kwargs["source"] != source:
+            raise ValueError(
+                f"run_isovar_kwargs source {kwargs['source']!r} disagrees with source {source!r}"
+            )
+        kwargs["sample_id"] = sample_id
+        kwargs["source"] = source
         if read_collector is not None:
             kwargs.setdefault("read_collector", read_collector)
         if protein_sequence_creator is not None:

@@ -431,7 +431,8 @@ def run_isovar(
         germline_overlap=DEFAULT_GERMLINE_OVERLAP,
         retain_rna_assessment=True,
         normal_bam=None,
-        normal_cram_reference=None):
+        normal_cram_reference=None,
+        source=None):
     """
     This is the main entrypoint into the Isovar library, which collects
     RNA reads supporting variants and translates their coding sequence
@@ -578,6 +579,11 @@ def run_isovar(
         Optional biological sample label attached to each returned
         ``IsovarResult`` (inferred automatically when ``alignment_file`` is a
         ``SampleGroup`` or ``PooledAlignmentFiles``).
+
+    source : str or None
+        Optional RNA alignment/library source label scoping attached ncORF and
+        SV evidence records (defaults to the alignment file's filename or
+        ``"rna"``).
 
     library_ids : sequence of str or None
         Optional technical-library provenance labels attached to each returned
@@ -804,10 +810,15 @@ def run_isovar(
         if protein_sequence_creator is None:
             protein_sequence_creator = ProteinSequenceCreator()
 
-        raw_bam_name = getattr(alignment_file, "filename", None)
-        if isinstance(raw_bam_name, bytes):
-            raw_bam_name = raw_bam_name.decode("utf-8", errors="replace")
-        rna_source_name = str(raw_bam_name) if raw_bam_name else "rna"
+        if source is not None:
+            if not isinstance(source, str) or not source.strip():
+                raise ValueError(f"source must be a nonempty string or None, got {source!r}")
+            rna_source_name = source.strip()
+        else:
+            raw_bam_name = getattr(alignment_file, "filename", None)
+            if isinstance(raw_bam_name, bytes):
+                raw_bam_name = raw_bam_name.decode("utf-8", errors="replace")
+            rna_source_name = str(raw_bam_name) if raw_bam_name else "rna"
         effective_sample_id = resolved_sample_id or "sample"
 
         results = None

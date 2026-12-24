@@ -238,3 +238,257 @@ def test_plain_candidate_set_rejects_foreign_schema_field():
     bad = dict(exported, schema="some.foreign.schema.v1")
     with pytest.raises(ValueError, match="RNACandidateSet"):
         RNACandidateSet.from_dict(bad)
+
+
+def test_candidates_from_sv_and_small_variant_results_validate_and_infer_scope(tmp_path, monkeypatch):
+    """Regression for #931: scope is validated before merging/writing and inferred when consistent."""
+    from varcode import StructuralVariant
+
+    from isovar import ProteinSequenceCreator, ReadCollector, run_isovar
+    from tests.test_sv_integration import (
+        _make_fake_genome,
+        _write_chimeric_bam,
+        _write_sv_vcf,
+    )
+    from tests.testing_helpers import load_bam, load_vcf
+
+    bam_path = _write_chimeric_bam(tmp_path)
+    sv_vcf = _write_sv_vcf(tmp_path)
+    genome = _make_fake_genome()
+    monkeypatch.setattr(StructuralVariant, "effects", lambda self: [])
+
+    sv_results = run_isovar(
+        variants=(),
+        alignment_file=str(bam_path),
+        sv_variants=str(sv_vcf),
+        sv_genome=genome,
+        read_collector=ReadCollector(use_soft_clipped_bases=True),
+        protein_sequence_creator=ProteinSequenceCreator(),
+        nc_orf_catalog=None,
+    )
+    # Inferred scope and explicit matching scope both round-trip cleanly.
+    inferred = candidates_from_result(sv_results[0])
+    assert inferred.sample_id == "sample"
+    assert inferred.source == str(bam_path)
+    assert RNACandidateSet.from_dict(inferred.to_dict()) == inferred
+
+    explicit = candidates_from_result(sv_results[0], sample_id="sample", source=str(bam_path))
+    assert explicit == inferred
+    good_out = tmp_path / "sv_good.json"
+    write_rna_candidates(sv_results[0], good_out, write_tsv=False)
+    assert load_rna_candidates(good_out) == inferred
+
+    # Conflicting sample_id or source is rejected before writing any file.
+    bad_out = tmp_path / "sv_bad.json"
+    with pytest.raises(ValueError, match="disagrees with recorded scope"):
+        write_rna_candidates(sv_results[0], bad_out, sample_id="A", source="rna", write_tsv=False)
+    assert not bad_out.exists()
+    with pytest.raises(ValueError, match="disagrees with recorded scope"):
+        candidates_from_result(sv_results[0], sample_id="sample", source="rna")
+
+    # Setting sample_id and source at reconstruction time keeps one scope end to end.
+    scoped_results = run_isovar(
+        variants=(),
+        alignment_file=str(bam_path),
+        sv_variants=str(sv_vcf),
+        sv_genome=genome,
+        read_collector=ReadCollector(use_soft_clipped_bases=True),
+        protein_sequence_creator=ProteinSequenceCreator(),
+        nc_orf_catalog=None,
+        sample_id="A",
+        source="rna",
+    )
+    scoped_out = tmp_path / "sv_scoped.json"
+    write_rna_candidates(scoped_results[0], scoped_out, sample_id="A", source="rna", write_tsv=False)
+    reloaded = load_rna_candidates(scoped_out)
+    assert reloaded.sample_id == "A"
+    assert reloaded.source == "rna"
+    assert len(reloaded) == len(inferred)
+
+    # Already-labelled small-variant results cannot be silently relabelled or mixed across samples.
+    b16_variants = load_vcf("data/b16.f10/b16.vcf")
+    b16_bam = load_bam("data/b16.f10/b16.combined.bam")
+    res_a = run_isovar(b16_variants[:1], b16_bam, sample_id="sample_A", nc_orf_catalog=None)
+    res_b = run_isovar(b16_variants[:1], b16_bam, sample_id="sample_B", nc_orf_catalog=None)
+    with pytest.raises(ValueError, match="disagrees with recorded scope"):
+        candidates_from_result(res_a, sample_id="other", source="b16.bam")
+    with pytest.raises(ValueError, match="multiple samples"):
+        candidates_from_result([res_a[0], res_b[0]], source="b16.bam")
+
+
+def test_attached_ncorf_scope_validated_before_writing(tmp_path):
+    """Regression for #954: attached ncORF evidence scope is validated before creating any file."""
+    from pyensembl import EnsemblRelease
+    from varcode import Variant
+
+    from isovar import run_isovar
+    from tests.testing_helpers import data_path
+
+    v = Variant("17", 58089866, "G", "A", genome=EnsemblRelease(87))
+    bam = data_path("data/colo829_whole_run/SRR8615617.all_sites.grch38.bam")
+
+    default_results = run_isovar([v], bam)
+    bad_path = tmp_path / "mismatched_ncorf.json"
+    with pytest.raises(ValueError, match="disagrees with recorded scope"):
+        write_rna_candidates(
+            default_results,
+            bad_path,
+            sample_id="COLO829",
+            source=bam,
+            write_tsv=False,
+        )
+    assert not bad_path.exists()
+
+    # Inferred default scope round-trips cleanly.
+    default_out = tmp_path / "default_ncorf.json"
+    write_rna_candidates(default_results, default_out, write_tsv=False)
+    reloaded_default = load_rna_candidates(default_out)
+    assert reloaded_default.sample_id == "sample"
+    assert reloaded_default.source == bam
+    assert reloaded_default.by_kind("ncorf")
+
+    # Supplying sample_id at reconstruction time produces a readable COLO829 file.
+    labeled_results = run_isovar([v], bam, sample_id="COLO829")
+    labeled_out = tmp_path / "colo829_ncorf.json"
+    write_rna_candidates(
+        labeled_results,
+        labeled_out,
+        sample_id="COLO829",
+        source=bam,
+        write_tsv=False,
+    )
+    reloaded_labeled = load_rna_candidates(labeled_out)
+    assert reloaded_labeled.sample_id == "COLO829"
+    assert reloaded_labeled.source == bam
+    assert len(reloaded_labeled.by_kind("ncorf")) == len(reloaded_default.by_kind("ncorf"))
+    assert all(
+        ev["evidence_scope"] == ["COLO829", bam]
+        for ev in reloaded_labeled.evidence_sets.values()
+    )
+
+
+def test_merge_preserves_provenance_order_independently():
+    """Regression for #932: merge retains every reference constraint and rejects conflicts in both orders."""
+    from dataclasses import replace
+
+    s = candidates_from_result(exported_hypotheses())
+    current_release = str(REFERENCE.annotation_version)
+    other_release = str(int(current_release) - 1)
+    expected_releases = sorted([other_release, current_release])
+    a = replace(
+        s,
+        candidates=s.candidates[:1],
+        metadata={**s.metadata, "ensembl_releases": [other_release]},
+    )
+    b = replace(s, candidates=s.candidates[1:])
+
+    # Both merge orders retain both releases and reject against REFERENCE.
+    ab = a.merge(b)
+    ba = b.merge(a)
+    assert ab.metadata["ensembl_releases"] == expected_releases
+    assert ba.metadata["ensembl_releases"] == expected_releases
+    for merged in (ab, ba):
+        with pytest.raises(ValueError, match="Ensembl release"):
+            merged.to_proteome(reference=REFERENCE)
+
+    # Missing declaration on one side still rejects in both merge orders.
+    b_missing = replace(
+        b,
+        metadata={k: v for k, v in b.metadata.items() if k != "ensembl_releases"},
+    )
+    for merged in (a.merge(b_missing), b_missing.merge(a)):
+        assert merged.metadata["ensembl_releases"] == [other_release]
+        with pytest.raises(ValueError, match="Ensembl release"):
+            merged.to_proteome(reference=REFERENCE)
+
+    # Multi-build declarations are retained in both orders.
+    a_builds = replace(
+        s,
+        candidates=s.candidates[:1],
+        reference_name=None,
+        metadata={**s.metadata, "declared_builds": ["GRCh37", "GRCh38"]},
+    )
+    for merged in (a_builds.merge(b), b.merge(a_builds)):
+        assert merged.metadata["declared_builds"] == ["GRCh37", "GRCh38"]
+        with pytest.raises(ValueError, match="conflicts"):
+            merged.to_proteome(reference=REFERENCE)
+
+    # Model reference contexts are unioned deterministically in both orders.
+    ctx_a = REFERENCE.to_dict()
+    ctx_b = replace(REFERENCE, annotation_version=other_release).to_dict()
+    m_a = replace(s, candidates=s.candidates[:1], metadata={"model_reference_contexts": [ctx_a]})
+    m_b = replace(s, candidates=s.candidates[1:], metadata={"model_reference_contexts": [ctx_b]})
+    assert m_a.merge(m_b).metadata["model_reference_contexts"] == m_b.merge(m_a).metadata["model_reference_contexts"]
+    for merged in (m_a.merge(m_b), m_b.merge(m_a)):
+        with pytest.raises(ValueError, match="reference context"):
+            merged.to_proteome(reference=REFERENCE)
+
+    # Conflicting species and single-valued metadata fail in both orders.
+    human = replace(s, candidates=s.candidates[:1], species="homo_sapiens")
+    mouse = replace(s, candidates=s.candidates[1:], species="mus_musculus")
+    with pytest.raises(ValueError, match="Conflicting species"):
+        human.merge(mouse)
+    with pytest.raises(ValueError, match="Conflicting species"):
+        mouse.merge(human)
+
+    v1 = replace(s, candidates=s.candidates[:1], metadata={**s.metadata, "isovar_version": "2.29.2"})
+    v2 = replace(s, candidates=s.candidates[1:], metadata={**s.metadata, "isovar_version": "2.29.3"})
+    with pytest.raises(ValueError, match="Conflicting isovar_version"):
+        v1.merge(v2)
+    with pytest.raises(ValueError, match="Conflicting isovar_version"):
+        v2.merge(v1)
+
+
+def test_dangling_evidence_ids_rejected_while_compact_exports_stay_valid():
+    """Regression for #933: non-null evidence_set_id must resolve; null IDs in compact exports stay valid."""
+    from dataclasses import replace
+
+    from isovar import run_isovar
+    from isovar.rna_proteome import _rna_candidates
+    from tests.testing_helpers import load_bam, load_vcf
+
+    full = candidates_from_result(exported_hypotheses())
+    d = full.to_dict()
+    assert d["candidates"][0]["rna_support"]["evidence_set_id"]
+
+    # Stripping evidence_sets while leaving non-null evidence_set_id fails on load.
+    missing = deepcopy(d)
+    missing["evidence_sets"] = {}
+    with pytest.raises(ValueError, match="missing RNA evidence set"):
+        RNACandidateSet.from_dict(missing)
+
+    # Pointing evidence_set_id to an unknown ID fails on load and construction.
+    mismatched = deepcopy(d)
+    mismatched["candidates"][0]["rna_support"]["evidence_set_id"] = "evidence:does_not_exist"
+    with pytest.raises(ValueError, match="missing RNA evidence set"):
+        RNACandidateSet.from_dict(mismatched)
+    with pytest.raises(ValueError, match="missing RNA evidence set"):
+        replace(full, evidence_sets={})
+
+    # Even if an in-memory object is corrupted after construction, proteome conversion rejects it.
+    tampered = deepcopy(full)
+    object.__setattr__(tampered, "evidence_sets", {})
+    with pytest.raises(ValueError, match="Unknown RNA evidence set"):
+        _rna_candidates(tampered, REFERENCE)
+
+    # Compact counts-only export (evidence_set_id=None, evidence_sets={}) remains valid.
+    compact_dict = deepcopy(d)
+    compact_dict["evidence_sets"] = {}
+    for cand in compact_dict["candidates"]:
+        cand["rna_support"]["evidence_set_id"] = None
+    restored_counts_only = RNACandidateSet.from_dict(compact_dict)
+    assert len(restored_counts_only.to_proteome(reference=REFERENCE)) == len(full)
+
+    b16_variants = load_vcf("data/b16.f10/b16.vcf")
+    b16_bam = load_bam("data/b16.f10/b16.combined.bam")
+    b16_results = run_isovar(b16_variants, b16_bam, nc_orf_catalog=None)
+    compact_set = candidates_from_result(
+        b16_results, sample_id="b16", source="b16.bam", compact=True
+    )
+    assert compact_set.candidates
+    assert compact_set.evidence_sets == {}
+    assert all(c.rna_support.evidence_set_id is None for c in compact_set)
+    restored_compact = RNACandidateSet.from_dict(compact_set.to_dict())
+    assert restored_compact == compact_set
+    b16_ref = ReferenceContext(10090, "mouse", "GRCm38", "Ensembl", "102")
+    assert len(restored_compact.to_proteome(reference=b16_ref)) == len(compact_set)

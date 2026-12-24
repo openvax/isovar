@@ -592,7 +592,7 @@ def test_integrated_unmapped_only_sv_translation(tmp_path, monkeypatch, oea, tai
     path = _write_bam_from_segments(tmp_path, "only_unmapped", ["1", "2"], records)
     result, = run_isovar(
         variants=(), alignment_file=str(path), sv_variants=str(_write_sv_vcf(tmp_path)),
-        sv_genome=_make_fake_genome(), nc_orf_catalog=None,
+        sv_genome=_make_fake_genome(), nc_orf_catalog=None, source=path.name,
         sv_options={"rescue_unmapped_oea": oea, "rescue_unmapped_tail": tail},
     )
     assert result.num_alt_fragments == result.num_alt_reads == expected

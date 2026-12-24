@@ -192,7 +192,7 @@ def _rna_candidates(candidate_set, reference):
         cand_payload = candidate.to_dict()
         record = graph.record('hypothesis', candidate.candidate_id, cand_payload, status=candidate.completeness)
         graph.link(event, record, 'has_hypothesis', index=idx)
-        if candidate.rna_support.evidence_set_id is not None and candidate.rna_support.evidence_set_id in graph.evidence:
+        if candidate.rna_support.evidence_set_id is not None:
             graph.support(candidate.rna_support.to_dict(), record)
         if candidate.kind == 'sv':
             origin = 'sv_orf' if candidate.origin.get('sv_mode') == 'exploratory_orf' else 'sv_translation'
