@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.31.0
+
+- Add reusable live-run configuration (`IsovarRunConfig`, `IsovarLiveExport`, `build_live_candidate_set`, `write_live_exports`, `run_isovar_with_exports`) and shared CLI flags (`add_live_export_args`, `run_config_from_args`, `--output-rna-candidates`, `--sample-id`, `--source`) on `isovar run` so standalone CLI and embedded downstream callers write one replayable `RNACandidateSet` alongside the variant table from the same execution (#947).
+- Preserve effective retention policy, run settings, catalog identity, library IDs, representative vs alternative rank distinction, amino-acid-changing ncORF disposition, and explicit zero-protein/no-support/SV unresolved records in replayable live-run exports without altering hypothesis ranking (#947).
+
 ## 2.30.0
 
 - Adopt Varcode 15.16.0's shared pre-selection DNA annotation options (`--extra-orfs`, `--output-effects-json`, `--skip-errors`) and `varcode.annotate_variants` / `DNAAnnotation` writer across the Python API (`DNAAnnotationOptions`, `annotate_input_dna_effects`, `annotate_phase_refined_dna_effects`, `catalog_comparison_summary`, `run_isovar_with_dna_effects`, `run_isovar(..., dna_annotation_options=..., dna_annotation=..., output_varcode_effects=..., output_phase_refined_effects=..., retain_varcode_effects=...)`) and `isovar run` CLI (#946).

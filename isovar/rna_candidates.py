@@ -775,6 +775,26 @@ def _from_protein_hypotheses(result: Mapping[str, Any]) -> RNACandidateSet:
                 **control,
                 "allele_support": deepcopy(event.get("allele_support")),
                 "filters": deepcopy(event.get("filters")),
+                **(
+                    {"reference_prediction": deepcopy(event["reference_prediction"])}
+                    if event.get("reference_prediction") is not None
+                    else {}
+                ),
+                **(
+                    {"phased_variants": deepcopy(event["phased_variants"])}
+                    if event.get("phased_variants") is not None
+                    else {}
+                ),
+                **(
+                    {"protein_sequence_limit": event["protein_sequence_limit"]}
+                    if "protein_sequence_limit" in event
+                    else {}
+                ),
+                **(
+                    {"protein_hypotheses_complete": event["protein_hypotheses_complete"]}
+                    if "protein_hypotheses_complete" in event
+                    else {}
+                ),
             })
             continue
         filters = event.get("filters") or {}
@@ -845,6 +865,16 @@ def _from_protein_hypotheses(result: Mapping[str, Any]) -> RNACandidateSet:
                         "variant": deepcopy(variant),
                         "isovar_rank": row.get("isovar_rank"),
                         "representative": row.get("representative"),
+                        **(
+                            {"protein_sequence_limit": event["protein_sequence_limit"]}
+                            if "protein_sequence_limit" in event
+                            else {}
+                        ),
+                        **(
+                            {"protein_hypotheses_complete": event["protein_hypotheses_complete"]}
+                            if "protein_hypotheses_complete" in event
+                            else {}
+                        ),
                         "frameshift": row.get("frameshift"),
                         "contains_mutation": row.get("contains_mutation"),
                         "filters": deepcopy(filters),
@@ -1000,6 +1030,12 @@ def _from_variant_rna_orfs(result: Mapping[str, Any]) -> RNACandidateSet:
                     "translation_table_source": row.get("translation_table_source"),
                     "annotation_comparison": deepcopy(row.get("annotation_comparison")),
                     "focal_allele_comparison": deepcopy(row.get("focal_allele_comparison")),
+                    "focal_amino_acid_change": changed,
+                    "is_amino_acid_changing": bool(
+                        changed is True
+                        or (row.get("annotation_comparison") or {}).get("status")
+                        == "amino_acid_divergent"
+                    ),
                     **deepcopy(consensus_initiation([row])),
                 },
             )
