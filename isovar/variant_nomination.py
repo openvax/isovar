@@ -310,6 +310,28 @@ class VariantNomination:
         )
 
     @classmethod
+    def from_variant(
+        cls,
+        variant: Any,
+        *,
+        record_id: str | None = None,
+        vcf_info: Mapping[str, Any] | None = None,
+    ) -> VariantNomination:
+        """Build a single :class:`VariantNomination` from a ``Variant`` or ``StructuralVariant``."""
+        record_ids = {variant: record_id} if record_id is not None else None
+        record_info = {variant: dict(vcf_info)} if vcf_info is not None else None
+        nominations, _ = nominate_variants(
+            [variant],
+            genome=getattr(variant, "genome", None),
+            reference_name=getattr(variant, "reference_name", None),
+            record_ids=record_ids,
+            record_info=record_info,
+        )
+        if len(nominations) != 1:
+            raise ValueError(f"Could not construct an actionable VariantNomination from {variant!r}")
+        return nominations[0]
+
+    @classmethod
     def from_source_record(
         cls,
         record: SVSourceRecord,

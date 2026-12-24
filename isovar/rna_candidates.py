@@ -49,6 +49,10 @@ from .rna_validation import (
 )
 from .sv_rna_orf_export import export_sv_rna_orfs
 from .sv_rna_result import sv_path_rows
+from .transcript_path_evidence import (
+    link_fusion_to_nominations,
+    merge_transcript_path_records,
+)
 from .variant_initiation import INITIATION_COLUMNS, consensus_initiation, initiation_columns
 from .variant_library_counts import VariantLibraryCounts
 from .variant_rna_orfs import variant_orf_translation_table
@@ -493,6 +497,7 @@ class RNACandidateSet:
     limitations: tuple[str, ...] = ()
     metadata: dict[str, Any] = field(default_factory=dict)
     sv_path_rows: tuple[dict[str, Any], ...] = ()
+    transcript_paths: tuple[dict[str, Any], ...] = ()
 
     def __post_init__(self) -> None:
         validate_evidence_scope(self.sample_id, self.source)
@@ -540,6 +545,11 @@ class RNACandidateSet:
                 raise ValueError(f"Conflicting SV junction evidence for {key!r}")
             junctions[key] = row
         object.__setattr__(self, "sv_path_rows", tuple(deepcopy(dict(r)) for r in junctions.values()))
+        object.__setattr__(
+            self,
+            "transcript_paths",
+            merge_transcript_path_records((), self.transcript_paths),
+        )
         object.__setattr__(self, "candidates", candidates)
         object.__setattr__(self, "evidence_sets", evidence_sets)
         object.__setattr__(self, "unresolved", tuple(deepcopy(dict(u)) for u in self.unresolved))
@@ -624,6 +634,9 @@ class RNACandidateSet:
             limitations=self.limitations + other.limitations,
             metadata=merged_metadata,
             sv_path_rows=self.sv_path_rows + other.sv_path_rows,
+            transcript_paths=merge_transcript_path_records(
+                self.transcript_paths, other.transcript_paths
+            ),
         )
 
     def with_library_counts(self, library_counts: VariantLibraryCounts) -> RNACandidateSet:
@@ -672,6 +685,11 @@ class RNACandidateSet:
             "limitations": list(self.limitations),
             "metadata": deepcopy(self.metadata),
             **({"sv_path_rows": deepcopy(list(self.sv_path_rows))} if self.sv_path_rows else {}),
+            **(
+                {"transcript_paths": deepcopy(list(self.transcript_paths))}
+                if self.transcript_paths
+                else {}
+            ),
         }
 
     @classmethod
@@ -723,6 +741,9 @@ class RNACandidateSet:
             limitations=tuple(data.get("limitations") or ()),
             metadata=dict(data.get("metadata") or {}),
             sv_path_rows=tuple(dict(r) for r in validate_json_rows(data.get("sv_path_rows", []), "sv_path_rows")),
+            transcript_paths=tuple(
+                dict(r) for r in validate_json_rows(data.get("transcript_paths", []), "transcript_paths")
+            ),
         )
 
     def to_proteome(self, *, reference):
@@ -1434,6 +1455,7 @@ def _from_fusion(result: Mapping[str, Any]) -> RNACandidateSet:
         unresolved=tuple(unresolved),
         limitations=(),
         metadata={"event_id": result["event_id"], "status": status},
+        transcript_paths=tuple(r.to_dict() for r in link_fusion_to_nominations(result)),
     )
 
 
