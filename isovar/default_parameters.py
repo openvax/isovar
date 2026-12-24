@@ -17,6 +17,8 @@ arguments of different scripts.
 """
 
 from collections import OrderedDict
+from types import MappingProxyType
+from typing import Final
 
 # lowest mapping quality (MAPQ) value to allow for RNAseq reads
 # Rationale for a default value of 1:
@@ -51,6 +53,11 @@ MERGE_OVERLAPPING_FRAGMENTS = True
 
 # htslib threads used to decompress BAM/CRAM input
 NUM_RNA_DECOMPRESSION_THREADS = 1
+DEFAULT_NUM_WORKERS = 1
+DEFAULT_NC_ORF_CATALOG = "bundled"
+DEFAULT_SV_SOURCE_PROFILE: Final = "standard"
+# Evidence exports retain every hypothesis, unlike ordinary reconstruction.
+ALL_PROTEIN_SEQUENCES = 0
 
 # Context on each side of a variant for the reference-context inspection tool.
 # Protein creation derives its context size from the requested cDNA length.
@@ -116,6 +123,23 @@ VARIANT_SEQUENCE_ASSEMBLY = True
 # to minimize false assembly of isoforms which don't
 # actually exist.
 MIN_VARIANT_SEQUENCE_ASSEMBLY_OVERLAP_SIZE = 30
+
+# Public, read-only constructor keywords. None requests adaptive length.
+# PROTEIN_SEQUENCE_LENGTH is the resolved length at the default peptide size.
+PROTEIN_SEQUENCE_DEFAULTS = MappingProxyType(dict(
+    protein_sequence_length=None,
+    min_variant_sequence_coverage=MIN_VARIANT_SEQUENCE_COVERAGE,
+    min_transcript_prefix_length=MIN_TRANSCRIPT_PREFIX_LENGTH,
+    max_transcript_mismatches=MAX_REFERENCE_TRANSCRIPT_MISMATCHES,
+    count_mismatches_after_variant=COUNT_MISMATCHES_AFTER_VARIANT,
+    max_protein_sequences_per_variant=MAX_PROTEIN_SEQUENCES_PER_VARIANT,
+    variant_sequence_assembly=VARIANT_SEQUENCE_ASSEMBLY,
+    min_assembly_overlap_size=MIN_VARIANT_SEQUENCE_ASSEMBLY_OVERLAP_SIZE,
+    protein_sequence_preference=PROTEIN_SEQUENCE_PREFERENCE,
+    protein_context_peptide_length=PROTEIN_CONTEXT_PEPTIDE_LENGTH,
+    min_protein_sequence_support_fraction=MIN_PROTEIN_SEQUENCE_SUPPORT_FRACTION,
+    min_flank_base_quality=MIN_FLANK_BASE_QUALITY,
+))
 
 # include raw unscreened sequences from reads if they were clipped by the aligner
 USE_SOFT_CLIPPED_BASES = False

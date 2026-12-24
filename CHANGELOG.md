@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.29.0
+
+- Expose RNA reconstruction defaults and reusable CLI options for downstream callers. Use Varcode’s public germline defaults and support --nc-orf-catalog on live runs.
+
 ## 2.28.2
 
 - Enforce `SampleManifest` / `SampleGroup` / `PooledAlignmentFiles` sample and library identity authority in `run_isovar`, `run_isovar_samples`, and `sample_results_to_dataframe`: reject conflicting `sample_id` or `library_ids`, reject bare strings passed as `library_ids`, prevent reusing one `VariantLibraryCounts` across multiple independent samples, validate `library_counts.sample_id`, and share row-matched denominator/RPM/FPM export across `isovar_results_to_dataframe` and `sample_results_to_dataframe` (#934).

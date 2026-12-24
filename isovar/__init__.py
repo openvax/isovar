@@ -14,11 +14,19 @@
 
 from importlib import import_module
 
-__version__ = "2.28.2"
+__version__ = "2.29.0"
 
 # Lazily resolved top-level public API so importing ``isovar`` (or its CLI)
 # stays fast and avoids loading heavy runtime dependencies until needed.
 _LAZY_EXPORTS = {
+    "PROTEIN_SEQUENCE_DEFAULTS": (".default_parameters", "PROTEIN_SEQUENCE_DEFAULTS"),
+    "PROTEIN_SEQUENCE_LENGTH": (".default_parameters", "PROTEIN_SEQUENCE_LENGTH"),
+    "protein_sequence_length_for_peptide_length": (".default_parameters", "protein_sequence_length_for_peptide_length"),
+    "DEFAULT_NUM_WORKERS": (".default_parameters", "DEFAULT_NUM_WORKERS"),
+    "NUM_RNA_DECOMPRESSION_THREADS": (".default_parameters", "NUM_RNA_DECOMPRESSION_THREADS"),
+    "DEFAULT_NC_ORF_CATALOG": (".default_parameters", "DEFAULT_NC_ORF_CATALOG"),
+    "DEFAULT_SV_SOURCE_PROFILE": (".default_parameters", "DEFAULT_SV_SOURCE_PROFILE"),
+    "ALL_PROTEIN_SEQUENCES": (".default_parameters", "ALL_PROTEIN_SEQUENCES"),
     "reconcile_allele_interpretations": (".allele_interpretations", "reconcile_allele_interpretations"),
     "AlleleRead": (".allele_read", "AlleleRead"),
     "BaseQualityPolicy": (".base_quality", "BaseQualityPolicy"),

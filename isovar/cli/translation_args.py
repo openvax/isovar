@@ -16,7 +16,7 @@ cDNA into protein sequences.
 """
 
 from ..default_parameters import (
-    MIN_FLANK_BASE_QUALITY,
+    PROTEIN_SEQUENCE_DEFAULTS,
     MIN_TRANSCRIPT_PREFIX_LENGTH,
     MAX_REFERENCE_TRANSCRIPT_MISMATCHES,
     COUNT_MISMATCHES_AFTER_VARIANT,
@@ -86,25 +86,24 @@ def add_protein_selection_args(parser):
              "Use --min-variant-sequence-coverage for the independent absolute per-base floor.")
 
 
+def reconstruction_kwargs_from_args(args):
+    """Return explicit ProteinSequenceCreator keywords, preserving zero and False."""
+    options = {}
+    for name in PROTEIN_SEQUENCE_DEFAULTS:
+        dest = "max_reference_transcript_mismatches" if name == "max_transcript_mismatches" else name
+        value = getattr(args, dest, None)
+        if value is not None:
+            options[name] = value
+    return options
+
+
 def protein_sequence_creator_kwargs_from_args(args):
-    """One adapter for translation/protein CLIs and vaxrank's namespace."""
-    peptide_length = getattr(args, "protein_context_peptide_length", None)
-    if peptide_length is None:
-        peptide_length = getattr(args, "vaccine_peptide_length", PROTEIN_CONTEXT_PEPTIDE_LENGTH)
-    if peptide_length is None:
-        peptide_length = PROTEIN_CONTEXT_PEPTIDE_LENGTH
-    return dict(
-        protein_sequence_length=args.protein_sequence_length,
-        min_variant_sequence_coverage=args.min_variant_sequence_coverage,
-        min_transcript_prefix_length=args.min_transcript_prefix_length,
-        max_transcript_mismatches=args.max_reference_transcript_mismatches,
-        count_mismatches_after_variant=getattr(args, "count_mismatches_after_variant", COUNT_MISMATCHES_AFTER_VARIANT),
-        variant_sequence_assembly=args.variant_sequence_assembly,
-        protein_sequence_preference=getattr(args, "protein_sequence_preference", PROTEIN_SEQUENCE_PREFERENCE),
-        protein_context_peptide_length=peptide_length,
-        min_protein_sequence_support_fraction=getattr(
-            args, "min_protein_sequence_support_fraction", MIN_PROTEIN_SEQUENCE_SUPPORT_FRACTION),
-        min_flank_base_quality=getattr(args, "min_flank_base_quality", MIN_FLANK_BASE_QUALITY))
+    """Adapt full or partial namespaces, including the legacy vaccine size."""
+    options = reconstruction_kwargs_from_args(args)
+    vaccine_length = getattr(args, "vaccine_peptide_length", None)
+    if vaccine_length is not None:
+        options.setdefault("protein_context_peptide_length", vaccine_length)
+    return options
 
 
 def make_translation_arg_parser(**kwargs):

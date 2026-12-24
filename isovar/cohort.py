@@ -18,6 +18,7 @@ from pyensembl import EnsemblRelease
 from varcode import Variant
 from varcode.reference import infer_genome
 
+from .default_parameters import ALL_PROTEIN_SEQUENCES, DEFAULT_NC_ORF_CATALOG
 from .contig_resolution import (
     UnresolvedContigError,
     canonical_reference_name,
@@ -352,16 +353,17 @@ def run_small_variant_source(task, source, files, output, *, resume=False):
                                     if not n.get("origin_conflict")], germline=germline)
     collector = ReadCollector.from_dict(task.get("read_collection", {}), files=files)
     settings = dict(task.get("protein_settings", {}))
-    settings.setdefault("max_protein_sequences_per_variant", 0)
+    settings.setdefault("max_protein_sequences_per_variant", ALL_PROTEIN_SEQUENCES)
     creator = ProteinSequenceCreator(**settings)
     from .ncorf_catalog import resolve_nc_orf_catalog
 
-    if "nc_orf_catalog" not in task or task["nc_orf_catalog"] in ("bundled", True):
-        catalog, index = resolve_nc_orf_catalog("bundled", genome=genome)
-    elif task["nc_orf_catalog"] in (None, False, "none"):
+    catalog_spec = task.get("nc_orf_catalog", DEFAULT_NC_ORF_CATALOG)
+    if catalog_spec in ("bundled", True):
+        catalog, index = resolve_nc_orf_catalog(catalog_spec, genome=genome)
+    elif catalog_spec in (None, False, "none"):
         catalog, index = None, None
     else:
-        catalog = orfdata.load_catalog(files[task["nc_orf_catalog"]])
+        catalog = orfdata.load_catalog(files[catalog_spec])
         index = catalog_coding_index(catalog.records)
     if catalog and catalog.genome_build != genome.reference_name:
         raise ValueError("ncORF catalogue and variant reference differ")

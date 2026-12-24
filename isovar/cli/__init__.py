@@ -17,6 +17,13 @@
 from importlib import import_module
 
 _LAZY_EXPORTS = {
+    "add_reconstruction_args": (".main_args", "add_reconstruction_args"),
+    "reconstruction_kwargs_from_args": (".translation_args", "reconstruction_kwargs_from_args"),
+    "add_nc_orf_catalog_arg": (".main_args", "add_nc_orf_catalog_arg"),
+    "nc_orf_catalog_from_args": (".main_args", "nc_orf_catalog_from_args"),
+    "phasing_parameters_from_args": (".main_args", "phasing_parameters_from_args"),
+    "sv_kwargs_from_args": (".protein_sequence_args", "sv_kwargs_from_args"),
+    "filter_threshold_dict_from_args": (".filter_args", "filter_threshold_dict_from_args"),
     "make_isovar_arg_parser": (".main_args", "make_isovar_arg_parser"),
     "run_isovar_from_parsed_args": (".main_args", "run_isovar_from_parsed_args"),
     "protein_sequence_creator_from_args": (".protein_sequence_args", "protein_sequence_creator_from_args"),
