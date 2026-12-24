@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 
 from ..default_parameters import ALL_PROTEIN_SEQUENCES, DEFAULT_NC_ORF_CATALOG
+from ..variant_read_assessment import resolve_assembly_route
 from .input_args import add_sample_id_arg
 from .output_args import add_log_level_arg, add_output_file_arg
 from ..logging import configure_cli_logging
@@ -118,6 +119,7 @@ def collect(variants, alignment, collector, creator, *, sample_id, source, catal
             evidence = collector.read_evidence_for_variant(variant, alignment)
         except UnresolvedContigError as error:
             call.update(rna_status="unresolved_chromosome", contig_resolution=error.to_dict(),
+                        assembly_route="not_assessed",
                         ref_reads=None, alt_reads=None, other_reads=None, alt_fragments=None, protein_count=None)
             calls.append(call)
             # Annotation availability is separate from RNA availability. Avoid
@@ -128,10 +130,18 @@ def collect(variants, alignment, collector, creator, *, sample_id, source, catal
         ref, alt, other = (list(getattr(evidence, field))
                            for field in ("ref_reads", "alt_reads", "other_reads"))
         raw_overlap = _raw_overlap(alignment, variant, collector) if not (ref or alt or other) else 0
-        assessment = creator.assess_variant_reads(
-            variant, alt, assembly_mode="read_contexts" if len(alt) > 750 else "configured")
+        assembly_mode, assembly_route = resolve_assembly_route(
+            len(alt),
+            variant_sequence_assembly=bool(creator.variant_sequence_assembly),
+            assessed=bool(alt),
+        )
+        assessment = creator.assess_variant_reads(variant, alt, assembly_mode=assembly_mode)
         products = creator.protein_sequences_from_assessment(assessment)
-        call.update(rna_status=_rna_status(ref, alt, other, raw_overlap), protein_count=str(len(products)))
+        call.update(
+            rna_status=_rna_status(ref, alt, other, raw_overlap),
+            assembly_route=assembly_route,
+            protein_count=str(len(products)),
+        )
         calls.append(call)
         effects = variant.effects()
         top_effect = effects.top_priority_effect()
