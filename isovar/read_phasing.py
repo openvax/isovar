@@ -75,7 +75,7 @@ from .default_parameters import (
 )
 from .isovar_result_provider import IsovarResultProvider
 from .phasing import (
-    allele_fragment_table,
+    FragmentAlleleIndex,
     assess_four_gamete,
     locus_error_rates,
     phasing_support,
@@ -188,6 +188,7 @@ class IsovarReadPhasing(IsovarResultProvider):
             result.variant: result
             for result in isovar_results
         }
+        self._fragment_index = FragmentAlleleIndex(self._by_variant)
         self.min_shared_fragments_for_phasing = min_shared_fragments_for_phasing
         self.phasing_error_rate = phasing_error_rate
         self.max_p_value_for_phasing = max_p_value_for_phasing
@@ -290,7 +291,7 @@ class IsovarReadPhasing(IsovarResultProvider):
             return None
         if r1 is not None and r2 is not None:
             return assess_four_gamete(
-                *allele_fragment_table(v1, r1, v2, r2),
+                *self._fragment_index.allele_fragment_table(v1, v2),
                 min_shared_fragments_for_phasing=self.min_shared_fragments_for_phasing,
                 phasing_error_rate=self.phasing_error_rate,
                 max_p_value_for_phasing=self.max_p_value_for_phasing,
@@ -305,7 +306,9 @@ class IsovarReadPhasing(IsovarResultProvider):
         call = None
         if evidence is not None:
             # Only the somatic alt allele's fragments: with the germline alt allele, or its reference.
-            cis, trans = allele_fragment_table(result.variant, result, germline, evidence)[:2]
+            cis, trans = self._fragment_index.allele_fragment_table_with_reads(
+                result.variant, evidence
+            )[:2]
             call = self._decide(cis, trans)
         in_protein = germline in getattr(result, "germline_variants_in_top_protein_sequence", ())
         if in_protein:

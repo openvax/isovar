@@ -325,6 +325,8 @@ def reference_coding_transcripts_for_variant(
     precomputed_effects : varcode.EffectCollection or None, optional
         Optional pre-selection ``EffectCollection`` reused without recomputing.
     """
+    if transcript_id_whitelist is not None and not transcript_id_whitelist:
+        return []
     predicted_effects = predicted_effects_for_variant(
         variant=variant,
         transcript_id_whitelist=transcript_id_whitelist,
@@ -434,6 +436,173 @@ def _connected_phased_clusters(results):
     return somatic_clusters, germline_singletons
 
 
+def plan_phasing_refinement_tasks(results, *, germline=None):
+    """Partition phasing refinement into independent somatic-cluster and germline-singleton tasks.
+
+    Returns
+    -------
+    tuple[list[tuple[list[IsovarResult], tuple[IsovarResult, ...]]], list[tuple[IsovarResult, tuple[IsovarResult, ...]]]]
+        ``(somatic_cluster_tasks, germline_singleton_tasks)``, where each task
+        carries its target result(s) plus any extra same-contig somatic results
+        that also appear in ``germline`` (for ``germline_overlap="keep"``
+        parity with a full-cohort ``IsovarReadPhasing`` resolver).
+    """
+    somatic_clusters, germline_singletons = _connected_phased_clusters(results)
+    if not somatic_clusters and (germline is None or not germline_singletons):
+        return [], []
+    by_variant = {r.variant: r for r in results}
+    overlapping_by_contig: dict = {}
+    if germline is not None:
+        germline_set = set(germline)
+        for r in results:
+            if r.variant in germline_set:
+                overlapping_by_contig.setdefault(r.variant.contig, []).append(r)
+
+    cluster_tasks = []
+    for cluster in somatic_clusters:
+        cluster_set = set(cluster)
+        cluster_results = [r for r in results if r.variant in cluster_set]
+        contigs = {r.variant.contig for r in cluster_results}
+        context = tuple(
+            r
+            for contig in contigs
+            for r in overlapping_by_contig.get(contig, ())
+            if r.variant not in cluster_set
+        )
+        cluster_tasks.append((cluster_results, context))
+
+    singleton_tasks = []
+    if germline is not None:
+        for v in germline_singletons:
+            res = by_variant[v]
+            context = tuple(
+                r
+                for r in overlapping_by_contig.get(v.contig, ())
+                if r.variant != v
+            )
+            singleton_tasks.append((res, context))
+    return cluster_tasks, singleton_tasks
+
+
+def refine_somatic_cluster_effects(
+        cluster_results,
+        *,
+        transcript_id_whitelist=None,
+        germline=None,
+        extra_orfs=None,
+        annotator=None,
+        raise_on_error=DEFAULT_RAISE_ON_ERROR,
+        resolver=None,
+        context_results=()):
+    """Re-evaluate predicted effects for one connected cis-phased somatic cluster."""
+    ordered = [r.variant for r in cluster_results]
+    by_variant = {r.variant: r for r in cluster_results}
+    phase_resolver = (
+        resolver
+        if resolver is not None
+        else MolecularPhaseResolver(IsovarReadPhasing((*cluster_results, *context_results)))
+    )
+    shared_kwargs = {}
+    if extra_orfs is not None:
+        shared_kwargs["extra_orfs"] = extra_orfs
+    if annotator is not None:
+        shared_kwargs["annotator"] = annotator
+
+    use_filter = (
+        transcript_id_whitelist is not None
+        and any(
+            getattr(by_variant[v].predicted_effect, "transcript", None) is not None
+            and by_variant[v].predicted_effect.transcript.id in transcript_id_whitelist
+            for v in ordered
+        )
+    )
+    transcript_filter = (
+        (lambda t, wl=transcript_id_whitelist: t.id in wl)
+        if use_filter
+        else None
+    )
+    effects = VariantCollection(ordered).effects(
+        raise_on_error=raise_on_error,
+        phase_resolver=phase_resolver,
+        germline=germline,
+        transcript_filter=transcript_filter,
+        collapse_cis=True,
+        **shared_kwargs,
+    )
+    refined = {}
+    for variant in ordered:
+        top = _select_top_effect_for_variant(
+            variant,
+            effects,
+            transcript_id_whitelist=transcript_id_whitelist,
+        )
+        if top is not None:
+            refined[variant] = top
+    return refined
+
+
+def refine_germline_singleton_effect(
+        result,
+        *,
+        transcript_id_whitelist=None,
+        germline=None,
+        extra_orfs=None,
+        annotator=None,
+        raise_on_error=DEFAULT_RAISE_ON_ERROR,
+        resolver=None,
+        context_results=()):
+    """Re-evaluate predicted effect for one somatic variant with germline phasing evidence."""
+    variant = result.variant
+    predicted_effect = result.predicted_effect
+    phase_resolver = (
+        resolver
+        if resolver is not None
+        else MolecularPhaseResolver(IsovarReadPhasing((result, *context_results)))
+    )
+    reference_transcript = getattr(predicted_effect, "reference_transcript", None)
+    if reference_transcript is not None and extra_orfs is None and annotator is None:
+        refine_fn = getattr(predicted_effect, "refine", None)
+        if callable(refine_fn):
+            return refine_fn(
+                phase_resolver=phase_resolver,
+                germline=germline,
+            )
+        return variant.effect_on_transcript(
+            reference_transcript,
+            phase_resolver=phase_resolver,
+            germline=germline,
+        )
+
+    shared_kwargs = {}
+    if extra_orfs is not None:
+        shared_kwargs["extra_orfs"] = extra_orfs
+    if annotator is not None:
+        shared_kwargs["annotator"] = annotator
+    use_filter = (
+        transcript_id_whitelist is not None
+        and getattr(predicted_effect, "transcript", None) is not None
+        and predicted_effect.transcript.id in transcript_id_whitelist
+    )
+    transcript_filter = (
+        (lambda t, wl=transcript_id_whitelist: t.id in wl)
+        if use_filter
+        else None
+    )
+    effects = VariantCollection([variant]).effects(
+        raise_on_error=raise_on_error,
+        phase_resolver=phase_resolver,
+        germline=germline,
+        transcript_filter=transcript_filter,
+        collapse_cis=True,
+        **shared_kwargs,
+    )
+    return _select_top_effect_for_variant(
+        variant,
+        effects,
+        transcript_id_whitelist=transcript_id_whitelist,
+    )
+
+
 def refine_predicted_effects_with_phasing(
         results,
         transcript_id_whitelist=None,
@@ -456,93 +625,35 @@ def refine_predicted_effects_with_phasing(
     dict[varcode.Variant, varcode.MutationEffect]
         Mapping from each refined variant to its updated top predicted effect.
     """
-    somatic_clusters, germline_singletons = _connected_phased_clusters(results)
-    if not somatic_clusters and (germline is None or not germline_singletons):
+    cluster_tasks, singleton_tasks = plan_phasing_refinement_tasks(results, germline=germline)
+    if not cluster_tasks and not singleton_tasks:
         return {}
 
     resolver = MolecularPhaseResolver(IsovarReadPhasing(results))
-    by_variant = {r.variant: r for r in results}
     refined = {}
-    shared_kwargs = {}
-    if extra_orfs is not None:
-        shared_kwargs["extra_orfs"] = extra_orfs
-    if annotator is not None:
-        shared_kwargs["annotator"] = annotator
-
-    for cluster in somatic_clusters:
-        # Preserve input ordering within each cluster for deterministic ranking.
-        ordered = [r.variant for r in results if r.variant in set(cluster)]
-        use_filter = (
-            transcript_id_whitelist is not None
-            and any(
-                getattr(by_variant[v].predicted_effect, "transcript", None) is not None
-                and by_variant[v].predicted_effect.transcript.id in transcript_id_whitelist
-                for v in ordered
-            )
-        )
-        transcript_filter = (
-            (lambda t, wl=transcript_id_whitelist: t.id in wl)
-            if use_filter
-            else None
-        )
-        effects = VariantCollection(ordered).effects(
-            raise_on_error=raise_on_error,
-            phase_resolver=resolver,
-            germline=germline,
-            transcript_filter=transcript_filter,
-            collapse_cis=True,
-            **shared_kwargs,
-        )
-        for variant in ordered:
-            top = _select_top_effect_for_variant(
-                variant,
-                effects,
+    for cluster_results, _context in cluster_tasks:
+        refined.update(
+            refine_somatic_cluster_effects(
+                cluster_results,
                 transcript_id_whitelist=transcript_id_whitelist,
+                germline=germline,
+                extra_orfs=extra_orfs,
+                annotator=annotator,
+                raise_on_error=raise_on_error,
+                resolver=resolver,
             )
-            if top is not None:
-                refined[variant] = top
+        )
 
-    if germline is not None:
-        for variant in germline_singletons:
-            predicted_effect = by_variant[variant].predicted_effect
-            reference_transcript = getattr(predicted_effect, "reference_transcript", None)
-            if reference_transcript is not None and extra_orfs is None and annotator is None:
-                refine_fn = getattr(predicted_effect, "refine", None)
-                if callable(refine_fn):
-                    refined[variant] = refine_fn(
-                        phase_resolver=resolver,
-                        germline=germline,
-                    )
-                else:
-                    refined[variant] = variant.effect_on_transcript(
-                        reference_transcript,
-                        phase_resolver=resolver,
-                        germline=germline,
-                    )
-            else:
-                use_filter = (
-                    transcript_id_whitelist is not None
-                    and getattr(predicted_effect, "transcript", None) is not None
-                    and predicted_effect.transcript.id in transcript_id_whitelist
-                )
-                transcript_filter = (
-                    (lambda t, wl=transcript_id_whitelist: t.id in wl)
-                    if use_filter
-                    else None
-                )
-                effects = VariantCollection([variant]).effects(
-                    raise_on_error=raise_on_error,
-                    phase_resolver=resolver,
-                    germline=germline,
-                    transcript_filter=transcript_filter,
-                    collapse_cis=True,
-                    **shared_kwargs,
-                )
-                top = _select_top_effect_for_variant(
-                    variant,
-                    effects,
-                    transcript_id_whitelist=transcript_id_whitelist,
-                )
-                if top is not None:
-                    refined[variant] = top
+    for result, _context in singleton_tasks:
+        top = refine_germline_singleton_effect(
+            result,
+            transcript_id_whitelist=transcript_id_whitelist,
+            germline=germline,
+            extra_orfs=extra_orfs,
+            annotator=annotator,
+            raise_on_error=raise_on_error,
+            resolver=resolver,
+        )
+        if top is not None:
+            refined[result.variant] = top
     return refined

@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.34.0
+
+- Replace static whole-contig worker chunking and serial post-pool steps in `run_isovar` with a persistent `ProcessPoolExecutor` (`initializer=` reusing open BAM/CRAM handles and ncORF catalog per worker), dynamic locality-preserving work-stealing batches (`partition_variant_batches`, LPT-ordered by `.bai` contig mapped-read counts via `alignment_contig_mapped_counts`), and in-pool parallel germline read collection and phasing effect refinement (#922).
+- Add `FragmentAlleleIndex` in `isovar/phasing.py` and wire it into `annotate_phased_variants` and `IsovarReadPhasing` (avoiding per-read single-key constraint dicts in `phasing_support`) so each variant is indexed once and only shared fragments are intersected per pair, matching `allele_fragment_table` bit-for-bit (#922).
+- Forward precomputed coding transcript IDs to worker processes when `precomputed_dna_effects` (`dna_annotation`, `output_varcode_effects`, or `retain_varcode_effects=True`) is supplied so `num_workers > 1` matches serial behavior even with `germline_overlap="keep"`.
+
 ## 2.33.0
 
 - Optimize long-read RNA collection, quality trimming, alignment partitioning, and germline discovery hot paths (#922):

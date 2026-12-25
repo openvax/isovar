@@ -139,8 +139,8 @@ class _GermlineIndex:
         return found
 
 
-def _on_fragments(evidence, fragments):
-    """``evidence`` restricted to reads from these fragments."""
+def filter_read_evidence_by_fragments(evidence, fragments):
+    """Return ``evidence`` restricted to reads originating from ``fragments``."""
     def keep(reads):
         return [read for read in reads if fragment_ids((read,)) & fragments]
     return ReadEvidence(
@@ -286,8 +286,8 @@ def germline_read_evidence(results, germline_variants, alignment_file, read_coll
         key=lambda v: (v.contig, v.start, v.ref, v.alt),
     )
     use_windowed = (
-        hasattr(read_collector, "_can_use_windowed_evidence_fetch")
-        and read_collector._can_use_windowed_evidence_fetch()
+        hasattr(read_collector, "supports_windowed_evidence_fetch")
+        and read_collector.supports_windowed_evidence_fetch()
         and getattr(read_collector, "soft_clip_policy", "drop") != "screened"
     )
     if use_windowed:
@@ -300,7 +300,7 @@ def germline_read_evidence(results, germline_variants, alignment_file, read_coll
         )
         return [
             {
-                variant: _on_fragments(collected[variant], fragments)
+                variant: filter_read_evidence_by_fragments(collected[variant], fragments)
                 for variant in covered
             }
             for covered, fragments in zip(covered_by_result, fragments_by_result)
@@ -318,7 +318,7 @@ def germline_read_evidence(results, germline_variants, alignment_file, read_coll
         for variant in covered:
             if variant not in collected:
                 collected[variant] = read_collector.read_evidence_for_variant(variant, alignment_file)
-            kept[variant] = _on_fragments(collected[variant], fragments)
+            kept[variant] = filter_read_evidence_by_fragments(collected[variant], fragments)
             remaining[variant] -= 1
             if not remaining[variant]:
                 del collected[variant]
