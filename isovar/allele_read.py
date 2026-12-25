@@ -15,6 +15,8 @@ Reads overlapping a locus of interest split into prefix,
 allele (ref, alt, or otherwise), and suffix portions
 """
 
+import array
+
 from .logging import get_logger
 
 from .string_helpers import convert_from_bytes_if_necessary, trim_N_nucleotides
@@ -117,6 +119,12 @@ class AlleleRead(ValueObject):
         if values is None or isinstance(values, bytes):
             self._quality_scores = values
             return
+        if isinstance(values, bytearray):
+            self._quality_scores = bytes(values)
+            return
+        if isinstance(values, array.array) and values.typecode == "B":
+            self._quality_scores = values.tobytes()
+            return
         scores = tuple(values)
         try:
             self._quality_scores = bytes(scores)
@@ -151,12 +159,17 @@ class AlleleRead(ValueObject):
         except AttributeError:
             cached = None
         if cached is None:
+            override_seq = None
+            if self._sequence is not None:
+                expected = self.prefix + self.allele + self.suffix
+                if self._sequence != expected:
+                    override_seq = self._sequence
             cached = hash((
                 self.prefix,
                 self.allele,
                 self.suffix,
                 self.name,
-                self.sequence,
+                override_seq,
                 self.source_read_count,
                 self.source_alignments,
                 self.source_alignment_paths,
@@ -307,10 +320,12 @@ class AlleleRead(ValueObject):
 
         insertion = (n_ref_bases == 0)
 
+        sequence = convert_from_bytes_if_necessary(sequence)
+        seq_len = len(sequence)
+
         # ReadCollector may canonicalize equivalent indels to a logical query
         # interval even when the aligner placed the indel elsewhere in a repeat.
-        nucleotides_at_variant_locus = convert_from_bytes_if_necessary(
-            sequence[read_base0_start_inclusive:read_base0_end_exclusive])
+        nucleotides_at_variant_locus = sequence[read_base0_start_inclusive:read_base0_end_exclusive]
 
         if "N" in nucleotides_at_variant_locus:
             logger.debug(
@@ -318,16 +333,22 @@ class AlleleRead(ValueObject):
                 read_name)
             return None
 
-        prefix = convert_from_bytes_if_necessary(sequence[:read_base0_start_inclusive])
-        suffix = convert_from_bytes_if_necessary(sequence[read_base0_end_exclusive:])
+        prefix = sequence[:read_base0_start_inclusive]
+        suffix = sequence[read_base0_end_exclusive:]
 
-        prefix, suffix = trim_N_nucleotides(prefix, suffix)
+        if "N" in prefix or "N" in suffix:
+            prefix, suffix = trim_N_nucleotides(prefix, suffix)
 
         retained_start = read_base0_start_inclusive - len(prefix)
         retained_end = read_base0_end_exclusive + len(suffix)
+        untrimmed = retained_start == 0 and retained_end == seq_len
         if hasattr(locus_read, "reference_blocks"):
-            reference_blocks = cls._slice_reference_blocks(
-                locus_read.reference_blocks, retained_start, retained_end)
+            blocks = locus_read.reference_blocks
+            if untrimmed and (not blocks or (blocks[0][0] >= 0 and blocks[-1][1] <= seq_len)):
+                reference_blocks = blocks if type(blocks) is tuple else tuple(blocks)
+            else:
+                reference_blocks = cls._slice_reference_blocks(
+                    blocks, retained_start, retained_end)
         else:
             reference_blocks = cls._reference_blocks(
                 locus_read.reference_positions[retained_start:retained_end])
@@ -340,15 +361,44 @@ class AlleleRead(ValueObject):
                        for anchor in (reference_base0_start_inclusive - 1,
                                       reference_base0_start_inclusive)):
                 return None
-        observed_block_gaps = {
-            (left[3], right[2])
-            for left, right in zip(reference_blocks, reference_blocks[1:])
-        }
-        splice_junctions = tuple(
-            junction
-            for junction in locus_read.splice_junctions
-            if junction in observed_block_gaps)
+        raw_junctions = locus_read.splice_junctions
+        if raw_junctions:
+            n_blocks = len(reference_blocks)
+            if n_blocks < 2:
+                splice_junctions = ()
+            elif len(raw_junctions) * 6 < n_blocks:
+                # Binary-search the few splice junctions directly instead of
+                # hashing every indel gap across long PacBio/ONT alignments.
+                kept_junctions = []
+                for j_start, j_end in raw_junctions:
+                    lo = 0
+                    hi = n_blocks - 1
+                    while lo < hi:
+                        mid = (lo + hi) // 2
+                        if reference_blocks[mid][3] < j_start:
+                            lo = mid + 1
+                        else:
+                            hi = mid
+                    if (
+                        lo < n_blocks - 1
+                        and reference_blocks[lo][3] == j_start
+                        and reference_blocks[lo + 1][2] == j_end
+                    ):
+                        kept_junctions.append((j_start, j_end))
+                splice_junctions = tuple(kept_junctions)
+            else:
+                observed_block_gaps = {
+                    (left[3], right[2])
+                    for left, right in zip(reference_blocks, reference_blocks[1:])
+                }
+                splice_junctions = tuple(
+                    junction
+                    for junction in raw_junctions
+                    if junction in observed_block_gaps)
+        else:
+            splice_junctions = ()
 
+        raw_qualities = locus_read.quality_scores
         return AlleleRead(
             prefix,
             nucleotides_at_variant_locus,
@@ -360,8 +410,11 @@ class AlleleRead(ValueObject):
             source_alignments=locus_read.source_alignments,
             source_alignment_paths=locus_read.source_alignment_paths,
             source_read_views=getattr(locus_read, "source_read_views", ()),
-            quality_scores=(None if locus_read.quality_scores is None
-                            else locus_read.quality_scores[retained_start:retained_end]),
+            quality_scores=(
+                None if raw_qualities is None
+                else raw_qualities if untrimmed
+                else raw_qualities[retained_start:retained_end]
+            ),
             source_allele_qualities=getattr(locus_read, "source_allele_qualities", ()),
             is_secondary=getattr(locus_read, "is_secondary", None))
 

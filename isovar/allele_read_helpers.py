@@ -15,12 +15,14 @@ Functions for filtering, grouping, and summarizing collections of
 AlleleRead objects.
 """
 
+from bisect import bisect_left
 from collections import Counter, defaultdict
+
+import numpy as np
 
 from .common import groupby
 from .logging import get_logger
 from .allele_read import AlleleRead
-from .read_identity import source_read_ids
 
 logger = get_logger(__name__)
 
@@ -168,6 +170,30 @@ def _mott_covers_variant(mott_left, mott_right, plen, alen):
     return mott_left <= plen <= mott_right and mott_right > mott_left
 
 
+def _raw_quality_scores(read):
+    """Return compact quality storage (``bytes`` when available) without tuple unpacking."""
+    if isinstance(read, AlleleRead):
+        return getattr(read, "_quality_scores", None)
+    return getattr(read, "quality_scores", None)
+
+
+def _genomic_pos_from_blocks(blocks, idx):
+    """Map one query offset to its 0-based genomic coordinate via binary search."""
+    lo = 0
+    hi = len(blocks)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        qs, qe, rs, re = blocks[mid]
+        if idx < qs:
+            hi = mid
+        elif idx >= qe:
+            lo = mid + 1
+        else:
+            offset = idx - qs
+            return rs + offset if rs + offset < re else None
+    return None
+
+
 def _read_genomic_positions(read):
     """Map query index -> 0-based genomic coordinate for aligned bases."""
     blocks = read.reference_blocks
@@ -183,13 +209,13 @@ def _read_genomic_positions(read):
 
 def _slice_allele_read(read, start, end):
     """Return ``read`` sliced to ``[start, end)``, or the exact object if unchanged."""
-    if start == 0 and end == len(read.sequence):
+    if start == 0 and end == len(read):
         return read
     plen = len(read.prefix)
     alen = len(read.allele)
     p_keep = plen - start
     s_keep = end - (plen + alen)
-    qualities = getattr(read, "quality_scores", None)
+    qualities = _raw_quality_scores(read)
     return AlleleRead(
         prefix=read.prefix[start:] if p_keep else "",
         allele=read.allele,
@@ -224,26 +250,52 @@ def _systematic_low_quality_columns(reads, min_flank_base_quality):
     # every covering fragment can otherwise grow as depth times read length.
     fragments = defaultdict(list)
     for read in reads:
-        if read.reference_blocks and getattr(read, "quality_scores", None) is not None:
+        if read.reference_blocks and _raw_quality_scores(read) is not None:
             fragments[_read_fragment_key(read)].append(read)
 
     lowq = Counter()
     for observations in fragments.values():
         dips = set()
         for read in observations:
-            qualities = read.quality_scores
-            for qs, qe, rs, re in read.reference_blocks:
-                for offset in range(min(qe - qs, re - rs)):
-                    q = qualities[qs + offset]
-                    if q is not None and q < min_flank_base_quality:
-                        dips.add(rs + offset)
-        lowq.update(dips)
+            qualities = _raw_quality_scores(read)
+            if isinstance(qualities, bytes):
+                if not qualities:
+                    continue
+                q_arr = np.frombuffer(qualities, dtype=np.uint8)
+                if int(np.min(q_arr)) >= min_flank_base_quality:
+                    continue
+                low_indices = np.flatnonzero(q_arr < min_flank_base_quality)
+                blocks = read.reference_blocks
+                b_idx = 0
+                n_blocks = len(blocks)
+                for raw_idx in low_indices:
+                    idx = int(raw_idx)
+                    while b_idx < n_blocks and blocks[b_idx][1] <= idx:
+                        b_idx += 1
+                    if b_idx >= n_blocks:
+                        break
+                    qs, qe, rs, re = blocks[b_idx]
+                    if qs <= idx < qe:
+                        offset = idx - qs
+                        if rs + offset < re:
+                            dips.add(rs + offset)
+            else:
+                for qs, qe, rs, re in read.reference_blocks:
+                    for offset in range(min(qe - qs, re - rs)):
+                        q = qualities[qs + offset]
+                        if q is not None and q < min_flank_base_quality:
+                            dips.add(rs + offset)
+        if dips:
+            lowq.update(dips)
 
     min_dip_frags = max(
         2,
         int(-(-_COLUMN_CONSENSUS_MIN_FRAGMENTS * _SYSTEMATIC_LOW_Q_MIN_DIP_FRACTION // 1)),
     )
     candidates = {pos for pos, count in lowq.items() if count >= min_dip_frags}
+    if not candidates:
+        return {}
+    cand_sorted = sorted(candidates)
     depth = Counter()
     votes = Counter()
     for observations in fragments.values():
@@ -252,19 +304,31 @@ def _systematic_low_quality_columns(reads, min_flank_base_quality):
         covered = set()
         bases = set()
         for read in observations:
+            seq = None
             for qs, qe, rs, re in read.reference_blocks:
-                for offset in range(min(qe - qs, re - rs)):
-                    pos = rs + offset
+                blen = qe - qs if (qe - qs) < (re - rs) else (re - rs)
+                end_r = rs + blen
+                pos_i = bisect_left(cand_sorted, rs)
+                while pos_i < len(cand_sorted) and cand_sorted[pos_i] < end_r:
+                    pos = cand_sorted[pos_i]
                     if pos in candidates:
+                        if seq is None:
+                            seq = read.sequence
                         covered.add(pos)
-                        bases.add((pos, read.sequence[qs + offset]))
-        votes.update(bases)
+                        bases.add((pos, seq[qs + (pos - rs)]))
+                    pos_i += 1
+        if bases:
+            votes.update(bases)
+        removed_any = False
         for pos in covered:
             depth[pos] += 1
             # The numerator is already final. A growing denominator can
             # only lower this fraction, so a failed site cannot recover.
             if lowq[pos] / depth[pos] < _SYSTEMATIC_LOW_Q_MIN_DIP_FRACTION:
                 candidates.remove(pos)
+                removed_any = True
+        if removed_any and candidates:
+            cand_sorted = sorted(candidates)
 
     best = {}
     for (pos, base), count in votes.items():
@@ -404,16 +468,30 @@ def trim_low_quality_flanks(allele_reads, min_flank_base_quality):
     oscillating_count = 0
     clean_reads = []
     btail_flags = []
+    has_low_flags = []
 
     for read in reads:
-        qualities = getattr(read, "quality_scores", None)
+        qualities = _raw_quality_scores(read)
         if qualities is None:
             clean_reads.append(read)
             btail_flags.append(False)
+            has_low_flags.append(False)
             continue
         q_read_count += 1
         plen = len(read.prefix)
         alen = len(read.allele)
+        if isinstance(qualities, bytes):
+            n_q = len(qualities)
+            if not n_q or int(np.min(np.frombuffer(qualities, dtype=np.uint8))) >= min_flank_base_quality:
+                has_low_flags.append(False)
+                covers = (n_q > 0) if alen == 0 else True
+                if covers:
+                    clean_reads.append(read)
+                    btail_flags.append(False)
+                else:
+                    btail_flags.append(True)
+                continue
+        has_low_flags.append(True)
         if (
             _count_interior_low_quality_dips(
                 qualities, plen, alen, min_flank_base_quality
@@ -433,6 +511,11 @@ def trim_low_quality_flanks(allele_reads, min_flank_base_quality):
 
     # Never empty a locus where every read's variant allele sits in a low-Q tail.
     has_clean_reads = bool(clean_reads)
+    if not any(has_low_flags):
+        return [
+            read for read, is_btail in zip(reads, btail_flags)
+            if not (is_btail and has_clean_reads)
+        ]
     active_reads = [
         read for read, is_btail in zip(reads, btail_flags)
         if not (is_btail and has_clean_reads)
@@ -440,53 +523,90 @@ def trim_low_quality_flanks(allele_reads, min_flank_base_quality):
     protected_cols = _systematic_low_quality_columns(active_reads, min_flank_base_quality)
 
     trimmed = []
-    for read, is_btail in zip(reads, btail_flags):
+    for read, is_btail, has_low in zip(reads, btail_flags, has_low_flags):
         if is_btail:
             if has_clean_reads:
                 continue
             trimmed.append(read)
             continue
-        qualities = getattr(read, "quality_scores", None)
+        if not has_low:
+            trimmed.append(read)
+            continue
+        qualities = _raw_quality_scores(read)
         if qualities is None:
             trimmed.append(read)
             continue
         plen = len(read.prefix)
         alen = len(read.allele)
         slen = len(read.suffix)
-        seq = read.sequence
-        gmap = _read_genomic_positions(read) if protected_cols else None
+        seq_len = plen + alen + slen
+        blocks = read.reference_blocks
 
-        p_keep = 0
-        for step in range(1, plen + 1):
-            idx = plen - step
-            q = qualities[idx]
-            if q is not None and q < min_flank_base_quality:
-                gpos = gmap.get(idx) if gmap is not None else None
-                if gpos is None or protected_cols.get(gpos) != seq[idx]:
-                    break
-            p_keep = step
-        s_keep = 0
-        for step in range(slen):
-            idx = plen + alen + step
-            q = qualities[idx]
-            if q is not None and q < min_flank_base_quality:
-                gpos = gmap.get(idx) if gmap is not None else None
-                if gpos is None or protected_cols.get(gpos) != seq[idx]:
-                    break
-            s_keep = step + 1
+        if isinstance(qualities, bytes):
+            low_idx = np.flatnonzero(
+                np.frombuffer(qualities, dtype=np.uint8) < min_flank_base_quality
+            )
+            seq = read.sequence if protected_cols else None
+            p_keep = plen
+            left_pos = bisect_left(low_idx, plen) - 1
+            while left_pos >= 0:
+                idx = int(low_idx[left_pos])
+                if seq is not None and protected_cols and blocks:
+                    gpos = _genomic_pos_from_blocks(blocks, idx)
+                    if gpos is not None and protected_cols.get(gpos) == seq[idx]:
+                        left_pos -= 1
+                        continue
+                p_keep = plen - (idx + 1)
+                break
+            s_keep = slen
+            right_pos = bisect_left(low_idx, plen + alen)
+            n_low = len(low_idx)
+            while right_pos < n_low:
+                idx = int(low_idx[right_pos])
+                if seq is not None and protected_cols and blocks:
+                    gpos = _genomic_pos_from_blocks(blocks, idx)
+                    if gpos is not None and protected_cols.get(gpos) == seq[idx]:
+                        right_pos += 1
+                        continue
+                s_keep = idx - (plen + alen)
+                break
+        else:
+            seq = read.sequence if protected_cols else None
+            p_keep = 0
+            for step in range(1, plen + 1):
+                idx = plen - step
+                q = qualities[idx]
+                if q is not None and q < min_flank_base_quality:
+                    gpos = _genomic_pos_from_blocks(blocks, idx) if (protected_cols and blocks) else None
+                    if gpos is None or seq is None or protected_cols.get(gpos) != seq[idx]:
+                        break
+                p_keep = step
+            s_keep = 0
+            for step in range(slen):
+                idx = plen + alen + step
+                q = qualities[idx]
+                if q is not None and q < min_flank_base_quality:
+                    gpos = _genomic_pos_from_blocks(blocks, idx) if (protected_cols and blocks) else None
+                    if gpos is None or seq is None or protected_cols.get(gpos) != seq[idx]:
+                        break
+                s_keep = step + 1
+
         if p_keep == 0 and s_keep == 0 and (plen > 0 or slen > 0):
             trimmed.append(read)
             continue
         start = plen - p_keep
         end = plen + alen + s_keep
+        if start == 0 and end == seq_len:
+            trimmed.append(read)
+            continue
         start, end = _trim_back_dangling_indel(
-            read.reference_blocks,
+            blocks,
             start,
             end,
             plen,
             alen,
             trim_left=(start > 0),
-            trim_right=(end < len(seq)),
+            trim_right=(end < seq_len),
         )
         p_keep = plen - start
         s_keep = end - (plen + alen)
@@ -531,32 +651,53 @@ def split_reads_into_ref_alt_other(ref, alt, overlapping_reads):
     # we want to traverse the sequence repeatedly
     overlapping_reads = list(overlapping_reads)
 
-    alleles_by_segment = defaultdict(set)
+    first_allele_by_segment = {}
+    ambiguous = set()
     for read in overlapping_reads:
-        for key in source_read_ids(read):
-            alleles_by_segment[key].add(read.allele)
-    ambiguous = {key for key, alleles in alleles_by_segment.items() if len(alleles) > 1}
-    # A collapsed consensus cannot attribute its allele to just one mate.
-    # Keep every view of its component segments in the same uncertainty group.
-    changed = True
-    while ambiguous and changed:
-        previous_size = len(ambiguous)
-        for read in overlapping_reads:
-            keys = source_read_ids(read)
-            if keys & ambiguous:
-                ambiguous.update(keys)
-        changed = len(ambiguous) > previous_size
-    # A segment with competing allele calls is not definitive ref/alt support.
-    # Retain all original observations in other_reads rather than picking one.
-    uncertain_reads = [r for r in overlapping_reads if source_read_ids(r) & ambiguous]
-    overlapping_reads = [r for r in overlapping_reads if not source_read_ids(r) & ambiguous]
+        allele = read.allele
+        for key, _ in getattr(read, "source_alignments", ()):
+            prev = first_allele_by_segment.get(key)
+            if prev is None:
+                first_allele_by_segment[key] = allele
+            elif prev != allele:
+                ambiguous.add(key)
 
-    reads_grouped_by_allele = group_reads_by_allele(overlapping_reads)
-    ref_reads = reads_grouped_by_allele.get(ref, [])
-    alt_reads = reads_grouped_by_allele.get(alt, [])
+    if ambiguous:
+        # A collapsed consensus cannot attribute its allele to just one mate.
+        # Keep every view of its component segments in the same uncertainty group.
+        changed = True
+        while changed:
+            previous_size = len(ambiguous)
+            for read in overlapping_reads:
+                sa = getattr(read, "source_alignments", ())
+                if len(sa) > 1:
+                    keys = {key for key, _ in sa}
+                    if keys & ambiguous:
+                        ambiguous.update(keys)
+            changed = len(ambiguous) > previous_size
+        # A segment with competing allele calls is not definitive ref/alt support.
+        # Retain all original observations in other_reads rather than picking one.
+        uncertain_reads = []
+        clean_reads = []
+        for read in overlapping_reads:
+            sa = getattr(read, "source_alignments", ())
+            if any(key in ambiguous for key, _ in sa):
+                uncertain_reads.append(read)
+            else:
+                clean_reads.append(read)
+        overlapping_reads = clean_reads
+    else:
+        uncertain_reads = []
+
+    ref_reads = []
+    alt_reads = []
     other_reads = uncertain_reads
-    for allele, allele_reads in reads_grouped_by_allele.items():
-        if allele in {ref, alt}:
-            continue
-        other_reads.extend(allele_reads)
+    for read in overlapping_reads:
+        allele = read.allele
+        if allele == ref:
+            ref_reads.append(read)
+        elif allele == alt:
+            alt_reads.append(read)
+        else:
+            other_reads.append(read)
     return ref_reads, alt_reads, other_reads

@@ -149,6 +149,102 @@ def _on_fragments(evidence, fragments):
         alt_reads=keep(evidence.alt_reads), other_reads=keep(evidence.other_reads))
 
 
+def _fragment_query_names(fragments):
+    """Extract SAM QNAME strings from fragment keys (scoped or legacy)."""
+    names = set()
+    for frag in fragments:
+        if isinstance(frag, tuple) and len(frag) >= 2:
+            names.add(frag[1])
+        elif isinstance(frag, str):
+            names.add(frag)
+    return names
+
+
+def discover_covered_germline_variants(results, germline_variants, alignment_file, read_collector):
+    """Return per-result covered germline variants and per-variant somatic-alt fragment sets.
+
+    Parameters
+    ----------
+    results : sequence of IsovarResult
+        Phase-1 somatic results with collected ``read_evidence``.
+    germline_variants : sequence of varcode.Variant
+        Candidate matched-normal germline variants (exact somatic calls are skipped).
+    alignment_file : pysam.AlignmentFile or PooledAlignmentFiles
+        Alignment source matching ``results``.
+    read_collector : ReadCollector
+        Collector used for contig resolution.
+
+    Returns
+    -------
+    tuple[list[list[Variant]], list[set], dict[Variant, frozenset[str]]]
+        ``(covered_by_result, fragments_by_result, needed_qnames_by_variant)``.
+    """
+    from .sample_manifest import PooledAlignmentFiles
+
+    in_run = {result.variant for result in results}
+    germline_variants = [v for v in germline_variants if v not in in_run]
+    if not germline_variants:
+        return [[] for _ in results], [set() for _ in results], {}
+    if isinstance(alignment_file, PooledAlignmentFiles):
+        library_entries = alignment_file.libraries
+    else:
+        library_entries = ((None, alignment_file),)
+    indexed_libraries = [
+        (lib_id, lib_bam, _GermlineIndex(germline_variants, lib_bam, read_collector))
+        for lib_id, lib_bam in library_entries
+    ]
+    cigar_blocks_cache = {}
+    covered_by_result = []
+    fragments_by_result = []
+    needed_qnames = defaultdict(set)
+    for result in results:
+        covered = set()
+        alt_reads = result.read_evidence.alt_reads
+        fragments = fragment_ids(alt_reads) if alt_reads else set()
+        fragments_by_result.append(fragments)
+        if not alt_reads:
+            covered_by_result.append([])
+            continue
+        for lib_id, lib_bam, index in indexed_libraries:
+            references = lib_bam.references
+            by_reference = index.by_reference
+            blocks = defaultdict(set)
+            seen_placements = set()
+            for read in alt_reads:
+                for source in getattr(read, "source_alignments", ()):
+                    if not _source_belongs_to_library(source, lib_id):
+                        continue
+                    _, (reference_id, start, cigar, _) = source
+                    ref_name = references[reference_id]
+                    if ref_name not in by_reference:
+                        continue
+                    placement_key = (reference_id, start, cigar)
+                    if placement_key in seen_placements:
+                        continue
+                    seen_placements.add(placement_key)
+                    parsed = cigar_blocks_cache.get((start, cigar))
+                    if parsed is None:
+                        parsed = tuple(_reference_blocks(start, cigar))
+                        cigar_blocks_cache[(start, cigar)] = parsed
+                    blocks[ref_name].update(parsed)
+            for reference, mate_blocks in _mate_reference_blocks(result, lib_bam, library_id=lib_id):
+                if reference in by_reference:
+                    blocks[reference].update(mate_blocks)
+            for reference, reference_blocks in blocks.items():
+                covered |= index.covered(reference, sorted(reference_blocks))
+        ordered_covered = sorted(covered, key=lambda v: (v.contig, v.start, v.ref, v.alt))
+        covered_by_result.append(ordered_covered)
+        if ordered_covered:
+            qnames = _fragment_query_names(fragments)
+            for variant in ordered_covered:
+                needed_qnames[variant].update(qnames)
+    needed_qnames_frozen = {
+        variant: frozenset(qnames)
+        for variant, qnames in needed_qnames.items()
+    }
+    return covered_by_result, fragments_by_result, needed_qnames_frozen
+
+
 def germline_read_evidence(results, germline_variants, alignment_file, read_collector):
     """
     Reads at the matched germline variants each result's alt reads cover.
@@ -177,45 +273,47 @@ def germline_read_evidence(results, germline_variants, alignment_file, read_coll
         A supplied germline contig cannot be resolved against the alignment
         header. An unavailable background must not silently become reference.
     """
-    from .sample_manifest import PooledAlignmentFiles
-
-    in_run = {result.variant for result in results}
-    germline_variants = [v for v in germline_variants if v not in in_run]
-    if not germline_variants:
+    covered_by_result, fragments_by_result, needed_qnames = (
+        discover_covered_germline_variants(
+            results, germline_variants, alignment_file, read_collector
+        )
+    )
+    if not needed_qnames:
         return [{} for _ in results]
-    if isinstance(alignment_file, PooledAlignmentFiles):
-        library_entries = alignment_file.libraries
-    else:
-        library_entries = ((None, alignment_file),)
-    indexed_libraries = [
-        (lib_id, lib_bam, _GermlineIndex(germline_variants, lib_bam, read_collector))
-        for lib_id, lib_bam in library_entries
-    ]
-    covered_by_result = []
-    for result in results:
-        covered = set()
-        for lib_id, lib_bam, index in indexed_libraries:
-            references = lib_bam.references
-            blocks = defaultdict(set)
-            for read in result.read_evidence.alt_reads:
-                for source in getattr(read, "source_alignments", ()):
-                    if not _source_belongs_to_library(source, lib_id):
-                        continue
-                    _, (reference_id, start, cigar, _) = source
-                    blocks[references[reference_id]].update(_reference_blocks(start, cigar))
-            for reference, mate_blocks in _mate_reference_blocks(result, lib_bam, library_id=lib_id):
-                blocks[reference].update(mate_blocks)
-            for reference, reference_blocks in blocks.items():
-                covered |= index.covered(reference, sorted(reference_blocks))
-        covered_by_result.append(sorted(covered, key=lambda v: (v.contig, v.start, v.ref, v.alt)))
-    # Collect each locus once, and release its reads after the last result that needs them.
+
+    unique_variants = sorted(
+        needed_qnames,
+        key=lambda v: (v.contig, v.start, v.ref, v.alt),
+    )
+    use_windowed = (
+        hasattr(read_collector, "_can_use_windowed_evidence_fetch")
+        and read_collector._can_use_windowed_evidence_fetch()
+        and getattr(read_collector, "soft_clip_policy", "drop") != "screened"
+    )
+    if use_windowed:
+        collected = dict(
+            read_collector.read_evidence_generator(
+                unique_variants,
+                alignment_file,
+                allowed_query_names_by_variant=needed_qnames,
+            )
+        )
+        return [
+            {
+                variant: _on_fragments(collected[variant], fragments)
+                for variant in covered
+            }
+            for covered, fragments in zip(covered_by_result, fragments_by_result)
+        ]
+
+    # Preserve exact single-fetch-per-variant contract when ReadCollector hooks
+    # are overridden or consensus soft-clip screening requires all locus reads.
     remaining = defaultdict(int)
     for covered in covered_by_result:
         for variant in covered:
             remaining[variant] += 1
     collected, evidence = {}, []
-    for result, covered in zip(results, covered_by_result):
-        fragments = fragment_ids(result.read_evidence.alt_reads)
+    for covered, fragments in zip(covered_by_result, fragments_by_result):
         kept = {}
         for variant in covered:
             if variant not in collected:

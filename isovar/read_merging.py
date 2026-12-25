@@ -390,8 +390,31 @@ def merge_overlapping_locus_reads(
         sort_key=locus_read_sort_key,
         merge_pair=merge_locus_read_pair):
     """Merge overlapping paired-end mates sharing a scoped fragment identity."""
+    reads_list = list(reads)
+    if len(reads_list) <= 1:
+        return reads_list
+    if merge_pair is merge_locus_read_pair:
+        has_r1 = False
+        has_r2 = False
+        for read in reads_list:
+            if not getattr(read, "is_primary", False):
+                continue
+            sa = getattr(read, "source_alignments", ())
+            if len(sa) == 1:
+                mate_bits = sa[0][0][2]
+                if mate_bits == 64:
+                    has_r1 = True
+                    if has_r2:
+                        break
+                elif mate_bits == 128:
+                    has_r2 = True
+                    if has_r1:
+                        break
+        if not (has_r1 and has_r2):
+            return reads_list
+
     grouped_reads = defaultdict(list)
-    for read in reads:
+    for read in reads_list:
         grouped_reads[read_fragment_key(read)].append(read)
 
     merged_reads = []

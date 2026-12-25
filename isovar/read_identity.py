@@ -180,8 +180,25 @@ def compatible_alignments(constraints, reads):
 
 def partition_read_alignments(reads):
     """Keep incompatible placements separate when grouping identical cDNA."""
+    reads_list = list(reads)
+    if len(reads_list) <= 1:
+        return [set(reads_list)] if reads_list else []
+    seen = {}
+    has_conflict = False
+    for read in reads_list:
+        for key, value in getattr(read, "source_alignments", ()):
+            prev = seen.get(key)
+            if prev is None:
+                seen[key] = value
+            elif prev != value:
+                has_conflict = True
+                break
+        if has_conflict:
+            break
+    if not has_conflict:
+        return [set(reads_list)]
     groups = []
-    for read in sorted(reads, key=read_sort_key):
+    for read in sorted(reads_list, key=read_sort_key):
         placements = getattr(read, "source_alignments", ())
         for constraints, group in groups:
             if all(key not in constraints or constraints[key] == value

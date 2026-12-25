@@ -506,6 +506,11 @@ class VariantSequence(ValueObject):
                             else:
                                 existing.append(ins_lo)
                                 existing.append(ins_hi)
+                    if q0 + shift >= seq_len:
+                        break
+                    if q1 + shift <= 0:
+                        previous_end = q1
+                        continue
                     block_start = q0 if (previous_end is None or previous_end <= q0) else previous_end
                     blk_lo = block_start + shift
                     if blk_lo < 0:
