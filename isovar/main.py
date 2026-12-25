@@ -13,6 +13,7 @@
 
 """Top-level ``run_isovar`` pipeline entry point combining read collection, assembly, translation, and filtering."""
 
+import atexit
 from collections import OrderedDict
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack
@@ -49,11 +50,19 @@ from .dna_annotation import (
     annotate_phase_refined_dna_effects,
 )
 from .effect_prediction import (
+    plan_phasing_refinement_tasks,
+    reference_coding_transcripts_for_variant,
+    refine_germline_singleton_effect,
     refine_predicted_effects_with_phasing,
+    refine_somatic_cluster_effects,
     top_varcode_effect,
 )
 from .filtering import apply_filters
-from .germline_evidence import germline_read_evidence
+from .germline_evidence import (
+    _on_fragments,
+    discover_covered_germline_variants,
+    germline_read_evidence,
+)
 from .isovar_result import IsovarResult
 from .known_variants import KnownVariants
 from .logging import get_logger
@@ -64,7 +73,11 @@ from .phasing import (
     validate_phasing_rates,
 )
 from .protein_sequence_creator import ProteinSequenceCreator
-from .read_collector import ReadCollector
+from .read_collector import (
+    ReadCollector,
+    _WINDOWED_FETCH_MAX_BATCH,
+    _WINDOWED_FETCH_MAX_GAP_BP,
+)
 from .variant_helpers import require_literal_variant
 from .variant_nomination import nominate_sv_inputs, nominate_variants
 
@@ -202,41 +215,132 @@ def linux_worker_budget(requested, *, proc=Path("/proc"), cgroup=Path("/sys/fs/c
     return min(requested, max(1, (min(available) - gib) // (4 * gib)))
 
 
-def _partition_indexed_variants(variants, num_workers):
-    """Partition ``(index, variant)`` pairs into up to ``num_workers`` chunks.
+def alignment_contig_mapped_counts(alignment_file):
+    """Return BAM/CRAM mapped read counts per contig from the index header, or ``{}``.
 
-    Keeps nearby same-contig variants together so windowed BAM fetches remain
-    local while preserving original indices for exact order restoration (#89).
+    Uses ``get_index_statistics()`` (O(1) index footer read, zero alignment scan)
+    so dynamic worker batch scheduling can prioritize heavily expressed contigs
+    first (#922). Falls back cleanly to ``{}`` on unindexed or mock handles.
+    """
+    from .sample_manifest import PooledAlignmentFiles
+
+    handles = (
+        [lib_bam for _, lib_bam in alignment_file.libraries]
+        if isinstance(alignment_file, PooledAlignmentFiles)
+        else [alignment_file]
+    )
+    counts = {}
+    for handle in handles:
+        get_stats = getattr(handle, "get_index_statistics", None)
+        if not callable(get_stats):
+            continue
+        try:
+            stats = get_stats()
+        except Exception:
+            continue
+        for entry in stats:
+            contig = getattr(entry, "contig", None)
+            mapped = getattr(entry, "mapped", 0)
+            if contig is None:
+                continue
+            mapped_int = int(mapped or 0)
+            counts[contig] = counts.get(contig, 0) + mapped_int
+            stripped = contig.removeprefix("chr")
+            if stripped != contig:
+                counts[stripped] = counts.get(stripped, 0) + mapped_int
+    return counts
+
+
+def partition_variant_batches(
+    variants,
+    num_workers,
+    *,
+    max_batch_size=None,
+    contig_weights=None,
+):
+    """Partition ``variants`` into dynamic, locality-preserving work-stealing batches (#922).
+
+    Variants on each contig are sorted by genomic start so nearby variants
+    within ``_WINDOWED_FETCH_MAX_GAP_BP`` stay in the same BAM fetch window,
+    while large contigs are split into small dynamic batches so hyper-expressed
+    loci never starve idle workers. Original indices are preserved for exact
+    order restoration.
+
+    Parameters
+    ----------
+    variants : sequence of varcode.Variant
+        Input variants.
+    num_workers : int
+        Number of worker processes.
+    max_batch_size : int or None
+        Maximum variants per dynamic batch (nearby variants sharing one BAM
+        window stay together up to ``_WINDOWED_FETCH_MAX_BATCH``). Defaults to
+        a bounded size producing ~4+ dynamic batches per worker (at most 6).
+    contig_weights : mapping of str to int, optional
+        Optional per-contig mapped-read weights from the BAM/CRAM index used
+        to schedule heavier contigs first (LPT order).
+
+    Returns
+    -------
+    list[list[tuple[int, varcode.Variant]]]
+        Ordered list of ``(original_index, variant)`` batches.
     """
     n = len(variants)
     k = min(num_workers, n)
     if k <= 1:
         return [list(enumerate(variants))]
 
+    if max_batch_size is None:
+        # Target >= 4 dynamic batches per worker (capped at 6) so heavy loci
+        # split cleanly across workers while amortizing IPC overhead.
+        max_batch_size = max(1, min(6, (n + k * 4 - 1) // (k * 4)))
+
     by_contig = OrderedDict()
     for idx, variant in enumerate(variants):
         by_contig.setdefault(getattr(variant, "contig", None), []).append((idx, variant))
 
-    contig_groups = list(by_contig.values())
-    if len(contig_groups) >= k:
-        # Longest-processing-time greedy bin packing across contigs.
-        contig_groups.sort(key=len, reverse=True)
-        buckets = [[] for _ in range(k)]
-        sizes = [0] * k
-        for group in contig_groups:
-            target = min(range(k), key=sizes.__getitem__)
-            buckets[target].extend(group)
-            sizes[target] += len(group)
-        return [b for b in buckets if b]
+    weights = contig_weights or {}
+    batches = []
+    for contig, entries in by_contig.items():
+        entries.sort(key=lambda item: (getattr(item[1], "start", 0), item[0]))
+        # First keep variants within one BAM fetch window together as atomic runs.
+        runs = []
+        current_run = [entries[0]]
+        run_end = getattr(entries[0][1], "start", 0)
+        for item in entries[1:]:
+            pos = getattr(item[1], "start", 0)
+            if (
+                pos - run_end <= _WINDOWED_FETCH_MAX_GAP_BP
+                and len(current_run) < _WINDOWED_FETCH_MAX_BATCH
+            ):
+                current_run.append(item)
+                if pos > run_end:
+                    run_end = pos
+            else:
+                runs.append(current_run)
+                current_run = [item]
+                run_end = pos
+        runs.append(current_run)
 
-    # Fewer contigs than workers: preserve contiguous runs within each contig.
-    ordered_pairs = [pair for group in contig_groups for pair in group]
-    chunk_size = (n + k - 1) // k
-    return [
-        ordered_pairs[start : start + chunk_size]
-        for start in range(0, n, chunk_size)
-        if ordered_pairs[start : start + chunk_size]
-    ]
+        # Pack consecutive proximity runs on the same contig up to max_batch_size.
+        current_batch = []
+        for run in runs:
+            if current_batch and len(current_batch) + len(run) > max_batch_size:
+                batches.append((contig, current_batch))
+                current_batch = list(run)
+            else:
+                current_batch.extend(run)
+        if current_batch:
+            batches.append((contig, current_batch))
+
+    def _batch_priority(item):
+        contig, batch = item
+        contig_str = "" if contig is None else str(contig)
+        weight = weights.get(contig_str, weights.get(contig_str.removeprefix("chr"), 0))
+        return (-weight, -len(batch), batch[0][0])
+
+    batches.sort(key=_batch_priority)
+    return [batch for _, batch in batches]
 
 
 def _resolve_worker_alignment_spec(alignment_file):
@@ -277,6 +381,7 @@ def _run_phase1_for_variants(
     retain_rna_assessment=True,
     dna_annotation_options=None,
     precomputed_effects=None,
+    precomputed_coding_transcript_ids=None,
     retain_varcode_effects=False,
     defer_dna_effects=False,
 ):
@@ -314,11 +419,17 @@ def _run_phase1_for_variants(
     )
     chunk_results = []
     for (orig_idx, _), (variant, read_evidence) in zip(indexed_variants, read_evidence_gen):
+        assess_whitelist = (
+            precomputed_coding_transcript_ids[variant]
+            if precomputed_coding_transcript_ids is not None
+            and variant in precomputed_coding_transcript_ids
+            else transcript_id_whitelist
+        )
         assessment, protein_sequences = _assess_and_select(
             protein_sequence_creator,
             variant,
             read_evidence,
-            transcript_id_whitelist,
+            assess_whitelist,
             raise_on_error=dna_opts.raise_on_error,
             precomputed_effects=precomputed_effects,
         )
@@ -410,14 +521,25 @@ def _run_phase1_for_variants(
     return chunk_results
 
 
-def _phase1_worker_entrypoint(payload):
-    """Top-level picklable worker for bounded parallel Phase-1 reconstruction (#89)."""
+_WORKER_STATE: dict = {}
+
+
+def _close_isovar_worker():
+    stack = _WORKER_STATE.pop("stack", None)
+    _WORKER_STATE.clear()
+    if stack is not None:
+        stack.close()
+
+
+def _init_isovar_worker(config):
+    """Initialize persistent BAM/CRAM handle and ncORF catalog once per worker (#922)."""
     from .sample_manifest import SampleGroup
 
+    _close_isovar_worker()
     (
-        indexed_variants,
         alignment_spec,
         reference_filename,
+        genome,
         transcript_id_whitelist,
         read_collector,
         protein_sequence_creator,
@@ -433,48 +555,112 @@ def _phase1_worker_entrypoint(payload):
         retain_rna_assessment,
         raise_on_error,
         defer_dna_effects,
-    ) = payload
+        precomputed_coding_transcript_ids,
+    ) = config
 
-    genome = indexed_variants[0][1].genome if indexed_variants else None
     resolved_nc_catalog, resolved_nc_index = resolve_nc_orf_catalog(
         nc_orf_catalog, genome=genome
     )
-    with ExitStack() as stack:
-        if isinstance(alignment_spec, SampleGroup):
-            # Each worker uses 1 htslib decompression thread to avoid N*M oversubscription.
-            open_kwargs = {"decompression_threads": 1}
-            if reference_filename is not None:
-                open_kwargs["reference_filename"] = reference_filename
-            aln = stack.enter_context(alignment_spec.open_alignments(**open_kwargs))
-        else:
-            aln = stack.enter_context(
-                open_alignment_file(
-                    alignment_spec,
-                    threads=1,
-                    reference_filename=reference_filename,
-                    alignment_file_cls=AlignmentFile,
-                )
+    stack = ExitStack()
+    if isinstance(alignment_spec, SampleGroup):
+        # Each worker uses 1 htslib decompression thread to avoid N*M oversubscription.
+        open_kwargs = {"decompression_threads": 1}
+        if reference_filename is not None:
+            open_kwargs["reference_filename"] = reference_filename
+        aln = stack.enter_context(alignment_spec.open_alignments(**open_kwargs))
+    else:
+        aln = stack.enter_context(
+            open_alignment_file(
+                alignment_spec,
+                threads=1,
+                reference_filename=reference_filename,
+                alignment_file_cls=AlignmentFile,
             )
-        return _run_phase1_for_variants(
-            indexed_variants,
-            aln,
-            transcript_id_whitelist=transcript_id_whitelist,
-            read_collector=read_collector,
-            protein_sequence_creator=protein_sequence_creator,
-            filter_thresholds=filter_thresholds,
-            filter_flags=filter_flags,
-            known_variants=known_variants,
-            germline_context=germline_context,
-            resolved_nc_catalog=resolved_nc_catalog,
-            resolved_nc_index=resolved_nc_index,
-            resolved_sample_id=resolved_sample_id,
-            resolved_library_ids=resolved_library_ids,
-            rna_source_name=rna_source_name,
-            library_counts=library_counts,
-            retain_rna_assessment=retain_rna_assessment,
-            dna_annotation_options=DNAAnnotationOptions(raise_on_error=raise_on_error),
-            defer_dna_effects=defer_dna_effects,
         )
+    _WORKER_STATE.update(
+        stack=stack,
+        alignment=aln,
+        transcript_id_whitelist=transcript_id_whitelist,
+        read_collector=read_collector,
+        protein_sequence_creator=protein_sequence_creator,
+        filter_thresholds=filter_thresholds,
+        filter_flags=filter_flags,
+        known_variants=known_variants,
+        germline_context=germline_context,
+        resolved_nc_catalog=resolved_nc_catalog,
+        resolved_nc_index=resolved_nc_index,
+        resolved_sample_id=resolved_sample_id,
+        resolved_library_ids=resolved_library_ids,
+        rna_source_name=rna_source_name,
+        library_counts=library_counts,
+        retain_rna_assessment=retain_rna_assessment,
+        raise_on_error=raise_on_error,
+        defer_dna_effects=defer_dna_effects,
+        precomputed_coding_transcript_ids=precomputed_coding_transcript_ids,
+    )
+    atexit.register(_close_isovar_worker)
+
+
+def _worker_run_phase1_batch(indexed_variants):
+    """Run one dynamic Phase-1 batch on the worker's persistent handles (#922)."""
+    state = _WORKER_STATE
+    return _run_phase1_for_variants(
+        indexed_variants,
+        state["alignment"],
+        transcript_id_whitelist=state["transcript_id_whitelist"],
+        read_collector=state["read_collector"],
+        protein_sequence_creator=state["protein_sequence_creator"],
+        filter_thresholds=state["filter_thresholds"],
+        filter_flags=state["filter_flags"],
+        known_variants=state["known_variants"],
+        germline_context=state["germline_context"],
+        resolved_nc_catalog=state["resolved_nc_catalog"],
+        resolved_nc_index=state["resolved_nc_index"],
+        resolved_sample_id=state["resolved_sample_id"],
+        resolved_library_ids=state["resolved_library_ids"],
+        rna_source_name=state["rna_source_name"],
+        library_counts=state["library_counts"],
+        retain_rna_assessment=state["retain_rna_assessment"],
+        dna_annotation_options=DNAAnnotationOptions(raise_on_error=state["raise_on_error"]),
+        precomputed_coding_transcript_ids=state["precomputed_coding_transcript_ids"],
+        defer_dna_effects=state["defer_dna_effects"],
+    )
+
+
+def _worker_collect_germline_batch(variant_qname_pairs):
+    """Collect filtered germline read evidence on the worker's open BAM handle (#922)."""
+    state = _WORKER_STATE
+    variants = [variant for variant, _ in variant_qname_pairs]
+    qnames_map = {variant: qnames for variant, qnames in variant_qname_pairs}
+    return list(
+        state["read_collector"].read_evidence_generator(
+            variants,
+            state["alignment"],
+            allowed_query_names_by_variant=qnames_map,
+        )
+    )
+
+
+def _worker_refine_phasing_task(task):
+    """Refine one independent phased cluster or germline singleton on a warm worker (#922)."""
+    state = _WORKER_STATE
+    kind, payload, context_results = task
+    if kind == "cluster":
+        return refine_somatic_cluster_effects(
+            payload,
+            transcript_id_whitelist=state["transcript_id_whitelist"],
+            germline=state["germline_context"],
+            raise_on_error=state["raise_on_error"],
+            context_results=context_results,
+        )
+    top = refine_germline_singleton_effect(
+        payload,
+        transcript_id_whitelist=state["transcript_id_whitelist"],
+        germline=state["germline_context"],
+        raise_on_error=state["raise_on_error"],
+        context_results=context_results,
+    )
+    return {} if top is None else {payload.variant: top}
 
 
 def matched_germline_context(normal, variants, genome, *, window_bp, overlap_policy):
@@ -1064,6 +1250,8 @@ def execute_isovar_run(
         effective_sample_id = resolved_sample_id or "sample"
 
         results = None
+        refined_effects = {}
+        post_pool_done = False
         if (
             num_workers > 1
             and len(small_variants) > 1
@@ -1075,97 +1263,232 @@ def execute_isovar_run(
                 logger.warning(
                     "Reducing RNA workers from %d to %d for available Linux memory "
                     "(estimated 4 GiB per worker plus 1 GiB for the parent).", requested, workers)
-            chunks = _partition_indexed_variants(small_variants, workers)
-            if len(chunks) > 1:
+            contig_weights = alignment_contig_mapped_counts(alignment_file)
+            batches = partition_variant_batches(
+                small_variants,
+                workers,
+                contig_weights=contig_weights,
+            )
+            if len(batches) > 1 and workers > 1:
                 defer_in_workers = (
                     precomputed_dna_effects is not None
                     or dna_opts.extra_orfs is not None
                     or dna_opts.annotator is not None
                 )
-                payloads = [
-                    (
-                        chunk,
-                        worker_alignment_spec,
-                        effective_reference_filename,
-                        transcript_id_whitelist,
-                        read_collector,
-                        protein_sequence_creator,
-                        filter_thresholds,
-                        filter_flags,
-                        known_variants,
-                        germline_context,
-                        nc_orf_catalog,
-                        resolved_sample_id,
-                        resolved_library_ids,
-                        rna_source_name,
-                        library_counts,
-                        retain_rna_assessment,
-                        dna_opts.raise_on_error,
-                        defer_in_workers,
-                    )
-                    for chunk in chunks
-                ]
+                precomputed_coding_transcript_ids = (
+                    {
+                        v: frozenset(
+                            t.id
+                            for t in reference_coding_transcripts_for_variant(
+                                v,
+                                transcript_id_whitelist=transcript_id_whitelist,
+                                raise_on_error=dna_opts.raise_on_error,
+                                precomputed_effects=precomputed_dna_effects,
+                            )
+                        )
+                        for v in small_variants
+                    }
+                    if precomputed_dna_effects is not None
+                    else None
+                )
+                worker_config = (
+                    worker_alignment_spec,
+                    effective_reference_filename,
+                    genome,
+                    transcript_id_whitelist,
+                    read_collector,
+                    protein_sequence_creator,
+                    filter_thresholds,
+                    filter_flags,
+                    known_variants,
+                    germline_context,
+                    nc_orf_catalog,
+                    resolved_sample_id,
+                    resolved_library_ids,
+                    rna_source_name,
+                    library_counts,
+                    retain_rna_assessment,
+                    dna_opts.raise_on_error,
+                    defer_in_workers,
+                    precomputed_coding_transcript_ids,
+                )
                 try:
                     # Verify picklability upfront before spawning worker processes.
-                    pickle.dumps(payloads[0])
+                    pickle.dumps((worker_config, batches[0]))
                 except (pickle.PicklingError, TypeError, AttributeError) as error:
                     logger.warning(
                         "Falling back to num_workers=1 because inputs are not picklable: %s",
                         error,
                     )
                 else:
-                    ordered_pairs = []
+                    pool_workers = min(workers, len(batches))
                     mp_context = multiprocessing.get_context("spawn")
                     with ProcessPoolExecutor(
-                        max_workers=len(chunks), mp_context=mp_context
+                        max_workers=pool_workers,
+                        mp_context=mp_context,
+                        initializer=_init_isovar_worker,
+                        initargs=(worker_config,),
                     ) as pool:
-                        for chunk_pairs in pool.map(_phase1_worker_entrypoint, payloads):
-                            ordered_pairs.extend(chunk_pairs)
-                    ordered_pairs.sort(key=lambda item: item[0])
-                    results = [res for _, res in ordered_pairs]
-                    if defer_in_workers:
-                        completed_results = []
-                        for res in results:
-                            retained = None
-                            if precomputed_dna_effects is not None:
-                                effect = top_varcode_effect(
-                                    variant=res.variant,
+                        ordered_pairs = []
+                        futures = [pool.submit(_worker_run_phase1_batch, batch) for batch in batches]
+                        for fut in futures:
+                            ordered_pairs.extend(fut.result())
+                        ordered_pairs.sort(key=lambda item: item[0])
+                        results = [res for _, res in ordered_pairs]
+                        if defer_in_workers:
+                            completed_results = []
+                            for res in results:
+                                retained = None
+                                if precomputed_dna_effects is not None:
+                                    effect = top_varcode_effect(
+                                        variant=res.variant,
+                                        transcript_id_whitelist=transcript_id_whitelist,
+                                        germline=germline_context,
+                                        extra_orfs=dna_opts.extra_orfs,
+                                        annotator=dna_opts.annotator,
+                                        raise_on_error=dna_opts.raise_on_error,
+                                        precomputed_effects=precomputed_dna_effects,
+                                    )
+                                    loader = None
+                                    if retain_varcode_effects:
+                                        retained = precomputed_dna_effects.effects_for_variant(res.variant)
+                                else:
+                                    loader = _LazyPredictedEffect(
+                                        res.variant,
+                                        transcript_id_whitelist,
+                                        germline_context,
+                                        extra_orfs=dna_opts.extra_orfs,
+                                        annotator=dna_opts.annotator,
+                                        raise_on_error=dna_opts.raise_on_error,
+                                    )
+                                    effect = None
+                                    if res.read_evidence.alt_reads:
+                                        effect = loader()
+                                        loader = None
+                                updated = res.clone_with_updates(
+                                    predicted_effect=effect,
+                                    _predicted_effect_loader=loader,
+                                    varcode_effects=retained,
+                                )
+                                completed_results.append(
+                                    apply_filters(
+                                        updated,
+                                        filter_thresholds=filter_thresholds,
+                                        filter_flags=filter_flags,
+                                    )
+                                )
+                            results = completed_results
+
+                        # Reuse the same warm worker pool for germline collection
+                        # and phasing effect refinement before shutting down (#922).
+                        if results:
+                            if germline_variants:
+                                use_inpool_germline = (
+                                    hasattr(read_collector, "_can_use_windowed_evidence_fetch")
+                                    and read_collector._can_use_windowed_evidence_fetch()
+                                    and getattr(read_collector, "soft_clip_policy", "drop") != "screened"
+                                )
+                                if use_inpool_germline:
+                                    covered_by_result, fragments_by_result, needed_qnames = (
+                                        discover_covered_germline_variants(
+                                            results, germline_variants, alignment_file, read_collector
+                                        )
+                                    )
+                                    if needed_qnames:
+                                        unique_germline = sorted(
+                                            needed_qnames,
+                                            key=lambda v: (v.contig, v.start, v.ref, v.alt),
+                                        )
+                                        g_batches = partition_variant_batches(
+                                            unique_germline,
+                                            pool_workers,
+                                            contig_weights=contig_weights,
+                                        )
+                                        g_futures = [
+                                            pool.submit(
+                                                _worker_collect_germline_batch,
+                                                [(v, needed_qnames[v]) for _, v in g_batch],
+                                            )
+                                            for g_batch in g_batches
+                                        ]
+                                        collected_germline = {}
+                                        for fut in g_futures:
+                                            for variant, ev in fut.result():
+                                                collected_germline[variant] = ev
+                                        results = [
+                                            result.clone_with_updates(
+                                                germline_read_evidence={
+                                                    v: _on_fragments(collected_germline[v], frags)
+                                                    for v in covered
+                                                }
+                                            )
+                                            for result, covered, frags in zip(
+                                                results, covered_by_result, fragments_by_result
+                                            )
+                                        ]
+                                    else:
+                                        results = [
+                                            result.clone_with_updates(germline_read_evidence={})
+                                            for result in results
+                                        ]
+                                else:
+                                    results = [
+                                        result.clone_with_updates(germline_read_evidence=evidence)
+                                        for result, evidence in zip(results, germline_read_evidence(
+                                            results, germline_variants, alignment_file, read_collector))]
+
+                            results = annotate_phased_variants(
+                                results,
+                                min_shared_fragments_for_phasing,
+                                phasing_error_rate=phasing_error_rate,
+                                max_p_value_for_phasing=max_p_value_for_phasing,
+                                phasing_error_rates=phasing_error_rates)
+
+                            cluster_tasks, singleton_tasks = plan_phasing_refinement_tasks(
+                                results, germline=germline_context
+                            )
+                            total_refine_tasks = len(cluster_tasks) + len(singleton_tasks)
+                            if (
+                                total_refine_tasks > 1
+                                and dna_opts.extra_orfs is None
+                                and dna_opts.annotator is None
+                            ):
+                                r_futures = [
+                                    pool.submit(
+                                        _worker_refine_phasing_task,
+                                        ("cluster", task, context),
+                                    )
+                                    for task, context in cluster_tasks
+                                ] + [
+                                    pool.submit(
+                                        _worker_refine_phasing_task,
+                                        ("singleton", task, context),
+                                    )
+                                    for task, context in singleton_tasks
+                                ]
+                                for fut in r_futures:
+                                    refined_effects.update(fut.result())
+                            elif total_refine_tasks > 0:
+                                refined_effects = refine_predicted_effects_with_phasing(
+                                    results,
                                     transcript_id_whitelist=transcript_id_whitelist,
                                     germline=germline_context,
                                     extra_orfs=dna_opts.extra_orfs,
                                     annotator=dna_opts.annotator,
-                                    raise_on_error=dna_opts.raise_on_error,
-                                    precomputed_effects=precomputed_dna_effects,
-                                )
-                                loader = None
-                                if retain_varcode_effects:
-                                    retained = precomputed_dna_effects.effects_for_variant(res.variant)
-                            else:
-                                loader = _LazyPredictedEffect(
-                                    res.variant,
-                                    transcript_id_whitelist,
-                                    germline_context,
-                                    extra_orfs=dna_opts.extra_orfs,
-                                    annotator=dna_opts.annotator,
-                                    raise_on_error=dna_opts.raise_on_error,
-                                )
-                                effect = None
-                                if res.read_evidence.alt_reads:
-                                    effect = loader()
-                                    loader = None
-                            updated = res.clone_with_updates(
-                                predicted_effect=effect,
-                                _predicted_effect_loader=loader,
-                                varcode_effects=retained,
-                            )
-                            completed_results.append(
-                                apply_filters(
-                                    updated,
-                                    filter_thresholds=filter_thresholds,
-                                    filter_flags=filter_flags,
-                                )
-                            )
-                        results = completed_results
+                                    raise_on_error=dna_opts.raise_on_error)
+                            if refined_effects:
+                                results = [
+                                    apply_filters(
+                                        result.clone_with_updates(
+                                            predicted_effect=refined_effects[result.variant],
+                                            dna_predicted_effect=result.original_dna_predicted_effect,
+                                        ),
+                                        filter_thresholds=filter_thresholds,
+                                        filter_flags=filter_flags)
+                                    if result.variant in refined_effects else result
+                                    for result in results
+                                ]
+                            post_pool_done = True
 
         if results is None:
             resolved_nc_catalog, resolved_nc_index = resolve_nc_orf_catalog(
@@ -1192,8 +1515,7 @@ def execute_isovar_run(
                 retain_varcode_effects=retain_varcode_effects,
             )
             results = [res for _, res in ordered_pairs]
-        refined_effects = {}
-        if results:
+        if results and not post_pool_done:
             if germline_variants:
                 results = [
                     result.clone_with_updates(germline_read_evidence=evidence)

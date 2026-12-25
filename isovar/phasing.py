@@ -247,26 +247,40 @@ def phasing_support(variant_to_reads):
             if len(sa) == 1:
                 seg_key, placement = sa[0]
                 fragment = seg_key[:2]
-                observations[fragment][variant].append(({seg_key: placement}, read))
+                observations[fragment][variant].append((seg_key, placement, read))
                 names_by_id[fragment] = getattr(read, "name", read)
             else:
                 constraints = alignment_constraints((read,))
                 for fragment in fragment_ids((read,)):
-                    observations[fragment][variant].append((constraints, read))
+                    observations[fragment][variant].append((None, constraints, read))
                     names_by_id[fragment] = getattr(read, "name", read)
     support = defaultdict(dict)
     for fragment, by_variant in observations.items():
         if len(by_variant) < 2:
             continue
-        placements = defaultdict(set)
+        seen_placement = {}
         has_conflict = False
-        for reads in by_variant.values():
-            for constraints, _ in reads:
-                for segment, placement in constraints.items():
-                    pset = placements[segment]
-                    pset.add(placement)
-                    if len(pset) > 1:
+        for obs_list in by_variant.values():
+            for seg_key, placement_or_constraints, _ in obs_list:
+                if seg_key is not None:
+                    prev = seen_placement.get(seg_key)
+                    if prev is None:
+                        seen_placement[seg_key] = placement_or_constraints
+                    elif prev != placement_or_constraints:
                         has_conflict = True
+                        break
+                else:
+                    for segment, placement in placement_or_constraints.items():
+                        prev = seen_placement.get(segment)
+                        if prev is None:
+                            seen_placement[segment] = placement
+                        elif prev != placement:
+                            has_conflict = True
+                            break
+                    if has_conflict:
+                        break
+            if has_conflict:
+                break
         if not has_conflict:
             # Every segment of this fragment has one unique placement across all
             # observed variants, so every variant pair is jointly compatible (#89).
@@ -275,13 +289,185 @@ def phasing_support(variant_to_reads):
                 shared.add(fragment)
                 support[other][variant] = shared
         else:
-            for (variant, reads), (other, other_reads) in combinations(by_variant.items(), 2):
+            placements = defaultdict(set)
+            materialized = {}
+            for variant, obs_list in by_variant.items():
+                mat = []
+                for seg_key, placement_or_constraints, read in obs_list:
+                    constraints = (
+                        {seg_key: placement_or_constraints}
+                        if seg_key is not None
+                        else placement_or_constraints
+                    )
+                    for segment, placement in constraints.items():
+                        placements[segment].add(placement)
+                    mat.append((constraints, read))
+                materialized[variant] = mat
+            for (variant, reads), (other, other_reads) in combinations(materialized.items(), 2):
                 if any(compatible_phasing_alignments(constraints, read, other_read, placements)
                        for constraints, read in reads for _, other_read in other_reads):
                     shared = support[variant].setdefault(other, set())
                     shared.add(fragment)
                     support[other][variant] = shared
     return support, names_by_id
+
+
+class FragmentAlleleIndex:
+    """Lazy per-variant fragment-to-allele index for fast pairwise four-gamete tables (#922).
+
+    Produces bit-for-bit identical counts to :func:`allele_fragment_table` while
+    indexing each variant's ``alt``/``ref``/``other`` reads at most once and
+    intersecting only shared fragments per variant pair.
+    """
+
+    def __init__(self, results_by_variant):
+        self._results_by_variant = results_by_variant
+        self._cache = {}
+
+    @staticmethod
+    def index_reads(reads):
+        """Index one result or ReadEvidence object into ``fragment -> observations``."""
+        by_fragment = defaultdict(list)
+        for allele in ("alt", "ref", "other"):
+            for read in reads_for_allele(reads, allele):
+                sa = getattr(read, "source_alignments", ())
+                if len(sa) == 1:
+                    seg_key, placement = sa[0]
+                    by_fragment[seg_key[:2]].append((allele, seg_key, placement, read))
+                else:
+                    constraints = alignment_constraints((read,))
+                    for fragment in fragment_ids((read,)):
+                        by_fragment[fragment].append((allele, None, constraints, read))
+        return dict(by_fragment)
+
+    def _index_variant(self, variant):
+        indexed = self._cache.get(variant)
+        if indexed is None:
+            indexed = self.index_reads(self._results_by_variant[variant])
+            self._cache[variant] = indexed
+        return indexed
+
+    @staticmethod
+    def _count_shared_fragments(m1, m2):
+        if not m1 or not m2:
+            return (0, 0, 0, 0)
+        both = first = second = neither = 0
+        if len(m1) <= len(m2):
+            shared_iter = ((frag, obs1, m2[frag]) for frag, obs1 in m1.items() if frag in m2)
+        else:
+            shared_iter = ((frag, m1[frag], obs2) for frag, obs2 in m2.items() if frag in m1)
+
+        for _frag, obs1, obs2 in shared_iter:
+            if len(obs1) == 1 and len(obs2) == 1:
+                a1, seg1, pl1, _r1 = obs1[0]
+                a2, seg2, pl2, _r2 = obs2[0]
+                if seg1 is not None and seg2 is not None and (seg1 != seg2 or pl1 == pl2):
+                    if a1 == "alt":
+                        if a2 == "alt":
+                            both += 1
+                        elif a2 == "ref":
+                            first += 1
+                    elif a1 == "ref":
+                        if a2 == "alt":
+                            second += 1
+                        elif a2 == "ref":
+                            neither += 1
+                    continue
+
+            seen_placement = {}
+            has_conflict = False
+            for obs_list in (obs1, obs2):
+                for _a, seg_key, pl_or_c, _r in obs_list:
+                    if seg_key is not None:
+                        prev = seen_placement.get(seg_key)
+                        if prev is None:
+                            seen_placement[seg_key] = pl_or_c
+                        elif prev != pl_or_c:
+                            has_conflict = True
+                            break
+                    else:
+                        for segment, placement in pl_or_c.items():
+                            prev = seen_placement.get(segment)
+                            if prev is None:
+                                seen_placement[segment] = placement
+                            elif prev != placement:
+                                has_conflict = True
+                                break
+                        if has_conflict:
+                            break
+                if has_conflict:
+                    break
+
+            if not has_conflict:
+                alleles1 = {entry[0] for entry in obs1}
+                alleles2 = {entry[0] for entry in obs2}
+                if len(alleles1) == 1 and len(alleles2) == 1:
+                    a1 = next(iter(alleles1))
+                    a2 = next(iter(alleles2))
+                    if a1 == "alt":
+                        if a2 == "alt":
+                            both += 1
+                        elif a2 == "ref":
+                            first += 1
+                    elif a1 == "ref":
+                        if a2 == "alt":
+                            second += 1
+                        elif a2 == "ref":
+                            neither += 1
+                continue
+
+            placements = defaultdict(set)
+            mat1 = []
+            for a1, seg_key, pl_or_c, read in obs1:
+                c = {seg_key: pl_or_c} if seg_key is not None else pl_or_c
+                for segment, placement in c.items():
+                    placements[segment].add(placement)
+                mat1.append((a1, c, read))
+            mat2 = []
+            for a2, seg_key, pl_or_c, read in obs2:
+                c = {seg_key: pl_or_c} if seg_key is not None else pl_or_c
+                for segment, placement in c.items():
+                    placements[segment].add(placement)
+                mat2.append((a2, c, read))
+
+            valid_pairs = set()
+            for a1, c1, r1 in mat1:
+                for a2, _c2, r2 in mat2:
+                    if (a1, a2) in valid_pairs:
+                        continue
+                    if compatible_phasing_alignments(c1, r1, r2, placements):
+                        valid_pairs.add((a1, a2))
+                        if len(valid_pairs) > 1:
+                            break
+                if len(valid_pairs) > 1:
+                    break
+            if len(valid_pairs) == 1:
+                a1, a2 = next(iter(valid_pairs))
+                if a1 == "alt":
+                    if a2 == "alt":
+                        both += 1
+                    elif a2 == "ref":
+                        first += 1
+                elif a1 == "ref":
+                    if a2 == "alt":
+                        second += 1
+                    elif a2 == "ref":
+                        neither += 1
+        return (both, first, second, neither)
+
+    def allele_fragment_table(self, v1, v2):
+        """Return ``(both, first, second, neither)`` unambiguous fragment counts."""
+        return self._count_shared_fragments(
+            self._index_variant(v1),
+            self._index_variant(v2),
+        )
+
+    def allele_fragment_table_with_reads(self, v1, reads2):
+        """Compare indexed variant ``v1`` against external read evidence ``reads2``."""
+        return self._count_shared_fragments(
+            self._index_variant(v1),
+            self.index_reads(reads2),
+        )
 
 
 def allele_fragment_table(v1, reads1, v2, reads2):
@@ -489,13 +675,14 @@ def annotate_phased_variants(
     # reads. Selecting only protein-supporting reads would discard the error
     # background and could turn two sequencing errors into a cis edge.
     by_variant = {result.variant: result for result in unphased_isovar_results}
+    fragment_index = FragmentAlleleIndex(by_variant)
     calls = {}
 
     def in_cis(v1, v2):
         key = frozenset((v1, v2))
         if key not in calls:
             calls[key] = assess_four_gamete(
-                *allele_fragment_table(v1, by_variant[v1], v2, by_variant[v2]),
+                *fragment_index.allele_fragment_table(v1, v2),
                 min_shared_fragments_for_phasing=min_shared_fragments_for_phasing,
                 phasing_error_rate=phasing_error_rate,
                 max_p_value_for_phasing=max_p_value_for_phasing,
