@@ -366,7 +366,7 @@ def test_invalid_adapter_profile_fails_explicitly(kwargs):
 
 
 def test_actual_sid_records_preserved_and_tails_do_not_trim_mapped_a_bases(tmp_path):
-    from isovar import sid_data
+    from tests import sid_data
     members = [n for n in sid_data.members() if n.startswith("read_ends/osteosarc.sam#")]
     assert len(members) == 4
     reads = []

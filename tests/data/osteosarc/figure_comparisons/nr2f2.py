@@ -15,8 +15,8 @@ from pathlib import Path
 import shutil
 
 import pysam
-from isovar.sid_data import restore_records
-from isovar.sid_data import extract_regions, fetch_metadata
+from tests.sid_data import restore_records
+from tests.sid_data import extract_regions, fetch_metadata
 
 ROOT = Path(__file__).resolve().parents[4]
 CORPUS = Path(__file__).parent / "corpus"

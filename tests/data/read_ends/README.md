@@ -2,7 +2,7 @@
 
 The packaged Sid bundle contains four unchanged primary records selected from the
 cached T1 BAM subsets below, under `read_ends/osteosarc.sam#<read-name>`.
-Tests use `isovar.sid_data.export` to read them with their source headers.
+Tests use `tests.sid_data.export` to read them with their source headers.
 Sequence, flags, CIGAR, qualities (including missing
 QUAL), tags and read names are unchanged. These are not simulated adapter reads.
 

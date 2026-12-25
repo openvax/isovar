@@ -6,7 +6,7 @@ import pysam
 import pytest
 
 from isovar.read_identity import segment_identity
-from isovar.sid_data import sam_digest
+from tests.sid_data import sam_digest
 from tests.data.fusions.audit_three_fusions import DATA, audit_candidates, pinned_json, run_case
 from tests.data.osteosarc.expansion.references import translate
 

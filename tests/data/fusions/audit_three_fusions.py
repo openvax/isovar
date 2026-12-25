@@ -14,9 +14,9 @@ import tempfile
 
 import pysam
 
-from isovar.sid_data import restore_records
+from tests.sid_data import restore_records
 from isovar.read_identity import segment_identity as segment
-from isovar.sid_data import sam_digest
+from tests.sid_data import sam_digest
 from isovar.sv_rna import reconstruct_sv_rna, sv_rna_input_from_dict
 from tests.data.osteosarc.expansion.references import translate
 from tests.osteosarc_protein_helpers import reverse_complement

@@ -11,7 +11,7 @@ from varcode import Variant
 
 from isovar.protein_sequence_creator import ProteinSequenceCreator
 from isovar.read_collector import ReadCollector
-from isovar import sid_data
+from tests import sid_data
 
 from .data.osteosarc import audit
 from .osteosarc_protein_helpers import (

@@ -9,7 +9,8 @@ from time import perf_counter
 
 import pysam
 
-from isovar import Adapter, ReadEndInferenceCache, ReadEndProfile, __version__, sid_data
+from isovar import Adapter, ReadEndInferenceCache, ReadEndProfile, __version__
+from tests import sid_data
 from isovar.file_identity import file_sha256
 from isovar.read_end_inference import read_sequence_view_from_alignment
 from isovar.sv_rna_audit import write_json

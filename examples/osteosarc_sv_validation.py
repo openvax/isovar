@@ -3,7 +3,7 @@
 python -m examples.osteosarc_sv_validation OUTPUT_DIRECTORY
 Requires Varcode >=9.4.2 and installed Ensembl 95. Original RNA and Ensembl 87/115
 RNA-model metadata are checked in; the original RNA is openvax-v1 members
-packaged with Isovar, read through isovar.sid_data. No
+packaged with Isovar, read through tests.sid_data. No
 local report, sibling checkout or downloaded analysis script is required.
 """
 import argparse
@@ -19,9 +19,9 @@ from pyensembl import cached_release
 import varcode
 from varcode.sv_allele_parser import parse_symbolic_alt
 
-from isovar.sid_data import restore_records
+from tests.sid_data import restore_records
 from isovar import __version__
-from isovar.sid_data import export
+from tests.sid_data import export
 from isovar.sv_rna import reconstruct_sv_rna, sv_rna_input_from_dict
 from isovar.sv_rna_comparison import compare_sv_rna_predictions
 

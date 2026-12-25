@@ -14,7 +14,7 @@ from isovar.allele_read_helpers import allele_reads_from_locus_reads
 import isovar.read_collector as read_collector_module
 from isovar.locus_read import LocusRead
 from isovar.read_collector import ReadCollector
-from isovar import sid_data
+from tests import sid_data
 from tests.mock_objects import MockAlignmentFile, make_pysam_read
 
 

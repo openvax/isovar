@@ -134,7 +134,7 @@ def test_original_pacbio_indels_recount_with_unknown_quality_not_imputed_phred()
     from varcode import Variant
     from isovar import ReadCollector
     from isovar.read_identity import fragment_ids
-    from isovar import sid_data
+    from tests import sid_data
     manifest = json.loads((CORPUS / "pacbio-indels-manifest.json").read_text())
     path = sid_data.path("osteosarc/figure_comparisons/corpus/" + manifest["file"])
     with pysam.AlignmentFile(path) as bam:

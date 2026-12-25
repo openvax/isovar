@@ -22,7 +22,7 @@ import pysam
 
 from isovar import __version__
 from isovar.read_collector import ReadCollector
-from isovar import sid_data
+from tests import sid_data
 from isovar.read_metadata import record_evidence
 from isovar.variant_helpers import trim_variant
 

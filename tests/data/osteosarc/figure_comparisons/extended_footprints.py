@@ -8,7 +8,7 @@ from pathlib import Path
 import shutil
 
 
-from isovar.sid_data import restore_records
+from tests.sid_data import restore_records
 from tests.data.osteosarc.expansion.inventory import digest
 from tests.data.osteosarc.figure_comparisons import footprints
 from tests.data.osteosarc.figure_comparisons.nr2f2_libraries import load as load_libraries

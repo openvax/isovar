@@ -11,7 +11,7 @@ import pysam
 
 from isovar.fusion import FUSION_INPUT_KEYS, fusion_from_dict, reconstruct_fusion
 from isovar.fusion_visualization import GREEN, fusion_figure_canvas, save_fusion_figures
-from isovar.sid_data import restore_records
+from tests.sid_data import restore_records
 from isovar.visualization import (
     BLUE,
     GRAY,

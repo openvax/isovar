@@ -266,7 +266,7 @@ alternate call. Original BAMs and independent CIGAR counts are unchanged.
 
 The 49-case corpus and stress-corpus BAMs are no longer checked in. They are
 members of osteosarc's openvax-v1 bundle, with exactly the same records, and
-tests read them through `isovar.sid_data.path` ([Sid test reads](../../../../notes/sid-test-reads.md)).
+tests read them through `tests.sid_data.path` ([Sid test reads](../../../../notes/sid-test-reads.md)).
 The manifests and references here still hold each case's selection and expected
 results. The full-region audit and selection steps below are research
 workflows, separate from the test data.

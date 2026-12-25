@@ -12,8 +12,8 @@ from urllib.parse import quote
 
 import pysam
 
-from isovar.sid_data import restore_records
-from isovar.sid_data import open_dataset, extract_regions
+from tests.sid_data import restore_records
+from tests.sid_data import open_dataset, extract_regions
 from tests.data.osteosarc.expansion.inventory import fetch_snapshot
 from tests.data.osteosarc.expansion.liftover import (
     chain_blocks,

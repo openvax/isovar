@@ -14,7 +14,8 @@ from pathlib import Path
 import pysam
 import pytest
 
-from isovar import reconstruct_sv_rna, sid_data
+from isovar import reconstruct_sv_rna
+from tests import sid_data
 from isovar.cli import commands
 from isovar.dna import reverse_complement_dna as reverse_complement
 from isovar.fusion import (
@@ -27,7 +28,7 @@ from isovar.read_collector import ReadCollector
 from isovar.read_end_inference import Adapter, ReadEndProfile
 from isovar.rna_observation import ObservationIndex, RnaObservation
 from isovar.rna_path_assembly import extend_path_both_directions
-from isovar.sid_data import restore_records
+from tests.sid_data import restore_records
 from isovar.sv_rna import sv_rna_input_from_dict
 from tests.data.osteosarc.expansion.references import translate
 from tests.testing_helpers import complete_umis, fusion_input

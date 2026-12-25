@@ -37,8 +37,8 @@ import shutil
 import sys
 import tempfile
 
-from .file_identity import file_sha256
-from .json_files import read_json
+from isovar.file_identity import file_sha256
+from isovar.json_files import read_json
 
 
 BUNDLE = "openvax-v1"
@@ -60,7 +60,7 @@ def _import_osteosarc():
         import osteosarc
     except ImportError as error:
         raise ImportError(
-            "isovar.sid_data requires the optional 'osteosarc' package; "
+            "tests.sid_data requires the optional 'osteosarc' package; "
             "install test dependencies with `pip install 'isovar[test]'`."
         ) from error
     return osteosarc

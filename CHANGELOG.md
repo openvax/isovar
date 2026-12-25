@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.32.6
+
+- Move `isovar/sid_data.py` out of the installed `isovar` package to checkout-only `tests/sid_data.py`, update all test, example, fixture-builder, and CI callers (including the GitHub Actions osteosarc cache key and `python -m tests.sid_data check`), and verify built wheels exclude `sid_data.py` and fixture-only changes leave `cohort.reconstruction_identity()` and `file_identity.software_identity()` unchanged (#943).
+
 ## 2.32.5
 
 - Retire test-only `_top_phased_effect_for_variant` (`isovar/effect_prediction.py`) and unused `ProteinComparisonFlowable` (`isovar/evidence_pdf.py`), migrating unresolved cis-haplotype checks onto live `refine_predicted_effects_with_phasing` and protein-comparison validation onto live `evidence_report` functions (#944).

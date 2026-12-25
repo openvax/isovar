@@ -10,7 +10,7 @@ import pysam
 import pytest
 
 from .data.osteosarc import audit
-from isovar import sid_data
+from tests import sid_data
 
 
 DATA = Path(__file__).parent / "data" / "osteosarc"

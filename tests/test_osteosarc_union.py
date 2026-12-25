@@ -11,7 +11,7 @@ import pysam
 import pytest
 from varcode import Variant
 
-from isovar import sid_data
+from tests import sid_data
 from isovar.allele_read import AlleleRead
 from isovar.read_collector import ReadCollector
 from tests.data.osteosarc.expansion.references import (

@@ -6,7 +6,7 @@ from pathlib import Path
 
 from isovar.fusion_visualization import fusion_figure_canvas
 from isovar.protein_comparison import save_protein_comparison
-from isovar.sid_data import restore_records
+from tests.sid_data import restore_records
 from isovar.visualization import BLUE, GRAY, ORANGE, draw_side_note
 from tests.data.osteosarc.expansion.inventory import digest
 from tests.data.osteosarc.figure_comparisons.extended_footprints import CORPUS, load

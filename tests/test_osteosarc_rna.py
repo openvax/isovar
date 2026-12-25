@@ -2,7 +2,7 @@
 
 The independent ledger describes CIGAR evidence, not somatic truth or
 immunogenicity. The reads are openvax-v1 members packaged with Isovar
-(isovar.sid_data); no transcript annotation or reference downloads.
+(tests.sid_data); no transcript annotation or reference downloads.
 """
 
 from collections import Counter
@@ -19,7 +19,7 @@ from isovar.allele_read import AlleleRead
 from isovar.read_collector import ReadCollector
 from isovar.variant_helpers import base0_interval_for_variant
 from isovar.variant_sequence_creator import VariantSequenceCreator
-from isovar import sid_data
+from tests import sid_data
 
 from .real_rna_helpers import cigar_observation, record_digest
 

@@ -4,7 +4,7 @@ import pysam
 import pytest
 from varcode import Variant
 
-from isovar.sid_data import restore_records
+from tests.sid_data import restore_records
 from isovar import ReadCollector
 from isovar.allele_read import AlleleRead
 from .genomes_for_testing import grch38

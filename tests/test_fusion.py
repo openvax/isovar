@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 import pysam
 
-from isovar.sid_data import restore_records
+from tests.sid_data import restore_records
 from isovar import FusionBlock, FusionBreakpoint, FusionRead, FusionReference, FusionTranscript, reconstruct_fusion
 from isovar.cli import commands
 from isovar.cli.isovar_fusion import make_parser

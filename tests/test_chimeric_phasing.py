@@ -5,7 +5,7 @@ import pysam
 import pytest
 from varcode import Variant
 
-from isovar import sid_data
+from tests import sid_data
 from isovar.allele_read import AlleleRead
 from isovar.chimeric_alignment import (
     alignment_placement,

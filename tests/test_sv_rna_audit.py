@@ -318,7 +318,7 @@ def test_manifest_verifies_inputs_before_creating_output(tmp_path):
 def test_supplied_fusion_uses_existing_validator_and_partial_candidate(tmp_path):
     from tests.testing_helpers import fusion_input
     manifest_path, manifest = manifest_fixture(tmp_path)
-    from isovar.sid_data import restore_records
+    from tests.sid_data import restore_records
     data = fusion_input(restore_records(read_json(Path(__file__).parent / 'data/fusions/coding-corpus/BCR--ABL1.input.json.gz')))
     supplied = tmp_path / 'fusion.json'
     write_json(supplied, data)
