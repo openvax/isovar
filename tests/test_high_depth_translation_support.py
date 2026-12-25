@@ -176,9 +176,16 @@ def test_allele_read_and_variant_sequence_hash_caching_and_pickle_compat():
         compatible_transcript_ids=frozenset({"T1", "T2"}),
     )
     read_b = read_a.with_compatible_transcript_ids(frozenset({"T1"}))
-    assert read_a == read_b
-    assert hash(read_a) == hash(read_b)
-    assert hash(read_a) == hash(read_a._values)
+    read_c = AlleleRead(
+        prefix="ACGT",
+        allele="C",
+        suffix="TGCA",
+        name="r1",
+        source_alignments=((("", "r1", 64), (0, 100, "9M", False)),),
+    )
+    read_c.sequence = "ACGTCTGCA"
+    assert read_a == read_b == read_c
+    assert hash(read_a) == hash(read_b) == hash(read_c)
 
     restored = pickle.loads(pickle.dumps(read_a))
     assert restored == read_a
