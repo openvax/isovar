@@ -41,8 +41,6 @@ def make_parser(prog=None):
     return p
 
 
-parser = make_parser()
-
 FIELDS = (
     "sample_id", "dna_source", "rna_source", "call_id", "class", "chrom", "pos",
     "ref", "alt", "gene", "top_effect", "exon_overlap", "reference_coding_effect",

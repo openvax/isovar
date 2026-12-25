@@ -9,7 +9,7 @@ from pyensembl import EnsemblRelease
 from varcode import Variant
 
 from isovar import resolve_nc_orf_catalog, run_isovar
-from isovar.cli.isovar_evidence_report import parser as evidence_report_parser
+from isovar.cli.isovar_evidence_report import make_parser as make_evidence_report_parser
 from isovar.cohort import run_small_variant_source
 from isovar.sv_rna_audit import write_json
 
@@ -93,6 +93,7 @@ def test_cohort_run_small_variant_source_uses_bundled_ncorf_catalog_by_default(t
 
 
 def test_evidence_report_cli_supports_no_nc_orf_catalog_flag():
+    evidence_report_parser = make_evidence_report_parser()
     parsed_default = evidence_report_parser.parse_args(
         ["--vcf", "a.vcf", "--bam", "a.bam", "--sample-id", "S1", "--output", "out.pdf"]
     )

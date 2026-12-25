@@ -27,9 +27,6 @@ def make_parser(prog=None):
     )
 
 
-parser = make_parser()
-
-
 def variant_sequences_generator_from_args(args):
     """
     Use parsed commandline arguments to load variants and RNA reads and

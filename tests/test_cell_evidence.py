@@ -146,13 +146,14 @@ def test_command_adds_cell_columns_and_requires_a_sample(tmp_path, capsys):
 
 def test_allele_counts_still_streams_without_the_flag(tmp_path, monkeypatch):
     import types
+    from isovar import dataframe_helpers
     from isovar.cli import rna_args
-    from isovar.cli.isovar_allele_counts import parser
+    from isovar.cli.isovar_allele_counts import make_parser
 
     seen = []
-    monkeypatch.setattr(rna_args, "allele_counts_dataframe", lambda pairs: seen.append(pairs) or "table")
+    monkeypatch.setattr(dataframe_helpers, "allele_counts_dataframe", lambda pairs: seen.append(pairs) or "table")
     path = write_bam(tmp_path / "rna.bam", ALT, header=HEADER)
-    args = parser.parse_args(["--variant", "1", "1021", "A", "G", "--genome", "GRCh38", "--bam", str(path)])
+    args = make_parser().parse_args(["--variant", "1", "1021", "A", "G", "--genome", "GRCh38", "--bam", str(path)])
     assert rna_args.allele_counts_dataframe_from_args(args) == "table"
     assert isinstance(seen[0], types.GeneratorType)
 

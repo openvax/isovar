@@ -31,7 +31,7 @@ def test_dispatch_passes_options_unchanged_to_the_existing_handler(name, monkeyp
 @pytest.mark.parametrize("name", commands.COMMANDS)
 def test_subcommand_help_uses_correct_program_and_preserves_parser(name, capsys):
     handler = import_module("isovar.cli." + commands.COMMANDS[name][0])
-    original = handler.parser.prog if hasattr(handler, "parser") else None
+    assert not hasattr(handler, "parser"), f"{handler.__name__} should not keep an import-time parser singleton"
     with pytest.raises(SystemExit) as error:
         commands.run([name, "--help"])
     assert error.value.code == 0
@@ -40,8 +40,11 @@ def test_subcommand_help_uses_correct_program_and_preserves_parser(name, capsys)
     expected_input = ("--hypotheses" if name == "rna-origin" else "--features" if name == "rna-features" else "--manifest" if name in {"calibrate-phasing", "sv-audit", "cohort-report", "normal-evidence"} else "--genome-fasta" if name == "viral-rna" else "reconstruct" if name == "isoforms" else "--sample-id" if name == "antigen-report"
                       else "--input" if name in JSON_COMMANDS | {"rna-proteome"} else "--vcf")
     assert expected_input in help_text
-    if original is not None:
-        assert handler.parser.prog == original
+    if hasattr(handler, "make_parser"):
+        p1 = handler.make_parser()
+        p2 = handler.make_parser()
+        assert p1 is not p2
+        assert p1.prog == p2.prog
 
 
 @pytest.mark.parametrize("name", commands.COMMANDS)

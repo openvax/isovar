@@ -37,9 +37,6 @@ def make_parser(prog=None):
     return p
 
 
-parser = make_parser()
-
-
 def run(args=None, *, prog=None):
     command = make_parser(prog)
     parsed = command.parse_args(args)

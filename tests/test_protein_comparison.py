@@ -96,12 +96,12 @@ def test_capped_or_incompatible_sources_cannot_claim_all_alternatives(evidence_d
 def test_cli_all_proteins_is_opt_in_and_keeps_the_top_result(evidence_data, monkeypatch, tmp_path):
     from contextlib import nullcontext
     from isovar.cli import isovar_plot
-    from isovar import ReadCollector
+    from isovar import ReadCollector, visualization
     from isovar.default_parameters import PLOT_ALL_PROTEINS
     import isovar.protein_comparison as comparison
 
     _, variant, evidence = evidence_data
-    assert isovar_plot.parser.parse_args(["--bam", "input.bam"]).all_proteins == PLOT_ALL_PROTEINS is False
+    assert isovar_plot.make_parser().parse_args(["--bam", "input.bam"]).all_proteins == PLOT_ALL_PROTEINS is False
     monkeypatch.setattr(isovar_plot, "variant_collection_from_args", lambda args: [variant])
     monkeypatch.setattr(isovar_plot, "alignment_file_from_args", lambda args: nullcontext(None))
     monkeypatch.setattr(ReadCollector, "read_evidence_for_variant", lambda *args: evidence)
@@ -109,7 +109,7 @@ def test_cli_all_proteins_is_opt_in_and_keeps_the_top_result(evidence_data, monk
     def save(data, *args, **kwargs):
         captured["data"] = data
         return tmp_path
-    monkeypatch.setattr(isovar_plot, "save_variant_figures", save)
+    monkeypatch.setattr(visualization, "save_variant_figures", save)
     monkeypatch.setattr(comparison, "save_protein_comparison", lambda products, *args, **kw: captured.update(products=products))
     isovar_plot.run(["--bam", "input.bam", "--output-dir", str(tmp_path), "--compare-assembly", "--all-proteins", "--sample-label", "T1 / ONT"])
     assert captured["products"][0]["label"] == "T1 / ONT"

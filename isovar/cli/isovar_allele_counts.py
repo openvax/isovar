@@ -54,9 +54,6 @@ def make_parser(prog=None):
     return p
 
 
-parser = make_parser()
-
-
 def _counts(args):
     if args.cell_umi_labels and not args.sample_id:
         raise CommandInputError("--cell-umi-labels needs --sample-id")

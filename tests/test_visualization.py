@@ -214,10 +214,10 @@ def test_plotting_is_a_lazy_optional_dependency():
 
 
 def test_cli_defaults_match_plotting_and_protein_apis():
-    from isovar.cli.isovar_plot import parser
+    from isovar.cli.isovar_plot import make_parser
     from isovar.cli.translation_args import protein_sequence_creator_kwargs_from_args
 
-    args = parser.parse_args(["--bam", "input.bam", "--variant", "1", "1000", "G", "C", "--genome", "GRCh38"])
+    args = make_parser().parse_args(["--bam", "input.bam", "--variant", "1", "1000", "G", "C", "--genome", "GRCh38"])
     assert (args.view, args.dpi, args.max_rows) == (PLOT_VIEW, PLOT_DPI, PLOT_MAX_ROWS)
     assert ProteinSequenceCreator(**protein_sequence_creator_kwargs_from_args(args)).settings() == \
         ProteinSequenceCreator().settings()
