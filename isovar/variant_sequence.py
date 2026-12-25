@@ -474,13 +474,20 @@ class VariantSequence(ValueObject):
         if getattr(self, "_aligned_positions_cache", None) is None:
             seq_len = len(self)
             prefix_len = len(self.prefix)
-            # Deduplicate identical (read prefix length, reference_blocks) and
+            # Deduplicate identical (read prefix length, reference_blocks) via
+            # fast pointer-identity filtering first (shared cached tuples on
+            # deep loci avoid repeatedly hashing 40+ CIGAR blocks), then
             # collapse all blocks sharing the same genomic-to-sequence offset
             # delta ``g0 - q0 - shift`` into merged spans before filling offsets.
-            unique_layouts = {
-                (len(read.prefix), read.reference_blocks)
-                for read in self._read_support
-            }
+            seen_ids = set()
+            unique_layouts = set()
+            for read in self._read_support:
+                rb = read.reference_blocks
+                p_len = len(read.prefix)
+                id_key = (p_len, id(rb))
+                if id_key not in seen_ids:
+                    seen_ids.add(id_key)
+                    unique_layouts.add((p_len, rb))
             spans_by_delta = {}
             for read_prefix_len, ref_blocks in unique_layouts:
                 shift = prefix_len - read_prefix_len

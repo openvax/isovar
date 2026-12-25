@@ -320,28 +320,31 @@ class AlleleRead(ValueObject):
 
         insertion = (n_ref_bases == 0)
 
-        sequence = convert_from_bytes_if_necessary(sequence)
+        if type(sequence) is not str:
+            sequence = convert_from_bytes_if_necessary(sequence)
         seq_len = len(sequence)
 
         # ReadCollector may canonicalize equivalent indels to a logical query
         # interval even when the aligner placed the indel elsewhere in a repeat.
         nucleotides_at_variant_locus = sequence[read_base0_start_inclusive:read_base0_end_exclusive]
-
-        if "N" in nucleotides_at_variant_locus:
-            logger.debug(
-                "Skipping read '%s', found N nucleotides at variant locus",
-                read_name)
-            return None
-
         prefix = sequence[:read_base0_start_inclusive]
         suffix = sequence[read_base0_end_exclusive:]
 
-        if "N" in prefix or "N" in suffix:
-            prefix, suffix = trim_N_nucleotides(prefix, suffix)
-
-        retained_start = read_base0_start_inclusive - len(prefix)
-        retained_end = read_base0_end_exclusive + len(suffix)
-        untrimmed = retained_start == 0 and retained_end == seq_len
+        if "N" in sequence:
+            if "N" in nucleotides_at_variant_locus:
+                logger.debug(
+                    "Skipping read '%s', found N nucleotides at variant locus",
+                    read_name)
+                return None
+            if "N" in prefix or "N" in suffix:
+                prefix, suffix = trim_N_nucleotides(prefix, suffix)
+            retained_start = read_base0_start_inclusive - len(prefix)
+            retained_end = read_base0_end_exclusive + len(suffix)
+            untrimmed = retained_start == 0 and retained_end == seq_len
+        else:
+            retained_start = 0
+            retained_end = seq_len
+            untrimmed = True
         if hasattr(locus_read, "reference_blocks"):
             blocks = locus_read.reference_blocks
             if untrimmed and (not blocks or (blocks[0][0] >= 0 and blocks[-1][1] <= seq_len)):

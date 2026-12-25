@@ -12,6 +12,7 @@
 
 """Collect, filter, trim, and merge SAM/BAM reads overlapping genomic loci."""
 
+import array
 from collections.abc import Iterable, Iterator, Mapping
 from itertools import groupby
 from pathlib import Path
@@ -173,11 +174,25 @@ def _scan_cigar_for_locus(cigartuples, ref_start, base0_start_inclusive, base0_e
 
 def _query_pos_from_blocks(reference_blocks, ref_pos):
     """Map a 0-based reference coordinate to a query index using sorted gapless blocks."""
-    for q_start, _q_end, r_start, r_end in reference_blocks:
-        if r_start <= ref_pos < r_end:
-            return q_start + (ref_pos - r_start)
+    n = len(reference_blocks)
+    if n <= 4:
+        for q_start, _q_end, r_start, r_end in reference_blocks:
+            if r_start <= ref_pos < r_end:
+                return q_start + (ref_pos - r_start)
+            if ref_pos < r_start:
+                return None
+        return None
+    lo = 0
+    hi = n - 1
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        q_start, _q_end, r_start, r_end = reference_blocks[mid]
         if ref_pos < r_start:
-            return None
+            hi = mid - 1
+        elif ref_pos >= r_end:
+            lo = mid + 1
+        else:
+            return q_start + (ref_pos - r_start)
     return None
 
 
@@ -1589,24 +1604,43 @@ class ReadCollector:
         splice_clip_targets=None,
         variant_clip_target=None,
         pending_clips=None,
+        cigar_cache=None,
     ):
         """Build a ``CompactLocusRead`` directly from CIGAR blocks without per-base lists/dicts."""
-        cigartuples = getattr(pysam_aligned_segment, "cigartuples", None)
         ref_start = getattr(pysam_aligned_segment, "reference_start", None)
-        if not cigartuples or ref_start is None or ref_start < 0:
-            read = self.locus_read_from_pysam_aligned_segment(
-                pysam_aligned_segment,
-                base0_start_inclusive=base0_start_inclusive,
-                base0_end_exclusive=base0_end_exclusive,
-                trimmed_base1_start=trimmed_base1_start,
-                trimmed_ref=trimmed_ref,
-                trimmed_alt=trimmed_alt,
-                library_id=library_id,
-                splice_clip_targets=splice_clip_targets,
-                variant_clip_target=variant_clip_target,
-                pending_clips=pending_clips,
-            )
-            return None if read is None else _CompactLocusRead.from_locus_read(read)
+        cigar_key = None
+        cached_scan = None
+        if (
+            cigar_cache is not None
+            and type(pysam_aligned_segment) is AlignedSegment
+            and ref_start is not None
+            and ref_start >= 0
+        ):
+            cigar_str = pysam_aligned_segment.cigarstring
+            if cigar_str:
+                cigar_key = (ref_start, cigar_str)
+                if cigar_key in cigar_cache:
+                    cached_scan = cigar_cache[cigar_key]
+                    if cached_scan is None:
+                        return None
+
+        cigartuples = None
+        if cached_scan is None:
+            cigartuples = getattr(pysam_aligned_segment, "cigartuples", None)
+            if not cigartuples or ref_start is None or ref_start < 0:
+                read = self.locus_read_from_pysam_aligned_segment(
+                    pysam_aligned_segment,
+                    base0_start_inclusive=base0_start_inclusive,
+                    base0_end_exclusive=base0_end_exclusive,
+                    trimmed_base1_start=trimmed_base1_start,
+                    trimmed_ref=trimmed_ref,
+                    trimmed_alt=trimmed_alt,
+                    library_id=library_id,
+                    splice_clip_targets=splice_clip_targets,
+                    variant_clip_target=variant_clip_target,
+                    pending_clips=pending_clips,
+                )
+                return None if read is None else _CompactLocusRead.from_locus_read(read)
 
         name = pysam_aligned_segment.query_name
         reason, sequence, base_qualities = self._filter_and_extract_alignment(pysam_aligned_segment)
@@ -1618,15 +1652,22 @@ class ReadCollector:
         if reference_interval_size < 0:
             raise ValueError("Unexpected interval start after interval end")
 
-        scanned = _scan_cigar_for_locus(
-            cigartuples, ref_start, base0_start_inclusive, base0_end_exclusive
-        )
-        if scanned is None:
-            return None
+        if cached_scan is not None:
+            scanned = cached_scan
+        else:
+            scanned = _scan_cigar_for_locus(
+                cigartuples, ref_start, base0_start_inclusive, base0_end_exclusive
+            )
+            if cigar_key is not None and cigar_cache is not None and len(cigar_cache) < 4096:
+                cigar_cache[cigar_key] = scanned
+            if scanned is None:
+                return None
         reference_blocks, splice_junctions, ins_start, ins_end, cigar_query_len = scanned
 
         if base_qualities is None:
             base_qualities = [None] * len(sequence)
+        elif isinstance(base_qualities, array.array) and base_qualities.typecode == "B":
+            base_qualities = base_qualities.tobytes()
 
         if cigar_query_len != len(base_qualities):
             logger.warning(
@@ -1640,6 +1681,7 @@ class ReadCollector:
             trimmed_base1_start is not None
             and trimmed_ref is not None
             and trimmed_alt is not None
+            and len(trimmed_ref) != len(trimmed_alt)
         ):
             normalized_indel_interval = self._left_aligned_indel_intervals_for_variant(
                 pysam_aligned_segment=pysam_aligned_segment,
@@ -1953,6 +1995,7 @@ class ReadCollector:
         # any reads
         base0_pos_before_start = max(0, base0_start_inclusive - 1)
         base0_pos_after_end = base0_end_exclusive + 1
+        cigar_cache = {} if use_direct_compact else None
         if records is None:
             records = alignment_file.fetch(chromosome, base0_pos_before_start, base0_pos_after_end)
         for aligned_segment in records:
@@ -1980,6 +2023,7 @@ class ReadCollector:
                     splice_clip_targets=splice_clip_targets,
                     variant_clip_target=variant_clip_target,
                     pending_clips=pending_clips,
+                    cigar_cache=cigar_cache,
                 )
                 if read is not None:
                     reads.append(read)
@@ -2511,6 +2555,7 @@ class ReadCollector:
             if per_variant_qnames is not None and all(q is not None for q in per_variant_qnames)
             else None
         )
+        cigar_cache = {}
         for aligned_segment in alignment_file.fetch(chromosome, win_start, win_end):
             if batch_qnames is not None and aligned_segment.query_name not in batch_qnames:
                 continue
@@ -2532,21 +2577,30 @@ class ReadCollector:
             if not overlapping:
                 continue
 
-            # Hoist read-level filtering and CIGAR/sequence decoding once per record (#89).
-            cigartuples = getattr(aligned_segment, "cigartuples", None)
-            if not cigartuples or seg_start is None or seg_start < 0:
-                for idx, v_before, v_after, args in overlapping:
-                    read = self._compact_locus_read_from_pysam_aligned_segment(
-                        aligned_segment,
-                        library_id=library_id,
-                        splice_clip_targets=per_variant_splice_targets[idx],
-                        variant_clip_target=per_variant_clip_targets[idx],
-                        pending_clips=per_variant_pending_clips[idx],
-                        **args,
-                    )
-                    if read is not None:
-                        per_variant_reads[idx].append(read)
-                continue
+            # Hoist read-level filtering and CIGAR/sequence decoding once per record (#89, #922).
+            cigar_key = None
+            decoded = None
+            if type(aligned_segment) is AlignedSegment and seg_start is not None and seg_start >= 0:
+                cigar_str = aligned_segment.cigarstring
+                if cigar_str:
+                    cigar_key = (seg_start, cigar_str)
+                    decoded = cigar_cache.get(cigar_key)
+            cigartuples = None
+            if decoded is None:
+                cigartuples = getattr(aligned_segment, "cigartuples", None)
+                if not cigartuples or seg_start is None or seg_start < 0:
+                    for idx, v_before, v_after, args in overlapping:
+                        read = self._compact_locus_read_from_pysam_aligned_segment(
+                            aligned_segment,
+                            library_id=library_id,
+                            splice_clip_targets=per_variant_splice_targets[idx],
+                            variant_clip_target=per_variant_clip_targets[idx],
+                            pending_clips=per_variant_pending_clips[idx],
+                            **args,
+                        )
+                        if read is not None:
+                            per_variant_reads[idx].append(read)
+                    continue
 
             name = aligned_segment.query_name
             reason, sequence, base_qualities = self._filter_and_extract_alignment(aligned_segment)
@@ -2554,13 +2608,18 @@ class ReadCollector:
                 logger.debug("Skipping read %r: %s", name, reason)
                 continue
 
-            reference_blocks, splice_junctions, insertions, cigar_query_len = _decode_cigar_once(
-                cigartuples, seg_start
-            )
+            if decoded is None:
+                decoded = _decode_cigar_once(cigartuples, seg_start)
+                if cigar_key is not None and len(cigar_cache) < 4096:
+                    cigar_cache[cigar_key] = decoded
+            reference_blocks, splice_junctions, insertions, cigar_query_len = decoded
             if isinstance(sequence, bytes):
                 sequence = sequence.decode("ascii")
             if base_qualities is None:
                 base_qualities = [None] * len(sequence)
+            elif isinstance(base_qualities, array.array) and base_qualities.typecode == "B":
+                # Convert once per alignment so all variants in the window share immutable bytes.
+                base_qualities = base_qualities.tobytes()
             if cigar_query_len != len(base_qualities):
                 logger.warning(
                     "Skipping read '%s' due to mismatch in length of positions (%d) and qualities (%d)"

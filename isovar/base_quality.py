@@ -38,14 +38,27 @@ class AlleleQualityFootprint(NamedTuple):
         start, end = original_interval or canonical_interval
         if not (0 <= start <= end <= len(sequence)):
             return None
+        c_start, c_end = canonical_interval
         if start < end:
+            if end - start == 1:
+                indices = (start,)
+                scores = (None if qualities is None else qualities[start],)
+                return cls(
+                    source_alignment,
+                    sequence[c_start:c_end],
+                    (start, end),
+                    canonical_interval,
+                    indices,
+                    scores,
+                    "allele_bases",
+                )
             indices, role = tuple(range(start, end)), "allele_bases"
         else:
             indices = tuple(i if 0 <= i < len(sequence) and is_mapped(i) else None
                             for i in (start - 1, end))
             role = "flanking_anchors"
         scores = tuple(None if i is None or qualities is None else qualities[i] for i in indices)
-        return cls(source_alignment, sequence[slice(*canonical_interval)], (start, end),
+        return cls(source_alignment, sequence[c_start:c_end], (start, end),
                    canonical_interval, indices, scores, role)
 
     @classmethod

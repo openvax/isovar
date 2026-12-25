@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.34.1
+
+- Cache per-path transcript compatibility in `annotate_reads_with_transcript_compatibility` and use O(1) `len(read)` plus early block bounds pruning in `_local_path` instead of allocating full 3 kb `read.sequence` strings (#922).
+- Deduplicate per-window `(reference_start, cigarstring)` CIGAR decoding in `ReadCollector` (sharing canonical `reference_blocks` tuples across identical placements) and short-circuit repeated tuple identities in `VariantSequence.aligned_positions` (#922).
+- Convert `array('B')` base qualities to shared immutable `bytes` once per fetched alignment in `ReadCollector`, binary-search `_query_pos_from_blocks` on long multi-block CIGARs, skip indel left-alignment for equal-length SNVs in `_compact_locus_read_from_pysam_aligned_segment`, add a single-base SNV fast path in `AlleleQualityFootprint`, and scan `"N" in sequence` once in `AlleleRead.from_locus_read` (#922).
+- Require `pyensembl>=2.48.0,<3` (single-pass chunked GTF metadata streaming and FASTA cold-start speedup, `openvax/pyensembl#593`) and `varcode>=15.21.1,<16` (strict symbolic `END <= POS` validation, `openvax/varcode#989`).
+
 ## 2.34.0
 
 - Replace static whole-contig worker chunking and serial post-pool steps in `run_isovar` with a persistent `ProcessPoolExecutor` (`initializer=` reusing open BAM/CRAM handles and ncORF catalog per worker), dynamic locality-preserving work-stealing batches (`partition_variant_batches`, LPT-ordered by `.bai` contig mapped-read counts via `alignment_contig_mapped_counts`), and in-pool parallel germline read collection and phasing effect refinement (#922).
