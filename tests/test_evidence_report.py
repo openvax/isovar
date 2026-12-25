@@ -95,15 +95,20 @@ def test_nested_counts_and_top_context_aa_denominators():
     assert result["exonic_reads_by_class"] == {"SNV": [2], "deletion": [3]}
     pytest.importorskip("reportlab")
     from isovar.evidence_pdf import (
-        EvidenceFunnel, ProteinComparisonFlowable, altered_aa_figures, read_support_figures,
+        EvidenceFunnel, altered_aa_figures, read_support_figures,
     )
 
     assert [n for _, n in EvidenceFunnel(result["counts"]).stages] == [4, 2, 2, 2, 2]
     assert [n for _, n in EvidenceFunnel(stages=(("SV", 3), ("exonic", 2))).stages] == [3, 2]
     with pytest.raises(ValueError, match="nested counts"):
         EvidenceFunnel(stages=(("SV", 2), ("exonic", 3)))
-    with pytest.raises(ValueError, match="no amino-acid divergence"):
-        ProteinComparisonFlowable("ABCDE", "ABCDE", 2, 3, point_change=True)
+    # Live report validation rejects unknown comparison statuses and out-of-range mutation intervals.
+    with pytest.raises(ValueError, match="Unknown protein comparison status"):
+        summarize(calls, annotations, [{**proteins[0], "comparison_status": "bogus"}])
+    with pytest.raises(ValueError, match="Mutation interval lies outside"):
+        mutant_ninemers(dict(protein_sequence="ABCDE", mutation_start_idx=2, mutation_end_idx=9))
+    with pytest.raises(ValueError, match="Negative mutation interval"):
+        summarize(calls, annotations, [{**proteins[0], "mutation_start_idx": "6", "mutation_end_idx": "4"}])
     read_figures = read_support_figures(result["reads_by_class"])
     assert read_figures[0].values["0"] == (1, 0, 0)
     assert "0" not in read_figures[1].bins

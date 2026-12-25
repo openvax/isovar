@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.32.5
+
+- Retire test-only `_top_phased_effect_for_variant` (`isovar/effect_prediction.py`) and unused `ProteinComparisonFlowable` (`isovar/evidence_pdf.py`), migrating unresolved cis-haplotype checks onto live `refine_predicted_effects_with_phasing` and protein-comparison validation onto live `evidence_report` functions (#944).
+
 ## 2.32.4
 
 - Remove 13 unused import-time `parser = make_parser()` singletons across `isovar/cli/isovar_*.py` and remove monkeypatch-only `= None` module globals in `isovar/cli/{main_args,rna_args,reference_context_args,isovar_sv_rna,isovar_plot,validation}.py`, keeping lazy local imports and preserving all public parser factories (#942).

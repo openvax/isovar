@@ -74,55 +74,6 @@ class EvidenceFunnel(Flowable):
         c.drawString(0, 2, "Boxes show subset order; widths are schematic, not scaled to count.")
 
 
-class ProteinComparisonFlowable(Flowable):
-    """Draw two local protein windows anchored at the mutation boundary."""
-
-    def __init__(self, reference, mutant, mutation_start, mutation_end,
-                 *, point_change=False, width=512):
-        super().__init__()
-        if not 0 <= mutation_start <= mutation_end <= len(mutant):
-            raise ValueError("Invalid mutant protein mutation interval")
-        if reference[:mutation_start] != mutant[:mutation_start]:
-            raise ValueError("Reference and mutant do not share the reported prefix")
-        if point_change and (len(reference) != len(mutant) or
-                             reference[mutation_end:] != mutant[mutation_end:]):
-            raise ValueError("Point-change reference and mutant flanks disagree")
-        if point_change and reference[mutation_start:mutation_end] == mutant[
-                mutation_start:mutation_end]:
-            raise ValueError("Point-change example has no amino-acid divergence")
-        self.reference = reference
-        self.mutant = mutant
-        self.mutation_start = mutation_start
-        self.mutation_end = mutation_end
-        self.point_change = point_change
-        self.width = width
-        self.height = 47
-
-    def draw(self):
-        c = self.canv
-        c.setFillColor(PALE)
-        c.roundRect(0, 0, self.width, self.height, 5, fill=1, stroke=0)
-        font, size = "Courier-Bold", 9
-        advance = 5.4
-        x0 = 53
-        c.setStrokeColor(colors.HexColor("#b9cbd2"))
-        boundary = x0 + self.mutation_start * advance - 2
-        c.line(boundary, 5, boundary, 42)
-        for label, sequence, y, highlight in (
-                ("REF", self.reference, 28, ORANGE),
-                ("MUT", self.mutant, 10, TEAL)):
-            c.setFont("Helvetica-Bold", 8)
-            c.setFillColor(highlight)
-            c.drawString(10, y, label)
-            c.setFont(font, size)
-            padded = sequence.ljust(max(len(self.reference), len(self.mutant)), "-")
-            for index, residue in enumerate(padded):
-                changed = self.mutation_start <= index < (
-                    self.mutation_end if self.point_change else len(sequence))
-                c.setFillColor(GRAY if residue == "-" else highlight if changed else NAVY)
-                c.drawString(x0 + index * advance, y, residue)
-
-
 class BinnedBars(Flowable):
     """Compact vector histogram with count labels and optional two-class bars."""
 
