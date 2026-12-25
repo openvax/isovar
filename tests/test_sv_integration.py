@@ -1657,6 +1657,8 @@ def test_parallel_sv_reconstruction_matches_serial(tmp_path, monkeypatch, caplog
     )
     genome = PicklableTestGenome()
     monkeypatch.setattr(StructuralVariant, "effects", lambda self: [])
+    # Small in-memory fixture needs negligible RAM; allow 2 workers on 7 GiB CI runners.
+    monkeypatch.setattr("isovar.main.linux_worker_budget", lambda requested: requested)
 
     opts = dict(
         read_collector=ReadCollector(use_soft_clipped_bases=True),
@@ -1737,6 +1739,7 @@ def test_parallel_sv_reconstruction_falls_back_on_unpicklable_genome(tmp_path, m
     )
     genome = _make_fake_genome()
     monkeypatch.setattr(StructuralVariant, "effects", lambda self: [])
+    monkeypatch.setattr("isovar.main.linux_worker_budget", lambda requested: requested)
 
     opts = dict(
         read_collector=ReadCollector(use_soft_clipped_bases=True),
