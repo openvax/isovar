@@ -1494,3 +1494,273 @@ def test_run_isovar_samples_replays_one_shot_sv_and_variant_iterators(tmp_path, 
     from_path = run_isovar_samples([], manifest_ab, sv_variants=sv_vcf, **opts)
     assert {sid: len(res) for sid, res in from_path.items()} == {"A": 1, "B": 1}
     assert all(res[0].sv_rna_result["event_id"] == "BND_DONOR1_ACC2" for res in from_path.values())
+
+
+class PicklableTestExon:
+    def __init__(self, start, end):
+        self.start = start
+        self.end = end
+
+
+class PicklableTestSpecies:
+    latin_name = "homo_sapiens"
+
+
+class PicklableTestGene:
+    def __init__(self, gid, name):
+        self.id = gid
+        self.name = name
+        self.transcripts = []
+        self.is_protein_coding = True
+        self.biotype = "protein_coding"
+
+    def __lt__(self, other):
+        return self.id < other.id
+
+    def __eq__(self, other):
+        return isinstance(other, PicklableTestGene) and self.id == other.id
+
+    def __hash__(self):
+        return hash(self.id)
+
+
+class PicklableTestTranscript:
+    def __init__(self, tid, name, gene, contig, start_1, end_1, seq):
+        self.id = tid
+        self.name = name
+        self.gene = gene
+        self.gene_id = gene.id
+        self.gene_name = gene.name
+        self.contig = contig
+        self.strand = "+"
+        self.on_backward_strand = False
+        self.exons = [PicklableTestExon(start_1, end_1)]
+        self.sequence = seq
+        self.contains_start_codon = True
+        self.contains_stop_codon = True
+        self.start_codon_complete = True
+        self.stop_codon_complete = True
+        self.first_start_codon_spliced_offset = 0
+        self.last_stop_codon_spliced_offset = len(seq) - 1
+        self.start_codon_positions = [start_1, start_1 + 1, start_1 + 2]
+        self.stop_codon_positions = [end_1 - 2, end_1 - 1, end_1]
+        self.is_protein_coding = True
+
+    def __lt__(self, other):
+        return self.id < other.id
+
+    def __eq__(self, other):
+        return isinstance(other, PicklableTestTranscript) and self.id == other.id
+
+    def __hash__(self):
+        return hash(self.id)
+
+
+class PicklableTestGenome:
+    reference_name = "GRCh38"
+    release = 115
+    species = PicklableTestSpecies()
+    fasta = None
+
+    def __init__(self, contig_donor="1", contig_acceptor="2"):
+        self.contig_donor = contig_donor
+        self.contig_acceptor = contig_acceptor
+        donor_gene = PicklableTestGene("ENSG_DONOR1", "DONOR1")
+        donor_tx = PicklableTestTranscript(
+            "ENST_DONOR1",
+            "DONOR1-201",
+            donor_gene,
+            contig_donor,
+            1001,
+            1039,
+            DONOR_DNA + "GCCGCTTAA",
+        )
+        donor_gene.transcripts.append(donor_tx)
+
+        acceptor_gene = PicklableTestGene("ENSG_ACC2", "ACC2")
+        acceptor_tx = PicklableTestTranscript(
+            "ENST_ACC2",
+            "ACC2-201",
+            acceptor_gene,
+            contig_acceptor,
+            2001,
+            2027,
+            ACCEPTOR_DNA,
+        )
+        acceptor_gene.transcripts.append(acceptor_tx)
+
+        self.genes_by_contig = {contig_donor: [donor_gene], contig_acceptor: [acceptor_gene]}
+        self.tx_by_id = {donor_tx.id: donor_tx, acceptor_tx.id: acceptor_tx}
+
+    def contigs(self):
+        return [self.contig_donor, self.contig_acceptor]
+
+    def genes_at_locus(self, contig, start, end=None):
+        return self.genes_by_contig.get(contig, [])
+
+    def transcripts_at_locus(self, contig, start, end=None):
+        return [t for g in self.genes_by_contig.get(contig, []) for t in g.transcripts]
+
+    def transcript_by_id(self, tid):
+        return self.tx_by_id[tid]
+
+
+def test_variant_nomination_pickle_roundtrip():
+    """Regression for #972: VariantNomination roundtrips cleanly across spawn workers."""
+    import pickle
+    from types import MappingProxyType
+    from isovar.variant_nomination import VariantNomination
+
+    sv = StructuralVariant(
+        contig="1",
+        start=1030,
+        end=1030,
+        sv_type="BND",
+        mate_contig="2",
+        mate_start=2001,
+        genome="GRCh38",
+    )
+    nomination = VariantNomination.from_variant(
+        sv,
+        record_id="BND_PICKLE",
+        vcf_info={"SVTYPE": "BND", "MATEID": "BND_PICKLE_M"},
+    )
+    restored = pickle.loads(pickle.dumps(nomination))
+    assert restored == nomination
+    assert isinstance(restored.vcf_info, MappingProxyType)
+    assert dict(restored.vcf_info) == {"SVTYPE": "BND", "MATEID": "BND_PICKLE_M"}
+
+
+def test_parallel_sv_reconstruction_matches_serial(tmp_path, monkeypatch, caplog):
+    """Regression for #972: num_workers > 1 executes SV RNA reconstruction in parallel with exact parity."""
+    import logging
+    from isovar import sv_integration
+    from isovar.sv_integration import run_sv_variants
+
+    real_pool_cls = sv_integration.ProcessPoolExecutor
+    pool_invocations = []
+
+    def tracking_pool(*args, **kwargs):
+        pool_invocations.append(kwargs.get("max_workers"))
+        return real_pool_cls(*args, **kwargs)
+
+    monkeypatch.setattr(sv_integration, "ProcessPoolExecutor", tracking_pool)
+
+    bam_path = _write_chimeric_bam(tmp_path)
+    sv_vcf = tmp_path / "multi_sv.vcf"
+    sv_vcf.write_text(
+        "##fileformat=VCFv4.2\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        "1\t5000\tDEL_UNEXPRESSED\tA\t<DEL>\t.\tPASS\tSVTYPE=DEL;END=5500\n"
+        "1\t1030\tBND_DONOR1_ACC2\tT\tT[2:2001[\t.\tPASS\tSVTYPE=BND\n"
+        "2\t8000\tBND_UNEXPRESSED\tC\tC[1:9000[\t.\tPASS\tSVTYPE=BND\n"
+    )
+    genome = PicklableTestGenome()
+    monkeypatch.setattr(StructuralVariant, "effects", lambda self: [])
+
+    opts = dict(
+        read_collector=ReadCollector(use_soft_clipped_bases=True),
+        protein_sequence_creator=ProteinSequenceCreator(),
+        nc_orf_catalog=None,
+    )
+    serial = run_isovar(
+        variants=(),
+        alignment_file=str(bam_path),
+        sv_variants=str(sv_vcf),
+        sv_genome=genome,
+        num_workers=1,
+        **opts,
+    )
+    assert pool_invocations == []
+
+    with caplog.at_level(logging.WARNING, logger="isovar"):
+        parallel = run_isovar(
+            variants=(),
+            alignment_file=str(bam_path),
+            sv_variants=str(sv_vcf),
+            sv_genome=genome,
+            num_workers=2,
+            **opts,
+        )
+
+    assert pool_invocations == [2]
+    assert "Falling back to num_workers=1" not in caplog.text
+    assert len(parallel) == len(serial) == 3
+    assert [r.sv_rna_result["event_id"] for r in parallel] == [
+        "DEL_UNEXPRESSED",
+        "BND_DONOR1_ACC2",
+        "BND_UNEXPRESSED",
+    ]
+    for s_res, p_res in zip(serial, parallel):
+        assert p_res.sv_rna_result["event_id"] == s_res.sv_rna_result["event_id"]
+        assert p_res.num_alt_reads == s_res.num_alt_reads
+        assert p_res.num_alt_fragments == s_res.num_alt_fragments
+        assert p_res.filter_values == s_res.filter_values
+        assert (
+            None if p_res.top_protein_sequence is None else p_res.top_protein_sequence.amino_acids
+        ) == (
+            None if s_res.top_protein_sequence is None else s_res.top_protein_sequence.amino_acids
+        )
+
+    assert parallel[1].top_protein_sequence is not None
+    assert parallel[1].top_protein_sequence.amino_acids == EXPECTED_CHIMERIC_AA
+    assert parallel[1].num_alt_reads == 3
+
+    direct_parallel = run_sv_variants(
+        str(sv_vcf),
+        str(bam_path),
+        genome=genome,
+        read_collector=ReadCollector(use_soft_clipped_bases=True),
+        protein_sequence_creator=ProteinSequenceCreator(),
+        num_workers=2,
+    )
+    assert pool_invocations == [2, 2]
+    assert [r.sv_rna_result["event_id"] for r in direct_parallel] == [
+        "DEL_UNEXPRESSED",
+        "BND_DONOR1_ACC2",
+        "BND_UNEXPRESSED",
+    ]
+    assert direct_parallel[1].top_protein_sequence.amino_acids == EXPECTED_CHIMERIC_AA
+
+
+def test_parallel_sv_reconstruction_falls_back_on_unpicklable_genome(tmp_path, monkeypatch, caplog):
+    """Regression for #972: unpicklable test/custom genomes fall back cleanly to serial."""
+    import logging
+
+    bam_path = _write_chimeric_bam(tmp_path)
+    sv_vcf = tmp_path / "two_sv.vcf"
+    sv_vcf.write_text(
+        "##fileformat=VCFv4.2\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        "1\t1030\tBND_DONOR1_ACC2\tT\tT[2:2001[\t.\tPASS\tSVTYPE=BND\n"
+        "1\t5000\tDEL_UNEXPRESSED\tA\t<DEL>\t.\tPASS\tSVTYPE=DEL;END=5500\n"
+    )
+    genome = _make_fake_genome()
+    monkeypatch.setattr(StructuralVariant, "effects", lambda self: [])
+
+    opts = dict(
+        read_collector=ReadCollector(use_soft_clipped_bases=True),
+        protein_sequence_creator=ProteinSequenceCreator(),
+        nc_orf_catalog=None,
+    )
+    serial = run_isovar(
+        variants=(),
+        alignment_file=str(bam_path),
+        sv_variants=str(sv_vcf),
+        sv_genome=genome,
+        num_workers=1,
+        **opts,
+    )
+    with caplog.at_level(logging.WARNING, logger="isovar"):
+        fallback = run_isovar(
+            variants=(),
+            alignment_file=str(bam_path),
+            sv_variants=str(sv_vcf),
+            sv_genome=genome,
+            num_workers=2,
+            **opts,
+        )
+    assert "Falling back to num_workers=1 for SV RNA reconstruction" in caplog.text
+    assert len(fallback) == len(serial) == 2
+    assert fallback[0].top_protein_sequence.amino_acids == EXPECTED_CHIMERIC_AA
+    assert fallback[1].top_protein_sequence is None

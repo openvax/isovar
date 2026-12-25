@@ -1598,6 +1598,9 @@ def execute_isovar_run(
                 precomputed_effects=precomputed_dna_effects,
                 dna_annotation_options=dna_opts,
                 retain_varcode_effects=retain_varcode_effects,
+                num_workers=num_workers,
+                alignment_spec=worker_alignment_spec,
+                reference_filename=effective_reference_filename,
             )
             if (
                 resolved_sample_id is not None

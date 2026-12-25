@@ -276,6 +276,20 @@ class VariantNomination:
         elif not isinstance(self.vcf_info, MappingProxyType):
             object.__setattr__(self, "vcf_info", MappingProxyType(dict(self.vcf_info)))
 
+    def __reduce__(self):
+        return (
+            VariantNomination,
+            (
+                self.record_id,
+                self.variant,
+                self.local_variant,
+                self.structural_record,
+                self.geometry,
+                dict(self.vcf_info),
+                self.from_literal,
+            ),
+        )
+
     @property
     def supports_local_assembly(self) -> bool:
         """Whether this nomination has an upfront bounded literal allele for local assembly."""
