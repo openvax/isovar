@@ -187,22 +187,50 @@ def test_modeled_start_loss_retains_both_products_and_never_calls_loss_from_clip
                 retained = first + removed
                 assert ref.cdna_sequence[retained-100:retained+103] == seq[first-100:first+103]
 
-                def titer(sequence, offset, codon, table):
-                    if sequence == ref.cdna_sequence and offset == retained:
-                        return SiteScore("titer", 0.223 - 2.7e-9, "titer_context_score",
-                                         provenance="simulated float32 roundoff")
-                    if sequence == seq and offset in (first, second):
-                        return SiteScore("titer", 0.223 if offset == first else 0.325,
-                                         "titer_context_score", provenance="orfdata#257")
-                    return None
+                def make_titer(*, affects_selection):
+                    def titer(sequence, offset, codon, table):
+                        if sequence == ref.cdna_sequence and offset == retained:
+                            return SiteScore("titer", 0.223 - 2.7e-9, "titer_context_score",
+                                             provenance="simulated float32 roundoff",
+                                             affects_selection=affects_selection)
+                        if sequence == seq and offset in (first, second):
+                            return SiteScore("titer", 0.223 if offset == first else 0.325,
+                                             "titer_context_score", provenance="orfdata#257",
+                                             affects_selection=affects_selection)
+                        return None
 
-                conflict = assess_rna_initiation(path, transcript=model, reference=ref, extra_scorers=(titer,))
+                    return titer
+
+                # Reporting-only experimental mode (ORFdata 0.81+ default for TITER):
+                # preserves the baseline provisional lead while surfacing the conflict.
+                reported = assess_rna_initiation(
+                    path, transcript=model, reference=ref,
+                    extra_scorers=(make_titer(affects_selection=False),),
+                )
+                rep_pair = reported.comparison.pair_for_alt(first)
+                assert rep_pair.ref_offset == retained and rep_pair.route_changed
+                rep_delta, = [d for d in rep_pair.score_deltas if d.model == "titer"]
+                assert rep_delta.direction == "unchanged" and rep_delta.delta == 0
+                rep_choice = reported.selection.leading_initiation
+                assert rep_choice.status == "provisional_sequence_lead"
+                assert rep_choice.primary_offset == lead
+                assert any(c.startswith("experimental_model_conflict:") for c in rep_choice.model_conflicts)
+                assert "experimental_model_disagreement_recorded" in rep_choice.reasons
+                assert reported.selection.frame_preserving.best_offset == second
+
+                # Opt-in selection mode (affects_selection=True): leaves leading TIS unresolved.
+                conflict = assess_rna_initiation(
+                    path, transcript=model, reference=ref,
+                    extra_scorers=(make_titer(affects_selection=True),),
+                )
                 pair = conflict.comparison.pair_for_alt(first)
                 assert pair.ref_offset == retained and pair.route_changed
                 delta, = [d for d in pair.score_deltas if d.model == "titer"]
                 assert delta.direction == "unchanged" and delta.delta == 0
                 choice = conflict.selection.leading_initiation
+                assert choice.status == "unresolved_alternatives"
                 assert choice.primary_offset is None and choice.model_conflicts
+                assert any(c.startswith("model_conflict:") for c in choice.model_conflicts)
                 assert {first, second} <= set(choice.alternative_offsets)
                 assert conflict.selection.frame_preserving.best_offset == second
             unmapped = assess_rna_initiation(dict(path, blocks=[]), transcript=model, reference=ref)

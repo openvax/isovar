@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.34.5
+
+- Require `orfdata>=0.81.0,<1` (TIS terminology, separate annotation/prediction/evidence labeling, reporting-only experimental TITER default, and `ReferenceORF` deprecation; `openvax/orfdata#268`, `#270`, `#273`, `#274`).
+- Decouple `isovar.uorf_catalog` (`UORFCatalog`, `UORFRecord`, `UORFPeptide`, `load_uorf_catalog`) from `orfdata`'s deprecated `UORF*` compatibility aliases by backing them directly on canonical `orfdata.ORFCatalog`, `ORFRecord`, `PeptideEvidence`, and `load_catalog`, eliminating `orfdata 1.0.0` deprecation warnings.
+- Adopt consistent translation initiation site (TIS) terminology and document/verify `orfdata 0.81.0`'s reporting-only experimental TITER behavior (`SiteScore.affects_selection=False` preserving baseline leading TIS while recording `experimental_model_conflict:...` vs opt-in `affects_selection=True`) across `isovar.rna_initiation`, `docs/sv-rna-audit.md`, and tests; update stale `ReferenceORF` / `ProteomeEntry` / `isovar uorf-evidence` references.
+
 ## 2.34.4
 
 - Parallelize breakpoint-window SV RNA reconstruction (`iter_nomination_reconstructions`, `run_nomination_junctions`, `run_sv_variants`, `iter_nomination_proteins`, `sv_protein_sequences_generator`, and `run_isovar`) across a persistent `spawn` `ProcessPoolExecutor` with one BAM/CRAM handle per worker, LPT-priority per-nomination dynamic work-stealing, deterministic index restoration, `local_evidence` identity preservation, Linux worker memory budgeting, and clean picklability fallback (#972).

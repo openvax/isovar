@@ -48,7 +48,7 @@ class DNAAnnotationOptions:
     extra_orfs : optional
         Installed ORFdata evidence selection (``"all"``, sequence of evidence
         tags such as ``("ribosome", "ms")``), explicit ``ORFCatalog`` /
-        ``ReferenceORF`` collection, or ``None`` (disabled by default).
+        ``TranscriptORF`` collection, or ``None`` (disabled by default).
     annotator : str or varcode.EffectAnnotator or None, optional
         Varcode annotator override. ``None`` uses Varcode's active default.
     raise_on_error : bool or None, optional

@@ -220,6 +220,18 @@ def test_packaged_dataset_manifest_and_local_replay(catalog, tmp_path):
         load_uorf_catalog(local)
 
 
+def test_load_uorf_catalog_emits_no_orfdata_deprecation_warnings():
+    import warnings
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", DeprecationWarning)
+        uorfs = load_uorf_catalog()
+        rec = UORFRecord("minus", "gene", "GENE", "tx", "1", "-", ((100, 105), (300, 302)), "MK", "uORF", (), ())
+        cat = UORFCatalog([rec], {"genome_build": "GRCh38"})
+        assert len(uorfs.records) == 3771 and len(cat.records) == 1
+    assert not [w for w in caught if issubclass(w.category, DeprecationWarning)]
+
+
 def test_source_preparation_preserves_an_existing_Rdata_file(tmp_path, monkeypatch):
     # A user's existing unpacked source is not the builder's scratch file.
     existing = tmp_path / "filtered_peptides.Rdata"
