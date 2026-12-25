@@ -9,7 +9,7 @@ def _base0_exons(transcript):
 def _local_path(read, max_prefix_size, max_suffix_size):
     """Clip compact alignment blocks to the sequence entering assembly."""
     query_start = 0
-    query_end = len(read.sequence)
+    query_end = len(read)
     if max_prefix_size is not None:
         query_start = max(0, len(read.prefix) - max_prefix_size)
     if max_suffix_size is not None:
@@ -19,17 +19,25 @@ def _local_path(read, max_prefix_size, max_suffix_size):
 
     blocks = []
     for block_query_start, block_query_end, block_ref_start, block_ref_end in read.reference_blocks:
-        start = max(query_start, block_query_start)
-        end = min(query_end, block_query_end)
+        if block_query_start >= query_end:
+            break
+        if block_query_end <= query_start:
+            continue
+        start = query_start if query_start > block_query_start else block_query_start
+        end = query_end if query_end < block_query_end else block_query_end
         if start < end:
             ref_start = block_ref_start + start - block_query_start
             blocks.append((ref_start, ref_start + end - start))
-    block_gaps = {
-        (left[1], right[0])
-        for left, right in zip(blocks, blocks[1:])
-    }
-    junctions = frozenset(
-        junction for junction in read.splice_junctions if junction in block_gaps)
+    raw_junctions = read.splice_junctions
+    if raw_junctions and len(blocks) >= 2:
+        block_gaps = {
+            (left[1], right[0])
+            for left, right in zip(blocks, blocks[1:])
+        }
+        junctions = frozenset(
+            junction for junction in raw_junctions if junction in block_gaps)
+    else:
+        junctions = frozenset()
     return tuple(blocks), junctions
 
 
@@ -92,9 +100,10 @@ def annotate_reads_with_transcript_compatibility(
         paths.append((transcript.id, exons, junctions))
 
     all_transcript_ids = frozenset(transcript_id for transcript_id, _, _ in paths)
-    # Long-read loci commonly have thousands of identical transcript sets.
-    # Keep canonical sets local to the classification call.
+    # Long-read loci commonly have thousands of reads sharing identical local
+    # alignment paths; cache transcript compatibility per (blocks, junctions).
     assignments = {all_transcript_ids: all_transcript_ids}
+    compat_by_path = {}
     result = []
     for read in reads:
         blocks, observed_junctions = _local_path(
@@ -102,11 +111,15 @@ def annotate_reads_with_transcript_compatibility(
         if not blocks and not observed_junctions:
             compatible_ids = all_transcript_ids
         else:
-            compatible_ids = frozenset(
-                transcript_id
-                for transcript_id, exons, junctions in paths
-                if _compatible_with_path(
-                    blocks, observed_junctions, exons, junctions))
-            compatible_ids = assignments.setdefault(compatible_ids, compatible_ids)
+            path_key = (blocks, observed_junctions)
+            compatible_ids = compat_by_path.get(path_key)
+            if compatible_ids is None:
+                compatible_ids = frozenset(
+                    transcript_id
+                    for transcript_id, exons, junctions in paths
+                    if _compatible_with_path(
+                        blocks, observed_junctions, exons, junctions))
+                compatible_ids = assignments.setdefault(compatible_ids, compatible_ids)
+                compat_by_path[path_key] = compatible_ids
         result.append(read.with_compatible_transcript_ids(compatible_ids))
     return result

@@ -98,8 +98,12 @@ def test_windowed_batch_skips_intron_reads_before_cigar_decoding(tmp_path, monke
         single = [(v, rc.read_evidence_for_variant(v, aln)) for v in (v1, v2)]
 
     assert windowed == single
-    # Only the 2 exonic reads should have had their CIGAR decoded; none of the 25 intron-skip reads.
-    assert decoded_count == 2
+    # The 2 identical-placement exonic reads decode CIGAR once (cached), and none
+    # of the 25 intron-skip reads ever reach CIGAR decoding.
+    assert decoded_count == 1
+    alt_blocks = windowed[0][1].alt_reads[0].reference_blocks
+    ref_blocks = windowed[0][1].ref_reads[0].reference_blocks
+    assert alt_blocks is ref_blocks
 
 
 def test_allele_read_array_qualities_spliced_junctions_and_hash_invariance():
@@ -269,3 +273,94 @@ def test_germline_windowed_qname_filter_matches_unfiltered(tmp_path):
         assert ge_drop == ge_screened
         assert ge_drop[0][germ1].alt_read_names == {f"som_alt_{i}" for i in range(4)}
         assert ge_drop[0][germ2].alt_read_names == {f"som_alt_{i}" for i in range(4)}
+
+
+def test_query_pos_from_blocks_binary_search_matches_linear_scan():
+    from isovar.read_collector import _query_pos_from_blocks
+
+    blocks = tuple((i * 10, i * 10 + 10, 1000 + i * 12, 1000 + i * 12 + 10) for i in range(25))
+
+    def linear(ref_pos):
+        for q0, _q1, r0, r1 in blocks:
+            if r0 <= ref_pos < r1:
+                return q0 + (ref_pos - r0)
+            if ref_pos < r0:
+                return None
+        return None
+
+    for pos in range(995, 1000 + 25 * 12 + 5):
+        assert _query_pos_from_blocks(blocks, pos) == linear(pos)
+    assert _query_pos_from_blocks((), 1000) is None
+
+
+def test_transcript_compatibility_caches_repeated_local_paths():
+    from types import SimpleNamespace
+    import isovar.transcript_compatibility as tc
+
+    t1 = SimpleNamespace(id="T1", exon_intervals=[(100, 150), (300, 350)])
+    t2 = SimpleNamespace(id="T2", exon_intervals=[(100, 150), (400, 450)])
+    blocks = ((0, 20, 130, 150), (20, 40, 299, 319))
+    juncs = ((150, 299),)
+    reads = [
+        AlleleRead(
+            prefix="A" * 10,
+            allele="G",
+            suffix="T" * 29,
+            name=f"r{i}",
+            reference_blocks=blocks,
+            splice_junctions=juncs,
+            source_alignments=((("", f"r{i}", 0), (0, 110, "20M170N20M", False)),),
+        )
+        for i in range(25)
+    ]
+
+    orig_compat = tc._compatible_with_path
+    calls = 0
+
+    def counting_compat(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig_compat(*args, **kwargs)
+
+    tc._compatible_with_path = counting_compat
+    try:
+        out = tc.annotate_reads_with_transcript_compatibility(reads, [t1, t2])
+    finally:
+        tc._compatible_with_path = orig_compat
+
+    # 25 reads share 1 identical local path -> only evaluated once per transcript (2 calls, not 50).
+    assert calls == 2
+    assert all(r.compatible_transcript_ids == frozenset({"T1"}) for r in out)
+
+
+def test_allele_quality_footprint_snv_fast_path_matches_general_contract():
+    from isovar.base_quality import AlleleQualityFootprint
+
+    sa = (("", "r1", 0), (0, 100, "10M", False))
+    seq = "ACGTACGTAC"
+    quals = bytes([30 + i for i in range(len(seq))])
+    blocks = ((0, 10, 100, 110),)
+
+    snv_fp = AlleleQualityFootprint.from_alignment_blocks(sa, seq, quals, blocks, (4, 5))
+    assert snv_fp is not None
+    assert snv_fp.allele == "A"
+    assert snv_fp.quality_indices == (4,)
+    assert snv_fp.quality_scores == (34,)
+    assert snv_fp.role == "allele_bases"
+
+    snv_no_q = AlleleQualityFootprint.from_alignment_blocks(sa, seq, None, blocks, (4, 5))
+    assert snv_no_q is not None
+    assert snv_no_q.quality_scores == (None,)
+
+    mnv_fp = AlleleQualityFootprint.from_alignment_blocks(sa, seq, quals, blocks, (4, 6))
+    assert mnv_fp is not None
+    assert mnv_fp.allele == "AC"
+    assert mnv_fp.quality_indices == (4, 5)
+    assert mnv_fp.quality_scores == (34, 35)
+
+    del_fp = AlleleQualityFootprint.from_alignment_blocks(sa, seq, quals, blocks, (4, 4))
+    assert del_fp is not None
+    assert del_fp.allele == ""
+    assert del_fp.quality_indices == (3, 4)
+    assert del_fp.quality_scores == (33, 34)
+    assert del_fp.role == "flanking_anchors"
