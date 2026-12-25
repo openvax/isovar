@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.34.2
+
+- Replace O(N^4) quadruple-nested loop in `isovar.alignment_score.alignment_score` with an exact O(N^2) maximal-diagonal overlap algorithm (with exact substring fast path, branch-and-bound early exit, and NumPy `uint8` vectorization for longer ASCII sequences), fixing multi-hour single-core hangs during `IsovarResult.to_record()` on long SV/fusion protein sequences (#968).
+
 ## 2.34.1
 
 - Cache per-path transcript compatibility in `annotate_reads_with_transcript_compatibility` and use O(1) `len(read)` plus early block bounds pruning in `_local_path` instead of allocating full 3 kb `read.sequence` strings (#922).
