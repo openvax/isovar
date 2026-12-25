@@ -624,6 +624,43 @@ class ReadCollector:
             settings['read_end_profile'] = resolve_read_end_profile(settings['read_end_profile'], files or {})
         return cls(**settings)
 
+    def _filter_and_extract_alignment(self, read):
+        """Run alignment filters once and return ``(reason, sequence, qualities)``."""
+        if (
+            type(self).alignment_filter_reason is not ReadCollector.alignment_filter_reason
+            or "alignment_filter_reason" in self.__dict__
+        ):
+            reason = self.alignment_filter_reason(read)
+            if reason is not None:
+                return reason, None, None
+            return None, read.query_sequence, read.query_qualities
+        if read.is_unmapped:
+            return "unmapped", None, None
+        if read.is_qcfail:
+            return "qc_fail", None, None
+        if read.is_duplicate and not self.use_duplicate_reads:
+            return "duplicate", None, None
+        if read.is_secondary and not self.use_secondary_alignments:
+            return "secondary", None, None
+        if read.query_name is None:
+            return "name_unavailable", None, None
+        mapq = read.mapping_quality
+        if (mapq is None and self.min_mapping_quality > 0) or (
+                mapq is not None and mapq < self.min_mapping_quality):
+            return "mapping_quality", None, None
+        sequence = read.query_sequence
+        if not sequence:
+            return "sequence_unavailable", None, None
+        qualities = read.query_qualities
+        if qualities is None:
+            if not self.use_reads_without_base_qualities:
+                return "qualities_unavailable", None, None
+        elif len(qualities) != len(sequence):
+            return "qualities_length_mismatch", None, None
+        if self.read_filter is not None and not self.read_filter(read):
+            return "read_filter", None, None
+        return None, sequence, qualities
+
     def alignment_filter_reason(self, read):
         """Return a rejection reason, or None, for one original SAM record.
 
@@ -1572,7 +1609,7 @@ class ReadCollector:
             return None if read is None else _CompactLocusRead.from_locus_read(read)
 
         name = pysam_aligned_segment.query_name
-        reason = self.alignment_filter_reason(pysam_aligned_segment)
+        reason, sequence, base_qualities = self._filter_and_extract_alignment(pysam_aligned_segment)
         if reason is not None:
             logger.debug("Skipping read %r: %s", name, reason)
             return None
@@ -1588,8 +1625,6 @@ class ReadCollector:
             return None
         reference_blocks, splice_junctions, ins_start, ins_end, cigar_query_len = scanned
 
-        sequence = pysam_aligned_segment.query_sequence
-        base_qualities = pysam_aligned_segment.query_qualities
         if base_qualities is None:
             base_qualities = [None] * len(sequence)
 
@@ -2433,13 +2468,21 @@ class ReadCollector:
         )
 
     def _collect_windowed_variant_batch(
-        self, batch, chromosome, win_start, win_end, alignment_file, *, library_id=None
+        self,
+        batch,
+        chromosome,
+        win_start,
+        win_end,
+        alignment_file,
+        *,
+        library_id=None,
+        allowed_query_names_by_variant=None,
     ):
         """Fetch one BAM window covering ``batch`` and yield ``(variant, ReadEvidence)``.
 
         Decodes per-read filtering, CIGAR blocks, sequence, qualities, and
         ``source_alignments`` once per fetched BAM record across all variants
-        in ``batch`` (#89).
+        in ``batch`` (#89, #922).
         """
         per_variant_reads = [[] for _ in batch]
         per_variant_pending_clips = (
@@ -2457,14 +2500,32 @@ class ReadCollector:
             else None
             for variant, _v_before, _v_after, _args in batch
         ]
+        per_variant_qnames = (
+            [allowed_query_names_by_variant.get(variant) for variant, *_ in batch]
+            if allowed_query_names_by_variant is not None
+            else None
+        )
+        batch_qnames = (
+            frozenset().union(*per_variant_qnames)
+            if per_variant_qnames is not None and all(q is not None for q in per_variant_qnames)
+            else None
+        )
         for aligned_segment in alignment_file.fetch(chromosome, win_start, win_end):
+            if batch_qnames is not None and aligned_segment.query_name not in batch_qnames:
+                continue
             seg_start = getattr(aligned_segment, "reference_start", None)
             seg_end = getattr(aligned_segment, "reference_end", None)
             overlapping = []
             for idx, (_variant, v_before, v_after, args) in enumerate(batch):
+                if per_variant_qnames is not None:
+                    qnames = per_variant_qnames[idx]
+                    if qnames is not None and aligned_segment.query_name not in qnames:
+                        continue
                 if seg_start is not None and seg_end is not None and (
                     seg_start >= v_after or seg_end <= v_before
                 ):
+                    continue
+                if aligned_segment.get_overlap(v_before, v_after) == 0:
                     continue
                 overlapping.append((idx, v_before, v_after, args))
             if not overlapping:
@@ -2474,8 +2535,6 @@ class ReadCollector:
             cigartuples = getattr(aligned_segment, "cigartuples", None)
             if not cigartuples or seg_start is None or seg_start < 0:
                 for idx, v_before, v_after, args in overlapping:
-                    if aligned_segment.get_overlap(v_before, v_after) == 0:
-                        continue
                     read = self._compact_locus_read_from_pysam_aligned_segment(
                         aligned_segment,
                         library_id=library_id,
@@ -2489,7 +2548,7 @@ class ReadCollector:
                 continue
 
             name = aligned_segment.query_name
-            reason = self.alignment_filter_reason(aligned_segment)
+            reason, sequence, base_qualities = self._filter_and_extract_alignment(aligned_segment)
             if reason is not None:
                 logger.debug("Skipping read %r: %s", name, reason)
                 continue
@@ -2497,10 +2556,8 @@ class ReadCollector:
             reference_blocks, splice_junctions, insertions, cigar_query_len = _decode_cigar_once(
                 cigartuples, seg_start
             )
-            sequence = aligned_segment.query_sequence
             if isinstance(sequence, bytes):
                 sequence = sequence.decode("ascii")
-            base_qualities = aligned_segment.query_qualities
             if base_qualities is None:
                 base_qualities = [None] * len(sequence)
             if cigar_query_len != len(base_qualities):
@@ -2517,8 +2574,6 @@ class ReadCollector:
             is_secondary = bool(aligned_segment.is_secondary)
 
             for idx, v_before, v_after, args in overlapping:
-                if not any(r_start < v_after and r_end > v_before for _, _, r_start, r_end in reference_blocks):
-                    continue
                 read = self._compact_locus_read_from_predecoded(
                     aligned_segment,
                     name=name,
@@ -2554,6 +2609,7 @@ class ReadCollector:
             alignment_file: AlignmentFile,
             *,
             library_id: str | None = None,
+            allowed_query_names_by_variant: Mapping[Variant, frozenset[str] | set[str]] | None = None,
     ) -> Iterator[tuple[Variant, ReadEvidence]]:
         """
         Consumes a generator of varcode.Variant objects, collects read evidence
@@ -2575,6 +2631,11 @@ class ReadCollector:
         library_id : str or None
             Optional technical-library provenance label scoped onto segment IDs.
 
+        allowed_query_names_by_variant : mapping or None
+            Optional per-variant set of SAM ``QNAME`` values to retain during
+            windowed collection (ignored when ``soft_clip_policy == "screened"``
+            or collection hooks are overridden).
+
         Generates sequence of (varcode.Variant, ReadEvidence) pairs
         """
         from .sample_manifest import PooledAlignmentFiles
@@ -2586,6 +2647,7 @@ class ReadCollector:
                     variants=variants_tuple,
                     alignment_file=lib_bam,
                     library_id=lib_id,
+                    allowed_query_names_by_variant=allowed_query_names_by_variant,
                 )
                 for lib_id, lib_bam in alignment_file.libraries
             ]
@@ -2608,15 +2670,27 @@ class ReadCollector:
                 )
             return
 
+        effective_qnames = (
+            allowed_query_names_by_variant
+            if (allowed_query_names_by_variant is not None and self.soft_clip_policy != "screened")
+            else None
+        )
+
         def _flush(batch, chrom, win_start, win_end):
-            if len(batch) == 1:
+            if len(batch) == 1 and effective_qnames is None:
                 variant = batch[0][0]
                 yield variant, self.read_evidence_for_variant(
                     variant=variant, alignment_file=alignment_file, library_id=library_id
                 )
             else:
                 yield from self._collect_windowed_variant_batch(
-                    batch, chrom, win_start, win_end, alignment_file, library_id=library_id
+                    batch,
+                    chrom,
+                    win_start,
+                    win_end,
+                    alignment_file,
+                    library_id=library_id,
+                    allowed_query_names_by_variant=effective_qnames,
                 )
 
         batch = []

@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.33.0
+
+- Optimize long-read RNA collection, quality trimming, alignment partitioning, and germline discovery hot paths (#922):
+  - Pre-filter intronic-skip reads via C `AlignedSegment.get_overlap` before CIGAR/sequence decoding in `ReadCollector._collect_windowed_variant_batch` and extract `query_sequence`/`query_qualities` once per alignment instead of twice.
+  - Convert pysam `array('B')` qualities directly via `.tobytes()` in `AlleleRead.quality_scores`, reuse untrimmed `reference_blocks` and binary-search splice junctions in `AlleleRead.from_locus_read`, and avoid duplicating full read concatenation inside `AlleleRead.__hash__`.
+  - Accelerate `trim_low_quality_flanks` and `_systematic_low_quality_columns` using raw `bytes` + NumPy `uint8` SIMD scans and block binary search instead of per-base Python loops and full-read coordinate dictionaries.
+  - Add conflict-free fast paths in `partition_read_alignments`, `split_reads_into_ref_alt_other`, and single-end `merge_overlapping_locus_reads`, plus early block bounds pruning in `VariantSequence.aligned_positions`.
+  - Deduplicate placement CIGAR parsing and add `discover_covered_germline_variants` + `allowed_query_names_by_variant` windowed filtering for `germline_read_evidence`.
+
 ## 2.32.6
 
 - Move `isovar/sid_data.py` out of the installed `isovar` package to checkout-only `tests/sid_data.py`, update all test, example, fixture-builder, and CI callers (including the GitHub Actions osteosarc cache key and `python -m tests.sid_data check`), and verify built wheels exclude `sid_data.py` and fixture-only changes leave `cohort.reconstruction_identity()` and `file_identity.software_identity()` unchanged (#943).
