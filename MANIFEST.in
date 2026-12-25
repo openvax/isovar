@@ -12,6 +12,7 @@ recursive-include docs *.md *.css
 include tests/__init__.py
 include tests/osteosarc_protein_helpers.py
 include tests/reference_identity.py
+include tests/sid_data.py
 include tests/data/osteosarc/protein_references.py
 include tests/data/osteosarc/expansion/references.py
 include tests/data/osteosarc/expansion/inventory.py

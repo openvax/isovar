@@ -43,6 +43,7 @@ RELEASE_TESTS = (
 SV_SUPPORT = (
     "examples/osteosarc_sv_validation.py", "docs/sv-rna.md", "tests/__init__.py",
     "tests/osteosarc_protein_helpers.py", "tests/reference_identity.py",
+    "tests/sid_data.py",
     "tests/data/osteosarc/protein_references.py", "tests/data/osteosarc/expansion/references.py",
     "tests/data/osteosarc/expansion/inventory.py",
 )
