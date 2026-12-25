@@ -108,12 +108,10 @@ flanks, with ambiguous alternatives retained rather than assigned by code choice
   observations are bundled.
 - The upstream-only dataset still contains 3,771 models. Isovar retains its
   released `load_uorf_catalog`, `UORFRecord` and initiation-context API as
-  compatibility imports, and `isovar uorf-evidence` queries and exports this
-  reference. It prints a table by default; `--json` writes the complete JSON
-  document and `--format fasta`, `tsv` or `gtf` export every matching record.
-  An unknown ORF ID or a REF that disagrees with the genome exits 1; a rejected
-  command line exits 2. The legacy `annotate_sv_uorf_evidence` call keeps
-  upstream-only defaults and field names.
+  compatibility wrappers backed directly by canonical `orfdata.load_catalog()`
+  and `orfdata.ORFRecord`; use `orfdata query` to query and export catalogue
+  records from the command line. The legacy `annotate_sv_uorf_evidence` call
+  keeps upstream-only defaults and field names.
 
 ## Osteosarc example
 

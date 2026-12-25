@@ -3,8 +3,7 @@
 from copy import deepcopy
 import json
 
-import orfdata
-from orfdata import ProducerInfo, Proteome, ReferenceContext
+from orfdata import ProducerInfo, ProteinSequence as Protein, Proteome, ReferenceContext
 import pytest
 
 from isovar import (
@@ -17,7 +16,6 @@ from .test_protein_hypotheses import BAM, VCF, synthetic_result
 from .test_protein_hypotheses import VARIANT
 
 REFERENCE = ReferenceContext(9606, "human", "GRCh38", "Ensembl", str(VARIANT.genome.release))
-Protein = getattr(orfdata, "ProteinSequence", None) or orfdata.ProteomeEntry
 
 
 def exported(sample_id="tumor-1", source="tumor-rna.bam"):
@@ -198,8 +196,7 @@ def test_reference_ncorf_and_isovar_sources_compose_without_sequence_dedup(tmp_p
     varcode = Protein.from_producer("MAQG", taxon_id=9606, producer=ProducerInfo(
         "reference_cds", "dna_prediction", "varcode", "V1", sample_id="tumor-1",
         reference=REFERENCE))
-    make_proteome = Proteome.from_proteins if hasattr(Proteome, "from_proteins") else Proteome.from_entries
-    joint = reference.merge(make_proteome((ncorf, varcode), reference=REFERENCE), isovar)
+    joint = reference.merge(Proteome.from_proteins((ncorf, varcode), reference=REFERENCE), isovar)
     assert len(joint.by_sequence()["MAQG"]) == 4
     joint.write_fasta(tmp_path / "joint.fasta")
     assert (tmp_path / "joint.fasta").read_text().count(">") == len(joint)

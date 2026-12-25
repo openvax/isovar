@@ -1,4 +1,4 @@
-"""Transcript-wide start selection and single-read evidence on observed RNA paths."""
+"""Transcript-wide translation initiation site (TIS) selection and RNA evidence."""
 
 from __future__ import annotations
 
@@ -182,7 +182,7 @@ def assess_rna_initiation(
     extra_scorers: Sequence[SiteScorer] = (),
     max_bases: int = 100_000,
 ) -> RNAInitiation:
-    """Assess one oriented, observed RNA assembly using ORFdata's shared model.
+    """Assess competing translation initiation sites (TIS) on one observed RNA path.
 
     Parameters
     ----------
@@ -197,14 +197,20 @@ def assess_rna_initiation(
         One normal isoform or haplotype with base origins on the same assembly.
         Only complete, unambiguously mapped paths receive paired conclusions.
     extra_scorers : sequence of orfdata.models.SiteScorer
-        Additional local models passed through to ORFdata.
+        Additional local TIS prediction models passed through to ORFdata.
+        Reporting-only experimental scorers (``SiteScore.affects_selection=False``,
+        the default for ``orfdata.models.titer_site_scorer`` in ORFdata 0.81+)
+        record ``experimental_model_conflict:...`` notes in
+        ``leading_initiation.model_conflicts`` while preserving the baseline
+        leading TIS; scorers with ``affects_selection=True`` can mark
+        disagreements ``unresolved_alternatives``.
     max_bases : int
         Per-sequence work limit. Larger inputs are flagged, never trimmed.
 
     Returns
     -------
     RNAInitiation
-        Shared model and lazy RNA evidence. Read counts do not select a start.
+        Shared TIS model and lazy RNA evidence. Read counts do not select a TIS.
     """
     from varcode import product_coordinate_map
 

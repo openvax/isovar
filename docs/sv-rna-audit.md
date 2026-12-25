@@ -78,14 +78,17 @@ through its stop and three span the 162-amino-acid alternative. This
 difference does not establish which start is used. Both remain conditional
 on the RNA path and its orientation.
 
-## Select ORFs across an observed path
+## Select translation initiation sites (TIS) across an observed path
 
-Isovar 2.26.0, 2026-12-21
+Isovar 2.34.5, 2026-12-25
 
-Use `--initiation-tsv ranked` to evaluate competing starts with
-[ORFdata](https://github.com/openvax/orfdata/blob/v0.74.0/docs/initiation-models.md)
+Use `--initiation-tsv ranked` to evaluate competing translation initiation
+sites (TIS) with
+[ORFdata](https://github.com/openvax/orfdata/blob/v0.81.0/docs/initiation-models.md)
 on each retained path. With the flag alone the existing table of retained
 starts is unchanged. Neither option changes the default protein calls.
+Annotated coding starts (`annotation_anchor`), model-predicted TIS
+(`leading_initiation`), and start-specific experimental evidence stay separate.
 
 ```sh
 isovar sv-audit --manifest manifest.json --output-dir results --resume --initiation-tsv ranked
@@ -143,11 +146,16 @@ Pass one oriented path at a time. `transcript` must contain exactly
 the observed sequence. It can supply CDS boundaries, genetic code, a
 frame anchor, and position-specific `StartEvidence` with assay provenance.
 Set end completeness only with independent evidence. The optional
-`extra_scorers` argument accepts ORFdata site scorers. Inspect
-`leading_initiation.model_conflicts` for disagreements that leave the
-leading start unresolved. A read spanning the entire reconstructed segment does not establish a complete leader.
+`extra_scorers` argument accepts ORFdata TIS site scorers. In
+[ORFdata 0.81.0](https://github.com/openvax/orfdata/pull/276), TITER
+(`orfdata.models.titer_site_scorer`) defaults to reporting-only experimental
+evidence (`affects_selection=False`): disagreements are recorded as
+`experimental_model_conflict:...` in `leading_initiation.model_conflicts`
+without overriding the baseline leading TIS. Pass `affects_selection=True`
+when opting in to let TITER disagreements turn a provisional lead into
+`unresolved_alternatives`. A read spanning the entire reconstructed segment does not establish a complete leader.
 
-An upstream edit can change access to a retained start while leaving
+An upstream edit can change access to a retained TIS while leaving
 its local sequence intact. For example, BRCA2 exon 2 skipping changes
 the route to the c.323 AUG. The 203-base context scored by the optional
 TITER model stays the same. Inspect `route_changed` and `score_deltas`
