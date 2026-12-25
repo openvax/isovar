@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.34.3
+
+- Forward locus-level `events[*]["allele_support"]` read and fragment counts (`overlapping_reads`, `alt_reads`, `ref_reads`, `other_reads`, `overlapping_fragments`, `alt_fragments`, `ref_fragments`, `other_fragments`) into `RNACandidate.rna_support.extra` inside `_from_protein_hypotheses` via `locus_allele_support_counts` so `build_live_candidate_set`, `candidates_from_result`, and saved `hypotheses.json` / `candidates.json` preserve full locus-level RNA count parity with live `IsovarResult` objects (#967).
+
 ## 2.34.2
 
 - Replace O(N^4) quadruple-nested loop in `isovar.alignment_score.alignment_score` with an exact O(N^2) maximal-diagonal overlap algorithm (with exact substring fast path, branch-and-bound early exit, and NumPy `uint8` vectorization for longer ASCII sequences), fixing multi-hour single-core hangs during `IsovarResult.to_record()` on long SV/fusion protein sequences (#968).

@@ -68,6 +68,64 @@ CANDIDATE_KINDS: tuple[str, ...] = (
 
 _COMPLETENESS_VALUES = frozenset(("complete", "partial", "unknown"))
 _SUPPORT_CORE_KEYS = frozenset(("reads", "fragments", "umis", "cells", "evidence_set_id", "scope"))
+_ALLELE_SUPPORT_EXTRA_BUCKETS: tuple[tuple[str, str], ...] = (
+    ("total", "overlapping"),
+    ("alt", "alt"),
+    ("ref", "ref"),
+    ("other", "other"),
+)
+
+
+def locus_allele_support_counts(allele_support: Any) -> dict[str, int]:
+    """Extract locus-level read and fragment counts from an event ``allele_support`` mapping.
+
+    Maps ``total``, ``alt``, ``ref``, and ``other`` buckets into the flat
+    ``RNASupport.extra`` keys ``overlapping_reads``, ``overlapping_fragments``,
+    ``alt_reads``, ``alt_fragments``, ``ref_reads``, ``ref_fragments``,
+    ``other_reads``, and ``other_fragments`` (#967).
+
+    Parameters
+    ----------
+    allele_support : Mapping[str, Any] or None
+        Locus-level ``allele_support`` payload from ``protein_hypotheses.v2``.
+
+    Returns
+    -------
+    dict[str, int]
+        Flat locus-level read and fragment counts suitable for ``RNASupport.extra``.
+    """
+    if allele_support is None:
+        return {}
+    if not isinstance(allele_support, Mapping):
+        raise ValueError("protein_hypotheses allele_support must be a JSON object")
+    counts: dict[str, int] = {}
+    for source_key, prefix in _ALLELE_SUPPORT_EXTRA_BUCKETS:
+        bucket = allele_support.get(source_key)
+        if bucket is None:
+            continue
+        if not isinstance(bucket, Mapping):
+            raise ValueError(
+                f"protein_hypotheses allele_support.{source_key} must be a JSON object"
+            )
+        reads = bucket.get("reads")
+        fragments = bucket.get("fragments")
+        for unit, value in (("reads", reads), ("fragments", fragments)):
+            if value is not None and (type(value) is not int or value < 0):
+                raise ValueError(
+                    f"protein_hypotheses allele_support.{source_key}.{unit} "
+                    "must be a nonnegative integer"
+                )
+        if reads is not None and fragments is not None:
+            if fragments > reads or bool(fragments) != bool(reads):
+                raise ValueError(
+                    f"protein_hypotheses allele_support.{source_key} "
+                    "read and fragment counts disagree"
+                )
+        if reads is not None:
+            counts[f"{prefix}_reads"] = reads
+        if fragments is not None:
+            counts[f"{prefix}_fragments"] = fragments
+    return counts
 
 
 def _completeness_flags(
@@ -786,6 +844,7 @@ def _from_protein_hypotheses(result: Mapping[str, Any]) -> RNACandidateSet:
             builds.add(variant["reference_name"])
         # The matched normal describes this locus, never tumor protein support.
         control = {"normal_rna": event["normal_rna"]} if "normal_rna" in event else {}
+        locus_counts = locus_allele_support_counts(event.get("allele_support"))
         hyps = validate_json_rows(event.get("protein_hypotheses"), "protein_hypotheses")
         if not hyps:
             unresolved.append({
@@ -856,6 +915,9 @@ def _from_protein_hypotheses(result: Mapping[str, Any]) -> RNACandidateSet:
             coding_sup = primary_tr.get("coding_support") or {}
             if coding_sup and coding_sup.get("fully_tiled") is False:
                 reasons.append("coding_interval_not_observed")
+            support = RNASupport.from_dict(row.get("rna_support"))
+            if locus_counts:
+                support = replace(support, extra={**locus_counts, **support.extra})
             candidates.append(
                 RNACandidate(
                     candidate_id=row["hypothesis_id"],
@@ -868,7 +930,7 @@ def _from_protein_hypotheses(result: Mapping[str, Any]) -> RNACandidateSet:
                     completeness=completeness,
                     partial=partial,
                     ambiguous=(n_term == "mixed"),
-                    rna_support=RNASupport.from_dict(row.get("rna_support")),
+                    rna_support=support,
                     coding_support=coding_sup,
                     gene_ids=_nonempty_str_tuple(row.get("gene_ids", ())),
                     gene_names=_nonempty_str_tuple(row.get("gene_names", ())),

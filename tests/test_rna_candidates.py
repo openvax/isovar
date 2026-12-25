@@ -292,3 +292,118 @@ def test_variant_normal_rna_preserved_in_candidate_and_unresolved_proteome_recor
     assert len(hypotheses) == len(original)
     assert all(h["origin"]["normal_rna"] == observed for h in hypotheses)
     assert [r.to_dict()["payload"]["normal_rna"] for r in records if r.kind == "unresolved"] == [missing]
+
+
+def test_from_protein_hypotheses_forwards_locus_allele_support_counts_into_rna_support_extra(
+    tmp_path,
+):
+    """Regression for #967: preserve locus-level allele counts in RNASupport.extra."""
+    from isovar import (
+        VariantLibraryCounts,
+        build_live_candidate_set,
+        export_protein_hypotheses,
+        load_rna_candidates,
+        write_rna_candidates,
+    )
+    from isovar.protein_hypotheses import variant_event_id
+
+    variants = load_vcf("data/b16.f10/b16.vcf")
+    bam_path = data_path("data/b16.f10/b16.combined.bam")
+    bam = load_bam("data/b16.f10/b16.combined.bam")
+    sample_id = "Tumor_B16_F10_0810_127A"
+    results = run_isovar(variants, bam)
+    results_by_event_id = {variant_event_id(r.variant): r for r in results}
+
+    hypotheses = export_protein_hypotheses(results, sample_id=sample_id, source="b16.combined.bam")
+    from_hypotheses = candidates_from_result(hypotheses)
+    live_set = build_live_candidate_set(results, sample_id=sample_id, source="b16.combined.bam")
+
+    hypotheses_path = tmp_path / "hypotheses.json"
+    hypotheses_path.write_text(json.dumps(hypotheses))
+    loaded_from_hypotheses = load_rna_candidates(hypotheses_path)
+
+    candidates_path = tmp_path / "candidates.json.gz"
+    write_rna_candidates(live_set, candidates_path, write_tsv=False)
+    loaded_from_candidates = load_rna_candidates(candidates_path)
+
+    expected_keys = (
+        "overlapping_reads",
+        "alt_reads",
+        "ref_reads",
+        "other_reads",
+        "overlapping_fragments",
+        "alt_fragments",
+        "ref_fragments",
+        "other_fragments",
+    )
+
+    assert len(live_set) >= 1
+    for cset in (from_hypotheses, live_set, loaded_from_hypotheses, loaded_from_candidates):
+        assert len(cset) == len(live_set)
+        for cand in cset:
+            result = results_by_event_id[cand.origin["event_id"]]
+            extra = cand.rna_support.extra
+            assert all(key in extra for key in expected_keys)
+            assert extra["overlapping_reads"] == result.num_total_reads
+            assert extra["alt_reads"] == result.num_alt_reads
+            assert extra["ref_reads"] == result.num_ref_reads
+            assert extra["other_reads"] == result.num_other_reads
+            assert extra["overlapping_fragments"] == result.num_total_fragments
+            assert extra["alt_fragments"] == result.num_alt_fragments
+            assert extra["ref_fragments"] == result.num_ref_fragments
+            assert extra["other_fragments"] == result.num_other_fragments
+            # Protein-supporting counts remain distinct from locus totals.
+            assert cand.rna_support.reads is not None
+            assert cand.rna_support.fragments is not None
+            assert cand.rna_support.reads <= extra["alt_reads"]
+            assert cand.rna_support.fragments <= extra["alt_fragments"]
+            if cand.origin.get("isovar_rank") == 1:
+                assert cand.rna_support.reads == result.num_reads_supporting_top_protein_sequence
+                assert cand.rna_support.fragments == result.num_fragments_supporting_top_protein_sequence
+
+    # Library normalization preserves locus-level counts alongside RPM/FPM rates.
+    from isovar import ReadCollector
+
+    counts = VariantLibraryCounts.from_alignment(str(bam_path), ReadCollector(), sample_id)
+    normalized = live_set.with_library_counts(counts)
+    for cand, orig in zip(normalized, live_set):
+        for key in expected_keys:
+            assert cand.rna_support.extra[key] == orig.rna_support.extra[key]
+        assert "reads_per_million" in cand.rna_support.extra
+        assert "fragments_per_million" in cand.rna_support.extra
+
+
+def test_locus_allele_support_counts_handles_missing_overrides_and_invalid_payloads():
+    from isovar.rna_candidates import locus_allele_support_counts
+
+    assert locus_allele_support_counts(None) == {}
+    assert locus_allele_support_counts({}) == {}
+
+    # Missing allele_support in a hypotheses payload does not fail and leaves extra empty.
+    export = exported_hypotheses()
+    del export["events"][0]["allele_support"]
+    no_locus = candidates_from_result(export)
+    assert "overlapping_reads" not in no_locus[0].rna_support.extra
+
+    # Explicit per-hypothesis extra keys are preserved alongside locus counts.
+    with_override = exported_hypotheses()
+    with_override["events"][0]["protein_hypotheses"][0]["rna_support"]["alt_reads"] = 999
+    overridden = candidates_from_result(with_override)
+    assert overridden[0].rna_support.extra["alt_reads"] == 999
+    assert overridden[0].rna_support.extra["overlapping_reads"] == (
+        with_override["events"][0]["allele_support"]["total"]["reads"]
+    )
+
+    # Malformed payloads fail early rather than silently dropping counts.
+    with pytest.raises(ValueError, match="allele_support must be a JSON object"):
+        locus_allele_support_counts("bad")
+    with pytest.raises(ValueError, match="allele_support.alt must be a JSON object"):
+        locus_allele_support_counts({"alt": 5})
+    with pytest.raises(ValueError, match="nonnegative integer"):
+        locus_allele_support_counts({"alt": {"reads": -1, "fragments": 0}})
+    with pytest.raises(ValueError, match="nonnegative integer"):
+        locus_allele_support_counts({"alt": {"reads": True, "fragments": 1}})
+    with pytest.raises(ValueError, match="read and fragment counts disagree"):
+        locus_allele_support_counts({"alt": {"reads": 1, "fragments": 2}})
+    with pytest.raises(ValueError, match="read and fragment counts disagree"):
+        locus_allele_support_counts({"alt": {"reads": 2, "fragments": 0}})
