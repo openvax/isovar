@@ -32,7 +32,7 @@ from isovar.phasing import (
     allele_fragment_table,
     annotate_phased_variants,
 )
-from isovar.read_collector import _WINDOWED_FETCH_MAX_GAP_BP
+from isovar.read_collector import WINDOWED_FETCH_MAX_GAP_BP
 from isovar.read_phasing import IsovarReadPhasing
 
 
@@ -104,7 +104,7 @@ def _make_read(
 
 def test_partition_variant_batches_splits_skewed_contig_and_preserves_windows():
     """Large single-contig workloads split into small dynamic batches without splitting nearby pairs."""
-    gap = _WINDOWED_FETCH_MAX_GAP_BP + 50_000
+    gap = WINDOWED_FETCH_MAX_GAP_BP + 50_000
     variants = []
     # 12 distant pairs on chr1 (24 variants total); each pair sits 100 bp apart.
     for i in range(12):

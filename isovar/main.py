@@ -59,8 +59,8 @@ from .effect_prediction import (
 )
 from .filtering import apply_filters
 from .germline_evidence import (
-    _on_fragments,
     discover_covered_germline_variants,
+    filter_read_evidence_by_fragments,
     germline_read_evidence,
 )
 from .isovar_result import IsovarResult
@@ -75,8 +75,8 @@ from .phasing import (
 from .protein_sequence_creator import ProteinSequenceCreator
 from .read_collector import (
     ReadCollector,
-    _WINDOWED_FETCH_MAX_BATCH,
-    _WINDOWED_FETCH_MAX_GAP_BP,
+    WINDOWED_FETCH_MAX_BATCH,
+    WINDOWED_FETCH_MAX_GAP_BP,
 )
 from .variant_helpers import require_literal_variant
 from .variant_nomination import nominate_sv_inputs, nominate_variants
@@ -261,7 +261,7 @@ def partition_variant_batches(
     """Partition ``variants`` into dynamic, locality-preserving work-stealing batches (#922).
 
     Variants on each contig are sorted by genomic start so nearby variants
-    within ``_WINDOWED_FETCH_MAX_GAP_BP`` stay in the same BAM fetch window,
+    within ``WINDOWED_FETCH_MAX_GAP_BP`` stay in the same BAM fetch window,
     while large contigs are split into small dynamic batches so hyper-expressed
     loci never starve idle workers. Original indices are preserved for exact
     order restoration.
@@ -274,7 +274,7 @@ def partition_variant_batches(
         Number of worker processes.
     max_batch_size : int or None
         Maximum variants per dynamic batch (nearby variants sharing one BAM
-        window stay together up to ``_WINDOWED_FETCH_MAX_BATCH``). Defaults to
+        window stay together up to ``WINDOWED_FETCH_MAX_BATCH``). Defaults to
         a bounded size producing ~4+ dynamic batches per worker (at most 6).
     contig_weights : mapping of str to int, optional
         Optional per-contig mapped-read weights from the BAM/CRAM index used
@@ -310,8 +310,8 @@ def partition_variant_batches(
         for item in entries[1:]:
             pos = getattr(item[1], "start", 0)
             if (
-                pos - run_end <= _WINDOWED_FETCH_MAX_GAP_BP
-                and len(current_run) < _WINDOWED_FETCH_MAX_BATCH
+                pos - run_end <= WINDOWED_FETCH_MAX_GAP_BP
+                and len(current_run) < WINDOWED_FETCH_MAX_BATCH
             ):
                 current_run.append(item)
                 if pos > run_end:
@@ -1384,8 +1384,8 @@ def execute_isovar_run(
                         if results:
                             if germline_variants:
                                 use_inpool_germline = (
-                                    hasattr(read_collector, "_can_use_windowed_evidence_fetch")
-                                    and read_collector._can_use_windowed_evidence_fetch()
+                                    hasattr(read_collector, "supports_windowed_evidence_fetch")
+                                    and read_collector.supports_windowed_evidence_fetch()
                                     and getattr(read_collector, "soft_clip_policy", "drop") != "screened"
                                 )
                                 if use_inpool_germline:
@@ -1418,7 +1418,9 @@ def execute_isovar_run(
                                         results = [
                                             result.clone_with_updates(
                                                 germline_read_evidence={
-                                                    v: _on_fragments(collected_germline[v], frags)
+                                                    v: filter_read_evidence_by_fragments(
+                                                        collected_germline[v], frags
+                                                    )
                                                     for v in covered
                                                 }
                                             )

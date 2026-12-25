@@ -73,9 +73,9 @@ from .contig_resolution import (
 logger = get_logger(__name__)
 
 _CompactLocusRead = CompactLocusRead
-_WINDOWED_FETCH_MAX_GAP_BP = 4096
-_WINDOWED_FETCH_MAX_SPAN_BP = 32768
-_WINDOWED_FETCH_MAX_BATCH = 64
+WINDOWED_FETCH_MAX_GAP_BP = 4096
+WINDOWED_FETCH_MAX_SPAN_BP = 32768
+WINDOWED_FETCH_MAX_BATCH = 64
 
 
 def _decode_cigar_once(cigartuples, ref_start):
@@ -2246,7 +2246,8 @@ class ReadCollector:
         )
         return read_evidence.alt_reads
 
-    def _can_use_windowed_evidence_fetch(self):
+    def supports_windowed_evidence_fetch(self):
+        """Return whether this collector can safely batch nearby variants into one BAM fetch."""
         return self._can_use_compact_evidence_path() and not any(
             name in self.__dict__
             for name in (
@@ -2663,7 +2664,7 @@ class ReadCollector:
                 )
             return
 
-        if not self._can_use_windowed_evidence_fetch():
+        if not self.supports_windowed_evidence_fetch():
             for variant in variants:
                 yield variant, self.read_evidence_for_variant(
                     variant=variant, alignment_file=alignment_file, library_id=library_id
@@ -2726,10 +2727,10 @@ class ReadCollector:
             new_end = max(win_end, v_after)
             can_extend = (
                 chrom == batch_chrom
-                and len(batch) < _WINDOWED_FETCH_MAX_BATCH
-                and v_before <= win_end + _WINDOWED_FETCH_MAX_GAP_BP
-                and v_after >= win_start - _WINDOWED_FETCH_MAX_GAP_BP
-                and (new_end - new_start) <= _WINDOWED_FETCH_MAX_SPAN_BP
+                and len(batch) < WINDOWED_FETCH_MAX_BATCH
+                and v_before <= win_end + WINDOWED_FETCH_MAX_GAP_BP
+                and v_after >= win_start - WINDOWED_FETCH_MAX_GAP_BP
+                and (new_end - new_start) <= WINDOWED_FETCH_MAX_SPAN_BP
             )
             if can_extend:
                 batch.append(entry)
