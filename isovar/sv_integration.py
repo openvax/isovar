@@ -14,11 +14,21 @@
 
 from __future__ import annotations
 
+import atexit
 from collections import OrderedDict
 from collections.abc import Sequence
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import ExitStack
+import multiprocessing
+import os
+import pickle
+import sys
 from typing import Any
 
+from pysam import AlignmentFile
 from varcode import ContigResolver
+
+from .alignment_open import open_alignment_file, resolve_cram_reference
 
 from .allele_read import AlleleRead
 from .contig_resolution import resolve_reference_contig
@@ -833,6 +843,131 @@ def reconstruct_sv_protein_sequences(
     )
 
 
+_SV_WORKER_STATE: dict[str, Any] = {}
+
+
+def resolve_sv_worker_alignment_spec(alignment_file):
+    """Return a picklable path or ``SampleGroup`` for SV worker processes, or ``None``."""
+    from .sample_manifest import SampleGroup
+
+    if isinstance(alignment_file, (str, os.PathLike)):
+        return os.fspath(alignment_file)
+    if isinstance(alignment_file, SampleGroup):
+        if all(lib.path is not None for lib in alignment_file.libraries):
+            return alignment_file
+        return None
+    raw_name = getattr(alignment_file, "filename", None)
+    if isinstance(raw_name, bytes):
+        raw_name = raw_name.decode("utf-8", errors="replace")
+    if isinstance(raw_name, str) and raw_name and os.path.isfile(raw_name):
+        return raw_name
+    return None
+
+
+def sv_nomination_priority_key(index: int, nomination: VariantNomination) -> tuple[int, int, int, int, int]:
+    """Order heavier SV nominations first for dynamic work-stealing dispatch (#972)."""
+    geometry = nomination.geometry
+    if geometry is None:
+        return (0, 0, 0, 0, index)
+    n_junctions = len(geometry.junctions)
+    interchromosomal = any(
+        first.contig != second.contig for first, second in geometry.junctions
+    )
+    n_single = len(geometry.single_breakends)
+    has_literal_ins = bool(geometry.literal_insertion_sequence)
+    return (
+        -n_junctions,
+        -int(interchromosomal),
+        -n_single,
+        -int(has_literal_ins),
+        index,
+    )
+
+
+def close_sv_nomination_worker() -> None:
+    """Close any open BAM/CRAM handle held by an SV reconstruction worker process."""
+    stack = _SV_WORKER_STATE.pop("stack", None)
+    _SV_WORKER_STATE.clear()
+    if stack is not None:
+        stack.close()
+
+
+def init_sv_nomination_worker(config) -> None:
+    """Initialize persistent BAM/CRAM handle and contig resolver once per SV worker (#972)."""
+    from .sample_manifest import SampleGroup
+
+    close_sv_nomination_worker()
+    (
+        alignment_spec,
+        reference_filename,
+        genome,
+        transcript_id_whitelist,
+        read_collector,
+        protein_sequence_creator,
+        sample_id,
+        source,
+        sv_options,
+    ) = config
+
+    stack = ExitStack()
+    if isinstance(alignment_spec, SampleGroup):
+        open_kwargs: dict[str, Any] = {"decompression_threads": 1}
+        if reference_filename is not None:
+            open_kwargs["reference_filename"] = reference_filename
+        aln = stack.enter_context(alignment_spec.open_alignments(**open_kwargs))
+    else:
+        aln = stack.enter_context(
+            open_alignment_file(
+                alignment_spec,
+                threads=1,
+                reference_filename=reference_filename,
+                alignment_file_cls=AlignmentFile,
+            )
+        )
+    resolver = ContigResolver(genome.contigs(), reference_name=genome.reference_name)
+    _SV_WORKER_STATE.update(
+        stack=stack,
+        alignment=aln,
+        genome=genome,
+        resolver=resolver,
+        transcript_id_whitelist=transcript_id_whitelist,
+        read_collector=read_collector,
+        protein_sequence_creator=protein_sequence_creator,
+        sample_id=sample_id,
+        source=source,
+        sv_options=sv_options,
+    )
+    atexit.register(close_sv_nomination_worker)
+
+
+def reconstruct_sv_nomination_in_worker(task):
+    """Run ``reconstruct_nomination`` for one nomination inside a persistent SV worker (#972)."""
+    orig_idx, nomination, local_ev = task
+    state = _SV_WORKER_STATE
+    variant, read_evidence, protein_sequences, sv_rna_summary = reconstruct_nomination(
+        nomination,
+        state["alignment"],
+        genome=state["genome"],
+        resolver=state["resolver"],
+        read_collector=state["read_collector"],
+        protein_sequence_creator=state["protein_sequence_creator"],
+        transcript_id_whitelist=state["transcript_id_whitelist"],
+        sample_id=state["sample_id"],
+        source=state["source"],
+        local_evidence=local_ev,
+        **state["sv_options"],
+    )
+    reused_local = local_ev is not None and read_evidence is local_ev
+    return (
+        orig_idx,
+        variant,
+        None if reused_local else read_evidence,
+        protein_sequences,
+        sv_rna_summary,
+        reused_local,
+    )
+
+
 def iter_nomination_reconstructions(
     nominations: Sequence[VariantNomination],
     alignment_file,
@@ -845,8 +980,13 @@ def iter_nomination_reconstructions(
     source="rna",
     sv_options=None,
     local_evidence=None,
+    num_workers: int = 1,
+    alignment_spec=None,
+    reference_filename=None,
 ):
     """Yield reconstruction outputs for each junction-capable ``VariantNomination``."""
+    if isinstance(num_workers, bool) or not isinstance(num_workers, int) or num_workers < 1:
+        raise ValueError(f"num_workers must be a positive integer, got {num_workers!r}")
     if not nominations:
         return
     if genome is None:
@@ -860,9 +1000,96 @@ def iter_nomination_reconstructions(
         if protein_sequence_creator is None
         else protein_sequence_creator
     )
-    resolver = ContigResolver(genome.contigs(), reference_name=genome.reference_name)
     opts = dict(sv_options or {})
     local_map = local_evidence or {}
+
+    worker_spec = (
+        alignment_spec
+        if alignment_spec is not None
+        else (resolve_sv_worker_alignment_spec(alignment_file) if num_workers > 1 else None)
+    )
+    if num_workers > 1 and len(nominations) > 1 and worker_spec is not None:
+        from .main import linux_worker_budget
+        from .sample_manifest import SampleGroup
+
+        requested = min(num_workers, len(nominations))
+        workers = linux_worker_budget(requested) if sys.platform == "linux" else requested
+        if workers < requested:
+            logger.warning(
+                "Reducing SV RNA workers from %d to %d for available Linux memory "
+                "(estimated 4 GiB per worker plus 1 GiB for the parent).",
+                requested,
+                workers,
+            )
+        if workers > 1:
+            effective_ref = reference_filename
+            if effective_ref is None:
+                if isinstance(worker_spec, SampleGroup):
+                    for lib in worker_spec.libraries:
+                        if lib.path is not None:
+                            candidate = resolve_cram_reference(lib.path, genome=genome)
+                            if candidate is not None:
+                                effective_ref = candidate
+                                break
+                else:
+                    effective_ref = resolve_cram_reference(worker_spec, genome=genome)
+
+            worker_config = (
+                worker_spec,
+                effective_ref,
+                genome,
+                transcript_id_whitelist,
+                collector,
+                creator,
+                sample_id,
+                source,
+                opts,
+            )
+            tasks = [
+                (idx, nomination, local_map.get(nomination.local_variant))
+                for idx, nomination in enumerate(nominations)
+            ]
+            try:
+                pickle.dumps((worker_config, tasks))
+            except (pickle.PicklingError, TypeError, AttributeError) as error:
+                logger.warning(
+                    "Falling back to num_workers=1 for SV RNA reconstruction because inputs "
+                    "are not picklable: %s",
+                    error,
+                )
+            else:
+                dispatched = sorted(
+                    tasks,
+                    key=lambda item: sv_nomination_priority_key(item[0], item[1]),
+                )
+                mp_context = multiprocessing.get_context("spawn")
+                with ProcessPoolExecutor(
+                    max_workers=workers,
+                    mp_context=mp_context,
+                    initializer=init_sv_nomination_worker,
+                    initargs=(worker_config,),
+                ) as pool:
+                    futures = [
+                        pool.submit(reconstruct_sv_nomination_in_worker, task)
+                        for task in dispatched
+                    ]
+                    completed = [fut.result() for fut in futures]
+                completed.sort(key=lambda item: item[0])
+                for (
+                    orig_idx,
+                    variant,
+                    read_evidence,
+                    protein_sequences,
+                    sv_rna_summary,
+                    reused_local,
+                ) in completed:
+                    nomination = nominations[orig_idx]
+                    if reused_local:
+                        read_evidence = local_map.get(nomination.local_variant)
+                    yield nomination, variant, read_evidence, protein_sequences, sv_rna_summary, creator
+                return
+
+    resolver = ContigResolver(genome.contigs(), reference_name=genome.reference_name)
     for nomination in nominations:
         variant, read_evidence, protein_sequences, sv_rna_summary = reconstruct_nomination(
             nomination,
@@ -897,6 +1124,9 @@ def run_nomination_junctions(
     precomputed_effects=None,
     dna_annotation_options=None,
     retain_varcode_effects=False,
+    num_workers: int = 1,
+    alignment_spec=None,
+    reference_filename=None,
 ) -> list[IsovarResult]:
     """Reconstruct junctions for pre-normalized :class:`VariantNomination` objects."""
     junction_thresholds = {
@@ -916,6 +1146,9 @@ def run_nomination_junctions(
         source=source,
         sv_options=sv_options,
         local_evidence=local_evidence,
+        num_workers=num_workers,
+        alignment_spec=alignment_spec,
+        reference_filename=reference_filename,
     ):
         literal_fallback = None
         if sv_rna_summary.get("resolution_mode") == "literal_alt_assembly":
@@ -967,6 +1200,9 @@ def iter_nomination_proteins(
     sample_id="sample",
     source="rna",
     sv_options=None,
+    num_workers: int = 1,
+    alignment_spec=None,
+    reference_filename=None,
 ):
     """Yield ``(variant, list[ProteinSequence])`` pairs for junction-capable nominations."""
     for nomination, variant, _read_evidence, protein_sequences, _summary, _creator in iter_nomination_reconstructions(
@@ -979,6 +1215,9 @@ def iter_nomination_proteins(
         sample_id=sample_id,
         source=source,
         sv_options=sv_options,
+        num_workers=num_workers,
+        alignment_spec=alignment_spec,
+        reference_filename=reference_filename,
     ):
         yield (nomination.variant if nomination.from_literal else variant), protein_sequences
 
@@ -1001,6 +1240,8 @@ def run_sv_variants(
     record_ids=None,
     record_info=None,
     local_evidence=None,
+    num_workers: int = 1,
+    reference_filename=None,
 ) -> list[IsovarResult]:
     """Reconstruct junctions and return one ``IsovarResult`` per resolved SV nomination."""
     nominations, resolved_genome = nominate_sv_inputs(
@@ -1024,6 +1265,8 @@ def run_sv_variants(
         source=source,
         sv_options=sv_options,
         local_evidence=local_evidence,
+        num_workers=num_workers,
+        reference_filename=reference_filename,
     )
 
 
@@ -1042,6 +1285,8 @@ def sv_protein_sequences_generator(
     sv_options=None,
     record_ids=None,
     record_info=None,
+    num_workers: int = 1,
+    reference_filename=None,
 ):
     """Yield ``(variant, list[ProteinSequence])`` pairs for ``protein-sequences``."""
     nominations, resolved_genome = nominate_sv_inputs(
@@ -1062,4 +1307,6 @@ def sv_protein_sequences_generator(
         sample_id=sample_id,
         source=source,
         sv_options=sv_options,
+        num_workers=num_workers,
+        reference_filename=reference_filename,
     )

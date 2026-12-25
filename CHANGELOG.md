@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.34.4
+
+- Parallelize breakpoint-window SV RNA reconstruction (`iter_nomination_reconstructions`, `run_nomination_junctions`, `run_sv_variants`, `iter_nomination_proteins`, `sv_protein_sequences_generator`, and `run_isovar`) across a persistent `spawn` `ProcessPoolExecutor` with one BAM/CRAM handle per worker, LPT-priority per-nomination dynamic work-stealing, deterministic index restoration, `local_evidence` identity preservation, Linux worker memory budgeting, and clean picklability fallback (#972).
+- Implement `VariantNomination.__reduce__` so `MappingProxyType` `vcf_info` roundtrips cleanly across worker processes (#972).
+
 ## 2.34.3
 
 - Forward locus-level `events[*]["allele_support"]` read and fragment counts (`overlapping_reads`, `alt_reads`, `ref_reads`, `other_reads`, `overlapping_fragments`, `alt_fragments`, `ref_fragments`, `other_fragments`) into `RNACandidate.rna_support.extra` inside `_from_protein_hypotheses` via `locus_allele_support_counts` so `build_live_candidate_set`, `candidates_from_result`, and saved `hypotheses.json` / `candidates.json` preserve full locus-level RNA count parity with live `IsovarResult` objects (#967).
