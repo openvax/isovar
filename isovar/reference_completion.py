@@ -339,7 +339,16 @@ def _complete_translation_on_transcript(
     if translation.ends_with_stop_codon:
         three_prime_status = "observed_complete"
     else:
-        obs_3p_anchor = ref_var_end + len(ref_suffix)
+        if ref_suffix:
+            ref_suffix_end = ref_var_end + len(ref_suffix)
+            if ref_suffix_end > len(tx_seq) or tx_seq[ref_var_end:ref_suffix_end] != ref_suffix:
+                return None, ReferenceCompletionExclusion(
+                    transcript_id=tx_id,
+                    reason="incompatible_3p_terminal",
+                    detail=f"Reference suffix disagrees with transcript {tx_id} sequence",
+                    observed_amino_acids=obs_aa,
+                )
+        obs_3p_anchor = ref_var_end + len(obs_suffix)
         if obs_3p_anchor < ref_var_end or obs_3p_anchor > len(tx_seq):
             return None, ReferenceCompletionExclusion(
                 transcript_id=tx_id,
@@ -350,23 +359,16 @@ def _complete_translation_on_transcript(
                 ),
                 observed_amino_acids=obs_aa,
             )
-        expected_ref_suffix = tx_seq[ref_var_end:obs_3p_anchor]
-        if ref_suffix and expected_ref_suffix != ref_suffix:
-            return None, ReferenceCompletionExclusion(
-                transcript_id=tx_id,
-                reason="incompatible_3p_terminal",
-                detail=f"Reference suffix disagrees with transcript {tx_id} sequence",
-                observed_amino_acids=obs_aa,
-            )
-        if obs_suffix and expected_ref_suffix and terminal_anchor_bases > 0:
-            check_len = min(terminal_anchor_bases, len(obs_suffix), len(expected_ref_suffix))
-            if obs_suffix[-check_len:] != expected_ref_suffix[-check_len:]:
+        expected_obs_suffix = tx_seq[ref_var_end:obs_3p_anchor]
+        if obs_suffix and expected_obs_suffix and terminal_anchor_bases > 0:
+            check_len = min(terminal_anchor_bases, len(obs_suffix), len(expected_obs_suffix))
+            if obs_suffix[-check_len:] != expected_obs_suffix[-check_len:]:
                 return None, ReferenceCompletionExclusion(
                     transcript_id=tx_id,
                     reason="incompatible_3p_terminal",
                     detail=(
                         f"Observed 3' terminal bases {obs_suffix[-check_len:]!r} disagree "
-                        f"with transcript {tx_id} reference {expected_ref_suffix[-check_len:]!r}"
+                        f"with transcript {tx_id} reference {expected_obs_suffix[-check_len:]!r}"
                     ),
                     observed_amino_acids=obs_aa,
                 )
@@ -381,9 +383,15 @@ def _complete_translation_on_transcript(
     # ------------------------------------------------------------------
     coding_start_offset = 0 if assumed_5p_cdna else int(orf.offset_to_first_complete_codon)
     full_candidate_cdna = assumed_5p_cdna + obs_cdna + raw_3p_tail
+    # When observed RNA already spans the annotated start codon, keep its
+    # observed translation semantics so non-AUG starts (e.g. CUG -> L) are
+    # not silently rewritten to 'M'.
+    translate_first_as_start = (
+        starts_with_start if assumed_5p_cdna else (starts_with_start and obs_aa.startswith("M"))
+    )
     completed_aa, ends_with_stop = translate_cdna(
         full_candidate_cdna[coding_start_offset:],
-        first_codon_is_start=starts_with_start,
+        first_codon_is_start=translate_first_as_start,
         translation_table=translation.reference_context.translation_table,
     )
     coding_nt_len = 3 * len(completed_aa) + (3 if ends_with_stop else 0)
@@ -426,7 +434,8 @@ def _complete_translation_on_transcript(
         five_prime_junction_aa = None
         assumed_5p_aa_interval = None
 
-    obs_aa_end = min(len(completed_aa), obs_aa_start + len(obs_aa))
+    obs_cdna_codons_end = max(obs_aa_start, (obs_cdna_end - coding_start_offset) // 3)
+    obs_aa_end = min(len(completed_aa), max(obs_aa_start + len(obs_aa), obs_cdna_codons_end))
     assumed_3p_aa_interval = (
         (obs_aa_end, len(completed_aa)) if obs_aa_end < len(completed_aa) else None
     )

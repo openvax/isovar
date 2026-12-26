@@ -361,3 +361,73 @@ def test_splice_and_sv_junction_differences_share_unified_schema():
     formatted = format_protein_differences(summary)
     assert "12-24:splice_junction[somatic+splicing:splice_x_variant]" in formatted
     assert "30-50:sv_junction[structural_variant]" in formatted
+
+
+def test_five_prime_utr_indel_keeps_reference_window_and_differences_in_frame(tmp_path):
+    """#981: A 5' UTR deletion before ATG shifts obs offset without shifting reference frame."""
+    tid = "ENST00000275493"  # GRCh38 EGFR-001 (+ strand, 5' UTR + ATG in exon 1)
+    tx = grch38.transcript_by_id(tid)
+    start_idx = min(tx.start_codon_spliced_offsets)
+    exon1 = tx.exons[0]
+    assert tx.strand == "+" and start_idx >= 30
+
+    # Place a 1-bp deletion 12 nt upstream of ATG (strictly in 5' UTR) and
+    # a somatic missense SNV in codon 4 (12 nt downstream of ATG).
+    del_cdna = start_idx - 12
+    snv_cdna = start_idx + 12
+    del_pos = exon1.start + del_cdna
+    snv_pos = exon1.start + snv_cdna
+
+    snv_ref = tx.sequence[snv_cdna]
+    snv_alt = "A" if snv_ref != "A" else "G"
+    v_utr_del = Variant(tx.contig, del_pos - 1, tx.sequence[del_cdna - 1 : del_cdna + 1], tx.sequence[del_cdna - 1], genome=grch38)
+    v_som = Variant(tx.contig, snv_pos, snv_ref, snv_alt, genome=grch38)
+
+    # Read spans [start_idx - 25, start_idx + 60) inside exon 1 with 1-bp 5' UTR deletion.
+    win_start = start_idx - 25
+    win_end = min(len(exon1), start_idx + 60)
+    ref_slice = tx.sequence[win_start:win_end]
+    rel_del = del_cdna - win_start
+    rel_snv = snv_cdna - win_start
+    mut_seq = (
+        ref_slice[:rel_del]
+        + ref_slice[rel_del + 1 : rel_snv]
+        + snv_alt
+        + ref_slice[rel_snv + 1 :]
+    )
+    cigar = f"{rel_del}M1D{len(ref_slice) - rel_del - 1}M"
+    bam_path = _write_synthetic_bam(
+        tmp_path / "egfr_5utr_del.bam",
+        tx.contig,
+        exon1.start - 1 + win_start,
+        cigar,
+        mut_seq,
+    )
+
+    with pysam.AlignmentFile(str(bam_path)) as bam:
+        (res,) = run_isovar(
+            [v_som],
+            bam,
+            transcript_id_whitelist={tid},
+            germline_variants=[v_utr_del],
+            nc_orf_catalog=False,
+        )
+
+    assert res.top_protein_sequence is not None
+    expected_ref_prefix = tx.protein_sequence[:10]
+    assert res.top_protein_sequence.amino_acids.startswith(expected_ref_prefix[:4])
+    exported = export_protein_hypotheses([res], sample_id="egfr", source="egfr.bam")
+    comp = exported["events"][0]["protein_hypotheses"][0]["translations"][0]["reference_comparison"]
+    assert comp["reference_protein_window"].startswith(expected_ref_prefix)
+    assert comp["annotation_comparison"]["status"] == "amino_acid_divergent"
+
+    summary = res.top_protein_differences
+    assert summary is not None
+    assert summary["provenance_status"] == "complete"
+    assert all(d["kind"] != "frameshift_tail" for d in summary["differences"])
+    assert len(summary["differences"]) == 1
+    diff = summary["differences"][0]
+    assert diff["kind"] == "substitution"
+    assert diff["aa_interval"] == [4, 5]
+    assert diff["ref_aa_interval"] == [4, 5]
+    assert diff["causes"] == ["somatic"]

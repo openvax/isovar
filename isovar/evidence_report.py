@@ -22,11 +22,17 @@ AA_BINS = ("no local product", "unresolved", "0", "1", "2-4", "5-9", "10-19", "2
 def changed_reference_interval(pos, ref, alt):
     """Return a 1-based inclusive changed span and whether it is an insertion.
 
-    Shared VCF padding and common suffix bases are removed. Pure insertions
-    query the two flanking reference bases as candidate exon involvement.
+    Shared VCF padding and common suffix bases are removed, and already-trimmed
+    ``varcode.Variant`` insertions (empty ``ref``) and deletions (empty ``alt``)
+    are accepted directly. Pure insertions query the two flanking reference
+    bases as candidate exon involvement.
     """
-    if not ref or not alt or ref == alt:
+    if ref is None or alt is None or ref == alt:
         raise ValueError("Expected distinct literal REF and ALT alleles")
+    if not ref:
+        return max(1, pos), pos + 1, True
+    if not alt:
+        return pos, pos + len(ref) - 1, False
     left = 0
     while left < min(len(ref), len(alt)) and ref[left] == alt[left]:
         left += 1

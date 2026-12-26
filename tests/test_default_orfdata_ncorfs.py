@@ -148,3 +148,42 @@ def test_bind_nc_orf_record_cross_annotation_release_same_assembly():
         assert False, "Expected ValueError for cross-assembly bind"
     except ValueError:
         pass
+
+
+def test_assess_variant_nc_orfs_handles_trimmed_insertions_symmetrically():
+    """#975: Trimmed insertions query both flanking bases for ncORF overlap, matching padded VCF insertions."""
+    from isovar import ProteinSequenceCreator, ReadEvidence
+    from isovar.evidence_report import catalog_coding_index
+    from isovar.ncorf_catalog import assess_variant_nc_orfs
+
+    record = SimpleNamespace(
+        orf_id="orf_right_flank",
+        contig="1",
+        coding_blocks=((200, 230),),
+        transcript_id="ENST_DUMMY",
+        source_ids=("src1",),
+    )
+    catalog = SimpleNamespace(get=lambda key: record)
+    index = catalog_coding_index([record])
+    creator = ProteinSequenceCreator()
+
+    v_padded = Variant("1", 199, "A", "AT", normalize_contig_names=False)
+    v_trimmed = Variant("1", 199, "", "T", normalize_contig_names=False)
+    empty_ev = ReadEvidence(
+        trimmed_base1_start=199,
+        trimmed_ref="",
+        trimmed_alt="T",
+        ref_reads=[],
+        alt_reads=[],
+        other_reads=[],
+    )
+
+    res_padded = assess_variant_nc_orfs(v_padded, empty_ev, catalog, index, creator)
+    res_trimmed = assess_variant_nc_orfs(v_trimmed, empty_ev, catalog, index, creator)
+    assert res_padded == res_trimmed == dict(
+        status="no_alt_reads",
+        overlapping_models=1,
+        bound_models=None,
+        unresolved_models=[],
+        result=None,
+    )

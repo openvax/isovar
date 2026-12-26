@@ -422,3 +422,111 @@ def test_manifest_run_writes_shared_varcode_effects_once(tmp_path):
     assert restored.settings["stage"] == "input"
     assert _normalized_effect_keys(restored.effects) == _normalized_effect_keys(direct.effects)
 
+
+def test_parallel_workers_respect_precomputed_dna_annotation_and_annotator(monkeypatch):
+    """#984: num_workers > 1 honors precomputed dna_annotation and custom annotator in Phase 1."""
+    from varcode import EffectCollection
+    from varcode.effects import Intronic
+    from isovar.reference_context_helpers import reference_contexts_for_variant
+
+    b16_bam = data_path("data/b16.f10/b16.combined.bam")
+    variants = list(load_vcf("data/b16.f10/b16.vcf"))
+    # Pick 2 coding variants with RNA alt support so num_workers=2 spawns >=2 batches.
+    serial_default = run_isovar(variants[:6], b16_bam, num_workers=1, nc_orf_catalog=False)
+    expressed = [r for r in serial_default if r.top_protein_sequence is not None][:2]
+    assert len(expressed) == 2
+    pair = VariantCollection([r.variant for r in expressed])
+
+    # Build a custom DNAAnnotation where variant 0 is explicitly downgraded to Intronic
+    # (so it has NO coding transcripts in dna_annotation) while variant 1 keeps its real effects.
+    v0, v1 = pair[0], pair[1]
+    v0_real_effects = list(v0.effects())
+    v0_tx = next(e.transcript for e in v0_real_effects if getattr(e, "transcript", None) is not None)
+    custom_effects = EffectCollection([
+        Intronic(variant=v0, transcript=v0_tx, nearest_exon=v0_tx.exons[0], distance_to_exon=10),
+        *list(v1.effects()),
+    ])
+    custom_annotation = DNAAnnotation(
+        effects=custom_effects,
+        settings={"stage": "input", "source": "custom_test"},
+    )
+
+    res_serial = run_isovar(
+        pair,
+        b16_bam,
+        dna_annotation=custom_annotation,
+        num_workers=1,
+        nc_orf_catalog=False,
+    )
+    res_parallel = run_isovar(
+        pair,
+        b16_bam,
+        dna_annotation=custom_annotation,
+        num_workers=2,
+        nc_orf_catalog=False,
+    )
+
+    # Variant 0 must have NO coding reference contexts or proteins in BOTH serial and parallel runs.
+    for run_results in (res_serial, res_parallel):
+        assert run_results[0].rna_assessment is not None
+        assert run_results[0].rna_assessment.reference_contexts == ()
+        assert run_results[0].sorted_protein_sequences == []
+        assert isinstance(run_results[0].predicted_effect, Intronic)
+        assert run_results[1].top_protein_sequence is not None
+
+    assert [
+        r.top_protein_sequence.amino_acids if r.top_protein_sequence is not None else None
+        for r in res_parallel
+    ] == [
+        r.top_protein_sequence.amino_acids if r.top_protein_sequence is not None else None
+        for r in res_serial
+    ]
+    assert [
+        tuple(t.id for rc in r.rna_assessment.reference_contexts for t in rc.transcripts)
+        for r in res_parallel
+    ] == [
+        tuple(t.id for rc in r.rna_assessment.reference_contexts for t in rc.transcripts)
+        for r in res_serial
+    ]
+
+    # Also verify custom DNAAnnotationOptions(annotator=...) matches serial vs parallel.
+    class _FirstVariantNonCodingAnnotator:
+        name = "test_first_noncoding"
+        version = "1"
+
+        def annotate_on_transcript(self, variant, transcript):
+            if variant == v0:
+                return Intronic(
+                    variant=variant,
+                    transcript=transcript,
+                    nearest_exon=transcript.exons[0],
+                    distance_to_exon=10,
+                )
+            return variant.effect_on_transcript(transcript)
+
+    opts = DNAAnnotationOptions(annotator=_FirstVariantNonCodingAnnotator())
+    ann_serial = run_isovar(
+        pair, b16_bam, dna_annotation_options=opts, num_workers=1, nc_orf_catalog=False
+    )
+    ann_parallel = run_isovar(
+        pair, b16_bam, dna_annotation_options=opts, num_workers=2, nc_orf_catalog=False
+    )
+    assert ann_serial[0].sorted_protein_sequences == []
+    assert ann_parallel[0].sorted_protein_sequences == []
+    assert [
+        r.top_protein_sequence.amino_acids if r.top_protein_sequence is not None else None
+        for r in ann_parallel
+    ] == [
+        r.top_protein_sequence.amino_acids if r.top_protein_sequence is not None else None
+        for r in ann_serial
+    ]
+
+    # Direct coding_transcript_ids resolution never falls back to default variant.effects().
+    monkeypatch.setattr(
+        "isovar.reference_context_helpers.reference_coding_transcripts_for_variant",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("should not recompute effects")),
+    )
+    direct_contexts = reference_contexts_for_variant(v0, coding_transcript_ids=(v0_tx.id,))
+    assert any(v0_tx.id in {t.id for t in rc.transcripts} for rc in direct_contexts)
+    assert reference_contexts_for_variant(v0, coding_transcript_ids=()) == []
+

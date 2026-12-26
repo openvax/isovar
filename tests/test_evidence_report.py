@@ -54,6 +54,32 @@ def test_exon_funnel_uses_changed_bases_and_both_insertion_flanks():
     assert overlaps_exon(genome, "1", 200, "AT", "T")
 
 
+def test_changed_reference_interval_and_normal_query_accept_trimmed_indels():
+    """#975: Trimmed varcode.Variant indels produce the same interval as VCF-padded indels."""
+    from varcode import Variant
+    from isovar.normal_regions import normal_query_interval
+
+    # Trimmed deletion vs padded deletion
+    assert changed_reference_interval(101, "TG", "") == (101, 102, False)
+    assert changed_reference_interval(101, "TG", "") == changed_reference_interval(100, "ATG", "A")
+    v_del_padded = Variant("1", 100, "ATG", "A", normalize_contig_names=False)
+    v_del_trimmed = Variant("1", 101, "TG", "", normalize_contig_names=False)
+    assert normal_query_interval(v_del_trimmed) == normal_query_interval(v_del_padded) == (100, 102)
+
+    # Trimmed insertion vs padded insertion (both query flanking bases)
+    assert changed_reference_interval(199, "", "T") == (199, 200, True)
+    assert changed_reference_interval(199, "", "T") == changed_reference_interval(199, "A", "AT")
+    assert changed_reference_interval(0, "", "T") == (1, 1, True)
+    v_ins_padded = Variant("1", 199, "A", "AT", normalize_contig_names=False)
+    v_ins_trimmed = Variant("1", 199, "", "T", normalize_contig_names=False)
+    assert normal_query_interval(v_ins_trimmed) == normal_query_interval(v_ins_padded) == (198, 200)
+
+    # Identical or missing alleles remain rejected
+    for bad in ((100, "", ""), (100, "A", "A"), (100, None, "A"), (100, "A", None)):
+        with pytest.raises(ValueError, match="distinct literal"):
+            changed_reference_interval(*bad)
+
+
 def test_ncorf_overlap_accepts_chr_prefixed_vcf_contigs():
     index = {"1": ([99], [110], [(99, 110, "orf-1")])}
     assert overlapping_catalog_orfs(index, "chr1", 100, 101) == ["orf-1"]

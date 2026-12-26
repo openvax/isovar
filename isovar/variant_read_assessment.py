@@ -158,14 +158,30 @@ class VariantReadAssessment:
         protein-hypotheses export. Unassessed legacy results use ``None`` instead
         of manufacturing an empty assessment.
         """
-        framed: dict[int, set[str]] = {}
+        framed_by_id: dict[int, set[str]] = {}
+        framed_by_key: dict[
+            tuple[str, str, str, frozenset[str] | None],
+            list[tuple[frozenset, set[str]]],
+        ] = {}
         for translation in self.translations:
-            framed.setdefault(id(translation.untrimmed_variant_sequence), set()).update(
-                transcript.id for transcript in translation.reference_context.transcripts)
+            seq = translation.untrimmed_variant_sequence
+            tx_ids = {transcript.id for transcript in translation.reference_context.transcripts}
+            framed_by_id.setdefault(id(seq), set()).update(tx_ids)
+            key = (seq.prefix, seq.alt, seq.suffix, seq.compatible_transcript_ids)
+            framed_by_key.setdefault(key, []).append((frozenset(seq.reads), tx_ids))
         rows = []
         for sequence, row in self.assembly.candidate_records(evidence, labels):
-            has_frame = id(sequence) in framed
-            transcript_ids = sorted(framed.get(id(sequence), ()))
+            has_frame = id(sequence) in framed_by_id
+            matched_tx = set(framed_by_id.get(id(sequence), ()))
+            key = (sequence.prefix, sequence.alt, sequence.suffix, sequence.compatible_transcript_ids)
+            candidates = framed_by_key.get(key)
+            if candidates:
+                seq_reads = frozenset(sequence.reads)
+                for filtered_reads, tx_ids in candidates:
+                    if filtered_reads and filtered_reads <= seq_reads:
+                        has_frame = True
+                        matched_tx.update(tx_ids)
+            transcript_ids = sorted(matched_tx)
             row.update(
                 frame_state=("rna_frame_candidates" if has_frame else
                              "no_coding_reference_context" if not self.reference_contexts else

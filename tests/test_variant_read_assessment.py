@@ -155,3 +155,74 @@ def test_result_clone_pickle_and_export_keep_unframed_rna(monkeypatch):
     del restored.rna_assessment  # pre-assessment pickle semantics
     row, = export_protein_hypotheses([restored], sample_id="sample", source="library")["events"]
     assert row["rna_assessment"] is None
+
+
+def test_assessment_export_preserves_frame_links_after_consensus_alignment_filtering(monkeypatch):
+    """#976: Filtering outlier alignment reads must not sever candidate frame_state/transcript links."""
+    from types import SimpleNamespace
+    from isovar.reference_context import ReferenceContext
+
+    variant = Variant("1", 100, "G", "C", "GRCh38")
+    tx = SimpleNamespace(
+        id="ENST_CONSENSUS",
+        name="CONS-201",
+        strand="+",
+        exon_intervals=((50, 200),),
+        coding_sequence="A" * 150,
+    )
+    prefix = "ATG" + "GCT" * 9  # 30 nt (10 codons)
+    suffix = "GCT" * 10         # 30 nt
+    context = ReferenceContext(
+        strand="+",
+        sequence_before_variant_locus=prefix,
+        sequence_at_variant_locus="G",
+        sequence_after_variant_locus=suffix,
+        offset_to_first_complete_codon=0,
+        contains_start_codon=True,
+        overlaps_start_codon=False,
+        contains_five_prime_utr=False,
+        amino_acids_before_variant="M" + "A" * 9,
+        variant=variant,
+        transcripts=(tx,),
+        translation_table=1,
+    )
+    monkeypatch.setattr(
+        "isovar.protein_sequence_creator.reference_contexts_for_variant",
+        lambda *a, **k: [context],
+    )
+
+    # 7 consensus reads aligned at 0-based 69..130, plus 1 outlier read carrying the
+    # identical sequence with a 1-bp upstream alignment shift (7 vs 1 = 87.5% >= 85%).
+    consensus_blocks = ((0, 61, 69, 130),)
+    outlier_blocks = ((0, 10, 68, 78), (10, 61, 79, 130))
+    reads = [
+        AlleleRead(
+            prefix, "C", suffix, name=f"cons_{i}",
+            reference_blocks=consensus_blocks,
+            source_alignments=((("rg", f"cons_{i}", 0), (0, 69, "61M", False)),),
+        )
+        for i in range(7)
+    ] + [
+        AlleleRead(
+            prefix, "C", suffix, name="outlier_0",
+            reference_blocks=outlier_blocks,
+            source_alignments=((("rg", "outlier_0", 0), (0, 68, "10M1D51M", False)),),
+        )
+    ]
+
+    creator = ProteinSequenceCreator(
+        min_variant_sequence_coverage=2,
+        protein_sequence_preference="support",
+    )
+    assessment = creator.assess_variant_reads(variant, reads)
+    assert len(assessment.translations) == 1
+    # Confirm consensus filtering genuinely constructed a new VariantSequence instance.
+    assert assessment.translations[0].untrimmed_variant_sequence is not assessment.assembly.compatible_sequences[0]
+    assert len(assessment.translations[0].untrimmed_variant_sequence.reads) == 7
+
+    exported = assessment.to_dict(EvidenceSets(["sample", "library"]))
+    assert exported["frame_state"] == "rna_frame_candidates"
+    assert len(exported["rna_candidates"]) == 1
+    cand = exported["rna_candidates"][0]
+    assert cand["frame_state"] == "rna_frame_candidates"
+    assert cand["frame_transcript_ids"] == ["ENST_CONSENSUS"]

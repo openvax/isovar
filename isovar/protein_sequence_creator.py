@@ -730,8 +730,10 @@ class ProteinSequenceCreator:
             self, variant: Variant, variant_reads: Iterable[AlleleRead],
             transcript_id_whitelist: set[str] | None = None, *,
             assembly_mode: AssemblyMode = "configured",
+            annotator=None,
             raise_on_error: bool | None = None,
-            precomputed_effects=None) -> VariantReadAssessment:
+            precomputed_effects=None,
+            coding_transcript_ids=None) -> VariantReadAssessment:
         """Retain ALT RNA independently of ordinary-CDS frame assignment.
 
         Parameters
@@ -757,10 +759,14 @@ class ProteinSequenceCreator:
         reads = list(variant_reads)
         if reads:
             lookup_kwargs = {}
+            if annotator is not None:
+                lookup_kwargs["annotator"] = annotator
             if raise_on_error is not None:
                 lookup_kwargs["raise_on_error"] = raise_on_error
             if precomputed_effects is not None:
                 lookup_kwargs["precomputed_effects"] = precomputed_effects
+            if coding_transcript_ids is not None:
+                lookup_kwargs["coding_transcript_ids"] = coding_transcript_ids
             contexts = reference_contexts_for_variant(
                 variant,
                 context_size=max(self._cdna_sequence_length, self.min_transcript_prefix_length),

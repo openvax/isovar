@@ -287,3 +287,35 @@ def compute_offset_to_first_complete_codon(
             offset_to_first_complete_reference_codon)
         frame = n_nucleotides_trimmed_after_first_codon % 3
         return (3 - frame) % 3
+
+
+def reference_codon_offset(variant_orf, reference_context) -> int:
+    """Return the offset of the first complete reference codon in a VariantORF's reference cDNA.
+
+    When an observed RNA sequence carries a 5' UTR indel upstream of an
+    annotated start codon, ``variant_orf.offset_to_first_complete_codon`` tracks
+    the start codon in observed cDNA coordinates while the trimmed reference
+    prefix preserves the unshifted reference start-codon offset.
+
+    Parameters
+    ----------
+    variant_orf : VariantORF
+        Matched reading frame carrying ``reference_cdna_sequence_before_variant``.
+    reference_context : ReferenceContext
+        Reference transcript context carrying ``sequence_before_variant_locus``
+        and ``offset_to_first_complete_codon``.
+
+    Returns
+    -------
+    int
+        Zero-based offset to the first complete codon in the reference cDNA
+        assembled from ``variant_orf.reference_cdna_sequence_before_variant``.
+    """
+    n_trimmed = (
+        len(reference_context.sequence_before_variant_locus)
+        - len(variant_orf.reference_cdna_sequence_before_variant)
+    )
+    return compute_offset_to_first_complete_codon(
+        int(reference_context.offset_to_first_complete_codon),
+        n_trimmed,
+    )

@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.34.7
+
+- Fix `changed_reference_interval` in `isovar.evidence_report` and `assess_variant_nc_orfs` in `isovar.ncorf_catalog` to accept already-trimmed `varcode.Variant` insertions and deletions symmetrically with VCF-padded indels (#975).
+- Fix `VariantReadAssessment.to_dict()` in `isovar.variant_read_assessment` to preserve candidate `frame_state` and `frame_transcript_ids` links when `filter_to_consensus_alignment()` filters outlier reads into a new `VariantSequence` (#976).
+- Fix `reference_completion_hypotheses` in `isovar.reference_completion` to anchor 3' completion on `len(obs_suffix)` rather than untrimmed `len(ref_suffix)`, preserve non-AUG start translation semantics when observed RNA spans the start codon, and bound `observed_aa_interval` by observed cDNA codons when `obs_aa` is length-capped (#978).
+- Add `reference_codon_offset` in `isovar.variant_orf` and fix `isovar.protein_reference_comparison` and `isovar.protein_differences` to slice reference cDNA with the reference codon offset rather than the observed offset, preventing garbled reference frames and false frameshifts on 5' UTR indels (#981).
+- Fix `sample_results_to_dataframe` in `isovar.sample_manifest` to retain dynamic `filter:*`, `sv_*`, and per-sample record columns instead of silently dropping them (#982).
+- Fix parallel `num_workers > 1` Phase-1 coding transcript lookup in `isovar.main`, `isovar.reference_context_helpers`, `isovar.protein_sequence_creator`, and `isovar.effect_prediction` to resolve precomputed coding transcript IDs directly and honor custom `dna_annotation` / `dna_annotation_options.annotator` identically to serial execution (#984).
+
 ## 2.34.6
 
 - Fix `_from_fusion` observation uniqueness validation in `isovar.rna_candidates` to include `mate_number` (matching `isovar.fusion`), preventing crashes on paired-end fusions where both mates overlap the fusion (#979).
