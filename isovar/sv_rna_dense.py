@@ -249,6 +249,19 @@ def _may_support(template, joins, collector, event, exonic=None, *, include_scre
     return False
 
 
+def _overlaps_retained_spans(template, retained_spans):
+    """Whether any read in ``template`` spans a retained-intron donor boundary."""
+    for read in template:
+        contig_spans = retained_spans.get(read.reference_name)
+        if contig_spans and any(
+            a <= low and high < b
+            for a, b in read.get_blocks()
+            for low, high in contig_spans
+        ):
+            return True
+    return False
+
+
 def _overlaps_placements(read, intervals):
     """Whether a CIGAR block overlaps the disjoint union of candidate blocks."""
     return any((i := bisect_left(intervals, (b,))) and intervals[i - 1][1] > a
@@ -267,6 +280,18 @@ def _support(groups, result, collector, event, annotated, options, exonic=None):
     clip_exonic = exonic if clip_seeds else None
     joins = {(tuple(j['left']), tuple(j['right'])) for path in result['paths'] for j in path['junctions']
              if j['left'] is not None and j['right'] is not None}
+    retained_pairs = {
+        (tuple(j['left']), tuple(j['right']))
+        for path in result['paths']
+        for j in path['junctions']
+        if j.get('relation') == 'regional_retained_intron'
+        and j['left'] is not None
+        and j['right'] is not None
+    }
+    retained_spans = defaultdict(list)
+    for left, right in retained_pairs:
+        if left[0] == right[0]:
+            retained_spans[left[0]].append((min(left[1], right[1]), max(left[1], right[1])))
     placements = defaultdict(list)
     for path in result['paths']:
         for block in path['blocks']:
@@ -281,9 +306,12 @@ def _support(groups, result, collector, event, annotated, options, exonic=None):
         if not any(_overlaps_placements(read, placements.get(read.reference_name, ())) for read in template):
             continue
         if not (
-            _may_support(template, joins, collector, event, clip_exonic, include_screened_soft_clips=True)
-            if options['include_screened_soft_clips']
-            else _may_support(template, joins, collector, event, clip_exonic)
+            (retained_spans and _overlaps_retained_spans(template, retained_spans))
+            or (
+                _may_support(template, joins, collector, event, clip_exonic, include_screened_soft_clips=True)
+                if options['include_screened_soft_clips']
+                else _may_support(template, joins, collector, event, clip_exonic)
+            )
         ):
             continue
         members = defaultdict(list)
@@ -324,6 +352,12 @@ def _support(groups, result, collector, event, annotated, options, exonic=None):
                   or event.relation(o.positions[i], o.positions[j], j - i - 1, kind=kind)[0] == 'breakpoint_junction'
                   for o in observations for i, j, kind in event.observation_breaks(o))
         hit |= any(event.clips(o.positions, len(o.sequence)) for o in observations)
+        if retained_pairs and not hit:
+            hit = any(
+                (o.positions[k], o.positions[k + 1]) in retained_pairs
+                for o in observations
+                for k in range(len(o.positions) - 1)
+            )
         hit |= bool(matched)
         if hit:
             size = sum(len(o.sequence) for o in observations)
@@ -384,17 +418,39 @@ def _support(groups, result, collector, event, annotated, options, exonic=None):
                                                if stream.rows[w['observation']]['missing_qualities']}),
                     scope='complete_input_direct_junction_observations', witnesses=witnesses)
 
+    is_deletion = (options.get('event_provenance') or {}).get('sv_type') == 'DEL'
     for index, path in enumerate(result['paths']):
         positions = stream.positions[index]
         retained_junctions = [
             j for j in path.get('junctions', ()) if j.get('relation') == 'regional_retained_intron'
         ]
-        reported, evidence = build_sv_path_result(path['sequence'], positions, set(), store, event, annotated, [], {},
-                                          lambda *args: {}, lambda *args: None, junction_cache=junction_cache,
-                                          linked_intervals=linked[index])
+        reported, evidence = build_sv_path_result(
+            path['sequence'], positions, set(), store, event, annotated, [], {},
+            lambda *args: {}, lambda *args: None, junction_cache=junction_cache,
+            linked_intervals=linked[index], deletion=is_deletion,
+        )
         if retained_junctions:
+            refreshed_retained = []
+            for j in retained_junctions:
+                left = tuple(j['left']) if j.get('left') is not None else None
+                right = tuple(j['right']) if j.get('right') is not None else None
+                cache_key = ('retained_intron', left, right)
+                summary = junction_cache.get(cache_key)
+                if summary is not None:
+                    spans = linked[index].get(id(summary), [])
+                    updated = dict(
+                        j,
+                        direct_support=summary['direct_support'],
+                        direct_read_lineage=summary['direct_read_lineage'],
+                        direct_observations=summary['direct_observations'],
+                        linked_interval=[min(min(q) for q in spans), max(max(q) for q in spans)] if spans else None,
+                    )
+                    refreshed_retained.append(updated)
+                    evidence.update(summary['evidence'])
+                else:
+                    refreshed_retained.append(j)
             path['junctions'] = sorted(
-                list(reported['junctions']) + retained_junctions,
+                list(reported['junctions']) + refreshed_retained,
                 key=lambda j: tuple(j['query_interval']),
             )
         else:

@@ -407,3 +407,81 @@ def test_locus_allele_support_counts_handles_missing_overrides_and_invalid_paylo
         locus_allele_support_counts({"alt": {"reads": 1, "fragments": 2}})
     with pytest.raises(ValueError, match="read and fragment counts disagree"):
         locus_allele_support_counts({"alt": {"reads": 2, "fragments": 0}})
+
+
+def test_from_fusion_accepts_paired_end_mates_overlapping_fusion():
+    """Regression for #979: both mates of a fragment overlapping a fusion must not crash."""
+    from dataclasses import replace
+
+    from isovar.fusion import reconstruct_fusion
+
+    fusion, refs, reads = fusion_example()
+    first = reads[0]
+    mate1 = replace(first, mate_number=1)
+    mate2 = replace(first, mate_number=2)
+    paired_reads = (mate1, mate2, *reads[1:])
+    result = reconstruct_fusion(fusion, refs, paired_reads)
+    assert result["evidence"]["support"]["reads"] == len(paired_reads)
+    assert result["evidence"]["support"]["fragments"] == len(reads)
+
+    cand_set = candidates_from_result(result)
+    assert len(cand_set) >= 1
+    assert cand_set[0].rna_support.reads == len(paired_reads)
+    assert cand_set[0].rna_support.fragments == len(reads)
+
+
+def test_from_sv_native_matches_interior_departure_in_multi_base_junction_interval():
+    """Regression for #980: departure strictly inside [start, end] must match junction."""
+    # Sequence: 30 nt coding (10 aa) + TAA stop; junction spans [15, 22] with departure at 17.
+    seq = "ATG" + "GCT" * 9 + "TAA"
+    sv_result = {
+        "schema": "isovar.sv_rna_candidates.v5",
+        "event_id": "SV_INS1",
+        "event_provenance": {},
+        "donor": {"contig": "chr1", "position": 115, "strand": "+"},
+        "acceptor": {"contig": "chr1", "position": 115, "strand": "+"},
+        "reference_models": [],
+        "parameters": {},
+        "limitations": [],
+        "sample_id": "S1",
+        "source": "rna.bam",
+        "reference_name": "GRCh38",
+        "paths": [
+            {
+                "path_id": "p1",
+                "sequence": seq,
+                "frame_status": "translated",
+                "exploratory_orfs": {"candidates": []},
+                "event_linkage": {"status": "breakpoint_junction"},
+                "junctions": [
+                    {
+                        "query_interval": [15, 22],
+                        "left": ["chr1", 114, "+"],
+                        "right": ["chr1", 115, "+"],
+                        "annotated": False,
+                        "relation": "breakpoint_junction",
+                        "direct_support": {"reads": 5, "fragments": 4},
+                    }
+                ],
+                "translations": [
+                    {
+                        "translation_start": 0,
+                        "translation_end": len(seq),
+                        "complete_5prime": True,
+                        "translation_observed": False,
+                        "amino_acids": "M" + "A" * 9,
+                        "ends_with_stop_codon": True,
+                        "transcript_ids": ["T1"],
+                        "frame_evidence": [{"transcript_id": "T1", "departure": 17}],
+                    }
+                ],
+            }
+        ],
+    }
+    cand_set = candidates_from_result(sv_result)
+    assert len(cand_set) == 1
+    cand = cand_set[0]
+    assert cand.rna_support.reads == 5
+    assert cand.rna_support.fragments == 4
+    assert len(cand.origin["junctions"]) == 1
+    assert cand.target_intervals != ()

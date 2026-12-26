@@ -1283,6 +1283,20 @@ def _sv_export_candidates(
     return candidates, evidence_sets
 
 
+def junction_covers_any_departure(
+    junction: Mapping[str, Any],
+    departures: set[int],
+    sequence_length: int,
+) -> bool:
+    """Return whether a junction interval contains any translation departure index."""
+    interval = junction.get("query_interval")
+    if not interval or len(interval) != 2:
+        return False
+    start, end = interval
+    upper = sequence_length if junction.get("right") is None else end + 1
+    return any(start <= pos < upper for pos in departures)
+
+
 def _from_sv_native(result: Mapping[str, Any]) -> RNACandidateSet:
     sample_id, source = validate_evidence_scope(result.get("sample_id"), result.get("source"))
     for row in (result.get("cell_umi_evidence") or {}).get("reads", ()):
@@ -1327,7 +1341,10 @@ def _from_sv_native(result: Mapping[str, Any]) -> RNACandidateSet:
                 j
                 for j in path.get("junctions", ())
                 if not j.get("annotated")
-                and (not departures or departures.intersection(j.get("query_interval", ())))
+                and (
+                    not departures
+                    or junction_covers_any_departure(j, departures, len(path["sequence"]))
+                )
             ]
             frag_supports = [
                 j["direct_support"]["fragments"]
@@ -1425,7 +1442,10 @@ def _from_fusion(result: Mapping[str, Any]) -> RNACandidateSet:
         raise ValueError("Fusion RNA evidence scope does not match sample_id")
     support = result["evidence"]["support"]
     fragments = {(o["sample_id"], o["library_id"], o["fragment_id"]) for o in observations}
-    reads = {(o["sample_id"], o["library_id"], o["read_id"]) for o in observations}
+    reads = {
+        (o["sample_id"], o["library_id"], o["read_id"], o.get("mate_number"))
+        for o in observations
+    }
     if (
         type(support["reads"]) is not int
         or type(support["fragments"]) is not int

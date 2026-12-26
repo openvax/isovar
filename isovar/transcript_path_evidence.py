@@ -876,6 +876,91 @@ def _compare_observed_span(
     return "unexamined"
 
 
+def local_variant_matches_path(
+    variant: Any,
+    sequence: str,
+    canon_positions: Sequence[tuple[str, int, str] | None],
+    reference_name: str | None,
+) -> bool:
+    """Return whether ``sequence`` and ``canon_positions`` carry ``variant``'s ALT allele."""
+    from .dna import reverse_complement_dna
+
+    v_contig = _canonical_contig(variant.contig, reference_name)
+    ref = str(variant.ref or "").upper()
+    alt = str(variant.alt or "").upper()
+    v_start0 = int(variant.start) - 1
+    seq_upper = sequence.upper()
+    n = len(canon_positions)
+
+    if len(ref) == len(alt) and ref:
+        # SNV or MNV occupying contiguous genomic coordinates [v_start0, v_start0 + L).
+        span = len(ref)
+        alt_rc = reverse_complement_dna(alt)
+        for idx in range(n - span + 1):
+            pos = canon_positions[idx]
+            if pos is None or pos[0] != v_contig:
+                continue
+            strand = pos[2]
+            if strand == "+" and pos[1] == v_start0:
+                if all(
+                    canon_positions[idx + k] == (v_contig, v_start0 + k, "+")
+                    for k in range(span)
+                ) and seq_upper[idx : idx + span] == alt:
+                    return True
+            elif strand == "-" and pos[1] == v_start0 + span - 1:
+                if all(
+                    canon_positions[idx + k] == (v_contig, v_start0 + span - 1 - k, "-")
+                    for k in range(span)
+                ) and seq_upper[idx : idx + span] == alt_rc:
+                    return True
+        return False
+
+    if not ref and alt:
+        # Pure insertion between 0-based coordinates (v_start0) and (v_start0 + 1).
+        left_plus, right_plus = (v_contig, v_start0, "+"), (v_contig, v_start0 + 1, "+")
+        left_minus, right_minus = (v_contig, v_start0 + 1, "-"), (v_contig, v_start0, "-")
+        alt_rc = reverse_complement_dna(alt)
+        ins_len = len(alt)
+        for idx in range(n - ins_len - 1):
+            pos = canon_positions[idx]
+            if pos is None or pos[0] != v_contig:
+                continue
+            end_idx = idx + 1 + ins_len
+            if pos == left_plus and canon_positions[end_idx] == right_plus:
+                if (
+                    all(p is None for p in canon_positions[idx + 1 : end_idx])
+                    and seq_upper[idx + 1 : end_idx] == alt
+                ):
+                    return True
+            elif pos == left_minus and canon_positions[end_idx] == right_minus:
+                if (
+                    all(p is None for p in canon_positions[idx + 1 : end_idx])
+                    and seq_upper[idx + 1 : end_idx] == alt_rc
+                ):
+                    return True
+        return False
+
+    if ref:
+        # Deletion or unequal-length delins replacing 0-based [v_start0, v_start0 + len(ref)).
+        v_end0 = v_start0 + len(ref)
+        left_plus, right_plus = (v_contig, v_start0 - 1, "+"), (v_contig, v_end0, "+")
+        left_minus, right_minus = (v_contig, v_end0, "-"), (v_contig, v_start0 - 1, "-")
+        alt_rc = reverse_complement_dna(alt) if alt else ""
+        mid_len = len(alt)
+        for idx in range(n - mid_len - 1):
+            pos = canon_positions[idx]
+            if pos is None or pos[0] != v_contig:
+                continue
+            end_idx = idx + 1 + mid_len
+            if pos == left_plus and canon_positions[end_idx] == right_plus:
+                if seq_upper[idx + 1 : end_idx] == alt:
+                    return True
+            elif pos == left_minus and canon_positions[end_idx] == right_minus:
+                if seq_upper[idx + 1 : end_idx] == alt_rc:
+                    return True
+    return False
+
+
 def match_nominations_to_path(
     path: ObservedTranscriptPath,
     nominations: Sequence[VariantNomination],
@@ -898,32 +983,9 @@ def match_nominations_to_path(
 
         # 1. Local literal variant match: path covers the variant's genomic coordinates with ALT.
         if nom.local_variant is not None and any(canon_positions):
-            lv = nom.local_variant
-            v_contig = _canonical_contig(lv.contig, ref_name)
-            v_start0 = lv.start - 1
-            v_end0 = v_start0 + len(lv.ref)
-            hit = False
-            for idx, pos in enumerate(canon_positions):
-                if pos is None or pos[0] != v_contig:
-                    continue
-                if v_start0 <= pos[1] < max(v_end0, v_start0 + 1):
-                    if len(lv.ref) == len(lv.alt) and lv.ref:
-                        strand = pos[2]
-                        obs_base = path.sequence[idx]
-                        from .dna import reverse_complement_dna
-
-                        expected_alt = (
-                            reverse_complement_dna(lv.alt).upper()
-                            if strand == "-"
-                            else lv.alt.upper()
-                        )
-                        if len(expected_alt) == 1 and obs_base == expected_alt:
-                            hit = True
-                            break
-                    else:
-                        hit = True
-                        break
-            if hit:
+            if local_variant_matches_path(
+                nom.local_variant, path.sequence, canon_positions, ref_name
+            ):
                 matched.append(
                     {
                         "record_id": nom.record_id,
