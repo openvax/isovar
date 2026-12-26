@@ -134,8 +134,10 @@ def _assess_and_select(
     read_evidence,
     transcript_id_whitelist,
     *,
+    annotator=None,
     raise_on_error=DEFAULT_RAISE_ON_ERROR,
     precomputed_effects=None,
+    coding_transcript_ids=None,
 ):
     """Keep legacy injected list-only creators authoritative about their output.
 
@@ -144,25 +146,32 @@ def _assess_and_select(
     New subclasses customize ``assess_variant_reads`` and
     ``protein_sequences_from_assessment`` to retain the complete result.
     """
+    effective_whitelist = (
+        frozenset(coding_transcript_ids)
+        if coding_transcript_ids is not None
+        else transcript_id_whitelist
+    )
     standard_hooks = all(
         getattr(getattr(creator, name, None), "__func__", None) is getattr(ProteinSequenceCreator, name)
         for name in ("translate_variant_reads", "sorted_protein_sequences_for_variant"))
     if not standard_hooks:
         return None, creator.sorted_protein_sequences_for_variant(
             variant=variant, read_evidence=read_evidence,
-            transcript_id_whitelist=transcript_id_whitelist)
+            transcript_id_whitelist=effective_whitelist)
     assess_fn = getattr(creator.assess_variant_reads, "__func__", None)
     if assess_fn is ProteinSequenceCreator.assess_variant_reads:
         assessment = creator.assess_variant_reads(
             variant,
             read_evidence.alt_reads,
             transcript_id_whitelist,
+            annotator=annotator,
             raise_on_error=raise_on_error,
             precomputed_effects=precomputed_effects,
+            coding_transcript_ids=coding_transcript_ids,
         )
     else:
         assessment = creator.assess_variant_reads(
-            variant, read_evidence.alt_reads, transcript_id_whitelist
+            variant, read_evidence.alt_reads, effective_whitelist
         )
     return assessment, creator.protein_sequences_from_assessment(assessment)
 
@@ -419,19 +428,21 @@ def _run_phase1_for_variants(
     )
     chunk_results = []
     for (orig_idx, _), (variant, read_evidence) in zip(indexed_variants, read_evidence_gen):
-        assess_whitelist = (
+        variant_coding_transcript_ids = (
             precomputed_coding_transcript_ids[variant]
             if precomputed_coding_transcript_ids is not None
             and variant in precomputed_coding_transcript_ids
-            else transcript_id_whitelist
+            else None
         )
         assessment, protein_sequences = _assess_and_select(
             protein_sequence_creator,
             variant,
             read_evidence,
-            assess_whitelist,
+            transcript_id_whitelist,
+            annotator=dna_opts.annotator,
             raise_on_error=dna_opts.raise_on_error,
             precomputed_effects=precomputed_effects,
+            coding_transcript_ids=variant_coding_transcript_ids,
         )
         # Table consumers never use the full assembly, including unselected
         # translations and unmatched RNA. Release it before the next locus
@@ -1277,18 +1288,21 @@ def execute_isovar_run(
                 )
                 precomputed_coding_transcript_ids = (
                     {
-                        v: frozenset(
-                            t.id
-                            for t in reference_coding_transcripts_for_variant(
-                                v,
-                                transcript_id_whitelist=transcript_id_whitelist,
-                                raise_on_error=dna_opts.raise_on_error,
-                                precomputed_effects=precomputed_dna_effects,
+                        v: tuple(
+                            dict.fromkeys(
+                                t.id
+                                for t in reference_coding_transcripts_for_variant(
+                                    v,
+                                    transcript_id_whitelist=transcript_id_whitelist,
+                                    annotator=dna_opts.annotator,
+                                    raise_on_error=dna_opts.raise_on_error,
+                                    precomputed_effects=precomputed_dna_effects,
+                                )
                             )
                         )
                         for v in small_variants
                     }
-                    if precomputed_dna_effects is not None
+                    if (precomputed_dna_effects is not None or dna_opts.annotator is not None)
                     else None
                 )
                 worker_config = (

@@ -1246,7 +1246,6 @@ def sample_results_to_dataframe(results_by_sample: Mapping[str, Sequence[Any]]) 
 
     records = []
     flat_results = []
-    normal_columns = []
     for sample_id, results in results_by_sample.items():
         for result in results:
             embedded_sample_id = getattr(result, "sample_id", None)
@@ -1267,8 +1266,6 @@ def sample_results_to_dataframe(results_by_sample: Mapping[str, Sequence[Any]]) 
                     f"Result library_ids must be a sequence of strings, not {lib_ids!r}"
                 )
             rec = result.to_record()
-            if not normal_columns and getattr(result, "normal_rna", None) is not None:
-                normal_columns = list(result.normal_rna.to_record())
             lib_str = ";".join(lib_ids) if lib_ids else ""
             row = OrderedDict([
                 ("sample_id", sample_id),
@@ -1277,10 +1274,17 @@ def sample_results_to_dataframe(results_by_sample: Mapping[str, Sequence[Any]]) 
             row.update(rec)
             records.append(row)
             flat_results.append(result)
-    columns = ["sample_id", "library_ids"] + list(IsovarResult.record_columns()) + normal_columns
+    base_columns = ["sample_id", "library_ids"] + list(IsovarResult.record_columns())
     if not records:
-        return pd.DataFrame(columns=columns)
-    frame = pd.DataFrame.from_records(records, columns=columns)
+        return pd.DataFrame(columns=base_columns)
+    seen_columns = set(base_columns)
+    extra_columns = []
+    for row in records:
+        for col in row:
+            if col not in seen_columns:
+                seen_columns.add(col)
+                extra_columns.append(col)
+    frame = pd.DataFrame.from_records(records, columns=base_columns + extra_columns)
     return attach_library_counts_to_dataframe(frame, flat_results)
 
 

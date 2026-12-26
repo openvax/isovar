@@ -1121,3 +1121,56 @@ def test_sample_manifest_normalizes_rows_once_with_stable_per_sample_library_ids
         isovar_main.run(["--vcf", str(vcf), "--genome", "GRCh37", "--sample-manifest", str(bad_nested)])
     assert err.value.code == 2
     assert "sample 'S' library entry 1" in capsys.readouterr().err
+
+
+def test_sample_results_to_dataframe_preserves_filter_and_sv_columns():
+    """#982: sample_results_to_dataframe keeps filter:* and sv_* columns from IsovarResult.to_record()."""
+    from isovar import IsovarResult, ReadEvidence, isovar_results_to_dataframe
+
+    variant = Variant("1", 100, "A", "G", normalize_contig_names=False)
+    ev = ReadEvidence(
+        trimmed_base1_start=100,
+        trimmed_ref="A",
+        trimmed_alt="G",
+        ref_reads=[],
+        alt_reads=[],
+        other_reads=[],
+    )
+    res_filtered = IsovarResult(
+        variant=variant,
+        predicted_effect=None,
+        read_evidence=ev,
+        sorted_protein_sequences=[],
+        filter_values={"min_alt_reads": False, "min_alt_fragments": True},
+        sample_id="S1",
+        library_ids=("L1",),
+    )
+    res_sv = IsovarResult(
+        variant=variant,
+        predicted_effect=None,
+        read_evidence=ev,
+        sorted_protein_sequences=[],
+        filter_values={"min_alt_reads": True, "min_alt_fragments": True},
+        sv_rna_result={
+            "event_id": "sv_evt_1",
+            "status": "reconstructed",
+            "candidate_count": 1,
+            "direct_support_reads": 4,
+            "direct_support_fragments": 3,
+        },
+        sample_id="S2",
+        library_ids=("L2",),
+    )
+    sample_df = sample_results_to_dataframe({"S1": [res_filtered], "S2": [res_sv]})
+    single_df = isovar_results_to_dataframe([res_filtered, res_sv])
+
+    assert "filter:min_alt_reads" in sample_df.columns
+    assert "filter:min_alt_fragments" in sample_df.columns
+    assert list(sample_df["filter:min_alt_reads"]) == [False, True]
+    assert list(sample_df["filter:min_alt_fragments"]) == [True, True]
+    for col in single_df.columns:
+        assert col in sample_df.columns
+    sv_cols = [c for c in single_df.columns if c.startswith("sv_")]
+    assert sv_cols
+    for col in sv_cols:
+        assert sample_df[col].equals(single_df[col])

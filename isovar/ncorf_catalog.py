@@ -138,9 +138,14 @@ def assess_variant_nc_orfs(
     """
     if catalog is None or index is None:
         return None
-    orig_ref = getattr(variant, "original_ref", None) or ""
-    orig_alt = getattr(variant, "original_alt", None) or ""
-    if orig_ref and orig_alt and orig_ref != orig_alt:
+    orig_ref = getattr(variant, "original_ref", None)
+    orig_alt = getattr(variant, "original_alt", None)
+    if (
+        orig_ref is not None
+        and orig_alt is not None
+        and orig_ref != orig_alt
+        and (orig_ref or orig_alt)
+    ):
         begin, end, _ = changed_reference_interval(
             variant.original_start, orig_ref, orig_alt
         )

@@ -31,6 +31,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, TypedDict
 
 from .transcript_edit_helpers import transcript_edit_from_variant
+from .variant_orf import reference_codon_offset
 
 if TYPE_CHECKING:
     from .translation import Translation
@@ -300,25 +301,28 @@ def _inframe_codon_sync_points(
         offset: int,
         n_ref: int,
         n_obs: int,
+        *,
+        ref_offset: int | None = None,
 ) -> list[tuple[int, int]]:
     """Find all codon-aligned sync points ``(ref_aa_idx, obs_aa_idx)`` in unchanged in-frame DNA."""
+    r_off = offset if ref_offset is None else ref_offset
     syncs: list[tuple[int, int]] = []
     seen: set[tuple[int, int]] = set()
     for ref_s, obs_s, length in unchanged:
-        delta = obs_s - ref_s
-        if delta % 3 != 0:
+        coding_delta = (obs_s - offset) - (ref_s - r_off)
+        if coding_delta % 3 != 0:
             continue
         # Walk every codon boundary inside [ref_s, ref_s + length] (inclusive of endpoints).
-        first_nt = max(offset, ref_s)
-        rem = (first_nt - offset) % 3
+        first_nt = max(r_off, ref_s, ref_s + (offset - obs_s))
+        rem = (first_nt - r_off) % 3
         if rem:
             first_nt += 3 - rem
         last_nt = ref_s + length
         for r_nt in range(first_nt, last_nt + 1, 3):
-            o_nt = r_nt + delta
+            o_nt = obs_s + (r_nt - ref_s)
             if o_nt < offset:
                 continue
-            r_aa = (r_nt - offset) // 3
+            r_aa = (r_nt - r_off) // 3
             o_aa = (o_nt - offset) // 3
             if 0 <= r_aa <= n_ref and 0 <= o_aa <= n_obs:
                 pair = (r_aa, o_aa)
@@ -337,21 +341,33 @@ def _differences_for_replayed_transcript(
         obs_aa: str,
         ref_stop: bool,
         obs_stop: bool,
+        *,
+        ref_offset: int | None = None,
 ) -> list[ProteinDifference]:
     """Derive per-interval :class:`ProteinDifference` records from exact nucleotide replay."""
+    r_off = offset if ref_offset is None else ref_offset
     n_ref, n_obs = len(ref_aa), len(obs_aa)
-    syncs = _inframe_codon_sync_points(unchanged, offset, n_ref, n_obs)
+    syncs = _inframe_codon_sync_points(
+        unchanged, offset, n_ref, n_obs, ref_offset=r_off
+    )
     if not syncs or syncs[0] != (0, 0):
         # Anchor start of translated window at (0, 0) when edits start before/at codon 0.
         syncs = [(0, 0)] + syncs
 
+    # Edits strictly inside 5' UTR before the start codon shift obs_offset
+    # relative to ref_offset without shifting the CDS reading frame.
+    coding_tokens = [
+        t for t in tokens
+        if t.obs_end > offset or t.ref_end > r_off
+    ]
+
     differences: list[ProteinDifference] = []
 
     def _tokens_for_span(r0: int, r1: int, o0: int, o1: int) -> list[_EditToken]:
-        r_nt0, r_nt1 = offset + 3 * r0, offset + 3 * r1
+        r_nt0, r_nt1 = r_off + 3 * r0, r_off + 3 * r1
         o_nt0, o_nt1 = offset + 3 * o0, offset + 3 * o1
         return [
-            t for t in tokens
+            t for t in coding_tokens
             if _token_overlaps_ref(t, r_nt0, r_nt1) or _token_overlaps_obs(t, o_nt0, o_nt1)
         ]
 
@@ -446,11 +462,11 @@ def _differences_for_replayed_transcript(
         tail_obs_nt = offset + 3 * last_o
         # Determine active frameshift tokens at or before each tail codon.
         fs_tokens_in_tail = [
-            t for t in tokens
+            t for t in coding_tokens
             if t.is_frameshift and t.obs_start <= offset + 3 * n_obs
         ]
         # Compute cumulative delta through the end of the observed sequence.
-        cum_delta_at_end = sum(t.delta for t in tokens if t.obs_start < offset + 3 * n_obs)
+        cum_delta_at_end = sum(t.delta for t in coding_tokens if t.obs_start < offset + 3 * n_obs)
         is_unrescued_frameshift = bool(fs_tokens_in_tail) and (cum_delta_at_end % 3 != 0)
 
         if is_unrescued_frameshift and last_o < n_obs:
@@ -459,8 +475,8 @@ def _differences_for_replayed_transcript(
             tail_segments: list[tuple[int, int, tuple[DifferenceCause, ...], tuple[str, ...], tuple[str, ...], DifferenceInteraction]] = []
             for o_idx in range(last_o, n_obs):
                 c0, c1 = offset + 3 * o_idx, offset + 3 * (o_idx + 1)
-                active_fs = [t for t in tokens if t.is_frameshift and t.obs_start < c1]
-                direct = [t for t in tokens if _token_overlaps_obs(t, c0, c1)]
+                active_fs = [t for t in coding_tokens if t.is_frameshift and t.obs_start < c1]
+                direct = [t for t in coding_tokens if _token_overlaps_obs(t, c0, c1)]
                 non_fs_direct = [t for t in direct if not t.is_frameshift]
                 combined = list(dict.fromkeys(active_fs + direct))
                 if not combined:
@@ -500,9 +516,9 @@ def _differences_for_replayed_transcript(
         elif last_o < n_obs and ref_stop and last_r == n_ref:
             # Stop-loss readthrough past the reference stop codon.
             stop_hit = [
-                t for t in tokens
+                t for t in coding_tokens
                 if _token_overlaps_obs(t, tail_obs_nt, offset + 3 * n_obs)
-                or _token_overlaps_ref(t, offset + 3 * n_ref, offset + 3 * (n_ref + 1))
+                or _token_overlaps_ref(t, r_off + 3 * n_ref, r_off + 3 * (n_ref + 1))
             ]
             causes, event_ids, variants = _tokens_attributes(stop_hit)
             if not causes:
@@ -530,7 +546,7 @@ def _differences_for_replayed_transcript(
     if obs_stop:
         stop_c0, stop_c1 = offset + 3 * n_obs, offset + 3 * (n_obs + 1)
         # Check if reference had a sense codon (or different length) where observed stopped.
-        final_delta = sum(t.delta for t in tokens if t.obs_start < stop_c0)
+        final_delta = sum(t.delta for t in coding_tokens if t.obs_start < stop_c0)
         in_frame_ref_stop_idx = n_obs - (final_delta // 3) if final_delta % 3 == 0 else None
         premature_stop = (
             (in_frame_ref_stop_idx is None)
@@ -541,9 +557,9 @@ def _differences_for_replayed_transcript(
         # position (or if an in-frame edit directly created the stop codon).
         if in_frame_ref_stop_idx is not None and 0 <= in_frame_ref_stop_idx < n_ref:
             stop_hit = [
-                t for t in tokens
+                t for t in coding_tokens
                 if _token_overlaps_obs(t, stop_c0, stop_c1)
-                or _token_overlaps_ref(t, offset + 3 * in_frame_ref_stop_idx, offset + 3 * (in_frame_ref_stop_idx + 1))
+                or _token_overlaps_ref(t, r_off + 3 * in_frame_ref_stop_idx, r_off + 3 * (in_frame_ref_stop_idx + 1))
             ]
             causes, event_ids, variants = _tokens_attributes(stop_hit)
             if not causes:
@@ -564,8 +580,8 @@ def _differences_for_replayed_transcript(
             )
         elif premature_stop and in_frame_ref_stop_idx is None:
             # Frameshift created a premature stop codon at n_obs.
-            fs_hit = [t for t in tokens if t.is_frameshift and t.obs_start < stop_c1]
-            direct_hit = [t for t in tokens if _token_overlaps_obs(t, stop_c0, stop_c1)]
+            fs_hit = [t for t in coding_tokens if t.is_frameshift and t.obs_start < stop_c1]
+            direct_hit = [t for t in coding_tokens if _token_overlaps_obs(t, stop_c0, stop_c1)]
             combined = list(dict.fromkeys(fs_hit + direct_hit))
             causes, event_ids, variants = _tokens_attributes(combined)
             if not causes:
@@ -595,10 +611,12 @@ def protein_differences_from_translation(
         reference_window: str,
         reference_stop: bool,
         variant_descriptions: Mapping[str, str] | None = None,
+        ref_offset: int | None = None,
 ) -> ProteinDifferenceSummary:
     """Compute unified :class:`ProteinDifferenceSummary` for one Isovar ``Translation``."""
     orf, context = translation.variant_orf, translation.reference_context
     offset = orf.offset_to_first_complete_codon
+    r_off = reference_codon_offset(orf, context) if ref_offset is None else ref_offset
     reference = (
         orf.reference_cdna_sequence_before_variant
         + context.sequence_at_variant_locus
@@ -633,7 +651,7 @@ def protein_differences_from_translation(
         ref_covered_aa = (
             reference_window
             if translation.ends_with_stop_codon
-            else reference_window[:max(0, (ref_covered_end - offset) // 3)]
+            else reference_window[:max(0, (ref_covered_end - r_off) // 3)]
         )
         diffs = _differences_for_replayed_transcript(
             tokens,
@@ -643,6 +661,7 @@ def protein_differences_from_translation(
             translation.amino_acids,
             reference_stop and len(ref_covered_aa) == len(reference_window),
             translation.ends_with_stop_codon,
+            ref_offset=r_off,
         )
         per_transcript.append(diffs)
 

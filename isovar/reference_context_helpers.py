@@ -29,8 +29,10 @@ def reference_contexts_and_exclusions_for_variant(
         context_size=REFERENCE_CONTEXT_SIZE,
         transcript_id_whitelist=None,
         *,
+        annotator=None,
         raise_on_error=DEFAULT_RAISE_ON_ERROR,
-        precomputed_effects=None):
+        precomputed_effects=None,
+        coding_transcript_ids=None):
     """Build ReferenceContext objects and structured per-transcript exclusions.
 
     Parameters
@@ -41,11 +43,18 @@ def reference_contexts_and_exclusions_for_variant(
         Maximum nucleotides to include before and after the variant locus.
     transcript_id_whitelist : set, optional
         If provided, restrict evaluation to transcripts with these IDs.
+    annotator : str or varcode.EffectAnnotator or None, optional
+        Optional Varcode annotator override forwarded to
+        :func:`reference_coding_transcripts_for_variant`.
     raise_on_error : bool or None, optional
         Varcode error handling policy forwarded to
         :func:`reference_coding_transcripts_for_variant`.
     precomputed_effects : varcode.EffectCollection or None, optional
         Optional pre-selection ``EffectCollection`` reused without recomputing.
+    coding_transcript_ids : iterable of str or None, optional
+        Pre-resolved coding transcript IDs to load directly from
+        ``variant.genome`` without recomputing Varcode effects (used by
+        parallel workers to honor custom ``dna_annotation`` / ``annotator``).
 
     Returns
     -------
@@ -56,11 +65,19 @@ def reference_contexts_and_exclusions_for_variant(
         ``no_exonic_reference_bases``).
     """
     require_literal_variant(variant)
-    overlapping_transcripts = reference_coding_transcripts_for_variant(
-        variant=variant,
-        transcript_id_whitelist=transcript_id_whitelist,
-        raise_on_error=raise_on_error,
-        precomputed_effects=precomputed_effects)
+    if coding_transcript_ids is not None:
+        overlapping_transcripts = [
+            variant.genome.transcript_by_id(transcript_id)
+            for transcript_id in coding_transcript_ids
+            if transcript_id_whitelist is None or transcript_id in transcript_id_whitelist
+        ]
+    else:
+        overlapping_transcripts = reference_coding_transcripts_for_variant(
+            variant=variant,
+            transcript_id_whitelist=transcript_id_whitelist,
+            annotator=annotator,
+            raise_on_error=raise_on_error,
+            precomputed_effects=precomputed_effects)
 
     sequence_groups = defaultdict(list)
     exclusions = []
@@ -90,8 +107,10 @@ def reference_contexts_for_variant(
         context_size=REFERENCE_CONTEXT_SIZE,
         transcript_id_whitelist=None,
         *,
+        annotator=None,
         raise_on_error=DEFAULT_RAISE_ON_ERROR,
-        precomputed_effects=None):
+        precomputed_effects=None,
+        coding_transcript_ids=None):
     """
     variant : varcode.Variant
 
@@ -102,11 +121,18 @@ def reference_contexts_for_variant(
     transcript_id_whitelist : set, optional
         If given, then only consider transcripts whose IDs are in this set.
 
+    annotator : str or varcode.EffectAnnotator or None, optional
+        Optional Varcode annotator override.
+
     raise_on_error : bool or None, optional
         Varcode error handling policy.
 
     precomputed_effects : varcode.EffectCollection or None, optional
         Optional pre-selection ``EffectCollection`` reused without recomputing.
+
+    coding_transcript_ids : iterable of str or None, optional
+        Pre-resolved coding transcript IDs to load directly without recomputing
+        Varcode effects.
 
     Returns list of ReferenceContext objects, sorted by maximum length of
     coding sequence of any supporting transcripts.
@@ -115,8 +141,10 @@ def reference_contexts_for_variant(
         variant=variant,
         context_size=context_size,
         transcript_id_whitelist=transcript_id_whitelist,
+        annotator=annotator,
         raise_on_error=raise_on_error,
-        precomputed_effects=precomputed_effects)
+        precomputed_effects=precomputed_effects,
+        coding_transcript_ids=coding_transcript_ids)
     return reference_contexts
 
 

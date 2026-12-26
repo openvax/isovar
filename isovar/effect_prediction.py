@@ -305,6 +305,7 @@ def reference_coding_transcripts_for_variant(
         variant,
         transcript_id_whitelist=None,
         *,
+        annotator=None,
         raise_on_error=DEFAULT_RAISE_ON_ERROR,
         precomputed_effects=None):
     """
@@ -317,6 +318,10 @@ def reference_coding_transcripts_for_variant(
     variant : varcode.Variant
 
     transcript_id_whitelist : set or None
+
+    annotator : str or varcode.EffectAnnotator or None, optional
+        Optional Varcode annotator override forwarded to
+        :func:`predicted_effects_for_variant`.
 
     raise_on_error : bool or None, optional
         Varcode error handling policy forwarded to
@@ -333,6 +338,7 @@ def reference_coding_transcripts_for_variant(
         only_coding_transcripts=True,
         only_coding_effects=True,
         require_mutant_protein_sequence=False,
+        annotator=annotator,
         raise_on_error=raise_on_error,
         precomputed_effects=precomputed_effects)
     return [

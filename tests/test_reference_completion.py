@@ -492,3 +492,119 @@ def test_partial_starts_stops_no_completion_and_protein_hypotheses_export():
     assert rc_list[0]["evidence_origin"] == "reference_completed_hypothesis"
     assert rc_list[0]["observed_supporting_reads"] == 2
     assert len(rc_list[0]["amino_acids"]) > len(tr_partial.amino_acids)
+
+
+def test_reference_completion_3p_obs_suffix_anchor_non_aug_start_and_capped_obs_aa():
+    """#978: 3' anchor uses len(obs_suffix), non-AUG start preserves L, capped obs_aa bounds observed_aa_interval."""
+    cds = "ATGGCTGAATTCAAGGATCCGCTGGTTCACTGCAGGTGA"  # MAEFKDPLVHCR*
+    exon_start = 5000
+    tx = _SyntheticTranscript(
+        tx_id="ENST_OBS_3P",
+        tx_name="OBS3P-201",
+        gene_id="ENSG_OBS3P",
+        gene_name="OBS3P",
+        contig="1",
+        exon_start=exon_start,
+        sequence=cds,
+        start_codon_offset=0,
+        stop_codon_offset=36,
+    )
+    variant = Variant("1", exon_start + 16, "A", "G", ensembl_grch37)
+
+    # 1. Untrimmed ref_suffix (22 nt) much longer than obs_suffix (3 nt):
+    # must anchor 3' tail at ref_var_end + len(obs_suffix), not len(ref_suffix).
+    tr_short_suffix = _build_translation(
+        variant=variant,
+        transcripts=[tx],
+        obs_prefix=cds[6:16],
+        obs_alt="G",
+        obs_suffix=cds[17:20],
+        ref_prefix=cds[6:16],
+        ref_suffix=cds[17:],
+        offset_to_first_codon=0,
+    )
+    for anchor_bases in (3, 0):
+        rep = reference_completion_hypotheses(
+            tr_short_suffix, terminal_anchor_bases=anchor_bases
+        )
+        assert rep.exclusions == ()
+        assert len(rep.hypotheses) == 1
+        hyp = rep.hypotheses[0]
+        assert hyp.amino_acids == "MAEFKGPLVHCR"
+        assert hyp.cdna_sequence == cds[:16] + "G" + cds[17:]
+        assert hyp.assumed_three_prime_cdna_interval == (20, 39)
+
+    # 2. Non-AUG start codon (CTG) in observed RNA translated with first_codon_is_start=False:
+    # completed protein must keep 'L' instead of rewriting to 'M'.
+    cds_non_aug = "CTG" + cds[3:]
+    tx_non_aug = _SyntheticTranscript(
+        tx_id="ENST_NONAUG",
+        tx_name="NONAUG-201",
+        gene_id="ENSG_NA",
+        gene_name="NONAUG",
+        contig="1",
+        exon_start=exon_start,
+        sequence=cds_non_aug,
+        start_codon_offset=0,
+        stop_codon_offset=36,
+    )
+    obs_cdna_na = cds_non_aug[:16] + "G" + cds_non_aug[17:24]
+    obs_aa_na, _ = translate_cdna(obs_cdna_na, first_codon_is_start=False, translation_table=1)
+    assert obs_aa_na.startswith("L")
+    tr_base_na = _build_translation(
+        variant=variant,
+        transcripts=[tx_non_aug],
+        obs_prefix=cds_non_aug[:16],
+        obs_alt="G",
+        obs_suffix=cds_non_aug[17:24],
+        ref_prefix=cds_non_aug[:16],
+        ref_suffix=cds_non_aug[17:],
+        offset_to_first_codon=0,
+        contains_start_codon=True,
+    )
+    tr_non_aug = Translation(
+        amino_acids=obs_aa_na,
+        contains_mutation=True,
+        mutation_start_idx=tr_base_na.mutation_start_idx,
+        mutation_end_idx=tr_base_na.mutation_end_idx,
+        ends_with_stop_codon=False,
+        frameshift=False,
+        untrimmed_variant_sequence=tr_base_na.untrimmed_variant_sequence,
+        reference_context=tr_base_na.reference_context,
+        variant_orf=tr_base_na.variant_orf,
+    )
+    rep_na = reference_completion_hypotheses(tr_non_aug)
+    assert len(rep_na.hypotheses) == 1
+    hyp_na = rep_na.hypotheses[0]
+    assert hyp_na.amino_acids == "LAEFKGPLVHCR"
+    assert hyp_na.amino_acids[hyp_na.observed_aa_interval[0] : hyp_na.observed_aa_interval[1]] == obs_aa_na
+
+    # 3. Capped obs_aa (e.g., from protein_sequence_length) must not mark observed cDNA codons as assumed 3'.
+    tr_long_obs = _build_translation(
+        variant=variant,
+        transcripts=[tx],
+        obs_prefix=cds[:16],
+        obs_alt="G",
+        obs_suffix=cds[17:30],  # 30 nt observed = 10 complete codons MAEFKGPLVH
+        ref_prefix=cds[:16],
+        ref_suffix=cds[17:],
+        offset_to_first_codon=0,
+        contains_start_codon=True,
+    )
+    tr_capped = Translation(
+        amino_acids=tr_long_obs.amino_acids[:7],  # capped to 7 aa ("MAEFKGP")
+        contains_mutation=True,
+        mutation_start_idx=tr_long_obs.mutation_start_idx,
+        mutation_end_idx=min(tr_long_obs.mutation_end_idx, 7),
+        ends_with_stop_codon=False,
+        frameshift=False,
+        untrimmed_variant_sequence=tr_long_obs.untrimmed_variant_sequence,
+        reference_context=tr_long_obs.reference_context,
+        variant_orf=tr_long_obs.variant_orf,
+    )
+    rep_capped = reference_completion_hypotheses(tr_capped)
+    assert len(rep_capped.hypotheses) == 1
+    hyp_capped = rep_capped.hypotheses[0]
+    assert hyp_capped.amino_acids == "MAEFKGPLVHCR"
+    assert hyp_capped.observed_aa_interval == (0, 10)
+    assert hyp_capped.assumed_three_prime_aa_interval == (10, 12)

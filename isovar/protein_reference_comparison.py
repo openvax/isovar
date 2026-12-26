@@ -13,6 +13,7 @@ from .protein_differences import (
 )
 from .protein_window_comparison import ProteinComparison, compare_protein_windows, reference_window_stop
 from .transcript_edit_helpers import transcript_edit_from_variant
+from .variant_orf import reference_codon_offset
 
 if TYPE_CHECKING:
     from .translation import Translation
@@ -62,17 +63,23 @@ def reference_comparison(
     """
     orf, context = translation.variant_orf, translation.reference_context
     offset = orf.offset_to_first_complete_codon
+    ref_offset = reference_codon_offset(orf, context)
     begin, end = orf.variant_cdna_interval_start, orf.variant_cdna_interval_end
     reference = (orf.reference_cdna_sequence_before_variant + context.sequence_at_variant_locus
                  + orf.reference_cdna_sequence_after_variant)
     counter = orf.cdna_sequence[:begin] + context.sequence_at_variant_locus + orf.cdna_sequence[end:]
     table = context.translation_table
-    reference_amino, reference_stop = translate_cdna(reference[offset:], translation_table=table)
-    counter_amino, counter_stop = translate_cdna(counter[offset:], translation_table=table)
-    delta = len(context.sequence_at_variant_locus) - (end - begin)
+    focal_delta = len(context.sequence_at_variant_locus) - (end - begin)
+    counter_offset = offset + focal_delta if end <= offset else offset
+    reference_amino, reference_stop = translate_cdna(reference[ref_offset:], translation_table=table)
+    counter_amino, counter_stop = translate_cdna(counter[counter_offset:], translation_table=table)
+    delta = focal_delta
     length = len(translation.amino_acids)
     start, stop = translation.mutation_start_idx, translation.mutation_end_idx
-    if start > length:
+    if end <= offset:
+        # Focal variant lies strictly in 5' UTR before codon 0.
+        delta, interval = 0, (0, 0)
+    elif start > length:
         # The frame stops before the focal codon, so the focal allele changes
         # none of the translated residues; compare without a focal gap.
         delta, interval = 0, (length, length)
@@ -130,6 +137,7 @@ def reference_comparison(
         reference_window=reference_amino,
         reference_stop=reference_stop,
         variant_descriptions=variant_descriptions,
+        ref_offset=ref_offset,
     )
     return dict(reference_protein_window=reference_amino,
                 reference_stop_in_context=reference_stop,
