@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.34.8
+
+- Implement `__getstate__` / `__setstate__` on `AlignmentContigCache` in `isovar.contig_resolution` so a `ReadCollector` whose contig cache was populated by a `pysam.AlignmentHeader` remains picklable for `iter_nomination_reconstructions(..., num_workers > 1)` instead of falling back to `num_workers=1` (#999).
+
 ## 2.34.7
 
 - Fix `changed_reference_interval` in `isovar.evidence_report` and `assess_variant_nc_orfs` in `isovar.ncorf_catalog` to accept already-trimmed `varcode.Variant` insertions and deletions symmetrically with VCF-padded indels (#975).
