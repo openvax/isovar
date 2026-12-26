@@ -655,3 +655,77 @@ def test_validation_rejects_invalid_observations_and_mismatched_fusion_scope():
         "assembled_sequence": 0,
     }
     assert replace(obs_path, frame_status="ambiguous").frame_status == "ambiguous"
+
+
+def test_match_nominations_to_path_handles_mnv_del_ins_and_minus_strand():
+    """Regression for #983: accurate WT vs ALT matching for MNV, DEL, INS, and DELINS."""
+    from varcode import Variant
+    from tests.genomes_for_testing import grch38
+
+    # 1-based genomic coords 100..109 (0-based 99..108): ref sequence "ACGTACGTAC"
+    wt_seq = "ACGTACGTAC"
+    wt_plus = ObservedTranscriptPath(
+        path_id="wt_plus",
+        reference_name=grch38.reference_name,
+        sequence=wt_seq,
+        blocks=((0, 10, "1", 99, 109, "+"),),
+    )
+    # MNV at 1-based 102..103 (0-based 101..102): GT -> CA
+    mnv = VariantNomination.from_variant(Variant("1", 102, "GT", "CA", genome=grch38))
+    mnv_path = ObservedTranscriptPath(
+        path_id="mnv_plus",
+        reference_name=grch38.reference_name,
+        sequence="ACCA" + "ACGTAC",
+        blocks=((0, 10, "1", 99, 109, "+"),),
+    )
+    assert len(match_nominations_to_path(mnv_path, [mnv])) == 1
+    assert match_nominations_to_path(wt_plus, [mnv]) == ()
+
+    # Deletion of 1-based 102..103 (0-based 101..102, "GT"):
+    deletion = VariantNomination.from_variant(Variant("1", 101, "CGT", "C", genome=grch38))
+    del_path = ObservedTranscriptPath(
+        path_id="del_plus",
+        reference_name=grch38.reference_name,
+        sequence="AC" + "ACGTAC",
+        blocks=((0, 2, "1", 99, 101, "+"), (2, 8, "1", 103, 109, "+")),
+    )
+    assert len(match_nominations_to_path(del_path, [deletion])) == 1
+    assert match_nominations_to_path(wt_plus, [deletion]) == ()
+
+    # Insertion after 1-based 101 (between 0-based 100 and 101): insert "TTT"
+    insertion = VariantNomination.from_variant(Variant("1", 101, "C", "CTTT", genome=grch38))
+    ins_path = ObservedTranscriptPath(
+        path_id="ins_plus",
+        reference_name=grch38.reference_name,
+        sequence="AC" + "TTT" + "GTACGTAC",
+        blocks=((0, 2, "1", 99, 101, "+"), (5, 13, "1", 101, 109, "+")),
+    )
+    assert len(match_nominations_to_path(ins_path, [insertion])) == 1
+    assert match_nominations_to_path(wt_plus, [insertion]) == ()
+
+    # Minus strand MNV & deletion: reverse complement of "ACGTACGTAC" is "GTACGTACGT"
+    wt_minus = ObservedTranscriptPath(
+        path_id="wt_minus",
+        reference_name=grch38.reference_name,
+        sequence="GTACGTACGT",
+        blocks=((0, 10, "1", 99, 109, "-"),),
+    )
+    # On '-' strand, 0-based 102, 101 are indices 6, 7; rc("CA") == "TG"
+    mnv_minus = ObservedTranscriptPath(
+        path_id="mnv_minus",
+        reference_name=grch38.reference_name,
+        sequence="GTACGT" + "TG" + "GT",
+        blocks=((0, 10, "1", 99, 109, "-"),),
+    )
+    assert len(match_nominations_to_path(mnv_minus, [mnv])) == 1
+    assert match_nominations_to_path(wt_minus, [mnv]) == ()
+
+    # Minus strand deletion of 0-based 101..102: keeps [103..109) then [99..101)
+    del_minus = ObservedTranscriptPath(
+        path_id="del_minus",
+        reference_name=grch38.reference_name,
+        sequence="GTACGT" + "GT",
+        blocks=((0, 6, "1", 103, 109, "-"), (6, 8, "1", 99, 101, "-")),
+    )
+    assert len(match_nominations_to_path(del_minus, [deletion])) == 1
+    assert match_nominations_to_path(wt_minus, [deletion]) == ()

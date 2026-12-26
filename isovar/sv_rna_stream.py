@@ -132,6 +132,7 @@ class SvSupportStream:
         self.paths, self.positions, self.event = paths, positions, event
         self.queries, self.path_queries = defaultdict(list), []
         self.pairs = defaultdict(set)
+        self.retained_pairs: dict[tuple[Any, Any], Any] = {}
         self.cache_keys, self.rows, self.counts, self.kinds = {}, {}, defaultdict(Counter), defaultdict(set)
         self.direct = defaultdict(dict)
         self.spans = [PathSpans(p['sequence'], pos) for p, pos in zip(paths, positions)]
@@ -159,6 +160,18 @@ class SvSupportStream:
                 key = ('clip', 'donor' if assignment[0] == 0 else 'acceptor')
                 self.cache_keys[key] = key
                 queries.append((i, j, key, 'breakpoint_clip_partner_unplaced'))
+            for junction in path.get('junctions', ()):
+                if (
+                    junction.get('relation') == 'regional_retained_intron'
+                    and junction.get('left') is not None
+                    and junction.get('right') is not None
+                ):
+                    left, right = tuple(junction['left']), tuple(junction['right'])
+                    key = ('retained_intron', left, right)
+                    self.cache_keys[key] = key
+                    self.retained_pairs[(left, right)] = key
+                    q_start, q_end = junction['query_interval']
+                    queries.append((q_start - 1, q_end, key, 'regional_retained_intron'))
             self.path_queries.append([
                 dict(query_interval=[i + 1, j], left=pos[i] and list(pos[i]), right=pos[j] and list(pos[j]),
                      key=key, relation=relation)
@@ -185,6 +198,12 @@ class SvSupportStream:
                 key = ('clip', 'donor' if assignment[0] == 0 else 'acceptor')
                 if key in self.queries:
                     direct[key].append((o, i, j, 'clip'))
+            if self.retained_pairs:
+                obs_pos = o.positions
+                for k in range(len(obs_pos) - 1):
+                    rkey = self.retained_pairs.get((obs_pos[k], obs_pos[k + 1]))
+                    if rkey is not None:
+                        direct[rkey].append((o, k, k + 1, 'retained_intron'))
         by_key, affected, shared_rows = {}, set(), {}
         groups: dict[Any, Any] = dict(self.placement_indices)
         for key, entries in direct.items():

@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.34.6
+
+- Fix `_from_fusion` observation uniqueness validation in `isovar.rna_candidates` to include `mate_number` (matching `isovar.fusion`), preventing crashes on paired-end fusions where both mates overlap the fusion (#979).
+- Fix `_from_sv_native` departure-to-junction matching in `isovar.rna_candidates` to check full `query_interval` membership (and open-ended clip range when `right is None`) rather than intersecting with the 2-element endpoint list (#980).
+- Fix `match_nominations_to_path` in `isovar.transcript_path_evidence` to match SNVs, MNVs, pure insertions, deletions, and delins accurately against observed path sequences and genomic coordinates on both strands (#983).
+- Fix `sv_rna_dense._support` and `SvSupportStream` to pass `deletion=` when rebuilding `DEL` SV junctions (preserving `splice_ambiguous_event_junction` consistency) and to admit and witness unspliced `regional_retained_intron` reads across complete-input `direct_support` and `full_interval_support` (#985).
+
 ## 2.34.5
 
 - Require `orfdata>=0.81.0,<1` (TIS terminology, separate annotation/prediction/evidence labeling, reporting-only experimental TITER default, and `ReferenceORF` deprecation; `openvax/orfdata#268`, `#270`, `#273`, `#274`).

@@ -828,3 +828,62 @@ def test_dense_breadth_preserves_coding_and_natural_path_ends(tmp_path, evidence
         assert paths[pid]["reconstruction_scopes"] == ["seed_spanning"]
         assert paths[pid]["full_interval_support"]["fragments"] == 3
         assert all(end == ["observations_end"] for end in paths[pid]["end_reasons"].values())
+
+
+def test_dense_support_preserves_del_splice_ambiguous_and_retained_intron_witnesses(tmp_path):
+    """Regression for #985: dense DEL preserves splice_ambiguous_event_junction and retained-intron support."""
+    seq = "ATG" + "GCT" * 31 + "TAA" + "A"
+    # 1. Exact DEL coordinates matched only by forward CIGAR N reads -> must stay splice_ambiguous_event_junction.
+    del_reads = [record(f"spliced-{i}", "1", 100, "50M150N50M", seq) for i in range(4)]
+    del_bam = write_bam(tmp_path / "del.bam", del_reads)
+    del_common = dict(
+        event_id="DEL1",
+        reference_name="GRCh38",
+        donor=FusionBreakpoint("1", 150, "+"),
+        acceptor=FusionBreakpoint("1", 300, "+"),
+        regions=[("1", 90, 360)],
+        references=[],
+        sample_id="S1",
+        source="bulk_rnaseq",
+        event_provenance={"sv_type": "DEL"},
+    )
+    with pysam.AlignmentFile(str(del_bam), "rb") as bam:
+        res_std = reconstruct_sv_rna(bam, dense_support=False, **del_common)
+    with pysam.AlignmentFile(str(del_bam), "rb") as bam:
+        res_dense = reconstruct_sv_rna(bam, dense_support=True, scratch_dir=str(tmp_path), **del_common)
+    assert res_std["paths"][0]["junctions"][0]["relation"] == "splice_ambiguous_event_junction"
+    assert res_dense["paths"][0]["event_linkage"]["status"] == "splice_ambiguous_event_junction"
+    assert res_dense["paths"][0]["junctions"][0]["relation"] == "splice_ambiguous_event_junction"
+
+    # 2. Unspliced regional_retained_intron reads must be witnessed in dense full_interval_support & direct_support.
+    ret_reads = [record(f"retained-{i}", "1", 100, "100M", seq) for i in range(6)]
+    ret_bam = write_bam(tmp_path / "ret.bam", ret_reads)
+    ref = FusionReference(
+        transcript_id="T1",
+        reference_name="GRCh38",
+        annotation="GENCODE",
+        contig="1",
+        strand="+",
+        exons=((100, 150), (300, 350)),
+        sequence=seq,
+        cds_start=0,
+        cds_end=99,
+    )
+    ret_common = dict(
+        event_id="DEL2",
+        reference_name="GRCh38",
+        donor=FusionBreakpoint("1", 150, "+"),
+        acceptor=FusionBreakpoint("1", 300, "+"),
+        regions=[("1", 90, 360)],
+        references=[ref],
+        sample_id="S1",
+        source="bulk_rnaseq",
+        event_provenance={"sv_type": "DEL"},
+        max_records=3,
+    )
+    with pysam.AlignmentFile(str(ret_bam), "rb") as bam:
+        ret_dense = reconstruct_sv_rna(bam, dense_support=True, scratch_dir=str(tmp_path), **ret_common)
+    ret_path = ret_dense["paths"][0]
+    assert ret_path["junctions"][0]["relation"] == "regional_retained_intron"
+    assert ret_path["junctions"][0]["direct_support"]["fragments"] == 6
+    assert ret_path["full_interval_support"]["fragments"] == 6
