@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.34.7
+
+- Implement `__getstate__` / `__setstate__` on `AlignmentContigCache` in `isovar.contig_resolution` so a `ReadCollector` whose contig cache was populated by a `pysam.AlignmentHeader` remains picklable for `iter_nomination_reconstructions(..., num_workers > 1)` instead of falling back to `num_workers=1` (#999).
+
 ## 2.34.6
 
 - Fix `_from_fusion` observation uniqueness validation in `isovar.rna_candidates` to include `mate_number` (matching `isovar.fusion`), preventing crashes on paired-end fusions where both mates overlap the fusion (#979).

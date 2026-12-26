@@ -1767,3 +1767,63 @@ def test_parallel_sv_reconstruction_falls_back_on_unpicklable_genome(tmp_path, m
     assert len(fallback) == len(serial) == 2
     assert fallback[0].top_protein_sequence.amino_acids == EXPECTED_CHIMERIC_AA
     assert fallback[1].top_protein_sequence is None
+
+
+def test_parallel_sv_reconstruction_pickles_used_read_collector(tmp_path, monkeypatch, caplog):
+    """Regression for #999: ReadCollector used on a pysam BAM stays picklable for SV worker pools."""
+    import logging
+    import pickle
+    import pysam
+    from isovar import sv_integration
+
+    real_pool_cls = sv_integration.ProcessPoolExecutor
+    pool_invocations = []
+
+    def tracking_pool(*args, **kwargs):
+        pool_invocations.append(kwargs.get("max_workers"))
+        return real_pool_cls(*args, **kwargs)
+
+    monkeypatch.setattr(sv_integration, "ProcessPoolExecutor", tracking_pool)
+
+    bam_path = _write_chimeric_bam(tmp_path)
+    sv_vcf = tmp_path / "used_collector_sv.vcf"
+    sv_vcf.write_text(
+        "##fileformat=VCFv4.2\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        "1\t1030\tBND_DONOR1_ACC2\tT\tT[2:2001[\t.\tPASS\tSVTYPE=BND\n"
+        "1\t5000\tDEL_UNEXPRESSED\tA\t<DEL>\t.\tPASS\tSVTYPE=DEL;END=5500\n"
+    )
+    genome = PicklableTestGenome()
+    monkeypatch.setattr(StructuralVariant, "effects", lambda self: [])
+    monkeypatch.setattr("isovar.main.linux_worker_budget", lambda requested: requested)
+
+    collector = ReadCollector(use_soft_clipped_bases=True, match_mitochondrion_by_length=True)
+    # Simulate Phase 1 SNV collection populating AlignmentContigCache with a pysam.AlignmentHeader.
+    with pysam.AlignmentFile(str(bam_path), "rb") as bam:
+        resolution = collector.resolve_contig(bam, "1")
+        assert resolution.resolved_name == "1"
+    assert len(collector._contig_cache._indexes) == 1
+
+    restored = pickle.loads(pickle.dumps(collector))
+    assert restored._contig_cache._mitochondrion_by_length is True
+    assert len(restored._contig_cache._indexes) == 0
+
+    with caplog.at_level(logging.WARNING, logger="isovar"):
+        results = run_isovar(
+            variants=(),
+            alignment_file=str(bam_path),
+            sv_variants=str(sv_vcf),
+            sv_genome=genome,
+            read_collector=collector,
+            protein_sequence_creator=ProteinSequenceCreator(),
+            nc_orf_catalog=None,
+            num_workers=2,
+        )
+
+    assert pool_invocations == [2]
+    assert "Falling back to num_workers=1" not in caplog.text
+    assert [r.sv_rna_result["event_id"] for r in results] == [
+        "BND_DONOR1_ACC2",
+        "DEL_UNEXPRESSED",
+    ]
+    assert results[0].top_protein_sequence.amino_acids == EXPECTED_CHIMERIC_AA

@@ -200,6 +200,14 @@ class AlignmentContigCache:
         self._mitochondrion_by_length = mitochondrion_by_length
         self._indexes: OrderedDict[tuple[int, str | None], tuple[object, ContigResolver]] = OrderedDict()
 
+    def __getstate__(self) -> dict[str, bool]:
+        """Serialize configuration only; cached pysam headers are process-local (#999)."""
+        return {"_mitochondrion_by_length": self._mitochondrion_by_length}
+
+    def __setstate__(self, state: dict[str, bool]) -> None:
+        self._mitochondrion_by_length = bool(state["_mitochondrion_by_length"])
+        self._indexes = OrderedDict()
+
     def resolver(self, alignment_file: AlignmentFile, reference_name: str | None) -> ContigResolver:
         """Index the vocabulary once per active input/reference context."""
         if getattr(alignment_file, "closed", False):
