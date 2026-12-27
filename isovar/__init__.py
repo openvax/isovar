@@ -14,7 +14,7 @@
 
 from importlib import import_module
 
-__version__ = "2.34.9"
+__version__ = "2.34.10"
 
 # Lazily resolved top-level public API so importing ``isovar`` (or its CLI)
 # stays fast and avoids loading heavy runtime dependencies until needed.

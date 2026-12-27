@@ -485,3 +485,230 @@ def test_from_sv_native_matches_interior_departure_in_multi_base_junction_interv
     assert cand.rna_support.fragments == 4
     assert len(cand.origin["junctions"]) == 1
     assert cand.target_intervals != ()
+
+
+def test_rna_candidate_rejects_scalar_string_and_non_array_list_fields():
+    """#1002: Scalar reasons/gene/transcript/limitation strings cannot split into characters."""
+    base = RNACandidate(
+        "x",
+        "variant",
+        "MAAAAAAAA",
+        "ATG" + "GCT" * 8 + "TAA",
+        ((3, 4),),
+        True,
+        True,
+        "complete",
+        False,
+        False,
+        RNASupport(reads=10, fragments=10),
+        gene_ids=("ENSG1",),
+        gene_names=("GENE1",),
+        transcript_ids=("ENST1",),
+        reasons=("isovar_filters_failed", "coding_interval_not_observed"),
+    )
+    cs = RNACandidateSet(
+        candidates=(base,),
+        sample_id="T",
+        source="rna",
+        limitations=("limit_a",),
+    )
+    restored = RNACandidateSet.from_dict(cs.to_dict())
+    assert restored[0].reasons == ("isovar_filters_failed", "coding_interval_not_observed")
+    assert restored[0].gene_ids == ("ENSG1",)
+    assert restored[0].gene_names == ("GENE1",)
+    assert restored[0].transcript_ids == ("ENST1",)
+    assert restored.limitations == ("limit_a",)
+
+    for field_name in ("reasons", "gene_ids", "gene_names", "transcript_ids"):
+        for bad_val in ("isovar_filters_failed", {"code": 1}, ["ok", 42], [""], ["  "]):
+            payload = cs.to_dict()
+            payload["candidates"][0][field_name] = bad_val
+            with pytest.raises(ValueError, match=field_name):
+                RNACandidateSet.from_dict(payload)
+            with pytest.raises(ValueError, match=field_name):
+                RNACandidate(
+                    "x",
+                    "variant",
+                    "MAAAAAAAA",
+                    "ATG" + "GCT" * 8 + "TAA",
+                    ((3, 4),),
+                    True,
+                    True,
+                    "complete",
+                    False,
+                    False,
+                    RNASupport(reads=10, fragments=10),
+                    **{field_name: bad_val},
+                )
+
+    for bad_lim in ("scalar_limit", {"a": 1}, [123]):
+        payload = cs.to_dict()
+        payload["limitations"] = bad_lim
+        with pytest.raises(ValueError, match="limitations"):
+            RNACandidateSet.from_dict(payload)
+        with pytest.raises(ValueError, match="limitations"):
+            RNACandidateSet(candidates=(base,), sample_id="T", source="rna", limitations=bad_lim)
+
+
+def test_rna_candidate_enforces_translation_and_initiator_rules_live_and_on_replay():
+    """#1003 & #991: Live construction, replace(), and from_dict() share translation verification."""
+    from dataclasses import replace
+
+    valid = RNACandidate(
+        "x",
+        "variant",
+        "MAAAAAAAA",
+        "ATG" + "GCT" * 8 + "TAA",
+        ((3, 4),),
+        True,
+        True,
+        "complete",
+        False,
+        False,
+        RNASupport(reads=10, fragments=10),
+    )
+    # Contradictory protein rejected on both direct construction and replace().
+    with pytest.raises(ValueError, match="translation disagree"):
+        replace(valid, amino_acids="MVVVVVVVV")
+    with pytest.raises(ValueError, match="translation disagree"):
+        RNACandidate(
+            "bad",
+            "variant",
+            "MVVVVVVVV",
+            "ATG" + "GCT" * 8 + "TAA",
+            ((3, 4),),
+            True,
+            True,
+            "complete",
+            False,
+            False,
+            RNASupport(reads=10, fragments=10),
+        )
+
+    # Alternate genetic code (vertebrate mitochondrial table 2: TGA -> W, AGA -> stop).
+    mito = RNACandidate(
+        "mito",
+        "variant",
+        "MW",
+        "ATGTGATAA",
+        ((0, 2),),
+        True,
+        True,
+        "complete",
+        False,
+        False,
+        RNASupport(reads=5, fragments=5),
+        translation_table=2,
+    )
+    assert RNACandidate.from_dict(mito.to_dict()).amino_acids == "MW"
+    with pytest.raises(ValueError, match="translation disagree|length disagree"):
+        replace(mito, translation_table=1)
+
+    # Viral trailing partial codon (1-2 extra bases when ends_with_stop_codon=False) is allowed.
+    viral = RNACandidate(
+        "v1",
+        "viral",
+        "MA",
+        "ATGGCTG",
+        ((0, 2),),
+        False,
+        True,
+        "partial",
+        True,
+        False,
+        RNASupport(reads=3, fragments=3),
+    )
+    assert RNACandidate.from_dict(viral.to_dict()).nucleotide_sequence == "ATGGCTG"
+    with pytest.raises(ValueError, match="length disagree"):
+        replace(viral, kind="variant")
+
+    # #991: literal_alt_assembly SV candidates at non-AUG annotated start codons (CTG) round-trip
+    # cleanly both without initiator coercion (from _from_protein_hypotheses) and with initiator Met.
+    sv_uncoerced = RNACandidate(
+        "sv_ctg_leu",
+        "sv",
+        "LAAAAAAAA",
+        "CTG" + "GCT" * 8 + "TAA",
+        ((3, 4),),
+        True,
+        True,
+        "complete",
+        False,
+        False,
+        RNASupport(reads=5, fragments=5),
+        origin={"sv_mode": "literal_alt_assembly", "initiator_coerced": False},
+    )
+    assert RNACandidate.from_dict(sv_uncoerced.to_dict()).amino_acids == "LAAAAAAAA"
+
+    sv_coerced = RNACandidate(
+        "sv_ctg_met",
+        "sv",
+        "MAAAAAAAA",
+        "CTG" + "GCT" * 8 + "TAA",
+        ((3, 4),),
+        True,
+        True,
+        "complete",
+        False,
+        False,
+        RNASupport(reads=5, fragments=5),
+        origin={"sv_mode": "literal_alt_assembly"},
+    )
+    assert RNACandidate.from_dict(sv_coerced.to_dict()).amino_acids == "MAAAAAAAA"
+
+
+@pytest.mark.parametrize(
+    "starts,stop,expected_completeness,expected_partial",
+    [
+        (True, True, "complete", False),
+        (True, False, "partial", True),
+        (False, True, "partial", True),
+        (False, False, "partial", True),
+        (None, True, "unknown", True),
+        (None, False, "partial", True),
+    ],
+)
+def test_rna_candidate_enforces_coupled_completeness_and_partial_invariants(
+    starts, stop, expected_completeness, expected_partial
+):
+    """#1004: All 6 start/stop combinations enforce exact completeness/partial coupling."""
+    dna = "ATGGCT" + ("TAA" if stop else "")
+    cand = RNACandidate(
+        "c",
+        "variant",
+        "MA",
+        dna,
+        ((0, 2),),
+        stop,
+        starts,
+        expected_completeness,
+        expected_partial,
+        False,
+        RNASupport(reads=5, fragments=5),
+    )
+    reloaded = RNACandidate.from_dict(cand.to_dict())
+    assert (reloaded.completeness, reloaded.partial) == (expected_completeness, expected_partial)
+
+    for comp in ("complete", "partial", "unknown"):
+        for part in (True, False):
+            if (comp, part) == (expected_completeness, expected_partial):
+                continue
+            with pytest.raises(ValueError, match="completeness"):
+                RNACandidate(
+                    "c",
+                    "variant",
+                    "MA",
+                    dna,
+                    ((0, 2),),
+                    stop,
+                    starts,
+                    comp,
+                    part,
+                    False,
+                    RNASupport(reads=5, fragments=5),
+                )
+            bad = cand.to_dict()
+            bad["completeness"] = comp
+            bad["partial"] = part
+            with pytest.raises(ValueError, match="completeness"):
+                RNACandidate.from_dict(bad)

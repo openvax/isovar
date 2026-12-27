@@ -83,8 +83,10 @@ def viral_coding_predictions(sequence_id, sequence, positions, models):
                     source="Observed RNA; frame anchored by " + model.source,
                     translation_table=model.genetic_code.table_id, start_complete=complete_start)
                 end = predicted.end
-                low, high = (query, end) if orientation == "+" else (size - end, size - query)
                 protein = predicted.protein_sequence
+                if not protein:
+                    break
+                low, high = (query, end) if orientation == "+" else (size - end, size - query)
                 key = (low, high, orientation, protein, complete_start, predicted.stop_complete)
                 identifier = "isovar_viral_orf_" + sha256(repr((sequence_id, key)).encode()).hexdigest()[:24]
                 row = readings.setdefault(key, dict(
