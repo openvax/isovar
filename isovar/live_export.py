@@ -17,6 +17,10 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
+import hashlib
+import json
+import math
+from numbers import Real
 import os
 from pathlib import Path
 from types import MappingProxyType
@@ -26,8 +30,10 @@ from varcode import (
     DEFAULT_GERMLINE_OVERLAP,
     DEFAULT_GERMLINE_WINDOW_BP,
     DNAAnnotation,
+    Variant,
 )
 
+from .cli.validation import alignment_index_paths
 from .default_parameters import (
     DEFAULT_FILTER_FLAGS,
     DEFAULT_FILTER_THRESHOLDS,
@@ -40,12 +46,456 @@ from .default_parameters import (
     PHASING_ERROR_RATE,
 )
 from .dna_annotation import DNAAnnotationOptions, rna_nc_orf_catalog_scope
+from .phasing import (
+    locus_error_rates,
+    validate_locus_error_rates,
+    validate_phasing_rates,
+)
 from .protein_sequence_creator import ProteinSequenceCreator
 from .read_collector import ReadCollector
-from .rna_candidates import RNACandidateSet, candidates_from_result, write_rna_candidates
+from .rna_candidates import (
+    RNACandidateSet,
+    candidates_from_result,
+    rna_candidates_tsv_path,
+    write_rna_candidates,
+)
 from .variant_library_counts import VariantLibraryCounts
 
+PHASING_CALIBRATION_SCHEMA = "isovar.phasing_calibration.v1"
+PHASING_CALIBRATION_FALLBACK_POLICY = "floor_with_phasing_error_rate"
+
 _EMPTY_THRESHOLDS: Mapping[str, Any] = MappingProxyType(dict(DEFAULT_FILTER_THRESHOLDS))
+
+
+def _canonical_calibration_digest(record: Mapping[str, Any]) -> str:
+    body = {k: v for k, v in record.items() if k != "sha256"}
+    payload = json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _variant_reference_name(variant: Any) -> str | None:
+    ref_name = getattr(variant, "reference_name", None)
+    if isinstance(ref_name, str) and ref_name:
+        return ref_name
+    genome = getattr(variant, "genome", None)
+    genome_ref = getattr(genome, "reference_name", None) if genome is not None else None
+    if isinstance(genome_ref, str) and genome_ref:
+        return genome_ref
+    return None
+
+
+def serialize_phasing_calibration(
+    phasing_error_rates: Mapping[Any, tuple[float, float]] | None,
+    *,
+    phasing_error_rate: float = PHASING_ERROR_RATE,
+) -> dict[str, Any]:
+    """Serialize validated per-locus phasing error rates with deterministic identity (#1008).
+
+    Parameters
+    ----------
+    phasing_error_rates : mapping or None
+        Mapping from ``varcode.Variant`` to ``(ref_to_alt, alt_to_ref)``
+        externally calibrated error probabilities in ``[0, 1)``.
+    phasing_error_rate : float, optional
+        Global scalar fallback floor in ``(0, 1)`` applied to both directions
+        and to uncalibrated loci via ``max(phasing_error_rate, rate)``.
+
+    Returns
+    -------
+    dict
+        Deterministic, versioned, SHA-256-addressed calibration record holding
+        both calibrated and effective (floored) directional rates per locus.
+    """
+    validate_phasing_rates(phasing_error_rate, 0.5)
+    validated = validate_locus_error_rates(phasing_error_rates)
+    floor = float(phasing_error_rate)
+    by_key: dict[tuple[str | None, str, int, str, str], dict[str, Any]] = {}
+    for variant, (ref_to_alt, alt_to_ref) in validated.items():
+        contig = getattr(variant, "contig", None)
+        start = getattr(variant, "start", None)
+        ref = getattr(variant, "ref", None)
+        alt = getattr(variant, "alt", None)
+        if (
+            contig is None
+            or isinstance(start, bool)
+            or not isinstance(start, int)
+            or not isinstance(ref, str)
+            or not isinstance(alt, str)
+        ):
+            raise ValueError(
+                f"phasing_error_rates key {variant!r} must provide contig, int start, ref, and alt"
+            )
+        reference = _variant_reference_name(variant)
+        eff_ra, eff_ar = locus_error_rates(variant, validated, floor)
+        entry = {
+            "reference": reference,
+            "contig": str(contig),
+            "start": int(start),
+            "ref": ref,
+            "alt": alt,
+            "ref_to_alt": float(ref_to_alt),
+            "alt_to_ref": float(alt_to_ref),
+            "effective_ref_to_alt": float(eff_ra),
+            "effective_alt_to_ref": float(eff_ar),
+        }
+        canonical_key = (reference, entry["contig"], entry["start"], entry["ref"], entry["alt"])
+        existing = by_key.get(canonical_key)
+        if existing is not None and existing != entry:
+            raise ValueError(
+                f"Conflicting phasing_error_rates entries for canonical locus {canonical_key!r}"
+            )
+        by_key[canonical_key] = entry
+
+    loci = [
+        by_key[key]
+        for key in sorted(
+            by_key,
+            key=lambda item: (item[0] or "", item[1], item[2], item[3], item[4]),
+        )
+    ]
+    record: dict[str, Any] = {
+        "schema": PHASING_CALIBRATION_SCHEMA,
+        "fallback_policy": PHASING_CALIBRATION_FALLBACK_POLICY,
+        "phasing_error_rate": floor,
+        "loci": loci,
+    }
+    record["sha256"] = _canonical_calibration_digest(record)
+    return record
+
+
+def validate_phasing_calibration_record(record: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate structure, numeric bounds, fallback math, and SHA-256 of a calibration record."""
+    if not isinstance(record, Mapping):
+        raise ValueError("locus_error_rates_calibration must be a mapping")
+    if record.get("schema") != PHASING_CALIBRATION_SCHEMA:
+        raise ValueError(
+            f"Unsupported phasing calibration schema {record.get('schema')!r}; "
+            f"expected {PHASING_CALIBRATION_SCHEMA!r}"
+        )
+    if record.get("fallback_policy") != PHASING_CALIBRATION_FALLBACK_POLICY:
+        raise ValueError(
+            f"Unsupported phasing calibration fallback_policy {record.get('fallback_policy')!r}"
+        )
+    floor = record.get("phasing_error_rate")
+    if isinstance(floor, bool) or not isinstance(floor, Real) or not math.isfinite(float(floor)):
+        raise ValueError(f"Invalid phasing calibration phasing_error_rate {floor!r}")
+    floor_val = float(floor)
+    validate_phasing_rates(floor_val, 0.5)
+    raw_loci = record.get("loci")
+    if not isinstance(raw_loci, list):
+        raise ValueError("Phasing calibration loci must be a list")
+
+    seen_keys: set[tuple[str | None, str, int, str, str]] = set()
+    validated_loci: list[dict[str, Any]] = []
+    for entry in raw_loci:
+        if not isinstance(entry, Mapping):
+            raise ValueError("Each phasing calibration locus entry must be a mapping")
+        reference = entry.get("reference")
+        if reference is not None and (not isinstance(reference, str) or not reference):
+            raise ValueError(f"Invalid phasing calibration reference {reference!r}")
+        contig = entry.get("contig")
+        start = entry.get("start")
+        ref = entry.get("ref")
+        alt = entry.get("alt")
+        if (
+            not isinstance(contig, str)
+            or not contig
+            or isinstance(start, bool)
+            or not isinstance(start, int)
+            or not isinstance(ref, str)
+            or not isinstance(alt, str)
+        ):
+            raise ValueError(f"Malformed phasing calibration locus coordinates: {entry!r}")
+        rates: dict[str, float] = {}
+        for rate_name in (
+            "ref_to_alt",
+            "alt_to_ref",
+            "effective_ref_to_alt",
+            "effective_alt_to_ref",
+        ):
+            val = entry.get(rate_name)
+            if (
+                isinstance(val, bool)
+                or not isinstance(val, Real)
+                or not math.isfinite(float(val))
+                or not (0.0 <= float(val) < 1.0)
+            ):
+                raise ValueError(
+                    f"Phasing calibration {rate_name} must be in [0, 1), got {val!r}"
+                )
+            rates[rate_name] = float(val)
+        expected_eff_ra = max(floor_val, rates["ref_to_alt"])
+        expected_eff_ar = max(floor_val, rates["alt_to_ref"])
+        if not math.isclose(rates["effective_ref_to_alt"], expected_eff_ra, rel_tol=1e-12, abs_tol=1e-15):
+            raise ValueError(
+                f"Phasing calibration effective_ref_to_alt {rates['effective_ref_to_alt']!r} "
+                f"disagrees with max(floor={floor_val!r}, ref_to_alt={rates['ref_to_alt']!r})"
+            )
+        if not math.isclose(rates["effective_alt_to_ref"], expected_eff_ar, rel_tol=1e-12, abs_tol=1e-15):
+            raise ValueError(
+                f"Phasing calibration effective_alt_to_ref {rates['effective_alt_to_ref']!r} "
+                f"disagrees with max(floor={floor_val!r}, alt_to_ref={rates['alt_to_ref']!r})"
+            )
+        key = (reference, contig, start, ref, alt)
+        if key in seen_keys:
+            raise ValueError(f"Duplicate phasing calibration locus {key!r}")
+        seen_keys.add(key)
+        validated_loci.append(
+            {
+                "reference": reference,
+                "contig": contig,
+                "start": start,
+                "ref": ref,
+                "alt": alt,
+                **rates,
+            }
+        )
+
+    expected_digest = _canonical_calibration_digest(record)
+    recorded_digest = record.get("sha256")
+    if not isinstance(recorded_digest, str) or recorded_digest != expected_digest:
+        raise ValueError(
+            "Phasing calibration sha256 mismatch: calibration record does not match its digest"
+        )
+    return {
+        "schema": PHASING_CALIBRATION_SCHEMA,
+        "fallback_policy": PHASING_CALIBRATION_FALLBACK_POLICY,
+        "phasing_error_rate": floor_val,
+        "loci": validated_loci,
+        "sha256": recorded_digest,
+    }
+
+
+def phasing_error_rates_from_metadata(
+    phasing_metadata: Mapping[str, Any],
+    *,
+    effective: bool = True,
+    genomes: Sequence[Any] = (),
+) -> dict[Any, tuple[float, float]]:
+    """Recover per-locus directional phasing error rates from exported ``run_settings["phasing"]``.
+
+    Parameters
+    ----------
+    phasing_metadata : mapping
+        Either ``candidate_set.metadata["run_settings"]["phasing"]`` or a
+        calibration dict directly.
+    effective : bool, optional
+        When True (default), return the effective (floor-applied) directional
+        rates ``(effective_ref_to_alt, effective_alt_to_ref)``. When False,
+        return the raw calibrated directional rates ``(ref_to_alt, alt_to_ref)``.
+    genomes : sequence, optional
+        Optional genome objects keyed by ``reference_name`` for custom
+        references not registered in PyEnsembl.
+
+    Returns
+    -------
+    dict
+        Mapping from reconstructed ``varcode.Variant`` to ``(ref_to_alt, alt_to_ref)``.
+    """
+    if not isinstance(phasing_metadata, Mapping):
+        raise ValueError("phasing_metadata must be a mapping")
+    raw_calibration = (
+        phasing_metadata["locus_error_rates_calibration"]
+        if "locus_error_rates_calibration" in phasing_metadata
+        else phasing_metadata
+    )
+    calibration = validate_phasing_calibration_record(raw_calibration)
+    genomes_by_ref = {
+        getattr(g, "reference_name"): g
+        for g in genomes
+        if g is not None and getattr(g, "reference_name", None)
+    }
+    ra_key = "effective_ref_to_alt" if effective else "ref_to_alt"
+    ar_key = "effective_alt_to_ref" if effective else "alt_to_ref"
+    restored: dict[Any, tuple[float, float]] = {}
+    for entry in calibration["loci"]:
+        ref_name = entry["reference"]
+        genome = genomes_by_ref.get(ref_name, ref_name)
+        kwargs = {"genome": genome} if genome is not None else {}
+        variant = Variant(
+            entry["contig"],
+            entry["start"],
+            entry["ref"],
+            entry["alt"],
+            **kwargs,
+        )
+        restored[variant] = (entry[ra_key], entry[ar_key])
+    return restored
+
+
+def _path_identity(path: Path) -> tuple[Any, ...]:
+    expanded = os.path.expanduser(os.fspath(path))
+    if os.path.exists(expanded):
+        st = os.stat(expanded)
+        return ("inode", st.st_dev, st.st_ino)
+    return ("path", os.path.normcase(os.path.realpath(os.path.abspath(expanded))))
+
+
+def planned_live_export_paths(
+    *,
+    table_path: str | os.PathLike[str] | None = None,
+    rna_candidates_path: str | os.PathLike[str] | None = None,
+    write_rna_candidates_tsv: bool = False,
+    output_varcode_effects: str | os.PathLike[str] | None = None,
+    output_phase_refined_effects: str | os.PathLike[str] | None = None,
+) -> dict[str, Path]:
+    """Compute every concrete destination file path (including derived sidecars) before writing (#1007)."""
+    planned: dict[str, Path] = {}
+    if rna_candidates_path is not None:
+        out_path = Path(os.fspath(rna_candidates_path)).expanduser()
+        extension = out_path.suffix.lower()
+        if extension in (".csv", ".tsv"):
+            planned[f"rna_candidates_{extension[1:]}"] = out_path
+        else:
+            planned["rna_candidates_json"] = out_path
+            if write_rna_candidates_tsv:
+                planned["rna_candidates_tsv"] = rna_candidates_tsv_path(out_path)
+    if table_path is not None and os.fspath(table_path) != "-":
+        planned["table"] = Path(os.fspath(table_path)).expanduser()
+    if output_varcode_effects is not None:
+        planned["varcode_effects_json"] = Path(os.fspath(output_varcode_effects)).expanduser()
+    if output_phase_refined_effects is not None:
+        planned["phase_refined_effects_json"] = Path(
+            os.fspath(output_phase_refined_effects)
+        ).expanduser()
+    return planned
+
+
+def collect_protected_export_inputs(
+    *,
+    variants: Any = None,
+    alignment_file: Any = None,
+    germline_variants: Any = None,
+    sv_variants: Any = None,
+    reference_filename: str | os.PathLike[str] | None = None,
+    normal_bam: str | os.PathLike[str] | None = None,
+    normal_cram_reference: str | os.PathLike[str] | None = None,
+    nc_orf_catalog: Any = None,
+) -> list[Path]:
+    """Collect known existing input files and their sidecar indexes so exports never clobber them."""
+    raw_candidates: list[str] = []
+
+    def add_pathlike(obj: Any) -> None:
+        if obj is None:
+            return
+        if isinstance(obj, (str, os.PathLike)):
+            text = os.fspath(obj)
+            if text:
+                raw_candidates.append(text)
+            return
+        if isinstance(obj, bytes):
+            decoded = obj.decode("utf-8", errors="replace")
+            if decoded:
+                raw_candidates.append(decoded)
+            return
+        if isinstance(obj, (list, tuple, set)):
+            for item in obj:
+                add_pathlike(item)
+            return
+        if hasattr(obj, "sources"):
+            add_pathlike(obj.sources)
+        else:
+            for attr in ("filename", "path", "reference_filename"):
+                val = getattr(obj, attr, None)
+                if val is not None:
+                    add_pathlike(val)
+        libraries = getattr(obj, "libraries", None)
+        if libraries is not None:
+            for lib in libraries:
+                add_pathlike(lib)
+        alignments = getattr(obj, "alignment_files", None)
+        if alignments is not None:
+            for aln in alignments:
+                add_pathlike(aln)
+
+    for source_obj in (
+        variants,
+        alignment_file,
+        germline_variants,
+        sv_variants,
+        reference_filename,
+        normal_bam,
+        normal_cram_reference,
+        nc_orf_catalog,
+    ):
+        add_pathlike(source_obj)
+
+    protected: list[Path] = []
+    seen: set[str] = set()
+    for raw in raw_candidates:
+        expanded = os.path.expanduser(raw)
+        if os.path.isfile(expanded):
+            if expanded not in seen:
+                seen.add(expanded)
+                protected.append(Path(expanded))
+            for idx_path in alignment_index_paths(expanded):
+                if idx_path not in seen:
+                    seen.add(idx_path)
+                    protected.append(Path(idx_path))
+    return protected
+
+
+def validate_live_export_paths(
+    planned_paths: Mapping[str, Path],
+    *,
+    protected_inputs: Sequence[str | os.PathLike[str]] = (),
+) -> None:
+    """Reject colliding output destinations (including derived sidecars) or input overwrites (#1007).
+
+    Parameters
+    ----------
+    planned_paths : mapping of str to Path
+        Complete destination set returned by :func:`planned_live_export_paths`.
+    protected_inputs : sequence of path-like, optional
+        Known input files (and their indexes) that no output may overwrite.
+
+    Raises
+    ------
+    ValueError
+        If any destination is a directory, if two outputs resolve to the same
+        file (via expansion, realpath, symlinks, or hardlinks), or if any
+        output would overwrite a protected input file.
+    """
+    seen_identities: dict[tuple[Any, ...], tuple[str, Path]] = {}
+    expanded_outputs: list[tuple[str, Path, tuple[Any, ...]]] = []
+    for label, raw_path in planned_paths.items():
+        path = Path(os.fspath(raw_path)).expanduser()
+        if path.is_dir():
+            raise ValueError(f"Live export output {label!r} is a directory, not a file: {path}")
+        identity = _path_identity(path)
+        existing = seen_identities.get(identity)
+        if existing is not None:
+            other_label, other_path = existing
+            raise ValueError(
+                f"Live export outputs must be distinct files: "
+                f"{other_label!r} ({other_path}) collides with {label!r} ({path})"
+            )
+        seen_identities[identity] = (label, path)
+        expanded_outputs.append((label, path, identity))
+
+    existing_inputs: list[tuple[Path, tuple[Any, ...], str]] = []
+    for raw_input in protected_inputs:
+        expanded = os.path.expanduser(os.fspath(raw_input))
+        if not os.path.exists(expanded):
+            continue
+        inp_path = Path(expanded)
+        existing_inputs.append(
+            (
+                inp_path,
+                _path_identity(inp_path),
+                os.path.normcase(os.path.realpath(os.path.abspath(expanded))),
+            )
+        )
+
+    for label, out_path, out_ident in expanded_outputs:
+        out_real = os.path.normcase(os.path.realpath(os.path.abspath(os.fspath(out_path))))
+        for inp_path, inp_ident, inp_real in existing_inputs:
+            if out_ident == inp_ident or out_real == inp_real or (
+                os.path.exists(out_path) and os.path.samefile(out_path, inp_path)
+            ):
+                raise ValueError(
+                    f"Live export output {label!r} ({out_path}) would overwrite input file {inp_path}"
+                )
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,6 +536,13 @@ class IsovarRunConfig:
                 MappingProxyType(dict(self.filter_thresholds)),
             )
         object.__setattr__(self, "filter_flags", tuple(self.filter_flags))
+        validate_phasing_rates(self.phasing_error_rate, self.max_p_value_for_phasing)
+        if self.phasing_error_rates is not None:
+            object.__setattr__(
+                self,
+                "phasing_error_rates",
+                MappingProxyType(validate_locus_error_rates(self.phasing_error_rates)),
+            )
         if self.sv_options is not None and not isinstance(self.sv_options, MappingProxyType):
             object.__setattr__(self, "sv_options", MappingProxyType(dict(self.sv_options)))
         if self.dna_annotation_options is not None:
@@ -134,6 +591,10 @@ class IsovarRunConfig:
         catalog_scopes = [
             rna_nc_orf_catalog_scope(self.nc_orf_catalog, genome) for genome in unique_genomes
         ]
+        phasing_calibration = serialize_phasing_calibration(
+            self.phasing_error_rates,
+            phasing_error_rate=self.phasing_error_rate,
+        )
         meta: dict[str, Any] = {
             "retention_policy": self.retention_policy(),
             "protein_sequence_settings": self.protein_sequence_creator.settings(),
@@ -144,7 +605,8 @@ class IsovarRunConfig:
                 "min_shared_fragments_for_phasing": self.min_shared_fragments_for_phasing,
                 "phasing_error_rate": self.phasing_error_rate,
                 "max_p_value_for_phasing": self.max_p_value_for_phasing,
-                "has_calibrated_locus_rates": bool(self.phasing_error_rates),
+                "has_calibrated_locus_rates": bool(phasing_calibration["loci"]),
+                "locus_error_rates_calibration": phasing_calibration,
             },
             "sv_source_profile": self.sv_source_profile,
             "sv_options": dict(self.sv_options) if self.sv_options else {},
@@ -367,6 +829,13 @@ def write_live_exports(
     from .cli.output_args import table_separator_for_path
     from .dataframe_helpers import isovar_results_to_dataframe, sv_review_dataframe
 
+    planned_paths = planned_live_export_paths(
+        table_path=table_path,
+        rna_candidates_path=rna_candidates_path,
+        write_rna_candidates_tsv=write_rna_candidates_tsv,
+    )
+    validate_live_export_paths(planned_paths)
+
     written: dict[str, Path] = {}
     candidate_set: RNACandidateSet | None = None
     dataframe = None
@@ -493,6 +962,25 @@ def run_isovar_with_exports(
     from .sample_manifest import PooledAlignmentFiles, SampleGroup
 
     effective_config = config if config is not None else IsovarRunConfig()
+    planned_paths = planned_live_export_paths(
+        table_path=table_path,
+        rna_candidates_path=rna_candidates_path,
+        write_rna_candidates_tsv=write_rna_candidates_tsv,
+        output_varcode_effects=output_varcode_effects,
+        output_phase_refined_effects=output_phase_refined_effects,
+    )
+    protected_inputs = collect_protected_export_inputs(
+        variants=variants,
+        alignment_file=alignment_file,
+        germline_variants=germline_variants,
+        sv_variants=sv_variants,
+        reference_filename=reference_filename,
+        normal_bam=normal_bam,
+        normal_cram_reference=normal_cram_reference,
+        nc_orf_catalog=effective_config.nc_orf_catalog,
+    )
+    validate_live_export_paths(planned_paths, protected_inputs=protected_inputs)
+
     want_candidates = (
         rna_candidates_path is not None if build_candidate_set is None else bool(build_candidate_set)
     )

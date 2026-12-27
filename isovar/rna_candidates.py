@@ -27,6 +27,8 @@ from copy import deepcopy
 import csv
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
+import math
+from numbers import Real
 from pathlib import Path
 from typing import Any
 
@@ -536,6 +538,104 @@ def recorded_scopes_for_results(results: Sequence[IsovarResult]) -> tuple[set[st
     return recorded_samples, recorded_sources
 
 
+def validate_candidate_set_library_counts(
+    sample_id: str,
+    candidates: Sequence[RNACandidate],
+    metadata: Mapping[str, Any],
+) -> None:
+    """Validate ``metadata["library_counts"]`` sample identity, denominators, and saved RPM/FPM rates (#1009).
+
+    Parameters
+    ----------
+    sample_id : str
+        Expected sample scope of the :class:`RNACandidateSet`.
+    candidates : sequence of RNACandidate
+        Candidates whose saved per-million rates in ``rna_support.extra`` must
+        agree with the stored library denominators.
+    metadata : mapping
+        Candidate-set metadata dictionary. No-op when ``"library_counts"`` is absent.
+
+    Raises
+    ------
+    ValueError
+        If ``metadata["library_counts"]`` is malformed, disagrees with
+        ``sample_id``, has internally contradictory basis/denominators, or
+        disagrees with any candidate's saved primary or aligned per-million rates.
+    """
+    if "library_counts" not in metadata:
+        return
+    raw_counts = metadata["library_counts"]
+    counts = VariantLibraryCounts.from_dict(raw_counts)
+    if counts.sample_id != sample_id:
+        raise ValueError(
+            f"metadata['library_counts'].sample_id {counts.sample_id!r} disagrees with "
+            f"RNACandidateSet.sample_id {sample_id!r}"
+        )
+    if (
+        counts.denominator_basis == "total"
+        and counts.total_reads is not None
+        and counts.reads != counts.total_reads
+    ):
+        raise ValueError(
+            f"metadata['library_counts'].reads ({counts.reads}) disagrees with "
+            f"total_reads ({counts.total_reads}) for denominator_basis='total'"
+        )
+    if (
+        counts.denominator_basis == "total"
+        and counts.total_fragments is not None
+        and counts.fragments != counts.total_fragments
+    ):
+        raise ValueError(
+            f"metadata['library_counts'].fragments ({counts.fragments}) disagrees with "
+            f"total_fragments ({counts.total_fragments}) for denominator_basis='total'"
+        )
+    if (
+        counts.denominator_basis == "aligned"
+        and counts.aligned_reads is not None
+        and counts.reads != counts.aligned_reads
+    ):
+        raise ValueError(
+            f"metadata['library_counts'].reads ({counts.reads}) disagrees with "
+            f"aligned_reads ({counts.aligned_reads}) for denominator_basis='aligned'"
+        )
+    if (
+        counts.denominator_basis == "aligned"
+        and counts.aligned_fragments is not None
+        and counts.fragments != counts.aligned_fragments
+    ):
+        raise ValueError(
+            f"metadata['library_counts'].fragments ({counts.fragments}) disagrees with "
+            f"aligned_fragments ({counts.aligned_fragments}) for denominator_basis='aligned'"
+        )
+
+    for cand in candidates:
+        expected_rates = counts.normalize_counts(
+            reads=cand.rna_support.reads,
+            fragments=cand.rna_support.fragments,
+        )
+        for rate_field, expected in expected_rates.items():
+            if rate_field not in cand.rna_support.extra:
+                continue
+            actual = cand.rna_support.extra[rate_field]
+            if expected is None:
+                if actual is not None:
+                    raise ValueError(
+                        f"RNACandidate {cand.candidate_id!r} rna_support.extra[{rate_field!r}]="
+                        f"{actual!r} is inconsistent with metadata['library_counts'] (expected None)"
+                    )
+                continue
+            if (
+                isinstance(actual, bool)
+                or not isinstance(actual, Real)
+                or not math.isfinite(float(actual))
+                or not math.isclose(float(actual), expected, rel_tol=1e-6, abs_tol=1e-9)
+            ):
+                raise ValueError(
+                    f"RNACandidate {cand.candidate_id!r} rna_support.extra[{rate_field!r}]="
+                    f"{actual!r} disagrees with metadata['library_counts'] expected {expected!r}"
+                )
+
+
 @dataclass(frozen=True)
 class RNACandidateSet:
     """Source-scoped collection of unified :class:`RNACandidate` records.
@@ -612,7 +712,16 @@ class RNACandidateSet:
         object.__setattr__(self, "evidence_sets", evidence_sets)
         object.__setattr__(self, "unresolved", tuple(deepcopy(dict(u)) for u in self.unresolved))
         object.__setattr__(self, "limitations", tuple(dict.fromkeys(self.limitations)))
-        object.__setattr__(self, "metadata", deepcopy(dict(self.metadata)))
+        metadata_copy = deepcopy(dict(self.metadata))
+        validate_candidate_set_library_counts(self.sample_id, candidates, metadata_copy)
+        run_settings = metadata_copy.get("run_settings")
+        if isinstance(run_settings, Mapping):
+            phasing_meta = run_settings.get("phasing")
+            if isinstance(phasing_meta, Mapping) and "locus_error_rates_calibration" in phasing_meta:
+                from .live_export import validate_phasing_calibration_record
+
+                validate_phasing_calibration_record(phasing_meta["locus_error_rates_calibration"])
+        object.__setattr__(self, "metadata", metadata_copy)
 
     def __len__(self) -> int:
         return len(self.candidates)
