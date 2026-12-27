@@ -565,8 +565,19 @@ def refine_germline_singleton_effect(
         if resolver is not None
         else MolecularPhaseResolver(IsovarReadPhasing((result, *context_results)))
     )
+    # Only short-circuit to the single pre-phasing transcript when the caller
+    # explicitly restricted evaluation to that exact single transcript; otherwise
+    # germline phasing can elevate a different overlapping transcript's priority
+    # (e.g. CDKN2A p16 Substitution -> p14ARF PrematureStop, #977).
     reference_transcript = getattr(predicted_effect, "reference_transcript", None)
-    if reference_transcript is not None and extra_orfs is None and annotator is None:
+    if (
+        reference_transcript is not None
+        and extra_orfs is None
+        and annotator is None
+        and transcript_id_whitelist is not None
+        and len(transcript_id_whitelist) == 1
+        and getattr(reference_transcript, "id", None) in transcript_id_whitelist
+    ):
         refine_fn = getattr(predicted_effect, "refine", None)
         if callable(refine_fn):
             return refine_fn(

@@ -214,9 +214,10 @@ def junction_target_intervals(
 ) -> tuple[tuple[int, int], ...]:
     """Return merged 0-based amino-acid intervals spanned by non-terminal junctions.
 
-    A split codon maps to its 1-residue interval ``(k, k + 1)``; an exact
-    inter-codon boundary maps to a zero-width boundary ``(k, k)`` so downstream
-    epitope windows require residues on both sides of the junction.
+    A clean inter-codon boundary maps to a zero-width boundary ``(k, k)`` so
+    downstream epitope windows require residues on both sides of the junction.
+    A split codon or untemplated insertion interval ``[start, end)`` maps to the
+    full affected/inserted amino-acid span ``(lo // 3, (hi + 2) // 3)``.
     Junctions marked ``termination_only=True`` are excluded.
     """
     pairs: set[tuple[int, int]] = set()
@@ -227,15 +228,22 @@ def junction_target_intervals(
         interval = junction.get("query_interval")
         if not isinstance(interval, (list, tuple)) or len(interval) != 2:
             continue
-        for boundary in interval:
-            if type(boundary) is not int:
-                continue
-            offset = boundary - coding_start
-            if 0 < offset < limit:
-                pairs.add((offset // 3, (offset + 2) // 3))
+        raw_start, raw_end = interval
+        if type(raw_start) is not int or type(raw_end) is not int:
+            continue
+        start_off = min(raw_start, raw_end) - coding_start
+        end_off = max(raw_start, raw_end) - coding_start
+        if start_off == end_off:
+            if 0 < start_off < limit:
+                pairs.add((start_off // 3, (start_off + 2) // 3))
+        else:
+            lo = max(0, start_off)
+            hi = min(limit, end_off)
+            if lo < hi:
+                pairs.add((lo // 3, (hi + 2) // 3))
     merged: list[tuple[int, int]] = []
     for low, high in sorted(pairs):
-        if merged and low < merged[-1][1]:
+        if merged and low <= merged[-1][1]:
             merged[-1] = (merged[-1][0], max(high, merged[-1][1]))
         else:
             merged.append((low, high))

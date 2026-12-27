@@ -400,3 +400,87 @@ def test_synthetic_change_after_real_znf141_start(tmp_path, monkeypatch):
         assert product["coding_start"] == 15
         assert product["amino_acids"] == "MAELLTFR"
         assert product["reference_amino_acids"] == "MELLTFR"
+
+
+def test_cpx_egfr_del_inv_trans_contig_and_intragenic_dup(monkeypatch):
+    """#987: DEL/INV internal inversions, trans-contig insertions, and intragenic DUPs are assessed and translated."""
+    from isovar.cpx_rna import compare_cpx_paths, compare_cpx_transcript, cpx_translation
+    from isovar.sv_rna_collection import SVSearchBudget
+    from isovar import sv_rna_reconciliation
+
+    genome = EnsemblRelease(87)
+    tx = genome.transcript_by_id("ENST00000275493")  # GRCh38 EGFR-001 (chr7, + strand)
+    cdna = tx.sequence
+    cdna_by_id = {tx.id: cdna}
+
+    # Pick three coding exons of EGFR-001: exon 3 (index 2), exon 4 (index 3), exon 5 (index 4).
+    e3, e4, e5 = tx.exons[2], tx.exons[3], tx.exons[4]
+    e3_start = tx.spliced_offset(e3.start)
+    e3_end = tx.spliced_offset(e3.end) + 1
+    e4_start = tx.spliced_offset(e4.start)
+    e5_start = tx.spliced_offset(e5.start)
+
+    seg_e3 = cdna[e3_start:e3_start + 30].upper()
+    seg_e4_inv = reverse_complement_dna(cdna[e4_start:e4_start + 30].upper())
+    seg_e5 = cdna[e5_start:e5_start + 30].upper()
+
+    # (a) DEL/INV: exon 3 (+) -> inverted exon 4 (-) -> exon 5 (+)
+    del_inv_seq = seg_e3 + seg_e4_inv + seg_e5
+    del_inv_blocks = [
+        [0, 30, "7", e3.start - 1, e3.start - 1 + 30, "+"],
+        [30, 60, "7", e4.start - 1, e4.start - 1 + 30, "-"],
+        [60, 90, "7", e5.start - 1, e5.start - 1 + 30, "+"],
+    ]
+    assert compare_cpx_transcript(del_inv_seq, del_inv_blocks, tx, "7", cdna_by_id) == "sequence_difference"
+    del_inv_tx = cpx_translation({"sequence": del_inv_seq, "blocks": del_inv_blocks}, tx, cdna)
+    assert del_inv_tx is not None
+    assert del_inv_tx["amino_acids"] != del_inv_tx["reference_amino_acids"]
+
+    # (b) Trans-contig insertion: exon 3 (chr7 +) -> foreign chr2 segment (+) -> exon 5 (chr7 +)
+    foreign_seq = "GCTGCTGCTGCTGCTGCTGCTGCTGCTGCT"
+    trans_seq = seg_e3 + foreign_seq + seg_e5
+    trans_blocks = [
+        [0, 30, "chr7", e3.start - 1, e3.start - 1 + 30, "+"],
+        [30, 60, "2", 100000, 100030, "+"],
+        [60, 90, "chr7", e5.start - 1, e5.start - 1 + 30, "+"],
+    ]
+    assert compare_cpx_transcript(trans_seq, trans_blocks, tx, "chr7", cdna_by_id) == "sequence_difference"
+    trans_tx = cpx_translation({"sequence": trans_seq, "blocks": trans_blocks}, tx, cdna)
+    assert trans_tx is not None
+    assert trans_tx["amino_acids"] != trans_tx["reference_amino_acids"]
+
+    # Verify annotate_cpx_paths normalizes host "chr7" -> "7" while preserving foreign contig "2".
+    trans_path = {
+        "sequence": trans_seq,
+        "blocks": trans_blocks,
+        "transcript_ids": [tx.id],
+        "spanning_fragments": 3,
+    }
+    captured_positions = []
+    orig_peptide_report = sv_rna_reconciliation.peptide_report
+
+    def spy_peptide_report(panel, seq, positions, candidate, lengths):
+        captured_positions.append(positions)
+        return orig_peptide_report(panel, seq, positions, candidate, lengths)
+
+    monkeypatch.setattr(sv_rna_reconciliation, "peptide_report", spy_peptide_report)
+    compare_cpx_paths([trans_path], {"+": {tx.id: tx}}, "chr7", SVSearchBudget(100))
+    assert trans_path["reference_status"] == "no_sequence_match"
+    assert trans_path["protein_status"] == "partial_candidate"
+    assert captured_positions
+    assert {p[0] for p in captured_positions[0][:30] if p is not None} == {"7"}
+    assert {p[0] for p in captured_positions[0][30:60] if p is not None} == {"2"}
+    assert {p[0] for p in captured_positions[0][60:90] if p is not None} == {"7"}
+
+    # (c) Intragenic tandem DUP: exon 5 (+) revisiting earlier exon 3 (+)
+    dup_seq = seg_e5 + seg_e3
+    dup_blocks = [
+        [0, 30, "7", e5.start - 1, e5.start - 1 + 30, "+"],
+        [30, 60, "7", e3.start - 1, e3.start - 1 + 30, "+"],
+    ]
+    assert e3_end < e5_start
+    assert compare_cpx_transcript(dup_seq, dup_blocks, tx, "7", cdna_by_id) == "sequence_difference"
+    dup_tx = cpx_translation({"sequence": dup_seq, "blocks": dup_blocks}, tx, cdna)
+    assert dup_tx is not None
+    assert dup_tx["reference_amino_acids"]
+    assert dup_tx["amino_acids"] != dup_tx["reference_amino_acids"]
