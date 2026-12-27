@@ -32,6 +32,7 @@ from varcode import (
     DNAAnnotation,
     Variant,
 )
+from varcode.structural_variant import StructuralVariant
 
 from .cli.validation import alignment_index_paths
 from .default_parameters import (
@@ -324,12 +325,60 @@ def phasing_error_rates_from_metadata(
     return restored
 
 
+_NON_PATH_VARIANT_TYPES = (Variant, StructuralVariant)
+
+
 def _path_identity(path: Path) -> tuple[Any, ...]:
     expanded = os.path.expanduser(os.fspath(path))
     if os.path.exists(expanded):
         st = os.stat(expanded)
         return ("inode", st.st_dev, st.st_ino)
     return ("path", os.path.normcase(os.path.realpath(os.path.abspath(expanded))))
+
+
+def resolve_effective_sample_id(
+    sample_id: str | None,
+    *,
+    alignment_file: Any = None,
+    library_counts: Any = None,
+) -> tuple[str | None, str]:
+    """Resolve ``(explicit_or_inferred_sample_id, effective_sample_id)`` consistently."""
+    resolved = sample_id.strip() if isinstance(sample_id, str) and sample_id.strip() else sample_id
+    if resolved is None:
+        from .sample_manifest import PooledAlignmentFiles, SampleGroup
+
+        if isinstance(alignment_file, (SampleGroup, PooledAlignmentFiles)):
+            resolved = alignment_file.sample_id
+        elif library_counts is not None:
+            resolved = library_counts.sample_id
+    return resolved, (resolved or "sample")
+
+
+def expand_sample_template_paths(
+    value: Any,
+    sample_ids: Sequence[str] | None = None,
+) -> list[Any]:
+    """Expand ``{sample_id}`` templates across one or more sample identifiers while preserving originals."""
+    if value is None:
+        return []
+    if isinstance(value, (str, os.PathLike)):
+        raw = os.path.expanduser(os.fspath(value))
+        results: list[Any] = [raw]
+        if "{sample_id}" in raw and sample_ids:
+            for sid in sample_ids:
+                results.append(raw.replace("{sample_id}", str(sid)))
+        return results
+    if isinstance(value, (list, tuple, set)):
+        expanded: list[Any] = []
+        for item in value:
+            expanded.extend(expand_sample_template_paths(item, sample_ids))
+        return expanded
+    if isinstance(value, Mapping):
+        expanded = []
+        for item in value.values():
+            expanded.extend(expand_sample_template_paths(item, sample_ids))
+        return expanded
+    return [value]
 
 
 def planned_live_export_paths(
@@ -372,12 +421,14 @@ def collect_protected_export_inputs(
     normal_bam: Any = None,
     normal_cram_reference: Any = None,
     nc_orf_catalog: Any = None,
+    sample_ids: Sequence[str] | None = None,
+    extra_inputs: Any = None,
 ) -> list[Path]:
     """Collect known existing input files and their sidecar indexes so exports never clobber them."""
     raw_candidates: list[str] = []
 
     def add_pathlike(obj: Any) -> None:
-        if obj is None:
+        if obj is None or isinstance(obj, _NON_PATH_VARIANT_TYPES):
             return
         if isinstance(obj, (str, os.PathLike)):
             text = os.fspath(obj)
@@ -391,16 +442,18 @@ def collect_protected_export_inputs(
             return
         if isinstance(obj, (list, tuple, set)):
             for item in obj:
-                add_pathlike(item)
+                if not isinstance(item, _NON_PATH_VARIANT_TYPES):
+                    add_pathlike(item)
             return
         if isinstance(obj, Mapping):
             for item in obj.values():
-                add_pathlike(item)
+                if not isinstance(item, _NON_PATH_VARIANT_TYPES):
+                    add_pathlike(item)
             return
         if hasattr(obj, "sources"):
             add_pathlike(obj.sources)
         else:
-            for attr in ("filename", "path", "reference_filename"):
+            for attr in ("filename", "path", "reference_filename", "source_path"):
                 val = getattr(obj, attr, None)
                 if val is not None:
                     add_pathlike(val)
@@ -420,15 +473,19 @@ def collect_protected_export_inputs(
             for aln in alignments:
                 add_pathlike(aln)
 
+    expanded_normal_bam = expand_sample_template_paths(normal_bam, sample_ids)
+    expanded_normal_cram = expand_sample_template_paths(normal_cram_reference, sample_ids)
+
     for source_obj in (
         variants,
         alignment_file,
         germline_variants,
         sv_variants,
         reference_filename,
-        normal_bam,
-        normal_cram_reference,
+        expanded_normal_bam,
+        expanded_normal_cram,
         nc_orf_catalog,
+        extra_inputs,
     ):
         add_pathlike(source_obj)
 
@@ -485,29 +542,84 @@ def validate_live_export_paths(
         seen_identities[identity] = (label, path)
         expanded_outputs.append((label, path, identity))
 
-    existing_inputs: list[tuple[Path, tuple[Any, ...], str]] = []
+    if not expanded_outputs or not protected_inputs:
+        return
+
+    input_by_identity: dict[tuple[Any, ...], Path] = {}
+    input_by_realpath: dict[str, Path] = {}
     for raw_input in protected_inputs:
         expanded = os.path.expanduser(os.fspath(raw_input))
         if not os.path.exists(expanded):
             continue
         inp_path = Path(expanded)
-        existing_inputs.append(
-            (
-                inp_path,
-                _path_identity(inp_path),
-                os.path.normcase(os.path.realpath(os.path.abspath(expanded))),
-            )
+        input_by_identity.setdefault(_path_identity(inp_path), inp_path)
+        input_by_realpath.setdefault(
+            os.path.normcase(os.path.realpath(os.path.abspath(expanded))),
+            inp_path,
         )
 
     for label, out_path, out_ident in expanded_outputs:
-        out_real = os.path.normcase(os.path.realpath(os.path.abspath(os.fspath(out_path))))
-        for inp_path, inp_ident, inp_real in existing_inputs:
-            if out_ident == inp_ident or out_real == inp_real or (
-                os.path.exists(out_path) and os.path.samefile(out_path, inp_path)
-            ):
-                raise ValueError(
-                    f"Live export output {label!r} ({out_path}) would overwrite input file {inp_path}"
-                )
+        clobbered = input_by_identity.get(out_ident)
+        if clobbered is None:
+            out_real = os.path.normcase(os.path.realpath(os.path.abspath(os.fspath(out_path))))
+            clobbered = input_by_realpath.get(out_real)
+        if clobbered is not None:
+            raise ValueError(
+                f"Live export output {label!r} ({out_path}) would overwrite input file {clobbered}"
+            )
+
+
+@dataclass(frozen=True, slots=True)
+class ExportOutputPlan:
+    """Validated, immutable plan mapping planned outputs against protected inputs.
+
+    Validates all output collisions and input-overwrite guards on construction
+    in ``O(O + I)`` time so run entry points enforce I/O safety before parsing
+    VCFs, mutating local input bindings, or writing any artifact.
+    """
+
+    outputs: Mapping[str, Path]
+    protected_inputs: tuple[Path, ...] = ()
+
+    def __post_init__(self) -> None:
+        frozen_outputs = MappingProxyType(dict(self.outputs))
+        frozen_inputs = tuple(self.protected_inputs)
+        object.__setattr__(self, "outputs", frozen_outputs)
+        object.__setattr__(self, "protected_inputs", frozen_inputs)
+        validate_live_export_paths(frozen_outputs, protected_inputs=frozen_inputs)
+
+    @classmethod
+    def for_run(
+        cls,
+        outputs: Mapping[str, Path],
+        *,
+        variants: Any = None,
+        alignment_file: Any = None,
+        germline_variants: Any = None,
+        sv_variants: Any = None,
+        reference_filename: Any = None,
+        normal_bam: Any = None,
+        normal_cram_reference: Any = None,
+        nc_orf_catalog: Any = None,
+        sample_ids: Sequence[str] | None = None,
+        extra_inputs: Any = None,
+    ) -> "ExportOutputPlan":
+        """Build and immediately validate an output plan from raw run inputs."""
+        if not outputs:
+            return cls(outputs={}, protected_inputs=())
+        protected = collect_protected_export_inputs(
+            variants=variants,
+            alignment_file=alignment_file,
+            germline_variants=germline_variants,
+            sv_variants=sv_variants,
+            reference_filename=reference_filename,
+            normal_bam=normal_bam,
+            normal_cram_reference=normal_cram_reference,
+            nc_orf_catalog=nc_orf_catalog,
+            sample_ids=sample_ids,
+            extra_inputs=extra_inputs,
+        )
+        return cls(outputs=outputs, protected_inputs=tuple(protected))
 
 
 @dataclass(frozen=True, slots=True)
@@ -968,9 +1080,16 @@ def run_isovar_with_exports(
         ``DataFrame``, optional ``DNAAnnotation`` objects, and written paths.
     """
     from .main import execute_isovar_run
-    from .sample_manifest import PooledAlignmentFiles, SampleGroup
 
     effective_config = config if config is not None else IsovarRunConfig()
+
+    resolved_sample, effective_sample = resolve_effective_sample_id(
+        sample_id,
+        alignment_file=alignment_file,
+        library_counts=library_counts,
+    )
+    effective_source = _default_source_label(alignment_file, source)
+
     planned_paths = planned_live_export_paths(
         table_path=table_path,
         rna_candidates_path=rna_candidates_path,
@@ -978,7 +1097,8 @@ def run_isovar_with_exports(
         output_varcode_effects=output_varcode_effects,
         output_phase_refined_effects=output_phase_refined_effects,
     )
-    protected_inputs = collect_protected_export_inputs(
+    ExportOutputPlan.for_run(
+        planned_paths,
         variants=variants,
         alignment_file=alignment_file,
         germline_variants=germline_variants,
@@ -987,8 +1107,8 @@ def run_isovar_with_exports(
         normal_bam=normal_bam,
         normal_cram_reference=normal_cram_reference,
         nc_orf_catalog=effective_config.nc_orf_catalog,
+        sample_ids=(effective_sample,),
     )
-    validate_live_export_paths(planned_paths, protected_inputs=protected_inputs)
 
     want_candidates = (
         rna_candidates_path is not None if build_candidate_set is None else bool(build_candidate_set)
@@ -996,14 +1116,6 @@ def run_isovar_with_exports(
     effective_retain_assessment = (
         want_candidates if retain_rna_assessment is None else bool(retain_rna_assessment)
     )
-
-    resolved_sample = sample_id
-    if resolved_sample is None and isinstance(alignment_file, (SampleGroup, PooledAlignmentFiles)):
-        resolved_sample = alignment_file.sample_id
-    if resolved_sample is None and library_counts is not None:
-        resolved_sample = library_counts.sample_id
-    effective_sample = resolved_sample or "sample"
-    effective_source = _default_source_label(alignment_file, source)
 
     results, dna_annotation, phase_refined_annotation = execute_isovar_run(
         variants=variants,

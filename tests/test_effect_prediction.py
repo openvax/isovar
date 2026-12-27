@@ -124,3 +124,181 @@ def test_refine_germline_singleton_effect_catches_cross_transcript_priority_shif
     )
     assert isinstance(refined_multi, PrematureStop)
     assert refined_multi.transcript.id == "ENST00000579755"
+
+
+def test_mixed_whitelist_cis_cluster_preserves_fallback_transcript():
+    """#1021: Mixed-whitelist cis cluster preserves non-whitelisted fallback transcript for non-whitelisted partner."""
+    from varcode import VariantCollection
+    from varcode.effects import Intergenic
+    from varcode.phasing import MolecularPhaseResolver
+    from isovar.effect_prediction import refine_somatic_cluster_effects, top_varcode_effect
+
+    # CDKN2A: v1 overlaps both ENST00000304494 (p16) and ENST00000579755 (p14ARF);
+    # pick a second variant v2 on ENST00000579755 (exon 1beta) that does NOT overlap ENST00000304494.
+    t_whitelisted = grch38.transcript_by_id("ENST00000304494")
+    t_fallback = grch38.transcript_by_id("ENST00000579755")
+    v1 = Variant("9", 21971015, "A", "T", grch38)
+    assert t_whitelisted.id in {t.id for t in v1.transcripts}
+    assert t_fallback.id in {t.id for t in v1.transcripts}
+
+    # Find an exonic position unique to t_fallback (outside t_whitelisted).
+    fb_exon = next(
+        ex for ex in t_fallback.exons
+        if ex.end < t_whitelisted.start or ex.start > t_whitelisted.end
+    )
+    v2_pos = (fb_exon.start + fb_exon.end) // 2
+    ref_base = t_fallback.sequence[0]
+    # Use genomic position directly via varcode Variant with reference base matching t_fallback exon.
+    # On '-' strand, determine base from transcript sequence offset.
+    offset = 0
+    for ex in t_fallback.exons:
+        if ex == fb_exon:
+            break
+        offset += ex.end - ex.start + 1
+    ex_offset = (fb_exon.end - v2_pos) if t_fallback.strand == "-" else (v2_pos - fb_exon.start)
+    tx_base = t_fallback.sequence[offset + ex_offset]
+    comp = {"A": "T", "T": "A", "C": "G", "G": "C"}
+    ref_base = comp[tx_base] if t_fallback.strand == "-" else tx_base
+    alt_base = "G" if ref_base != "G" else "A"
+    v2 = Variant("9", v2_pos, ref_base, alt_base, grch38)
+    assert t_whitelisted.id not in {t.id for t in v2.transcripts}
+    assert t_fallback.id in {t.id for t in v2.transcripts}
+
+    wl = {t_whitelisted.id}
+    pre_v1 = top_varcode_effect(v1, transcript_id_whitelist=wl)
+    pre_v2 = top_varcode_effect(v2, transcript_id_whitelist=wl)
+    assert pre_v1.transcript.id == t_whitelisted.id
+    assert pre_v2.transcript is not None and pre_v2.transcript.id != t_whitelisted.id
+
+    class _CisPairSource:
+        def has_evidence(self, variant):
+            return variant in (v1, v2)
+
+        def in_cis(self, a, b, transcript=None):
+            return {a, b} == {v1, v2}
+
+        def partners_in_cis(self, variant):
+            return (v2,) if variant == v1 else (v1,) if variant == v2 else ()
+
+    r1 = SimpleNamespace(variant=v1, predicted_effect=pre_v1)
+    r2 = SimpleNamespace(variant=v2, predicted_effect=pre_v2)
+    refined = refine_somatic_cluster_effects(
+        [r1, r2],
+        transcript_id_whitelist=wl,
+        resolver=MolecularPhaseResolver(_CisPairSource()),
+    )
+    assert refined[v1].transcript.id == t_whitelisted.id
+    # v2 MUST retain its coding/transcript fallback effect rather than being stripped to Intergenic!
+    assert not isinstance(refined[v2], Intergenic)
+    assert refined[v2].transcript is not None
+    expected_v2 = VariantCollection([v1, v2]).effects(
+        phase_resolver=MolecularPhaseResolver(_CisPairSource()),
+        collapse_cis=True,
+    )
+    assert refined[v2].transcript.id in {
+        e.transcript.id for e in expected_v2 if getattr(e, "transcript", None) is not None
+    }
+
+
+def test_plan_phasing_refinement_skips_undecided_germline_singletons_and_avoids_set_materialization(monkeypatch):
+    """#1023: Undecided germline singletons are skipped and GermlineContext is queried via variants_in_window."""
+    from varcode import VariantCollection
+    from varcode.germline import GermlineContext
+    import isovar.effect_prediction as ep
+    from isovar.effect_prediction import (
+        plan_phasing_refinement_tasks,
+        refine_germline_singleton_effect,
+    )
+    from isovar.read_evidence import ReadEvidence
+    from isovar.allele_read import AlleleRead
+
+    v_som = Variant("9", 21971015, "A", "T", grch38)
+    v_germ = Variant("9", 21971017, "G", "A", grch38)
+
+    class _NoIterGermlineContext(GermlineContext):
+        def __iter__(self):
+            raise AssertionError("plan_phasing_refinement_tasks must not materialize set(germline)")
+
+    gctx = _NoIterGermlineContext.from_variants([v_germ])
+    pre_eff = VariantCollection([v_som]).effects(germline=gctx).top_priority_effect()
+
+    # Single covering fragment < min_shared_fragments_for_phasing=2 -> in_cis is None -> skipped!
+    one_read_som = AlleleRead(
+        prefix="AAA", allele="T", suffix="GGG", name="r1",
+        source_alignments=((("RG1", "r1", 0), (0, 100, "7M", False)),),
+    )
+    one_read_germ = AlleleRead(
+        prefix="AAA", allele="A", suffix="GGG", name="r1",
+        source_alignments=((("RG1", "r1", 0), (0, 100, "7M", False)),),
+    )
+    undecided = SimpleNamespace(
+        variant=v_som,
+        predicted_effect=pre_eff,
+        alt_reads=(one_read_som,),
+        ref_reads=(),
+        other_reads=(),
+        num_alt_fragments=1,
+        phased_variants_in_supporting_reads=set(),
+        co_somatic_variants_in_top_protein_sequence=set(),
+        germline_read_evidence={
+            v_germ: ReadEvidence(v_germ.start, v_germ.ref, v_germ.alt, [], [one_read_germ], [])
+        },
+        germline_variants_in_top_protein_sequence=set(),
+        phasing_settings={"min_shared_fragments_for_phasing": 2},
+    )
+    clusters, singletons = plan_phasing_refinement_tasks([undecided], germline=gctx)
+    assert clusters == []
+    assert singletons == []
+
+    # With 2 shared fragments (in_cis=True), it IS scheduled without iterating GermlineContext.
+    r2_som = AlleleRead(
+        prefix="AAA", allele="T", suffix="GGG", name="r2",
+        source_alignments=((("RG1", "r2", 0), (0, 100, "7M", False)),),
+    )
+    r2_germ = AlleleRead(
+        prefix="AAA", allele="A", suffix="GGG", name="r2",
+        source_alignments=((("RG1", "r2", 0), (0, 100, "7M", False)),),
+    )
+    decided = SimpleNamespace(
+        **{
+            **vars(undecided),
+            "alt_reads": (one_read_som, r2_som),
+            "num_alt_fragments": 2,
+            "germline_read_evidence": {
+                v_germ: ReadEvidence(v_germ.start, v_germ.ref, v_germ.alt, [], [one_read_germ, r2_germ], [])
+            },
+        }
+    )
+    clusters2, singletons2 = plan_phasing_refinement_tasks([decided], germline=gctx)
+    assert clusters2 == []
+    assert len(singletons2) == 1
+
+    # Single-transcript variant with transcript_id_whitelist=None uses refine() fast path.
+    single_tx = grch38.transcript_by_id("ENST00000579755")
+    refine_calls = []
+
+    class _SingleTxVariant:
+        transcripts = (single_tx,)
+
+    class _SingleTxEffect:
+        reference_transcript = single_tx
+        transcript = single_tx
+
+        def refine(self, *, phase_resolver=None, germline=None):
+            refine_calls.append((phase_resolver, germline))
+            return "refined_fast_path"
+
+    monkeypatch.setattr(
+        ep.VariantCollection,
+        "effects",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should use single-transcript refine()")),
+    )
+    res_single = SimpleNamespace(variant=_SingleTxVariant(), predicted_effect=_SingleTxEffect())
+    refined_single = refine_germline_singleton_effect(
+        res_single,
+        transcript_id_whitelist=None,
+        germline=gctx,
+        resolver=SimpleNamespace(in_cis=lambda *a, **kw: True, has_evidence=lambda *a: True, phased_partners=lambda *a: ()),
+    )
+    assert refined_single == "refined_fast_path"
+    assert len(refine_calls) == 1

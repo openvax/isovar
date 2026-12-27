@@ -27,7 +27,7 @@ from collections import OrderedDict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 import csv
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 import json
 import os
@@ -593,6 +593,7 @@ class SampleManifest:
     """
 
     samples: tuple[SampleGroup, ...]
+    source_path: Path | None = field(default=None, compare=False, hash=False, repr=False)
 
     def __post_init__(self):
         groups = tuple(self.samples)
@@ -761,14 +762,17 @@ class SampleManifest:
         - Optional: ``library_id`` (defaults to a unique stem per sample) and
           ``reference`` / ``reference_name``
         """
-        manifest_path = Path(path)
+        manifest_path = Path(path).expanduser()
         if not manifest_path.is_file():
             raise FileNotFoundError(f"Sample manifest not found: {manifest_path}")
         base_dir = manifest_path.parent
         suffix = manifest_path.suffix.lower()
         if suffix == ".json":
-            return cls._load_json(manifest_path, base_dir)
-        return cls._load_delimited(manifest_path, base_dir)
+            loaded = cls._load_json(manifest_path, base_dir)
+        else:
+            loaded = cls._load_delimited(manifest_path, base_dir)
+        object.__setattr__(loaded, "source_path", manifest_path)
+        return loaded
 
     @classmethod
     def _load_json(cls, manifest_path: Path, base_dir: Path) -> "SampleManifest":
@@ -1138,9 +1142,13 @@ def run_isovar_samples(
     from .main import run_isovar
     from .variant_library_counts import VariantLibraryCounts
 
+    raw_manifest_path: Path | None = None
     if isinstance(manifest, (str, os.PathLike)):
-        manifest = SampleManifest.load(manifest)
-    elif not isinstance(manifest, SampleManifest):
+        raw_manifest_path = Path(os.fspath(manifest)).expanduser()
+        manifest = SampleManifest.load(raw_manifest_path)
+    elif isinstance(manifest, SampleManifest):
+        raw_manifest_path = manifest.source_path
+    else:
         raise TypeError(f"Expected SampleManifest or path, got {type(manifest).__name__}")
 
     kwargs = dict(run_isovar_kwargs)
@@ -1266,7 +1274,7 @@ def run_isovar_samples(
     if output_varcode_effects is not None:
         planned_dna["varcode_effects"] = Path(os.fspath(output_varcode_effects)).expanduser()
     if planned_dna:
-        from .live_export import collect_protected_export_inputs, validate_live_export_paths
+        from .live_export import ExportOutputPlan
 
         resolved_normal_bams = [
             ctrl["normal_bam"]
@@ -1278,7 +1286,8 @@ def run_isovar_samples(
             for ctrl in controls.values()
             if ctrl.get("normal_cram_reference") is not None
         ]
-        protected_inputs = collect_protected_export_inputs(
+        ExportOutputPlan.for_run(
+            planned_dna,
             variants=variants,
             alignment_file=manifest,
             germline_variants=kwargs.get("germline_variants"),
@@ -1287,8 +1296,9 @@ def run_isovar_samples(
             normal_bam=[normal_bam, *resolved_normal_bams],
             normal_cram_reference=[normal_cram_reference, *resolved_normal_refs],
             nc_orf_catalog=kwargs.get("nc_orf_catalog"),
+            sample_ids=manifest.sample_ids,
+            extra_inputs=raw_manifest_path,
         )
-        validate_live_export_paths(planned_dna, protected_inputs=protected_inputs)
     if output_varcode_effects is not None and kwargs.get("dna_annotation") is None:
         from varcode import DEFAULT_GERMLINE_OVERLAP, DEFAULT_GERMLINE_WINDOW_BP, load_vcf
 

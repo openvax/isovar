@@ -207,7 +207,26 @@ def _read_genomic_positions(read):
     return mapping
 
 
-def _slice_allele_read(read, start, end):
+def _prune_sliced_splice_junctions(orig_blocks, splice_junctions, sliced_blocks):
+    """Prune an already-validated AlleleRead's splice junctions after slicing (#990, #1029)."""
+    if not orig_blocks:
+        return splice_junctions
+    if not splice_junctions or len(sliced_blocks) < 2:
+        return ()
+    # If every original alignment block survived slicing, every adjacent block
+    # gap (and thus every previously validated splice junction) is intact.
+    if len(sliced_blocks) == len(orig_blocks):
+        return splice_junctions
+    r_lo = sliced_blocks[0][2]
+    r_hi = sliced_blocks[-1][3]
+    return tuple(
+        junction
+        for junction in splice_junctions
+        if r_lo < junction[0] and junction[1] < r_hi
+    )
+
+
+def _slice_allele_read(read, start, end, *, sliced_blocks=None):
     """Return ``read`` sliced to ``[start, end)``, or the exact object if unchanged."""
     if start == 0 and end == len(read):
         return read
@@ -216,13 +235,12 @@ def _slice_allele_read(read, start, end):
     p_keep = plen - start
     s_keep = end - (plen + alen)
     qualities = _raw_quality_scores(read)
-    sliced_blocks = AlleleRead._slice_reference_blocks(
-        read.reference_blocks, start, end
-    )
-    sliced_junctions = (
-        AlleleRead.filter_splice_junctions(read.splice_junctions, sliced_blocks)
-        if read.reference_blocks
-        else read.splice_junctions
+    if sliced_blocks is None:
+        sliced_blocks = AlleleRead._slice_reference_blocks(
+            read.reference_blocks, start, end
+        )
+    sliced_junctions = _prune_sliced_splice_junctions(
+        read.reference_blocks, read.splice_junctions, sliced_blocks
     )
     return AlleleRead(
         prefix=read.prefix[start:] if p_keep else "",
@@ -384,14 +402,17 @@ def _trim_back_dangling_indel(
     Annotated introns (``ref_gap >= 20``) are never pulled back.
     """
     if not reference_blocks:
-        return start, end
+        return start, end, ()
     sliced = AlleleRead._slice_reference_blocks(reference_blocks, start, end)
     if not sliced:
-        return start, end
+        return start, end, ()
+    lo = 0
+    hi = len(sliced)
+    orig_start = start
     if trim_right:
-        while len(sliced) >= 2:
-            b_prev, b_last = sliced[-2], sliced[-1]
-            if start + b_prev[1] < plen + alen:
+        while hi - lo >= 2:
+            b_prev, b_last = sliced[hi - 2], sliced[hi - 1]
+            if orig_start + b_prev[1] < plen + alen:
                 break
             q_gap = b_last[0] - b_prev[1]
             r_gap = b_last[2] - b_prev[3]
@@ -399,16 +420,20 @@ def _trim_back_dangling_indel(
             if (block_len <= _DANGLING_INDEL_MAX_TAIL
                     and ((q_gap > 0 and r_gap < _DANGLING_INDEL_MAX_REF_GAP)
                          or (0 < r_gap < _DANGLING_INDEL_MAX_REF_GAP))):
-                end = start + b_prev[1]
-                sliced = sliced[:-1]
+                end = orig_start + b_prev[1]
+                hi -= 1
             else:
                 break
-        if sliced and start + sliced[-1][1] < end and start + sliced[-1][1] >= plen + alen:
-            end = start + sliced[-1][1]
+        if (
+            hi > lo
+            and orig_start + sliced[hi - 1][1] < end
+            and orig_start + sliced[hi - 1][1] >= plen + alen
+        ):
+            end = orig_start + sliced[hi - 1][1]
     if trim_left:
-        while len(sliced) >= 2:
-            b_first, b_next = sliced[0], sliced[1]
-            if start + b_next[0] > plen:
+        while hi - lo >= 2:
+            b_first, b_next = sliced[lo], sliced[lo + 1]
+            if orig_start + b_next[0] > plen:
                 break
             q_gap = b_next[0] - b_first[1]
             r_gap = b_next[2] - b_first[3]
@@ -416,18 +441,27 @@ def _trim_back_dangling_indel(
             if (block_len <= _DANGLING_INDEL_MAX_TAIL
                     and ((q_gap > 0 and r_gap < _DANGLING_INDEL_MAX_REF_GAP)
                          or (0 < r_gap < _DANGLING_INDEL_MAX_REF_GAP))):
-                new_start = start + b_next[0]
-                shift = new_start - start
-                start = new_start
-                sliced = tuple(
-                    (qs - shift, qe - shift, rs, re)
-                    for qs, qe, rs, re in sliced[1:]
-                )
+                start = orig_start + b_next[0]
+                lo += 1
             else:
                 break
-        if sliced and sliced[0][0] > 0 and start + sliced[0][0] <= plen:
-            start = start + sliced[0][0]
-    return start, end
+        if (
+            hi > lo
+            and sliced[lo][0] > start - orig_start
+            and orig_start + sliced[lo][0] <= plen
+        ):
+            start = orig_start + sliced[lo][0]
+    shift = start - orig_start
+    if shift:
+        final_blocks = tuple(
+            (qs - shift, qe - shift, rs, re)
+            for qs, qe, rs, re in sliced[lo:hi]
+        )
+    elif lo != 0 or hi != len(sliced):
+        final_blocks = sliced[lo:hi]
+    else:
+        final_blocks = sliced
+    return start, end, final_blocks
 
 
 def trim_low_quality_flanks(allele_reads, min_flank_base_quality):
@@ -605,7 +639,7 @@ def trim_low_quality_flanks(allele_reads, min_flank_base_quality):
         if start == 0 and end == seq_len:
             trimmed.append(read)
             continue
-        start, end = _trim_back_dangling_indel(
+        start, end, sliced_blocks = _trim_back_dangling_indel(
             blocks,
             start,
             end,
@@ -619,7 +653,7 @@ def trim_low_quality_flanks(allele_reads, min_flank_base_quality):
         if p_keep == 0 and s_keep == 0 and (plen > 0 or slen > 0):
             trimmed.append(read)
             continue
-        trimmed.append(_slice_allele_read(read, start, end))
+        trimmed.append(_slice_allele_read(read, start, end, sliced_blocks=sliced_blocks))
     return trimmed
 
 

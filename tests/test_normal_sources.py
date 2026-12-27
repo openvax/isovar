@@ -212,3 +212,86 @@ def test_manifest_schema_error_names_expected_and_received(tmp_path):
     manifest.write_text(json.dumps(dict(schema="isovar.normal_evidence.v1")))
     with pytest.raises(ValueError, match="'isovar.normal_evidence.v1'.*expected 'isovar.normal_manifest.v1'"):
         run_normal_evidence_manifest(manifest, output)
+
+
+def test_lowercase_background_variants_preserved_and_indexed_fetch_deduplicates_spanning_records(tmp_path):
+    """#1019 & #1028: Lowercase germline alleles enter background_variants; territory uses indexed fetch with boundary dedup."""
+    import pysam
+    from pathlib import Path
+    from isovar.genomic_intervals import GenomicIntervalIndex
+    from isovar.normal_sources import iter_territory_records
+
+    vcf_path = tmp_path / "bg.vcf"
+    vcf_path.write_text(
+        "\n".join([
+            "##fileformat=VCFv4.2",
+            "##contig=<ID=chr1,length=500>",
+            '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">',
+            '##FORMAT=<ID=DP,Number=1,Type=Integer,Description="Depth">',
+            '##FORMAT=<ID=GQ,Number=1,Type=Integer,Description="Genotype quality">',
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tNORMAL",
+            # Soft-masked lowercase SNV inside interval 1.
+            "chr1\t105\t.\ta\tg\t.\tPASS\t.\tGT:DP:GQ\t0/1:20:40",
+            # Multi-base deletion [107, 117) spanning gap between [100, 110) and [114, 125).
+            "chr1\t108\t.\tACGTACGTAC\tA\t.\tPASS\t.\tGT:DP:GQ\t0/1:20:40",
+            # Two distinct split-multiallelic records at the exact same position inside interval 2.
+            "chr1\t120\t.\tC\tT\t.\tPASS\t.\tGT:DP:GQ\t0/1:20:40",
+            "chr1\t120\t.\tC\tG\t.\tPASS\t.\tGT:DP:GQ\t0/1:20:40",
+            # Far outside territory: must never be yielded by indexed fetch.
+            "chr1\t400\t.\tT\tA\t.\tPASS\t.\tGT:DP:GQ\t0/1:20:40",
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+    gz_path = tmp_path / "bg.vcf.gz"
+    pysam.tabix_compress(str(vcf_path), str(gz_path))
+    pysam.tabix_index(str(gz_path), preset="vcf")
+    index_path = Path(str(gz_path) + ".tbi")
+    source = NormalSource(
+        source_id="bg-test",
+        reference_name="GRCh38",
+        evidence_kind="variant_only",
+        selected=True,
+        selection_reason="test",
+        specimen_id="spec",
+        library_id="lib",
+        vcf_sample="NORMAL",
+        caller="test",
+        processing_group="pg",
+        path=str(gz_path),
+        sha256=file_sha256(gz_path),
+        index_path=str(index_path),
+        index_sha256=file_sha256(index_path),
+    )
+
+    # Empty territory returns zero background records without scanning.
+    empty_res = assess([], [source], additional_background_regions=[])
+    assert empty_res["background_variants"] == []
+
+    # Disjoint regions bridged by the spanning deletion yield each record exactly once,
+    # retain the soft-masked lowercase SNV, retain both records at pos 120, and exclude pos 400.
+    territory = GenomicIntervalIndex([("chr1", 100, 110), ("chr1", 114, 125)])
+    with pysam.VariantFile(str(gz_path), index_filename=str(index_path)) as reader:
+        fetched = [(r.pos, r.ref, r.alts) for r in iter_territory_records(reader, territory)]
+    assert fetched == [
+        (105, "a", ("g",)),
+        (108, "ACGTACGTAC", ("A",)),
+        (120, "C", ("T",)),
+        (120, "C", ("G",)),
+    ]
+
+    result = assess(
+        [],
+        [source],
+        additional_background_regions=[("1", 100, 110), ("1", 114, 125)],
+    )
+    alleles = [(row["start"], row["ref"], row["alt"]) for row in result["background_variants"]]
+    assert alleles == [
+        (105, "A", "G"),
+        (109, "CGTACGTAC", ""),
+        (120, "C", "G"),
+        (120, "C", "T"),
+    ]
+    # Spanning deletion must appear with exactly one origin (not duplicated across intervals).
+    del_row = next(r for r in result["background_variants"] if r["start"] == 109)
+    assert len(del_row["origins"]) == 1
