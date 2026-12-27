@@ -114,3 +114,13 @@ def test_refine_germline_singleton_effect_catches_cross_transcript_priority_shif
     assert isinstance(refined, PrematureStop)
     assert refined.transcript.id == expected_top.transcript.id
     assert refined.short_description == expected_top.short_description
+
+    # Multi-transcript whitelist also catches the cross-transcript shift.
+    refined_multi = refine_germline_singleton_effect(
+        dummy_result,
+        transcript_id_whitelist={pre_top.transcript.id, "ENST00000579755"},
+        germline=germline_ctx,
+        resolver=resolver,
+    )
+    assert isinstance(refined_multi, PrematureStop)
+    assert refined_multi.transcript.id == "ENST00000579755"
