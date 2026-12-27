@@ -1252,3 +1252,119 @@ def test_run_isovar_samples_guards_output_phase_refined_effects(tmp_path):
             output_phase_refined_effects={"S1": bam_a, "S2": tmp_path / "safe_s2.json"},
             nc_orf_catalog=False,
         )
+
+
+def test_output_varcode_effects_never_overwrites_tumor_or_normal_bams(tmp_path):
+    """#1015: run_isovar and run_isovar_samples reject output_varcode_effects aliasing any input BAM/index/normal."""
+    from varcode import VariantCollection
+
+    header = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "1", "LN": 1000}]}
+    tumor = _write_indexed_bam(tmp_path / "sample.bam", header, [])
+    normal = _write_indexed_bam(tmp_path / "normal.bam", header, [])
+    tumor_bai = Path(str(tumor) + ".bai")
+    hardlink = tmp_path / "hardlink.bam"
+    hardlink.hardlink_to(tumor)
+    symlink = tmp_path / "symlink.bam"
+    symlink.symlink_to(tumor)
+
+    tumor_before = tumor.read_bytes()
+    normal_before = normal.read_bytes()
+    bai_before = tumor_bai.read_bytes()
+    vc = VariantCollection([])
+
+    # Direct run_isovar protects primary BAM, hardlink, symlink, index, normal BAM, and colliding phase output.
+    for target in (tumor, hardlink, symlink, tumor_bai, normal):
+        with pytest.raises(ValueError, match="would overwrite input file"):
+            run_isovar(
+                vc,
+                tumor,
+                normal_bam=normal,
+                output_varcode_effects=target,
+                nc_orf_catalog=False,
+            )
+        assert tumor.read_bytes() == tumor_before
+        assert normal.read_bytes() == normal_before
+        assert tumor_bai.read_bytes() == bai_before
+
+    with pytest.raises(ValueError, match="collides with"):
+        run_isovar(
+            vc,
+            tumor,
+            output_varcode_effects=tmp_path / "same.json",
+            output_phase_refined_effects=tmp_path / "same.json",
+            nc_orf_catalog=False,
+        )
+    assert not (tmp_path / "same.json").exists()
+
+    # Grouped run_isovar_samples protects tumor BAM, aliases, index, and normal BAM even without phase output.
+    group = SampleGroup("S", (LibraryInput("S", "L", path=tumor),))
+    manifest = SampleManifest((group,))
+    for target in (tumor, hardlink, symlink, tumor_bai, normal):
+        with pytest.raises(ValueError, match="would overwrite input file"):
+            run_isovar_samples(
+                vc,
+                manifest,
+                normal_bam=normal,
+                output_varcode_effects=target,
+                nc_orf_catalog=False,
+            )
+        assert tumor.read_bytes() == tumor_before
+        assert normal.read_bytes() == normal_before
+        assert tumor_bai.read_bytes() == bai_before
+
+    # Also protects template-resolved normal_bam when both output_varcode_effects and output_phase_refined_effects are supplied.
+    s_normal = _write_indexed_bam(tmp_path / "S.normal.bam", header, [])
+    s_normal_before = s_normal.read_bytes()
+    with pytest.raises(ValueError, match="would overwrite input file"):
+        run_isovar_samples(
+            vc,
+            manifest,
+            normal_bam=str(tmp_path / "{sample_id}.normal.bam"),
+            output_varcode_effects=s_normal,
+            output_phase_refined_effects=tmp_path / "phase.json",
+            nc_orf_catalog=False,
+        )
+    assert s_normal.read_bytes() == s_normal_before
+    assert not (tmp_path / "phase.json").exists()
+
+
+def test_manifest_rejects_repeated_physical_alignment_across_samples(tmp_path):
+    """#1016: from_separate_samples and SampleManifest reject duplicate paths, hardlinks, symlinks, and handles."""
+    header = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "1", "LN": 1000}]}
+    p = _write_indexed_bam(tmp_path / "sample.bam", header, [])
+    hardlink = tmp_path / "visit2.bam"
+    hardlink.hardlink_to(p)
+    symlink = tmp_path / "alias.bam"
+    symlink.symlink_to(p)
+
+    # Repeated path, hardlink, and symlink are all rejected before assigning separate sample IDs.
+    for other in (p, hardlink, symlink):
+        with pytest.raises(ValueError, match="Duplicate alignment path"):
+            SampleManifest.from_separate_samples([p, other])
+        with pytest.raises(ValueError, match="Duplicate alignment path"):
+            SampleManifest((
+                SampleGroup("S1", (LibraryInput("S1", "L1", path=p),)),
+                SampleGroup("S2", (LibraryInput("S2", "L2", path=other),)),
+            ))
+
+    # Open handle aliasing the same physical file is also rejected.
+    with pysam.AlignmentFile(str(p)) as handle:
+        with pytest.raises(ValueError, match="Duplicate alignment"):
+            SampleManifest.from_separate_samples([p, handle])
+
+    # Manifest file loading rejects assigning hardlinked/identical BAM to two biological samples.
+    dup_manifest = tmp_path / "dup_samples.tsv"
+    dup_manifest.write_text(f"sample_id\tpath\nS1\t{p.name}\nS2\t{hardlink.name}\n")
+    with pytest.raises(ValueError, match="Duplicate alignment path"):
+        SampleManifest.load(dup_manifest)
+
+    # Distinct physical files in different directories with identical basenames remain allowed.
+    dir_a = tmp_path / "visit1"
+    dir_b = tmp_path / "visit2_dir"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    bam_a = _write_indexed_bam(dir_a / "sample.bam", header, [])
+    bam_b = _write_indexed_bam(dir_b / "sample.bam", header, [])
+    manifest = SampleManifest.from_separate_samples([bam_a, bam_b])
+    assert len(manifest.sample_ids) == 2
+    assert len(set(manifest.sample_ids)) == 2

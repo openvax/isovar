@@ -208,6 +208,55 @@ def validate_unique_pooled_sources(
             seen[key] = (lib_id, label)
 
 
+def validate_unique_manifest_sources(
+    entries: Sequence[tuple[str, str, str | os.PathLike[str] | None, Any]],
+) -> None:
+    """Reject assigning the same physical alignment file or open handle to multiple entries (#1016).
+
+    Distinct files in different directories that merely share a basename remain
+    valid; repeated paths, symlinks, hardlinks, and mixed path/handle aliases of
+    one physical file are rejected.
+    """
+    seen: dict[tuple[Any, ...], tuple[str, str, str]] = {}
+    for sample_id, lib_id, path, alignment_file in entries:
+        raw_label = (
+            os.fspath(path)
+            if path is not None
+            else getattr(alignment_file, "filename", None) or lib_id
+        )
+        label = (
+            os.fsdecode(raw_label)
+            if isinstance(raw_label, (bytes, os.PathLike))
+            else str(raw_label)
+        )
+        for key in alignment_source_identities(path=path, alignment_file=alignment_file):
+            previous = seen.get(key)
+            if previous is not None:
+                prev_sid, prev_lib_id, _ = previous
+                if prev_sid == sample_id:
+                    if key[0] == "handle":
+                        raise ValueError(
+                            f"Duplicate alignment handle pooled twice in sample {sample_id!r} "
+                            f"under libraries {prev_lib_id!r} and {lib_id!r}"
+                        )
+                    raise ValueError(
+                        f"Duplicate alignment path {label} pooled twice in sample {sample_id!r} "
+                        f"under libraries {prev_lib_id!r} and {lib_id!r}"
+                    )
+                if key[0] == "handle":
+                    raise ValueError(
+                        f"Duplicate alignment handle assigned to multiple samples "
+                        f"{prev_sid!r} (library {prev_lib_id!r}) and "
+                        f"{sample_id!r} (library {lib_id!r})"
+                    )
+                raise ValueError(
+                    f"Duplicate alignment path {label} assigned to multiple samples "
+                    f"{prev_sid!r} (library {prev_lib_id!r}) and "
+                    f"{sample_id!r} (library {lib_id!r})"
+                )
+            seen[key] = (sample_id, lib_id, label)
+
+
 def validate_compatible_references(
     libraries: Sequence[tuple[str, Any]],
     *,
@@ -554,6 +603,13 @@ class SampleManifest:
             if group.sample_id in seen_samples:
                 raise ValueError(f"Duplicate sample_id in manifest: {group.sample_id!r}")
             seen_samples.add(group.sample_id)
+        validate_unique_manifest_sources(
+            [
+                (group.sample_id, lib.library_id, lib.path, lib.alignment_file)
+                for group in groups
+                for lib in group.libraries
+            ]
+        )
         object.__setattr__(self, "samples", groups)
 
     @property
@@ -593,6 +649,18 @@ class SampleManifest:
         items = list(inputs)
         if not items:
             raise ValueError("from_separate_samples requires at least one alignment input")
+        # Check physical source identities before disambiguating default sample labels (#1016).
+        validate_unique_manifest_sources(
+            [
+                (
+                    f"input[{idx}]",
+                    f"input[{idx}]",
+                    Path(item) if isinstance(item, (str, os.PathLike)) else None,
+                    None if isinstance(item, (str, os.PathLike)) else item,
+                )
+                for idx, item in enumerate(items)
+            ]
+        )
         if sample_ids is not None:
             labels = [_clean_label(s, "sample_id") for s in sample_ids]
             if len(labels) != len(items):
@@ -1154,6 +1222,12 @@ def run_isovar_samples(
 
     from .normal_rna import normal_rna_paths
 
+    controls = normal_rna_paths(
+        normal_bam, normal_cram_reference, sample_ids=manifest.sample_ids,
+        tumor_paths=(lib.path or getattr(lib.alignment_file, "filename", None)
+                     for group in manifest.samples for lib in group.libraries),
+    )
+
     output_varcode_effects = kwargs.pop("output_varcode_effects", None)
     output_phase_refined_effects = kwargs.pop("output_phase_refined_effects", None)
     phase_refined_paths: dict[str, Path] = {}
@@ -1186,23 +1260,33 @@ def run_isovar_samples(
                 "output_phase_refined_effects must be a path-like template, a per-sample mapping, "
                 f"or None; got {type(output_phase_refined_effects).__name__}"
             )
+    planned_dna: dict[str, Path] = {
+        f"phase_refined:{sid}": p for sid, p in phase_refined_paths.items()
+    }
+    if output_varcode_effects is not None:
+        planned_dna["varcode_effects"] = Path(os.fspath(output_varcode_effects)).expanduser()
+    if planned_dna:
         from .live_export import collect_protected_export_inputs, validate_live_export_paths
 
-        planned_dna: dict[str, Path] = {
-            f"phase_refined:{sid}": p for sid, p in phase_refined_paths.items()
-        }
-        if output_varcode_effects is not None:
-            planned_dna["varcode_effects"] = Path(os.fspath(output_varcode_effects)).expanduser()
+        resolved_normal_bams = [
+            ctrl["normal_bam"]
+            for ctrl in controls.values()
+            if ctrl.get("normal_bam") is not None
+        ]
+        resolved_normal_refs = [
+            ctrl["normal_cram_reference"]
+            for ctrl in controls.values()
+            if ctrl.get("normal_cram_reference") is not None
+        ]
         protected_inputs = collect_protected_export_inputs(
             variants=variants,
-            alignment_file=[
-                lib.path
-                for sample in manifest.samples
-                for lib in sample.libraries
-                if lib.path is not None
-            ],
+            alignment_file=manifest,
             germline_variants=kwargs.get("germline_variants"),
             sv_variants=kwargs.get("sv_variants"),
+            reference_filename=kwargs.get("reference_filename"),
+            normal_bam=[normal_bam, *resolved_normal_bams],
+            normal_cram_reference=[normal_cram_reference, *resolved_normal_refs],
+            nc_orf_catalog=kwargs.get("nc_orf_catalog"),
         )
         validate_live_export_paths(planned_dna, protected_inputs=protected_inputs)
     if output_varcode_effects is not None and kwargs.get("dna_annotation") is None:
@@ -1265,11 +1349,6 @@ def run_isovar_samples(
 
         write_dna_annotation_archive(kwargs["dna_annotation"], output_varcode_effects)
 
-    controls = normal_rna_paths(
-        normal_bam, normal_cram_reference, sample_ids=manifest.sample_ids,
-        tumor_paths=(lib.path or getattr(lib.alignment_file, "filename", None)
-                     for group in manifest.samples for lib in group.libraries),
-    )
     results_by_sample: OrderedDict[str, list] = OrderedDict()
     for group in manifest.samples:
         sample_kwargs = dict(kwargs)

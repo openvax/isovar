@@ -368,9 +368,9 @@ def collect_protected_export_inputs(
     alignment_file: Any = None,
     germline_variants: Any = None,
     sv_variants: Any = None,
-    reference_filename: str | os.PathLike[str] | None = None,
-    normal_bam: str | os.PathLike[str] | None = None,
-    normal_cram_reference: str | os.PathLike[str] | None = None,
+    reference_filename: Any = None,
+    normal_bam: Any = None,
+    normal_cram_reference: Any = None,
     nc_orf_catalog: Any = None,
 ) -> list[Path]:
     """Collect known existing input files and their sidecar indexes so exports never clobber them."""
@@ -393,6 +393,10 @@ def collect_protected_export_inputs(
             for item in obj:
                 add_pathlike(item)
             return
+        if isinstance(obj, Mapping):
+            for item in obj.values():
+                add_pathlike(item)
+            return
         if hasattr(obj, "sources"):
             add_pathlike(obj.sources)
         else:
@@ -400,6 +404,13 @@ def collect_protected_export_inputs(
                 val = getattr(obj, attr, None)
                 if val is not None:
                     add_pathlike(val)
+        single_alignment = getattr(obj, "alignment_file", None)
+        if single_alignment is not None:
+            add_pathlike(single_alignment)
+        samples = getattr(obj, "samples", None)
+        if samples is not None and not isinstance(samples, (str, bytes)):
+            for sample in samples:
+                add_pathlike(sample)
         libraries = getattr(obj, "libraries", None)
         if libraries is not None:
             for lib in libraries:

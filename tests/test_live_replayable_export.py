@@ -276,11 +276,18 @@ def test_sv_and_no_support_locus_live_export_replay(tmp_path, monkeypatch):
 
 def test_multi_sample_manifest_live_export_and_cli_reuse(tmp_path):
     """#947: Manifest runs write per-sample replayable files, enforce I/O safety, and share CLI helpers."""
+    import shutil
+
     b16_vcf = data_path("data/b16.f10/b16.vcf")
     b16_bam = data_path("data/b16.f10/b16.combined.bam")
+    s1_bam = tmp_path / "s1.bam"
+    s2_bam = tmp_path / "s2.bam"
+    for dest in (s1_bam, s2_bam):
+        shutil.copy2(b16_bam, dest)
+        shutil.copy2(b16_bam + ".bai", str(dest) + ".bai")
     manifest = tmp_path / "samples.tsv"
     manifest.write_text(
-        f"sample_id\tlibrary_id\tbam\nS1\tL1\t{b16_bam}\nS2\tL2\t{b16_bam}\n",
+        f"sample_id\tlibrary_id\tbam\nS1\tL1\t{s1_bam}\nS2\tL2\t{s2_bam}\n",
         encoding="utf-8",
     )
 

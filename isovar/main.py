@@ -1091,6 +1091,29 @@ def execute_isovar_run(
         base_variants = list(variants) if isinstance(variants, VariantCollection) else list(all_primary_variants)
         all_dna_variants = VariantCollection([*base_variants, *(n.variant for n in extra_sv_nominations)])
 
+    if output_varcode_effects is not None or output_phase_refined_effects is not None:
+        from .live_export import (
+            collect_protected_export_inputs,
+            planned_live_export_paths,
+            validate_live_export_paths,
+        )
+
+        planned_dna_outputs = planned_live_export_paths(
+            output_varcode_effects=output_varcode_effects,
+            output_phase_refined_effects=output_phase_refined_effects,
+        )
+        protected_inputs = collect_protected_export_inputs(
+            variants=variants,
+            alignment_file=alignment_file,
+            germline_variants=germline_variants,
+            sv_variants=sv_variants,
+            reference_filename=reference_filename,
+            normal_bam=normal_bam,
+            normal_cram_reference=normal_cram_reference,
+            nc_orf_catalog=nc_orf_catalog,
+        )
+        validate_live_export_paths(planned_dna_outputs, protected_inputs=protected_inputs)
+
     need_complete_dna = (
         dna_annotation is not None
         or output_varcode_effects is not None

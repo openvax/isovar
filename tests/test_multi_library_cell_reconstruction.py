@@ -517,12 +517,19 @@ def test_real_ont_nme1_multi_sample_keeps_barcodes_separate(tmp_path):
     whitelist = set(reference_manifest["variant_transcripts"][var["variant_id"]])
     collector = ReadCollector(use_secondary_alignments=False)
 
-    # Declare two separate biological timepoints pointing to the same real ONT BAM
-    # to prove that every shared raw CB barcode stays strictly separated by sample_id.
+    # Copy the real ONT BAM into two distinct files representing separate biological timepoints
+    # with identical raw CB barcodes, proving barcode scoping keeps them strictly separate.
+    import shutil
+
+    bam_t1 = tmp_path / "sid_t1.bam"
+    bam_t2 = tmp_path / "sid_t2.bam"
+    for dest in (bam_t1, bam_t2):
+        shutil.copy2(bam_path, dest)
+        shutil.copy2(str(bam_path) + ".bai", str(dest) + ".bai")
     sample_manifest = SampleManifest(
         [
-            SampleGroup("sid-T1", [LibraryInput("sid-T1", "ont_t1", bam_path)]),
-            SampleGroup("sid-T2", [LibraryInput("sid-T2", "ont_t2", bam_path)]),
+            SampleGroup("sid-T1", [LibraryInput("sid-T1", "ont_t1", bam_t1)]),
+            SampleGroup("sid-T2", [LibraryInput("sid-T2", "ont_t2", bam_t2)]),
         ]
     )
     multi = reconstruct_cell_groups_for_samples(

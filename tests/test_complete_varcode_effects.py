@@ -393,14 +393,21 @@ def test_phased_pair_with_matched_normal_separates_input_dna_from_rna_refined(tm
 
 def test_manifest_run_writes_shared_varcode_effects_once(tmp_path):
     """#946: Multi-sample manifest CLI writes one shared pre-selection Varcode archive."""
+    import shutil
+
     b16_vcf = data_path("data/b16.f10/b16.vcf")
     b16_bam = data_path("data/b16.f10/b16.combined.bam")
+    s1_bam = tmp_path / "s1.bam"
+    s2_bam = tmp_path / "s2.bam"
+    for dest in (s1_bam, s2_bam):
+        shutil.copy2(b16_bam, dest)
+        shutil.copy2(b16_bam + ".bai", str(dest) + ".bai")
     variants = load_vcf("data/b16.f10/b16.vcf")
     direct = annotate_variants(variants)
 
     manifest = tmp_path / "samples.tsv"
     manifest.write_text(
-        f"sample_id\tlibrary_id\tbam\nS1\tL1\t{b16_bam}\nS2\tL2\t{b16_bam}\n",
+        f"sample_id\tlibrary_id\tbam\nS1\tL1\t{s1_bam}\nS2\tL2\t{s2_bam}\n",
         encoding="utf-8",
     )
     out_csv = tmp_path / "manifest.csv"
