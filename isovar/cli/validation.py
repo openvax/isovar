@@ -145,6 +145,9 @@ def protected_input_paths(args, *, manifest=None, sample_ids=None):
     """
     paths = []
     if manifest is not None:
+        source_path = getattr(manifest, "source_path", None)
+        if source_path is not None:
+            paths.append(os.fspath(source_path))
         for group in manifest.samples:
             for lib in group.libraries:
                 if lib.path is not None:
@@ -291,8 +294,19 @@ def check_outputs(
     for path in inputs:
         index_inputs.extend(alignment_index_paths(path))
     inputs.extend(index_inputs)
+    input_identities = set()
+    input_realpaths = set()
+    for path in inputs:
+        if os.path.exists(path):
+            input_identities.add(_output_identity(path))
+            input_realpaths.add(os.path.normcase(os.path.realpath(os.path.abspath(path))))
     for output in disk_files:
-        if os.path.exists(output) and any(os.path.samefile(output, path) for path in inputs):
+        if not os.path.exists(output):
+            continue
+        out_identity = _output_identity(output)
+        if out_identity in input_identities or (
+            os.path.normcase(os.path.realpath(os.path.abspath(output))) in input_realpaths
+        ):
             raise CommandInputError("Output %s would overwrite an input file" % output)
 
 

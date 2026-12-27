@@ -4,7 +4,7 @@ This layer assesses already retrieved VCF records. Acquisition, specimen
 assignment and caller-product selection are explicit source-manifest decisions.
 """
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from math import isfinite
 from typing import Literal, TypedDict
@@ -124,6 +124,29 @@ def literal_allele_key(contig: str, start: int, reference: str, alternate: str, 
     return value.contig, value.start, value.ref, value.alt
 
 
+def classify_normal_record(record: VariantRecord, alts_upper: Sequence[str]) -> NormalRecordKind:
+    """Classify one normal VCF/gVCF record without eagerly formatting ``INFO/END``.
+
+    Standard VCF 4.2/4.3 gVCF reference blocks encode ``ALT`` as ``.``
+    (empty ``alts_upper``) or placeholder symbols (``<NON_REF>`` / ``<*>``).
+    Both classify as ``"reference_block"`` whenever the record spans multiple
+    bases, declares ``MIN_DP`` in ``FORMAT``, or explicitly declares ``INFO/END``.
+    """
+    is_ref_only_alt = all(alt in NON_REF_PLACEHOLDER_ALLELES for alt in alts_upper)
+    if is_ref_only_alt:
+        ref = record.ref or ""
+        is_multi_base_span = record.stop > record.start + len(ref)
+        if is_multi_base_span or "MIN_DP" in record.format or record_declares_info_end(record):
+            return "reference_block"
+        return "per_site_reference"
+    if any(
+        alt.startswith("<") and alt.endswith(">") and alt not in NON_REF_PLACEHOLDER_ALLELES
+        for alt in alts_upper
+    ):
+        return "symbolic_variant"
+    return "literal_site"
+
+
 def assess_normal_record(record: VariantRecord, sample_id: str, target: Variant | None,
                          policy: NormalEvidencePolicy) -> NormalRecordEvidence:
     """Assess one normal sample's exact genotype and retain every rejection reason.
@@ -168,23 +191,9 @@ def assess_normal_record(record: VariantRecord, sample_id: str, target: Variant 
     raw_quality = sample.get(policy.genotype_quality_field)
     quality = float(raw_quality) if isinstance(raw_quality, (int, float)) and isfinite(raw_quality) else None
 
-    only_non_ref_symbols = bool(alts_upper) and all(alt in NON_REF_PLACEHOLDER_ALLELES for alt in alts_upper)
+    record_kind = classify_normal_record(record, alts_upper)
+    is_reference_block = record_kind == "reference_block"
     is_multi_base_span = record.stop > record.start + len(reference)
-    has_min_dp_format = "MIN_DP" in record.format
-    has_explicit_end = is_multi_base_span or record_declares_info_end(record)
-    is_reference_block = only_non_ref_symbols and (has_explicit_end or has_min_dp_format)
-    has_symbolic_non_placeholder = any(
-        alt.startswith("<") and alt.endswith(">") and alt not in NON_REF_PLACEHOLDER_ALLELES
-        for alt in alts_upper
-    )
-    if is_reference_block:
-        record_kind: NormalRecordKind = "reference_block"
-    elif only_non_ref_symbols:
-        record_kind = "per_site_reference"
-    elif has_symbolic_non_placeholder:
-        record_kind = "symbolic_variant"
-    else:
-        record_kind = "literal_site"
 
     is_literal_indel = any(
         is_literal_dna_allele(ref_upper)

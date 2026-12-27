@@ -177,6 +177,33 @@ def make_parser(prog="isovar calibrate-phasing"):
     return parser
 
 
+def manifest_input_paths(manifest, base_path: Path) -> list[Path]:
+    """Collect input files declared inside a phasing-calibration manifest."""
+    if not isinstance(manifest, dict):
+        return []
+    paths: list[Path] = []
+    ref_fasta = manifest.get("reference_fasta")
+    if isinstance(ref_fasta, str) and ref_fasta:
+        paths.append((base_path / ref_fasta).resolve())
+    targets = manifest.get("targets")
+    if isinstance(targets, list):
+        for target in targets:
+            if not isinstance(target, dict):
+                continue
+            target_bam = target.get("target_bam")
+            if isinstance(target_bam, str) and target_bam:
+                paths.append((base_path / target_bam).resolve())
+            controls = target.get("controls")
+            if isinstance(controls, list):
+                for entry in controls:
+                    if not isinstance(entry, dict):
+                        continue
+                    control_bam = entry.get("bam")
+                    if isinstance(control_bam, str) and control_bam:
+                        paths.append((base_path / control_bam).resolve())
+    return paths
+
+
 def run(args=None, *, prog=None):
     from .. import __version__
 
@@ -196,7 +223,16 @@ def run(args=None, *, prog=None):
         manifest_path = options.manifest.expanduser()
         manifest_bytes = manifest_path.read_bytes()
         manifest = json.loads(manifest_bytes)
-        calibration = _calibrate(manifest, manifest_path.resolve().parent)
+        base_dir = manifest_path.resolve().parent
+        check_outputs(
+            options,
+            output,
+            report,
+            output_attrs=("output", "report"),
+            extra_inputs=manifest_input_paths(manifest, base_dir),
+            allow_missing_parent=True,
+        )
+        calibration = _calibrate(manifest, base_dir)
         output.parent.mkdir(parents=True, exist_ok=True)
         with output.open("w") as handle:
             json.dump(calibration.profile_rows(), handle, indent=2)

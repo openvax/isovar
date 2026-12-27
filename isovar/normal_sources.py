@@ -14,8 +14,8 @@ from .contig_resolution import resolve_reference_contig, variant_source_contig, 
 from .file_identity import software_identity
 from .genomic_intervals import GenomicIntervalIndex
 from .normal_evidence import (
-    NormalEvidencePolicy, NormalRecordEvidence, NormalState, assess_normal_record, literal_allele_key,
-    normal_source_state, reconcile_normal_states,
+    NormalEvidencePolicy, NormalRecordEvidence, NormalState, assess_normal_record,
+    is_literal_dna_allele, literal_allele_key, normal_source_state, reconcile_normal_states,
 )
 from .normal_regions import GenomicRegion, normal_background_regions, normal_query_interval, resolve_normal_regions
 from .json_files import read_json
@@ -144,7 +144,7 @@ def _background_records(records: Iterable[pysam.VariantRecord], source: NormalSo
             continue
         for index in evidence["called_alternate_indexes"]:
             alternate = evidence["alternates"][index - 1]
-            if not set(reference + alternate) <= set("ACGT"):
+            if not (is_literal_dna_allele(reference) and is_literal_dna_allele(alternate)):
                 continue
             key = literal_allele_key(record.contig, record.pos, reference, alternate,
                                      reference_name=source.reference_name)
@@ -190,6 +190,32 @@ def _assess_source_allele(reader: pysam.VariantFile, source: NormalSource, sampl
     return row
 
 
+def iter_territory_records(
+    reader: pysam.VariantFile,
+    territory: GenomicIntervalIndex,
+) -> Iterator[pysam.VariantRecord]:
+    """Stream indexed VCF/BCF records overlapping ``territory`` without duplicates.
+
+    ``territory.intervals()`` yields sorted, non-overlapping half-open intervals
+    per contig. Any record whose ``start`` precedes the end of the previous
+    fetched interval on the same contig was already yielded by that earlier
+    interval (since its index span reaches into the current interval) and is
+    skipped in ``O(1)`` memory without collapsing distinct records at the same
+    position.
+    """
+    prev_contig: str | None = None
+    prev_end: int | None = None
+    for contig, start, end in territory.intervals():
+        if contig != prev_contig:
+            prev_contig = contig
+            prev_end = None
+        for record in reader.fetch(contig, start, end):
+            if prev_end is not None and record.start < prev_end:
+                continue
+            yield record
+        prev_end = end
+
+
 def _source_assessments(source: NormalSource, variants: Sequence[Variant], background_flank: int,
                         background_regions: Sequence[GenomicRegion]
                         ) -> tuple[list[NormalSourceAssessment], list[tuple[AlleleKey, dict[str, Any]]], dict[str, Any]]:
@@ -213,12 +239,10 @@ def _source_assessments(source: NormalSource, variants: Sequence[Variant], backg
         scope = resolve_normal_regions(background_regions, reader.header, reference_name=source.reference_name)
         requested = GenomicIntervalIndex(scope.regions)
         territory = requested if acquired is None else requested.intersection(acquired)
-        # A single sequential background pass is independent of focal query
-        # success, ordering, and overlapping neighborhoods. Preserve complete
-        # genotyped records selected by REF-span overlap; this is not a claim of
-        # reference confidence across the record's full length.
-        reader.reset()
-        backgrounds = list(_background_records(reader, source, territory))
+        # Fetch only merged acquired background intervals via the required VCF
+        # index, avoiding a whole-genome sequential scan while deduplicating
+        # multi-base records that span adjacent fetched intervals (#1028).
+        backgrounds = list(_background_records(iter_territory_records(reader, territory), source, territory))
         background_scope = dict(source_id=source.source_id, resolved_region_count=len(scope.regions),
             resolved_bases=sum(end - start for _, start, end in scope.regions),
             acquired_requested_bases=sum(end - start for _, start, end in territory.intervals()),

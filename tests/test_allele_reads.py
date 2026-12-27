@@ -205,3 +205,82 @@ def test_slice_allele_read_prunes_out_of_bounds_splice_junctions():
     middle_only = _slice_allele_read(read, 10, 20)
     assert middle_only.reference_blocks == ((0, 10, 200, 210),)
     assert middle_only.splice_junctions == ()
+
+    # #1029: Partial trim keeping all 3 blocks preserves all junctions in O(1).
+    partial_all = _slice_allele_read(read, 2, 28)
+    assert len(partial_all.reference_blocks) == 3
+    assert partial_all.splice_junctions == ((110, 200), (210, 300))
+
+
+def test_merge_locus_read_pair_maps_empty_variant_intervals_at_mate_ends():
+    """#1022: Paired-end mate merging maps empty deletion intervals at start=0 or start=len via coordinate keys."""
+    from isovar.locus_read import LocusRead
+    from isovar.read_merging import merge_locus_read_pair
+
+    # 1. 5' boundary: R1 starts at ref 90 with empty deletion at index 0; R2 adds 5 bp 5' soft-clip.
+    r1_seq = "ACGTACGTAC"
+    r1_pos = list(range(90, 95)) + list(range(96, 101))
+    r1 = LocusRead(
+        name="frag1",
+        sequence=r1_seq,
+        reference_positions=r1_pos,
+        quality_scores=[30] * len(r1_seq),
+        reference_base0_start_inclusive=89,
+        reference_base0_end_exclusive=90,
+        read_base0_start_inclusive=0,
+        read_base0_end_exclusive=0,
+        source_alignments=((("RG1", "frag1", 64), (0, 90, "5M1D5M", False)),),
+        is_primary=True,
+    )
+    r2_seq = "TTTTT" + r1_seq
+    r2_pos = [None] * 5 + r1_pos
+    r2 = LocusRead(
+        name="frag1",
+        sequence=r2_seq,
+        reference_positions=r2_pos,
+        quality_scores=[30] * len(r2_seq),
+        reference_base0_start_inclusive=89,
+        reference_base0_end_exclusive=90,
+        read_base0_start_inclusive=5,
+        read_base0_end_exclusive=5,
+        source_alignments=((("RG1", "frag1", 128), (0, 90, "5S5M1D5M", False)),),
+        is_primary=True,
+    )
+    merged_5p = merge_locus_read_pair(r1, r2)
+    assert merged_5p is not None
+    assert merged_5p.sequence == r2_seq
+    assert (merged_5p.read_base0_start_inclusive, merged_5p.read_base0_end_exclusive) == (5, 5)
+
+    # 2. 3' boundary: R1 ends immediately before deletion (start=end=len(R1)=5); R2 extends past deletion.
+    r1_3p_seq = "ACGTA"
+    r1_3p_pos = list(range(90, 95))
+    r1_3p = LocusRead(
+        name="frag2",
+        sequence=r1_3p_seq,
+        reference_positions=r1_3p_pos,
+        quality_scores=[30] * len(r1_3p_seq),
+        reference_base0_start_inclusive=95,
+        reference_base0_end_exclusive=96,
+        read_base0_start_inclusive=5,
+        read_base0_end_exclusive=5,
+        source_alignments=((("RG1", "frag2", 64), (0, 90, "5M", False)),),
+        is_primary=True,
+    )
+    r2_3p_seq = "ACGTACGTAC"
+    r2_3p_pos = list(range(90, 95)) + list(range(96, 101))
+    r2_3p = LocusRead(
+        name="frag2",
+        sequence=r2_3p_seq,
+        reference_positions=r2_3p_pos,
+        quality_scores=[30] * len(r2_3p_seq),
+        reference_base0_start_inclusive=95,
+        reference_base0_end_exclusive=96,
+        read_base0_start_inclusive=5,
+        read_base0_end_exclusive=5,
+        source_alignments=((("RG1", "frag2", 128), (0, 90, "5M1D5M", False)),),
+        is_primary=True,
+    )
+    merged_3p = merge_locus_read_pair(r1_3p, r2_3p)
+    assert merged_3p is not None
+    assert merged_3p.sequence == r2_3p_seq
+    assert (merged_3p.read_base0_start_inclusive, merged_3p.read_base0_end_exclusive) == (5, 5)

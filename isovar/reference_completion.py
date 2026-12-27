@@ -40,7 +40,10 @@ from .genetic_code import translate_cdna
 from .protein_sequence import ProteinSequence
 from .read_identity import count_reads, fragment_ids, source_read_ids
 from .translation import Translation
-from .translation_helpers import starts_at_annotated_start_codon
+from .translation_helpers import (
+    find_mutant_amino_acid_interval,
+    starts_at_annotated_start_codon,
+)
 from .variant_helpers import interbase_range_affected_by_variant_on_transcript
 
 
@@ -101,6 +104,27 @@ class ReferenceCompletionHypothesis:
     source_read_ids: tuple[Any, ...]
     source_read_names: tuple[str, ...]
     translation: Translation | None = None
+
+    def __post_init__(self) -> None:
+        n_aa = len(self.amino_acids)
+        n_cdna = len(self.cdna_sequence)
+        for name, interval, limit in (
+            ("observed_cdna_interval", self.observed_cdna_interval, n_cdna),
+            ("assumed_five_prime_cdna_interval", self.assumed_five_prime_cdna_interval, n_cdna),
+            ("assumed_three_prime_cdna_interval", self.assumed_three_prime_cdna_interval, n_cdna),
+            ("observed_aa_interval", self.observed_aa_interval, n_aa),
+            ("assumed_five_prime_aa_interval", self.assumed_five_prime_aa_interval, n_aa),
+            ("assumed_three_prime_aa_interval", self.assumed_three_prime_aa_interval, n_aa),
+            ("mutation_aa_interval", self.mutation_aa_interval, n_aa),
+        ):
+            if interval is None:
+                continue
+            start, end = interval
+            if not (0 <= start <= end <= limit):
+                raise ValueError(
+                    f"ReferenceCompletionHypothesis.{name} {(start, end)!r} "
+                    f"violates 0 <= start <= end <= {limit}"
+                )
 
     @property
     def evidence_origin(self) -> str:
@@ -423,12 +447,15 @@ def _complete_translation_on_transcript(
     )
 
     if assumed_5p_cdna:
-        obs_aa_start = (len(assumed_5p_cdna) + int(orf.offset_to_first_complete_codon)) // 3
-        assumed_5p_aa_end = len(assumed_5p_cdna) // 3
+        raw_obs_aa_start = (len(assumed_5p_cdna) + int(orf.offset_to_first_complete_codon)) // 3
+        assumed_5p_aa_end = min(len(completed_aa), len(assumed_5p_cdna) // 3)
         five_prime_junction_aa = (
-            assumed_5p_aa_end if (len(assumed_5p_cdna) % 3) != 0 else None
+            assumed_5p_aa_end
+            if (len(assumed_5p_cdna) % 3) != 0 and assumed_5p_aa_end < len(completed_aa)
+            else None
         )
         assumed_5p_aa_interval = (0, assumed_5p_aa_end) if assumed_5p_aa_end > 0 else None
+        obs_aa_start = min(len(completed_aa), raw_obs_aa_start)
     else:
         obs_aa_start = 0
         five_prime_junction_aa = None
@@ -440,11 +467,22 @@ def _complete_translation_on_transcript(
         (obs_aa_end, len(completed_aa)) if obs_aa_end < len(completed_aa) else None
     )
 
-    mut_start_aa = obs_aa_start + int(translation.mutation_start_idx)
-    if translation.frameshift:
-        mut_end_aa = len(completed_aa)
+    full_var_start = obs_cdna_start + int(orf.variant_cdna_interval_start)
+    full_var_end = obs_cdna_start + int(orf.variant_cdna_interval_end)
+    raw_mut_start, raw_mut_end, completed_frameshift = find_mutant_amino_acid_interval(
+        cdna_sequence=final_cdna,
+        cdna_first_codon_offset=coding_start_offset,
+        cdna_variant_start_offset=full_var_start,
+        cdna_variant_end_offset=full_var_end,
+        n_ref=len(translation.reference_context.sequence_at_variant_locus),
+        n_amino_acids=len(completed_aa),
+    )
+    mut_start_aa = min(len(completed_aa), raw_mut_start)
+    mut_end_aa = min(len(completed_aa), max(mut_start_aa, raw_mut_end))
+    if mut_end_aa == mut_start_aa:
+        completed_contains_mutation = (0 < mut_start_aa < len(completed_aa))
     else:
-        mut_end_aa = min(len(completed_aa), obs_aa_start + int(translation.mutation_end_idx))
+        completed_contains_mutation = len(completed_aa) > mut_start_aa
 
     n_reads, n_fragments, seg_ids, read_names = _source_provenance(translation)
     hypothesis = ReferenceCompletionHypothesis(
@@ -469,8 +507,8 @@ def _complete_translation_on_transcript(
         starts_with_annotated_start_codon=starts_with_start,
         ends_with_stop_codon=ends_with_stop,
         protein_completeness=_completeness_label(starts_with_start, ends_with_stop),
-        frameshift=bool(translation.frameshift),
-        contains_mutation=bool(translation.contains_mutation),
+        frameshift=bool(completed_frameshift),
+        contains_mutation=completed_contains_mutation,
         is_reference_completed=is_reference_completed,
         observed_supporting_reads=n_reads,
         observed_supporting_fragments=n_fragments,

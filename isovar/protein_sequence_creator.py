@@ -654,9 +654,10 @@ class ProteinSequenceCreator:
                 # we're no longer stopping due to a stop codon and that the variant
                 # amino acids might need a new stop index
                 amino_acids = amino_acids[:self.protein_sequence_length]
-                mutation_end_idx = min(
-                    mutation_end_idx,
-                    self.protein_sequence_length)
+                mutation_end_idx = max(
+                    mutation_start_idx,
+                    min(mutation_end_idx, self.protein_sequence_length),
+                )
                 ends_with_stop_codon = False
 
         if mutation_end_idx == mutation_start_idx:

@@ -40,15 +40,26 @@ jobs:
           git show FETCH_HEAD:isovar/__init__.py > "$RUNNER_TEMP/base_init.py"
           python -m pip install packaging
           python .github/scripts/check_release_version.py "$RUNNER_TEMP/base_init.py"
-      - name: Cache Ensembl source archives
+      - name: Resolve PyEnsembl cache key
+        id: pyensembl
+        run: |
+          echo "version=$(python -c 'import pyensembl; print(pyensembl.__version__)')" >> "$GITHUB_OUTPUT"
+      - name: Cache Ensembl source archives and built indexes
+        id: ensembl-cache
         uses: actions/cache@v6
         with:
-          path: ~/.cache/pyensembl/**/*.gz
-          key: ${{ runner.os }}-pyensembl-source-grch38-87-95-grch37-75-grcm38-102-v3
+          path: ~/.cache/pyensembl
+          key: ${{ runner.os }}-pyensembl-indexed-grch38-87-95-grch37-75-grcm38-102-pe${{ steps.pyensembl.outputs.version }}-${{ hashFiles('.github/scripts/install_ensembl_data.sh') }}-v1
+          restore-keys: |
+            ${{ runner.os }}-pyensembl-source-grch38-87-95-grch37-75-grcm38-102-v3
       - name: Install Ensembl data
         run: |
           echo "Before installing Ensembl releases" && df -h
-          bash .github/scripts/install_ensembl_data.sh
+          if [[ "${{ steps.ensembl-cache.outputs.cache-hit }}" == "true" ]] && python -c "import sys; from pyensembl import EnsemblRelease; sys.exit(0 if all(EnsemblRelease(r, s).installed() for r, s in ((87, 'homo_sapiens'), (95, 'human'), (75, 'human'), (102, 'mouse'))) else 1)"; then
+            echo "All Ensembl releases already downloaded and indexed (cache hit)"
+          else
+            bash .github/scripts/install_ensembl_data.sh
+          fi
           echo "After installing Ensembl releases" && df -h
 
       # Isovar's Sid test reads come from osteosarc's shared openvax-v1 bundle

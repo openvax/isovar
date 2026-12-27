@@ -298,3 +298,87 @@ def test_assess_normal_record_normalizes_lowercase_soft_masked_alleles():
     ev_indel = assess(lower_indel, target=Variant("1", 105, "AG", "A"))
     assert ev_indel["accepted"]
     assert ev_indel["target_allele_called"] is True
+
+
+def test_dot_alt_gvcf_reference_blocks_require_min_dp_and_skip_eager_info_end_format(tmp_path, monkeypatch):
+    """#1019 & #1029: ALT=. gVCF reference blocks gate on MIN_DP; literal/multi-bp/MIN_DP records avoid str(record)."""
+    import isovar.normal_evidence as normal_evidence
+
+    vcf_path = tmp_path / "dot_alt.g.vcf"
+    vcf_path.write_text(
+        "\n".join([
+            "##fileformat=VCFv4.2",
+            "##contig=<ID=1,length=200>",
+            '##INFO=<ID=END,Number=1,Type=Integer,Description="Stop position of the interval">',
+            '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">',
+            '##FORMAT=<ID=DP,Number=1,Type=Integer,Description="Depth">',
+            '##FORMAT=<ID=MIN_DP,Number=1,Type=Integer,Description="Minimum depth in block">',
+            '##FORMAT=<ID=GQ,Number=1,Type=Integer,Description="Genotype quality">',
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tN",
+            # Multi-base ALT=. block (Strelka2/DRAGEN/bcftools): DP=20, MIN_DP=1 -> rejected!
+            "1\t10\t.\tA\t.\t.\tPASS\tEND=25\tGT:DP:MIN_DP:GQ\t0/0:20:1:60",
+            # Multi-base ALT=. block with sufficient MIN_DP=12 -> accepted reference_block.
+            "1\t30\t.\tA\t.\t.\tPASS\tEND=35\tGT:DP:MIN_DP:GQ\t0/0:20:12:60",
+            # 1-base ALT=. block with END=40 and missing MIN_DP -> rejected reference_block.
+            "1\t40\t.\tA\t.\t.\tPASS\tEND=40\tGT:DP:GQ\t0/0:20:60",
+            # 1-base ALT=. block with MIN_DP=25 > DP=20 -> inconsistent_block_depth.
+            "1\t50\t.\tA\t.\t.\tPASS\tEND=50\tGT:DP:MIN_DP:GQ\t0/0:20:25:60",
+            # Per-site ALT=. without END or MIN_DP -> per_site_reference using DP.
+            "1\t60\t.\tA\t.\t.\tPASS\t.\tGT:DP:GQ\t0/0:20:60",
+            # Ordinary literal SNV -> literal_site using DP.
+            "1\t70\t.\tA\tG\t.\tPASS\t.\tGT:DP:GQ\t0/1:20:60",
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+
+    info_end_calls = []
+    real_declares = normal_evidence.record_declares_info_end
+
+    def spy_declares(rec):
+        info_end_calls.append(rec.pos)
+        return real_declares(rec)
+
+    monkeypatch.setattr(normal_evidence, "record_declares_info_end", spy_declares)
+
+    by_pos = {}
+    with pysam.VariantFile(vcf_path) as reader:
+        for rec in reader:
+            by_pos[rec.pos] = assess_normal_record(
+                rec, "N", Variant("1", rec.pos, "A", "C"), POLICY
+            )
+
+    # Multi-base ALT=. low MIN_DP block fails MIN_DP gating.
+    assert by_pos[10]["record_kind"] == "reference_block"
+    assert by_pos[10]["depth_field"] == "MIN_DP"
+    assert by_pos[10]["depth"] == 1
+    assert not by_pos[10]["accepted"]
+    assert "minimum_depth_unavailable_or_low" in by_pos[10]["rejection_reasons"]
+    assert by_pos[10]["reference_interval"] is None
+
+    # Multi-base ALT=. sufficient MIN_DP block succeeds.
+    assert by_pos[30]["record_kind"] == "reference_block"
+    assert by_pos[30]["depth_field"] == "MIN_DP"
+    assert by_pos[30]["accepted"]
+    assert by_pos[30]["reference_interval"] == [29, 35]
+
+    # 1-bp ALT=. END=40 without MIN_DP is rejected on MIN_DP.
+    assert by_pos[40]["record_kind"] == "reference_block"
+    assert by_pos[40]["depth_field"] == "MIN_DP"
+    assert not by_pos[40]["accepted"]
+    assert "minimum_depth_unavailable_or_low" in by_pos[40]["rejection_reasons"]
+
+    # MIN_DP > DP triggers inconsistent_block_depth on ALT=. block.
+    assert by_pos[50]["record_kind"] == "reference_block"
+    assert not by_pos[50]["accepted"]
+    assert "inconsistent_block_depth" in by_pos[50]["rejection_reasons"]
+
+    # Per-site ALT=. without END or MIN_DP uses DP.
+    assert by_pos[60]["record_kind"] == "per_site_reference"
+    assert by_pos[60]["depth_field"] == "DP"
+    assert by_pos[60]["accepted"]
+    assert by_pos[60]["reference_interval"] == [59, 60]
+
+    # #1029: record_declares_info_end only runs for 1-bp ref-only records lacking MIN_DP (pos 40 & 60),
+    # never for multi-base blocks (10, 30), MIN_DP blocks (50), or literal SNVs (70).
+    assert info_end_calls == [40, 60]

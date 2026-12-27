@@ -51,8 +51,10 @@ from .dna_annotation import (
     write_dna_annotation_archive,
 )
 from .effect_prediction import (
+    PhasingTaskResult,
     plan_phasing_refinement_tasks,
     reference_coding_transcripts_for_variant,
+    refine_germline_singleton_batch,
     refine_germline_singleton_effect,
     refine_predicted_effects_with_phasing,
     refine_somatic_cluster_effects,
@@ -654,11 +656,19 @@ def _worker_collect_germline_batch(variant_qname_pairs):
 
 
 def _worker_refine_phasing_task(task):
-    """Refine one independent phased cluster or germline singleton on a warm worker (#922)."""
+    """Refine one independent phased cluster or germline singleton batch on a warm worker (#922, #1023)."""
     state = _WORKER_STATE
     kind, payload, context_results = task
     if kind == "cluster":
         return refine_somatic_cluster_effects(
+            payload,
+            transcript_id_whitelist=state["transcript_id_whitelist"],
+            germline=state["germline_context"],
+            raise_on_error=state["raise_on_error"],
+            context_results=context_results,
+        )
+    if kind == "singleton_batch":
+        return refine_germline_singleton_batch(
             payload,
             transcript_id_whitelist=state["transcript_id_whitelist"],
             germline=state["germline_context"],
@@ -1023,6 +1033,94 @@ def execute_isovar_run(
             raise TypeError(
                 "library_counts must be a VariantLibraryCounts instance or None"
             )
+
+    from .sample_manifest import PooledAlignmentFiles, SampleGroup
+
+    if sample_id is not None and (not isinstance(sample_id, str) or not sample_id.strip()):
+        raise ValueError(f"sample_id must be a nonempty string or None, got {sample_id!r}")
+    resolved_sample_id = sample_id.strip() if sample_id is not None else None
+    if library_ids is not None:
+        if isinstance(library_ids, (str, bytes)):
+            raise ValueError(
+                f"library_ids must be a sequence of strings, not a single string: {library_ids!r}"
+            )
+        cleaned_libs = []
+        for lib_id in library_ids:
+            if not isinstance(lib_id, str) or not lib_id.strip():
+                raise ValueError(
+                    f"library_ids entries must be nonempty strings, got {lib_id!r}"
+                )
+            cleaned_libs.append(lib_id.strip())
+        resolved_library_ids = tuple(cleaned_libs)
+    else:
+        resolved_library_ids = None
+    if isinstance(alignment_file, SampleGroup):
+        if resolved_sample_id is not None and resolved_sample_id != alignment_file.sample_id:
+            raise ValueError(
+                f"sample_id {resolved_sample_id!r} conflicts with SampleGroup "
+                f"sample_id {alignment_file.sample_id!r}"
+            )
+        if (
+            resolved_library_ids is not None
+            and resolved_library_ids != alignment_file.library_ids
+        ):
+            raise ValueError(
+                f"library_ids {resolved_library_ids!r} conflicts with SampleGroup "
+                f"library_ids {alignment_file.library_ids!r}"
+            )
+        resolved_sample_id = alignment_file.sample_id
+        resolved_library_ids = alignment_file.library_ids
+    elif isinstance(alignment_file, PooledAlignmentFiles):
+        if resolved_sample_id is not None and resolved_sample_id != alignment_file.sample_id:
+            raise ValueError(
+                f"sample_id {resolved_sample_id!r} conflicts with PooledAlignmentFiles "
+                f"sample_id {alignment_file.sample_id!r}"
+            )
+        if (
+            resolved_library_ids is not None
+            and resolved_library_ids != alignment_file.library_ids
+        ):
+            raise ValueError(
+                f"library_ids {resolved_library_ids!r} conflicts with PooledAlignmentFiles "
+                f"library_ids {alignment_file.library_ids!r}"
+            )
+        resolved_sample_id = alignment_file.sample_id
+        resolved_library_ids = alignment_file.library_ids
+
+    if (
+        library_counts is not None
+        and resolved_sample_id is not None
+        and library_counts.sample_id != resolved_sample_id
+    ):
+        raise ValueError(
+            f"library_counts sample_id {library_counts.sample_id!r} disagrees with "
+            f"sample_id {resolved_sample_id!r}"
+        )
+
+    effective_sample_id = resolved_sample_id or "sample"
+
+    # Validate output paths against the raw input bindings before loading VCFs,
+    # reassigning local germline_variants, or writing any DNA annotation archive (#1018).
+    if output_varcode_effects is not None or output_phase_refined_effects is not None:
+        from .live_export import ExportOutputPlan, planned_live_export_paths
+
+        planned_dna_outputs = planned_live_export_paths(
+            output_varcode_effects=output_varcode_effects,
+            output_phase_refined_effects=output_phase_refined_effects,
+        )
+        ExportOutputPlan.for_run(
+            planned_dna_outputs,
+            variants=variants,
+            alignment_file=alignment_file,
+            germline_variants=germline_variants,
+            sv_variants=sv_variants,
+            reference_filename=reference_filename,
+            normal_bam=normal_bam,
+            normal_cram_reference=normal_cram_reference,
+            nc_orf_catalog=nc_orf_catalog,
+            sample_ids=(effective_sample_id,),
+        )
+
     if filter_thresholds is None:
         filter_thresholds = OrderedDict(DEFAULT_FILTER_THRESHOLDS)
 
@@ -1091,29 +1189,6 @@ def execute_isovar_run(
         base_variants = list(variants) if isinstance(variants, VariantCollection) else list(all_primary_variants)
         all_dna_variants = VariantCollection([*base_variants, *(n.variant for n in extra_sv_nominations)])
 
-    if output_varcode_effects is not None or output_phase_refined_effects is not None:
-        from .live_export import (
-            collect_protected_export_inputs,
-            planned_live_export_paths,
-            validate_live_export_paths,
-        )
-
-        planned_dna_outputs = planned_live_export_paths(
-            output_varcode_effects=output_varcode_effects,
-            output_phase_refined_effects=output_phase_refined_effects,
-        )
-        protected_inputs = collect_protected_export_inputs(
-            variants=variants,
-            alignment_file=alignment_file,
-            germline_variants=germline_variants,
-            sv_variants=sv_variants,
-            reference_filename=reference_filename,
-            normal_bam=normal_bam,
-            normal_cram_reference=normal_cram_reference,
-            nc_orf_catalog=nc_orf_catalog,
-        )
-        validate_live_export_paths(planned_dna_outputs, protected_inputs=protected_inputs)
-
     need_complete_dna = (
         dna_annotation is not None
         or output_varcode_effects is not None
@@ -1145,8 +1220,6 @@ def execute_isovar_run(
     )
     phase_refined_annotation = None
 
-    from .sample_manifest import PooledAlignmentFiles, SampleGroup
-
     effective_reference_filename = resolve_cram_reference(
         alignment_file if isinstance(alignment_file, (str, os.PathLike)) else None,
         reference_filename=reference_filename,
@@ -1166,63 +1239,13 @@ def execute_isovar_run(
     )
 
     with ExitStack() as stack:
-
-        if sample_id is not None and (not isinstance(sample_id, str) or not sample_id.strip()):
-            raise ValueError(f"sample_id must be a nonempty string or None, got {sample_id!r}")
-        resolved_sample_id = sample_id.strip() if sample_id is not None else None
-        if library_ids is not None:
-            if isinstance(library_ids, (str, bytes)):
-                raise ValueError(
-                    f"library_ids must be a sequence of strings, not a single string: {library_ids!r}"
-                )
-            cleaned_libs = []
-            for lib_id in library_ids:
-                if not isinstance(lib_id, str) or not lib_id.strip():
-                    raise ValueError(
-                        f"library_ids entries must be nonempty strings, got {lib_id!r}"
-                    )
-                cleaned_libs.append(lib_id.strip())
-            resolved_library_ids = tuple(cleaned_libs)
-        else:
-            resolved_library_ids = None
         if isinstance(alignment_file, SampleGroup):
-            if resolved_sample_id is not None and resolved_sample_id != alignment_file.sample_id:
-                raise ValueError(
-                    f"sample_id {resolved_sample_id!r} conflicts with SampleGroup "
-                    f"sample_id {alignment_file.sample_id!r}"
-                )
-            if (
-                resolved_library_ids is not None
-                and resolved_library_ids != alignment_file.library_ids
-            ):
-                raise ValueError(
-                    f"library_ids {resolved_library_ids!r} conflicts with SampleGroup "
-                    f"library_ids {alignment_file.library_ids!r}"
-                )
-            resolved_sample_id = alignment_file.sample_id
-            resolved_library_ids = alignment_file.library_ids
             open_kwargs = {"decompression_threads": decompression_threads}
             if effective_reference_filename is not None:
                 open_kwargs["reference_filename"] = effective_reference_filename
             alignment_file = stack.enter_context(
                 alignment_file.open_alignments(**open_kwargs)
             )
-        elif isinstance(alignment_file, PooledAlignmentFiles):
-            if resolved_sample_id is not None and resolved_sample_id != alignment_file.sample_id:
-                raise ValueError(
-                    f"sample_id {resolved_sample_id!r} conflicts with PooledAlignmentFiles "
-                    f"sample_id {alignment_file.sample_id!r}"
-                )
-            if (
-                resolved_library_ids is not None
-                and resolved_library_ids != alignment_file.library_ids
-            ):
-                raise ValueError(
-                    f"library_ids {resolved_library_ids!r} conflicts with PooledAlignmentFiles "
-                    f"library_ids {alignment_file.library_ids!r}"
-                )
-            resolved_sample_id = alignment_file.sample_id
-            resolved_library_ids = alignment_file.library_ids
         elif isinstance(alignment_file, (str, os.PathLike)):
             alignment_file = open_alignment_file(
                 os.fspath(alignment_file),
@@ -1235,16 +1258,6 @@ def execute_isovar_run(
             elif hasattr(alignment_file, "close"):
                 stack.callback(alignment_file.close)
 
-        if (
-            library_counts is not None
-            and resolved_sample_id is not None
-            and library_counts.sample_id != resolved_sample_id
-        ):
-            raise ValueError(
-                f"library_counts sample_id {library_counts.sample_id!r} disagrees with "
-                f"sample_id {resolved_sample_id!r}"
-            )
-
         normal_alignment = None
         if normal_bam is not None or normal_cram_reference is not None:
             from .normal_rna import normal_rna_paths
@@ -1252,11 +1265,10 @@ def execute_isovar_run(
 
             tumors = (alignment_file.libraries if isinstance(alignment_file, PooledAlignmentFiles)
                       else (("tumor", alignment_file),))
-            sid = resolved_sample_id or "sample"
             paths = normal_rna_paths(
-                normal_bam, normal_cram_reference, sample_ids=[sid],
+                normal_bam, normal_cram_reference, sample_ids=[effective_sample_id],
                 tumor_paths=[getattr(bam, "filename", None) for _, bam in tumors],
-            )[sid]
+            )[effective_sample_id]
             reference = resolve_cram_reference(
                 paths["normal_bam"], reference_filename=paths.get("normal_cram_reference"), genome=genome,
             )
@@ -1282,7 +1294,6 @@ def execute_isovar_run(
             if isinstance(raw_bam_name, bytes):
                 raw_bam_name = raw_bam_name.decode("utf-8", errors="replace")
             rna_source_name = str(raw_bam_name) if raw_bam_name else "rna"
-        effective_sample_id = resolved_sample_id or "sample"
 
         results = None
         refined_effects = {}
@@ -1493,19 +1504,49 @@ def execute_isovar_run(
                                 and dna_opts.extra_orfs is None
                                 and dna_opts.annotator is None
                             ):
+                                slim_cache = {}
+
+                                def _slim(res):
+                                    stub = slim_cache.get(res.variant)
+                                    if stub is None:
+                                        stub = PhasingTaskResult.from_result(res)
+                                        slim_cache[res.variant] = stub
+                                    return stub
+
                                 r_futures = [
                                     pool.submit(
                                         _worker_refine_phasing_task,
-                                        ("cluster", task, context),
+                                        (
+                                            "cluster",
+                                            [_slim(r) for r in task],
+                                            tuple(_slim(r) for r in context),
+                                        ),
                                     )
                                     for task, context in cluster_tasks
-                                ] + [
-                                    pool.submit(
-                                        _worker_refine_phasing_task,
-                                        ("singleton", task, context),
-                                    )
-                                    for task, context in singleton_tasks
                                 ]
+                                if singleton_tasks:
+                                    n_chunks = min(pool_workers, len(singleton_tasks))
+                                    chunks = [singleton_tasks[i::n_chunks] for i in range(n_chunks)]
+                                    for chunk in chunks:
+                                        chunk_stubs = [_slim(res) for res, _ in chunk]
+                                        chunk_variants = {stub.variant for stub in chunk_stubs}
+                                        chunk_context_by_var = {}
+                                        for _, ctx_items in chunk:
+                                            for ctx_res in ctx_items:
+                                                if ctx_res.variant not in chunk_variants:
+                                                    chunk_context_by_var.setdefault(
+                                                        ctx_res.variant, _slim(ctx_res)
+                                                    )
+                                        r_futures.append(
+                                            pool.submit(
+                                                _worker_refine_phasing_task,
+                                                (
+                                                    "singleton_batch",
+                                                    chunk_stubs,
+                                                    tuple(chunk_context_by_var.values()),
+                                                ),
+                                            )
+                                        )
                                 for fut in r_futures:
                                     refined_effects.update(fut.result())
                             elif total_refine_tasks > 0:

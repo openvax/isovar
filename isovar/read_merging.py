@@ -240,12 +240,13 @@ def translate_read_interval(locus_read, index_to_key, merged_index_by_key):
         ]
         return min(merged_indices), max(merged_indices) + 1
 
-    if start == 0:
+    seq_len = len(locus_read.sequence)
+    if seq_len == 0:
         boundary = 0
-    elif start == len(locus_read.sequence):
-        boundary = len(merged_index_by_key)
-    else:
+    elif start < seq_len:
         boundary = merged_index_by_key[index_to_key[start]]
+    else:
+        boundary = merged_index_by_key[index_to_key[seq_len - 1]] + 1
     return boundary, boundary
 
 
@@ -350,6 +351,8 @@ def merge_locus_read_pair(
     if non_empty_intervals:
         read_base0_start_inclusive = min(start for start, _ in non_empty_intervals)
         read_base0_end_exclusive = max(end for _, end in non_empty_intervals)
+    elif len(set(translated_intervals)) > 1:
+        return None
     else:
         read_base0_start_inclusive = read_base0_end_exclusive = translated_intervals[0][0]
 

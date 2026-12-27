@@ -8,7 +8,7 @@ from .help import HelpArgumentParser
 from .input_args import add_genome_fasta_arg, add_sample_id_arg, add_scratch_dir_arg
 from .output_args import add_force_arg, add_log_level_arg, add_output_dir_arg
 from .rna_args import add_rna_path_args, cram_reference_from_args, rna_path_context
-from .validation import input_error
+from .validation import check_outputs, input_error
 
 logger = get_logger(__name__)
 
@@ -64,6 +64,15 @@ def run(args=None, prog=None):
         output = Path(options.output_dir).expanduser()
         if output.exists() and not options.force:
             raise ValueError("Output directory already exists: " + str(output))
+        check_outputs(
+            options,
+            output / "viral.json",
+            output / "sequences.fa",
+            output / "proteins.fa",
+            directories=("output_dir",),
+            output_attrs=("output_dir",),
+            allow_missing_parent=True,
+        )
         if options.min_protein_length < 1:
             raise ValueError("--min-protein-length must be a positive integer")
         fasta = Path(options.genome_fasta).expanduser().resolve()

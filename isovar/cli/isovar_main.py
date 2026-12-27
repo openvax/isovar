@@ -98,6 +98,8 @@ def isovar_results_dataframe_from_args(args):
     library_cache = getattr(args, "library_cache", None)
     scratch_dir = getattr(args, "scratch_dir", None)
     manifest = sample_manifest_from_args(args)
+    if manifest is None and sample_id_arg is None and library_cpm is not None:
+        args.sample_id = library_cpm
     manifest_rna_paths = (
         _resolve_manifest_rna_candidate_paths(output_rna_candidates, manifest)
         if manifest is not None
@@ -239,8 +241,6 @@ def isovar_results_dataframe_from_args(args):
                     reference_filename=cram_ref,
                     scratch_dir=scratch_dir,
                 )
-            if sample_id_arg is None:
-                args.sample_id = library_cpm
             results = run_isovar_from_parsed_args(
                 args,
                 alignment_file=bam,

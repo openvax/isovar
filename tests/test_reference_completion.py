@@ -608,3 +608,110 @@ def test_reference_completion_3p_obs_suffix_anchor_non_aug_start_and_capped_obs_
     assert hyp_capped.amino_acids == "MAEFKGPLVHCR"
     assert hyp_capped.observed_aa_interval == (0, 10)
     assert hyp_capped.assumed_three_prime_aa_interval == (10, 12)
+
+
+def test_phase1_exon_pos2_split_codon_stop_and_missense_never_invert_intervals():
+    """#1020: Phase-1 exon pos-2 unspliced reads never mark WT codon 0 mutant or emit inverted completion intervals."""
+    from isovar.protein_sequence_creator import ProteinSequenceCreator
+
+    # Transcript: exon 1 ends with "ATG T" (4 nt, phase 1), exon 2 starts with "A C GGG AAA TTT TGA"
+    # Reference CDS: ATG(M) | TAC(Y) | GGG(G) | AAA(K) | TTT(F) | TGA(*)
+    cds_stop_ref = "ATGTACGGGAAATTTTAG"
+    exon_start = 8000
+    tx_stop = _SyntheticTranscript(
+        tx_id="ENST_PHASE1_STOP",
+        tx_name="PH1S-201",
+        gene_id="ENSG_PH1S",
+        gene_name="PH1S",
+        contig="1",
+        exon_start=exon_start,
+        sequence=cds_stop_ref,
+        start_codon_offset=0,
+        stop_codon_offset=15,
+    )
+    # SNV at index 5 of CDS (exon 2 pos 2, C>A): turns split codon T|AC -> T|AA premature stop!
+    v_stop = Variant("1", exon_start + 5, "C", "A", ensembl_grch37)
+    obs_prefix = "A"
+    obs_alt = "A"
+    obs_suffix = "GGGAAATTT"
+    ref_prefix = "A"
+    ref_suffix = "GGGAAATTTTAG"
+    tr_stop = _build_translation(
+        variant=v_stop,
+        transcripts=[tx_stop],
+        obs_prefix=obs_prefix,
+        obs_alt=obs_alt,
+        obs_suffix=obs_suffix,
+        ref_prefix=ref_prefix,
+        ref_suffix=ref_suffix,
+        offset_to_first_codon=2,
+    )
+    # Local translation skips split codon and only sees wild-type "GKF" -> not mutant!
+    creator = ProteinSequenceCreator(min_transcript_prefix_length=1)
+    live_tr = creator.translation_from_variant_sequence_and_reference_context(
+        tr_stop.untrimmed_variant_sequence, tr_stop.reference_context
+    )
+    assert live_tr is not None
+    assert live_tr.amino_acids == "GKF"
+    assert (live_tr.mutation_start_idx, live_tr.mutation_end_idx) == (0, 0)
+    assert live_tr.contains_mutation is False
+
+    # Reference completion prepends "ATGT", forming "ATG TAA ..." -> stops after "M" with non-inverted intervals!
+    rep_stop = reference_completion_hypotheses(live_tr)
+    assert rep_stop.exclusions == ()
+    assert len(rep_stop.hypotheses) == 1
+    hyp_stop = rep_stop.hypotheses[0]
+    assert hyp_stop.amino_acids == "M"
+    assert hyp_stop.ends_with_stop_codon is True
+    assert hyp_stop.observed_aa_interval == (1, 1)
+    assert hyp_stop.mutation_aa_interval == (1, 1)
+    assert hyp_stop.five_prime_junction_aa_index is None
+    assert hyp_stop.contains_mutation is False
+
+    # Missense split codon: "ATG G" + "A C GGG AAA TTT TAG" -> C>A turns G|AC(D) -> G|AA(E)
+    cds_mis_ref = "ATGGACGGGAAATTTTAG"
+    tx_mis = _SyntheticTranscript(
+        tx_id="ENST_PHASE1_MIS",
+        tx_name="PH1M-201",
+        gene_id="ENSG_PH1M",
+        gene_name="PH1M",
+        contig="1",
+        exon_start=exon_start,
+        sequence=cds_mis_ref,
+        start_codon_offset=0,
+        stop_codon_offset=15,
+    )
+    v_mis = Variant("1", exon_start + 5, "C", "A", ensembl_grch37)
+    tr_mis_base = _build_translation(
+        variant=v_mis,
+        transcripts=[tx_mis],
+        obs_prefix="A",
+        obs_alt="A",
+        obs_suffix="GGGAAATTT",
+        ref_prefix="A",
+        ref_suffix="GGGAAATTTTAG",
+        offset_to_first_codon=2,
+    )
+    live_mis = creator.translation_from_variant_sequence_and_reference_context(
+        tr_mis_base.untrimmed_variant_sequence, tr_mis_base.reference_context
+    )
+    assert live_mis is not None
+    assert live_mis.contains_mutation is False
+    rep_mis = reference_completion_hypotheses(live_mis)
+    assert len(rep_mis.hypotheses) == 1
+    hyp_mis = rep_mis.hypotheses[0]
+    assert hyp_mis.amino_acids == "MEGKF"
+    assert hyp_mis.mutation_aa_interval == (1, 2)
+    assert hyp_mis.amino_acids[1:2] == "E"
+    assert hyp_mis.contains_mutation is True
+
+    # Constructing ReferenceCompletionHypothesis with an inverted interval fails loudly.
+    import pytest
+
+    with pytest.raises(ValueError, match="violates 0 <= start <= end"):
+        ReferenceCompletionHypothesis(
+            **{
+                **{f: getattr(hyp_stop, f) for f in hyp_stop.__dataclass_fields__},
+                "observed_aa_interval": (2, 1),
+            }
+        )

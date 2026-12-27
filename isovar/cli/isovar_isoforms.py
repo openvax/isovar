@@ -16,7 +16,7 @@ from .input_args import (
 )
 from .output_args import add_force_arg, add_log_level_arg, add_output_dir_arg
 from .rna_args import add_rna_path_args, cram_reference_from_args, rna_path_context
-from .validation import input_error
+from .validation import check_outputs, input_error
 
 logger = get_logger(__name__)
 
@@ -123,7 +123,7 @@ def run(args=None, prog=None):
 
     try:
         if options.action == "quantify":
-            result = json.loads(Path(options.input).read_text())
+            result = json.loads(Path(options.input).expanduser().read_text())
             quantify_antigen_isoforms(result, transcriptome=options.transcriptome, reads1=options.reads1,
                                      reads2=options.reads2, output_dir=options.output_dir,
                                      salmon=options.salmon, threads=options.threads)
@@ -132,10 +132,20 @@ def run(args=None, prog=None):
         # Created only after reconstruction succeeds, so a failed run can simply be repeated.
         if output.exists() and not options.force:
             raise ValueError("Output directory already exists: %s" % output)
+        check_outputs(
+            options,
+            output / "isoforms.json",
+            output / "transcripts.fa",
+            output / "proteins.fa",
+            directories=("output_dir",),
+            output_attrs=("output_dir",),
+            allow_missing_parent=True,
+        )
         if options.min_protein_length < 1:
             raise ValueError("--min-protein-length must be a positive integer")
         if options.min_protein_fragments < 1:
             raise ValueError("--min-protein-fragments must be a positive integer")
+        bam_path = Path(options.bam).expanduser().resolve()
         annotation_name = options.annotation_name or _infer_annotation_name(options.gtf)
         with rna_path_context(options, reference_name=options.assembly) as (bam, collector, library):
             _warn_sample_id_mismatch(bam, options.sample_id)
@@ -156,13 +166,13 @@ def run(args=None, prog=None):
                 assembly=options.assembly, alignment_reference=options.alignment_reference,
                 reference_cache=options.reference_cache)
             result = reconstruct_antigen_isoforms(
-                bam, targets=prepared.targets, sample_id=options.sample_id, source=str(Path(options.bam).resolve()),
+                bam, targets=prepared.targets, sample_id=options.sample_id, source=str(bam_path),
                 reference_identity=prepared.identity, max_discovery_reads=options.max_discovery_reads,
                 max_paths=options.max_paths, min_overlap=options.min_overlap, scratch_dir=options.scratch_dir,
                 discovery_partition=options.discovery_partition,
                 read_collector=collector, library_index=library,
                 library_counts=lib_counts)
-            result["input"]["sha256"] = digest(options.bam)
+            result["input"]["sha256"] = digest(bam_path)
             result["target_selection"] = prepared.target_selection
         output.mkdir(parents=True, exist_ok=options.force)
         publish_json(output / "isoforms.json", result)

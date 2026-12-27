@@ -55,30 +55,44 @@ def find_mutant_amino_acid_interval(
         2) End offset for interval of mutant amino acids in translated sequence
         3) Boolean flag indicating whether the variant was a frameshift.
     """
-    cdna_alt_nucleotides = cdna_sequence[
-        cdna_variant_start_offset:cdna_variant_end_offset]
+    if not (0 <= cdna_variant_start_offset <= cdna_variant_end_offset <= len(cdna_sequence)):
+        raise ValueError(
+            f"Invalid variant cDNA interval "
+            f"[{cdna_variant_start_offset}, {cdna_variant_end_offset}) "
+            f"for sequence of length {len(cdna_sequence)}"
+        )
+    if cdna_first_codon_offset < 0:
+        raise ValueError(
+            f"cdna_first_codon_offset must be nonnegative, got {cdna_first_codon_offset}"
+        )
 
-    n_alt = len(cdna_alt_nucleotides)
-
-    # sequence of nucleotides before the variant starting from the first codon
-    cdna_coding_prefix = cdna_sequence[cdna_first_codon_offset:cdna_variant_start_offset]
-
-    # rounding down since a change in the middle of a codon should count
-    # toward the variant codons
-    n_coding_nucleotides_before_variant = len(cdna_coding_prefix)
-
-    n_complete_prefix_codons = n_coding_nucleotides_before_variant // 3
-
-    frame_of_variant_nucleotides = n_coding_nucleotides_before_variant % 3
+    n_alt = cdna_variant_end_offset - cdna_variant_start_offset
     frameshift = abs(n_ref - n_alt) % 3 != 0
 
-    variant_aa_interval_start = n_complete_prefix_codons
+    if cdna_variant_start_offset >= cdna_first_codon_offset:
+        # rounding down since a change in the middle of a codon should count
+        # toward the variant codons
+        n_coding_nucleotides_before_variant = (
+            cdna_variant_start_offset - cdna_first_codon_offset
+        )
+        variant_aa_interval_start = n_coding_nucleotides_before_variant // 3
+        frame_of_variant_nucleotides = n_coding_nucleotides_before_variant % 3
+        n_observed_alt = n_alt
+    else:
+        # Variant starts before the first complete translated codon (e.g. inside
+        # an incomplete split 5' exon-boundary codon, #1020). Only bases at or
+        # after cdna_first_codon_offset enter the translated in-frame codons;
+        # a non-frameshift edit ending at or before cdna_first_codon_offset has
+        # zero observed mutant residues in this local translation.
+        variant_aa_interval_start = 0
+        frame_of_variant_nucleotides = 0
+        n_observed_alt = max(0, cdna_variant_end_offset - cdna_first_codon_offset)
 
     if frameshift:
         # if mutation is a frame shift then every amino acid from the
         # first affected codon to the stop is considered mutant
         # (including any leading residues which happen to match the reference).
-        variant_aa_interval_end = n_amino_acids
+        variant_aa_interval_end = max(variant_aa_interval_start, n_amino_acids)
     else:
         # Count codons from the start of the first affected codon, not from
         # the first alternate base. Substitutions can cross codon boundaries
@@ -86,7 +100,7 @@ def find_mutant_amino_acid_interval(
         # This also handles in-frame delins without overcounting a codon.
         # For pure deletions, a codon-aligned junction has zero width; an
         # off-boundary junction joins partial codons into one affected codon.
-        n_affected_codons = (frame_of_variant_nucleotides + n_alt + 2) // 3
+        n_affected_codons = (frame_of_variant_nucleotides + n_observed_alt + 2) // 3
         variant_aa_interval_end = variant_aa_interval_start + n_affected_codons
     return variant_aa_interval_start, variant_aa_interval_end, frameshift
 

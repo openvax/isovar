@@ -745,3 +745,188 @@ def test_cli_alignment_handles_are_closed_on_return_and_error(tmp_path, monkeypa
         ])
     assert err.value.code == 2
     assert opened_report == []
+
+
+def test_input_overwrite_guards_cover_germline_templates_manifests_and_clis(tmp_path, capsys, monkeypatch):
+    """#1018 & #1029: ExportOutputPlan and CLI guards protect raw germline VCFs, {sample_id} templates, manifests, and output-dir files."""
+    import os
+    from varcode import Variant, VariantCollection
+    from isovar.cli import isovar_calibrate_phasing, isovar_isoforms, isovar_main, isovar_viral
+    from isovar.live_export import (
+        ExportOutputPlan,
+        collect_protected_export_inputs,
+        run_isovar_with_exports,
+        validate_live_export_paths,
+    )
+    from isovar.main import run_isovar
+    from isovar.sample_manifest import SampleManifest, run_isovar_samples
+
+    # 1. run_isovar protects raw germline VCF and its .tbi index from output_varcode_effects.
+    somatic_vcf = tmp_path / "somatic.vcf"
+    somatic_vcf.write_text("##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n")
+    germline_vcf = tmp_path / "germline.vcf"
+    germline_sentinel = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+    germline_vcf.write_text(germline_sentinel)
+    germline_tbi = tmp_path / "germline.vcf.tbi"
+    germline_tbi.write_bytes(b"TBI-SENTINEL")
+    tumor_bam = tmp_path / "tumor.bam"
+    tumor_bam.write_bytes(b"BAM-SENTINEL")
+    normal_bam = tmp_path / "S1.normal.bam"
+    normal_bam.write_bytes(b"NORMAL-BAM-SENTINEL")
+    normal_bai = tmp_path / "S1.normal.bam.bai"
+    normal_bai.write_bytes(b"NORMAL-BAI-SENTINEL")
+    normal_tpl = str(tmp_path / "{sample_id}.normal.bam")
+
+    for target in (germline_vcf, germline_tbi):
+        with pytest.raises(ValueError, match="would overwrite input file"):
+            run_isovar(
+                somatic_vcf,
+                tumor_bam,
+                germline_variants=germline_vcf,
+                output_varcode_effects=target,
+            )
+    assert germline_vcf.read_text() == germline_sentinel
+    assert germline_tbi.read_bytes() == b"TBI-SENTINEL"
+
+    # 2. run_isovar and run_isovar_with_exports expand {sample_id} in normal_bam before checking outputs.
+    for target in (normal_bam, normal_bai):
+        with pytest.raises(ValueError, match="would overwrite input file"):
+            run_isovar(
+                somatic_vcf,
+                tumor_bam,
+                sample_id="S1",
+                normal_bam=normal_tpl,
+                output_varcode_effects=target,
+            )
+        with pytest.raises(ValueError, match="would overwrite input file"):
+            run_isovar_with_exports(
+                somatic_vcf,
+                tumor_bam,
+                sample_id="S1",
+                normal_bam=normal_tpl,
+                table_path=target,
+            )
+    assert normal_bam.read_bytes() == b"NORMAL-BAM-SENTINEL"
+    assert normal_bai.read_bytes() == b"NORMAL-BAI-SENTINEL"
+
+    # 3. run_isovar_samples protects the manifest file itself (path OR preloaded SampleManifest).
+    manifest_tsv = tmp_path / "samples.tsv"
+    manifest_text = f"sample_id\tbam\nS1\t{tumor_bam}\n"
+    manifest_tsv.write_text(manifest_text)
+    with pytest.raises(ValueError, match="would overwrite input file"):
+        run_isovar_samples(somatic_vcf, manifest_tsv, output_varcode_effects=manifest_tsv)
+    loaded_manifest = SampleManifest.load(manifest_tsv)
+    assert loaded_manifest.source_path == manifest_tsv
+    with pytest.raises(ValueError, match="would overwrite input file"):
+        run_isovar_samples(somatic_vcf, loaded_manifest, output_phase_refined_effects=manifest_tsv)
+    assert manifest_tsv.read_text() == manifest_text
+
+    # 4. isovar run --library-cpm S1 expands {sample_id} to S1 (not "sample") before check_outputs.
+    with pytest.raises(SystemExit) as err:
+        isovar_main.run([
+            "--vcf", str(somatic_vcf),
+            "--bam", str(tumor_bam),
+            "--library-cpm", "S1",
+            "--normal-bam", normal_tpl,
+            "--output", str(normal_bam),
+        ])
+    assert err.value.code == 2
+    assert "would overwrite an input file" in capsys.readouterr().err
+    assert normal_bam.read_bytes() == b"NORMAL-BAM-SENTINEL"
+
+    # 5. calibrate-phasing protects manifest-declared reference_fasta, target_bam, control bam, and indexes.
+    ref_fa = tmp_path / "ref.fa"
+    ref_fa.write_text(">1\nACGT\n")
+    ref_fai = tmp_path / "ref.fa.fai"
+    ref_fai.write_text("1\t4\t3\t4\t5\n")
+    ctrl_bam = tmp_path / "ctrl.bam"
+    ctrl_bam.write_bytes(b"CTRL-SENTINEL")
+    cal_manifest = tmp_path / "cal.json"
+    cal_manifest.write_text(
+        json.dumps({
+            "reference_fasta": "ref.fa",
+            "targets": [
+                {
+                    "variant": {"contig": "1", "start": 1, "ref": "A", "alt": "C"},
+                    "target_bam": "tumor.bam",
+                    "controls": [{"bam": "ctrl.bam"}],
+                }
+            ],
+        })
+    )
+    for bad_target in (ref_fa, ref_fai, tumor_bam, ctrl_bam):
+        with pytest.raises(SystemExit) as err:
+            isovar_calibrate_phasing.run([
+                "--manifest", str(cal_manifest),
+                "--output", str(bad_target),
+                "--report", str(tmp_path / "cal_report.json"),
+            ])
+        assert err.value.code == 2
+        assert "would overwrite an input file" in capsys.readouterr().err
+    assert ref_fa.read_text() == ">1\nACGT\n"
+    assert ctrl_bam.read_bytes() == b"CTRL-SENTINEL"
+
+    # 6. viral-rna and isoforms reconstruct protect input files placed inside --output-dir even with --force.
+    viral_dir = tmp_path / "viral_out"
+    viral_dir.mkdir()
+    viral_fa = viral_dir / "sequences.fa"
+    viral_fa.write_text(">V1\nACGTACGT\n")
+    with pytest.raises(SystemExit) as err:
+        isovar_viral.run([
+            "--bam", str(tumor_bam),
+            "--genome-fasta", str(viral_fa),
+            "--sample-id", "S1",
+            "--output-dir", str(viral_dir),
+            "--force",
+        ])
+    assert err.value.code == 2
+    assert "would overwrite an input file" in capsys.readouterr().err
+    assert viral_fa.read_text() == ">V1\nACGTACGT\n"
+
+    iso_dir = tmp_path / "iso_out"
+    iso_dir.mkdir()
+    iso_fa = iso_dir / "transcripts.fa"
+    iso_fa.write_text(">T1\nACGTACGT\n")
+    iso_gtf = tmp_path / "ann.gtf"
+    iso_gtf.write_text("")
+    with pytest.raises(SystemExit) as err:
+        isovar_isoforms.run([
+            "reconstruct",
+            "--bam", str(tumor_bam),
+            "--genome-fasta", str(iso_fa),
+            "--gtf", str(iso_gtf),
+            "--annotation-version", "1",
+            "--gene", "TP53",
+            "--sample-id", "S1",
+            "--output-dir", str(iso_dir),
+            "--force",
+        ])
+    assert err.value.code == 2
+    assert "would overwrite an input file" in capsys.readouterr().err
+    assert iso_fa.read_text() == ">T1\nACGTACGT\n"
+
+    # 7. #1029: validate_live_export_paths catches hardlinks in O(O+I) without os.path.samefile,
+    #    and ExportOutputPlan / collect_protected_export_inputs skips Variant objects cleanly.
+    hardlink = tmp_path / "tumor_hardlink.bam"
+    os.link(tumor_bam, hardlink)
+    monkeypatch.setattr(
+        os.path,
+        "samefile",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("samefile loop should not run")),
+    )
+    with pytest.raises(ValueError, match="would overwrite input file"):
+        validate_live_export_paths({"table": hardlink}, protected_inputs=[tumor_bam])
+
+    v = Variant("1", 10, "A", "G", normalize_contig_names=False)
+    protected = collect_protected_export_inputs(
+        variants=VariantCollection([v]),
+        germline_variants=(v,),
+        alignment_file=tumor_bam,
+    )
+    assert tumor_bam in protected
+    plan = ExportOutputPlan.for_run(
+        {"table": tmp_path / "safe.tsv"},
+        variants=(v,),
+        alignment_file=tumor_bam,
+    )
+    assert plan.outputs["table"] == tmp_path / "safe.tsv"
