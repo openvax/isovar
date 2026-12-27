@@ -37,12 +37,16 @@ def variant_sequences_generator_from_args(args):
     ``translations`` and ``protein-sequences``.
     """
     read_evidence_generator = read_evidence_generator_from_args(args)
+    from ..default_parameters import MIN_FLANK_BASE_QUALITY
+
+    min_flank_bq = getattr(args, "min_flank_base_quality", MIN_FLANK_BASE_QUALITY)
     if args.variant_sequence_length is None:
         from ..protein_sequence_creator import ProteinSequenceCreator
 
         protein_sequence_creator = ProteinSequenceCreator(
             min_variant_sequence_coverage=args.min_variant_sequence_coverage,
-            variant_sequence_assembly=args.variant_sequence_assembly)
+            variant_sequence_assembly=args.variant_sequence_assembly,
+            min_flank_base_quality=min_flank_bq)
         return protein_sequence_creator.variant_sequences_from_read_evidence_generator(
             read_evidence_generator)
 
@@ -51,7 +55,8 @@ def variant_sequences_generator_from_args(args):
     variant_sequence_creator = VariantSequenceCreator(
         min_variant_sequence_coverage=args.min_variant_sequence_coverage,
         preferred_sequence_length=args.variant_sequence_length,
-        variant_sequence_assembly=args.variant_sequence_assembly)
+        variant_sequence_assembly=args.variant_sequence_assembly,
+        min_flank_base_quality=min_flank_bq)
     return variant_sequence_creator.sequences_from_read_evidence_generator(read_evidence_generator)
 
 

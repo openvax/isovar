@@ -46,6 +46,7 @@ from .default_parameters import (
     PHASING_ERROR_RATE,
 )
 from .dna_annotation import DNAAnnotationOptions, rna_nc_orf_catalog_scope
+from .ncorf_catalog import is_nc_orf_catalog_disabled
 from .phasing import (
     locus_error_rates,
     validate_locus_error_rates,
@@ -556,10 +557,7 @@ class IsovarRunConfig:
         """Return an explicit, JSON-serializable summary of hypothesis retention limits."""
         settings = self.protein_sequence_creator.settings()
         limit = settings["max_protein_sequences_per_variant"]
-        nc_disabled = self.nc_orf_catalog is None or self.nc_orf_catalog is False or (
-            isinstance(self.nc_orf_catalog, str)
-            and self.nc_orf_catalog.strip().lower() in ("none", "false")
-        )
+        nc_disabled = is_nc_orf_catalog_disabled(self.nc_orf_catalog)
         return {
             "max_protein_sequences_per_variant": limit,
             "retains_all_protein_sequences": limit == 0,

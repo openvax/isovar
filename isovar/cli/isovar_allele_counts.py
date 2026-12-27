@@ -30,6 +30,7 @@ from .rna_args import (
 from .validation import (
     CommandInputError,
     check_outputs,
+    genome_from_variants,
     protected_input_paths,
     variant_collection_from_args,
 )
@@ -76,7 +77,11 @@ def _counts(args):
         from ..sample_manifest import sample_allele_counts_to_dataframe
 
         variants = variant_collection_from_args(args)
-        cram_ref = cram_reference_from_args(args, genome=getattr(variants, "genome", None))
+        cram_ref = cram_reference_from_args(
+            args,
+            genome=genome_from_variants(variants),
+            manifest=manifest,
+        )
         try:
             return sample_allele_counts_to_dataframe(
                 variants=variants,

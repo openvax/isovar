@@ -17,19 +17,29 @@ from tests.test_antigen_isoforms import reference_fixture
 
 @pytest.fixture
 def catalogue(monkeypatch):
-    from oncoref import cta_selection
+    from oncoref import antigens, species_assets, target_selection
 
-    monkeypatch.setattr(cta_selection, 'coverage', lambda **kw: dict(
-        selection_status='available', policy_id='test-policy', reference={'reference_id': 'test-reference'}))
-    monkeypatch.setattr(cta_selection, 'results', lambda **kw: pd.DataFrame([
-        dict(gene_ids=['G', 'MISSING'], source_snapshot_id='sha256:test-snapshot',
-             policy_id='test-policy', category='CTA', entity_id='test-group')]))
-    monkeypatch.setattr(cta_selection, 'sources', lambda **kw: pd.DataFrame([
-        dict(source_id='test-source', source_url='https://example.org/source', status='used')]))
+    monkeypatch.setattr(antigens, 'summary', lambda **kw: pd.DataFrame([
+        dict(species='human', taxon_id=9606, proteins=2, CTA=1)]))
+    monkeypatch.setattr(antigens, 'table', lambda group='CTA', **kw: pd.DataFrame([
+        dict(member_gene_ids=json.dumps(['G', 'MISSING']),
+             category='CTA', entity_id='test-group')]))
+    monkeypatch.setattr(target_selection, 'metadata', lambda: dict(
+        policy_id='test-policy', data_sha256='test-snapshot'))
+    monkeypatch.setattr(species_assets, 'registered_references', lambda species='human': (
+        dict(id='test-ref', identity=dict(reference_id='test-reference')),))
+    monkeypatch.setattr(species_assets, 'asset_inventory', lambda species='human': [
+        dict(name='test-source', category='references', available=True)])
 
 
 def test_published_catalogue_retains_all_loci_policy_and_sources():
-    selection = antigen_gene_selection(gene_set='oncoref-cta')
+    import warnings
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always', DeprecationWarning)
+        selection = antigen_gene_selection(gene_set='oncoref-cta')
+    assert not [w for w in caught if issubclass(w.category, DeprecationWarning)]
+    assert selection['provider']['api'] == "antigens.table('CTA', species='human')"
     assert selection['genes'] == sorted({g for row in selection['decisions'] for g in row['gene_ids']})
     assert selection['coverage']['policy_id']
     assert selection['coverage']['reference']['reference_id']

@@ -530,3 +530,48 @@ def test_parallel_workers_respect_precomputed_dna_annotation_and_annotator(monke
     assert any(v0_tx.id in {t.id for t in rc.transcripts} for rc in direct_contexts)
     assert reference_contexts_for_variant(v0, coding_transcript_ids=()) == []
 
+
+def test_precomputed_dna_annotation_writes_gzip_expanduser_and_parents(tmp_path, monkeypatch):
+    """#997: Pre-supplied dna_annotation + output_varcode_effects writes real .json.gz, creates dirs, expands ~."""
+    import gzip
+    from isovar.dna_annotation import annotate_input_dna_effects
+
+    vcf_path = data_path("data/b16.f10/b16.vcf")
+    bam_path = data_path("data/b16.f10/b16.combined.bam")
+    variants = VariantCollection([list(load_vcf(vcf_path))[0]])
+    precomputed = annotate_input_dna_effects(variants)
+
+    nested_gz = tmp_path / "nested" / "dir" / "effects.json.gz"
+    run_isovar(
+        variants,
+        bam_path,
+        dna_annotation=precomputed,
+        output_varcode_effects=nested_gz,
+        nc_orf_catalog=False,
+    )
+    raw_bytes = nested_gz.read_bytes()
+    assert raw_bytes[:2] == b"\x1f\x8b"
+    restored = DNAAnnotation.from_json(gzip.decompress(raw_bytes))
+    assert _normalized_effect_keys(restored.effects) == _normalized_effect_keys(precomputed.effects)
+
+    import os
+    import datacache
+
+    if not os.environ.get("PYENSEMBL_CACHE_DIR"):
+        monkeypatch.setenv(
+            "PYENSEMBL_CACHE_DIR",
+            str(Path(datacache.get_data_dir("pyensembl")).parent),
+        )
+    monkeypatch.setenv("HOME", str(tmp_path))
+    tilde_out = "~/home_sub/effects.json.gz"
+    run_isovar(
+        variants,
+        bam_path,
+        dna_annotation=precomputed,
+        output_varcode_effects=tilde_out,
+        nc_orf_catalog=False,
+    )
+    expanded = tmp_path / "home_sub" / "effects.json.gz"
+    assert expanded.is_file()
+    assert expanded.read_bytes()[:2] == b"\x1f\x8b"
+

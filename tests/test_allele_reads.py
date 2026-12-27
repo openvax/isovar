@@ -173,3 +173,35 @@ def test_long_read_sequence_is_derived_once_per_access_and_legacy_state_round_tr
     restored.__setstate__(state)
     assert restored == read and hash(restored) == hash(read)
     assert restored.with_compatible_transcript_ids({"T"}).sequence == read.sequence
+
+
+def test_slice_allele_read_prunes_out_of_bounds_splice_junctions():
+    """#990: Slicing an AlleleRead prunes splice junctions outside the retained reference blocks."""
+    from isovar.allele_read import AlleleRead
+    from isovar.allele_read_helpers import _slice_allele_read
+
+    # 3 blocks of 10 bp each: [100,110), [200,210), [300,310) -> total 30 bp;
+    # prefix = 15 bp (10 bp in block 1 + 5 bp in block 2), allele = 1 bp, suffix = 14 bp (4 bp in block 2 + 10 bp in block 3).
+    read = AlleleRead(
+        prefix="A" * 15,
+        allele="G",
+        suffix="T" * 14,
+        name="spliced_read",
+        reference_blocks=((0, 10, 100, 110), (10, 20, 200, 210), (20, 30, 300, 310)),
+        splice_junctions=((110, 200), (210, 300)),
+    )
+
+    # Trim off the right exon (block 3): only (110, 200) should remain.
+    left_two = _slice_allele_read(read, 0, 20)
+    assert left_two.reference_blocks == ((0, 10, 100, 110), (10, 20, 200, 210))
+    assert left_two.splice_junctions == ((110, 200),)
+
+    # Trim off the left exon (block 1): only (210, 300) should remain.
+    right_two = _slice_allele_read(read, 10, 30)
+    assert right_two.reference_blocks == ((0, 10, 200, 210), (10, 20, 300, 310))
+    assert right_two.splice_junctions == ((210, 300),)
+
+    # Trim off both flanking exons: single retained block has no splice junctions.
+    middle_only = _slice_allele_read(read, 10, 20)
+    assert middle_only.reference_blocks == ((0, 10, 200, 210),)
+    assert middle_only.splice_junctions == ()

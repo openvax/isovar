@@ -1174,3 +1174,81 @@ def test_sample_results_to_dataframe_preserves_filter_and_sv_columns():
     assert sv_cols
     for col in sv_cols:
         assert sample_df[col].equals(single_df[col])
+
+
+def test_run_isovar_samples_guards_output_phase_refined_effects(tmp_path):
+    """#997: Multi-sample run_isovar_samples never overwrites a shared output_phase_refined_effects path."""
+    import gzip
+    from varcode import DNAAnnotation, VariantCollection
+
+    tx, exon, genomic_seq, idx1, _idx2, v1, _v2 = _tp53_exon_fixture()
+    header = {
+        "HD": {"VN": "1.6", "SO": "coordinate"},
+        "SQ": [{"SN": str(tx.contig), "LN": 81195210}],
+    }
+    start0 = exon.start - 1
+    seq_alt = _mutate(genomic_seq, {idx1: v1.alt})
+    bam_a = _write_indexed_bam(
+        tmp_path / "s1.bam", header, [{"qname": "q1", "seq": seq_alt, "start": start0}]
+    )
+    bam_b = _write_indexed_bam(
+        tmp_path / "s2.bam", header, [{"qname": "q2", "seq": genomic_seq, "start": start0}]
+    )
+    manifest = SampleManifest((
+        SampleGroup("S1", (LibraryInput("S1", "L1", path=bam_a),)),
+        SampleGroup("S2", (LibraryInput("S2", "L2", path=bam_b),)),
+    ))
+    vc = VariantCollection([v1])
+
+    shared_out = tmp_path / "shared_refined.json"
+    with pytest.raises(ValueError, match="output_phase_refined_effects"):
+        run_isovar_samples(
+            vc,
+            manifest,
+            output_phase_refined_effects=shared_out,
+            nc_orf_catalog=False,
+        )
+    assert not shared_out.exists()
+
+    # Template with {sample_id} writes distinct gzipped archives for each sample.
+    template_out = str(tmp_path / "refined" / "{sample_id}.effects.json.gz")
+    run_isovar_samples(
+        vc,
+        manifest,
+        output_phase_refined_effects=template_out,
+        nc_orf_catalog=False,
+    )
+    for sid in ("S1", "S2"):
+        p = tmp_path / "refined" / f"{sid}.effects.json.gz"
+        assert p.is_file()
+        raw = p.read_bytes()
+        assert raw[:2] == b"\x1f\x8b"
+        restored = DNAAnnotation.from_json(gzip.decompress(raw))
+        assert len(restored.effects) >= 1
+
+    # Explicit per-sample mapping works, and missing sample / input collision fail loudly.
+    per_sample = {"S1": tmp_path / "map_s1.json", "S2": tmp_path / "map_s2.json"}
+    run_isovar_samples(
+        vc,
+        manifest,
+        output_phase_refined_effects=per_sample,
+        nc_orf_catalog=False,
+    )
+    assert (tmp_path / "map_s1.json").is_file()
+    assert (tmp_path / "map_s2.json").is_file()
+
+    with pytest.raises(ValueError, match="not in manifest"):
+        run_isovar_samples(
+            vc,
+            manifest,
+            output_phase_refined_effects={"UNKNOWN": tmp_path / "only_unknown.json"},
+            nc_orf_catalog=False,
+        )
+
+    with pytest.raises(ValueError, match="would overwrite input file"):
+        run_isovar_samples(
+            vc,
+            manifest,
+            output_phase_refined_effects={"S1": bam_a, "S2": tmp_path / "safe_s2.json"},
+            nc_orf_catalog=False,
+        )

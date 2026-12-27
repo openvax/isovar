@@ -185,6 +185,38 @@ def test_unknown_library_metadata_and_reads_without_identity_stay_unknown():
     known = export_protein_hypotheses([synthetic_result()], sample_id="s", source="rna.bam",
                                       alignment_header=header)
     assert known["read_groups"] == {"rg1": dict(sample="tumor", library="lib1", platform=None), "rg2": None}
+    # #992: per-library mapping where one library lacks an "RG" entry must still be recognized as per-library.
+    pooled_reads = {
+        name: read(name, group=("lib_with_rg", "rg1") if name != "c" else ("lib_no_rg", "rg2"))
+        for name in ("a1", "a2", "b", "c", "d")
+    }
+    per_lib_headers = {
+        "lib_no_rg": {"HD": {"VN": "1.6"}, "SQ": [{"SN": "1", "LN": 1000}]},
+        "lib_with_rg": {"RG": [dict(ID="rg1", SM="tumor", LB="lib1")]},
+    }
+    mixed = export_protein_hypotheses(
+        [synthetic_result(reads=pooled_reads)],
+        sample_id="s",
+        source="rna.bam",
+        alignment_header=per_lib_headers,
+    )
+    assert mixed["read_group_metadata"] == "alignment_header"
+    assert mixed["read_groups"] == {
+        "lib_with_rg:rg1": dict(sample="tumor", library="lib1", platform=None),
+        "lib_no_rg:rg2": None,
+    }
+    all_without_rg = {
+        "lib_with_rg": {"HD": {"VN": "1.6"}},
+        "lib_no_rg": {"SQ": [{"SN": "1", "LN": 1000}]},
+    }
+    no_rg = export_protein_hypotheses(
+        [synthetic_result(reads=pooled_reads)],
+        sample_id="s",
+        source="rna.bam",
+        alignment_header=all_without_rg,
+    )
+    assert no_rg["read_group_metadata"] == "alignment_header"
+    assert no_rg["read_groups"] == {"lib_with_rg:rg1": None, "lib_no_rg:rg2": None}
     legacy = {name: read(name, with_identity=False) for name in ("a1", "a2", "b", "c", "d")}
     unscoped = export_protein_hypotheses([synthetic_result(reads=legacy)], sample_id="s", source="rna.bam")
     support = unscoped["events"][0]["protein_hypotheses"][0]["rna_support"]

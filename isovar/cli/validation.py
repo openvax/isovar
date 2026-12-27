@@ -175,13 +175,27 @@ def protected_input_paths(args, *, manifest=None, sample_ids=None):
     return expanded_existing
 
 
-def check_output_path(path, *, allow_stdout=False):
+def genome_from_variants(variants):
+    """Return the first non-None ``genome`` attached to any variant in ``variants`` (#996)."""
+    if variants is None:
+        return None
+    direct = getattr(variants, "genome", None)
+    if direct is not None:
+        return direct
+    for variant in variants:
+        genome = getattr(variant, "genome", None)
+        if genome is not None:
+            return genome
+    return None
+
+
+def check_output_path(path, *, allow_stdout=False, allow_missing_parent=False):
     text = str(path)
     if allow_stdout and text == "-":
         return
     expanded = _expand_path(text)
     directory = os.path.dirname(os.path.abspath(expanded))
-    if not os.path.isdir(directory):
+    if not allow_missing_parent and not os.path.isdir(directory):
         raise CommandInputError("Output directory does not exist: %s" % directory)
     if os.path.isdir(expanded):
         raise CommandInputError("Output is a directory, not a file: %s" % path)
@@ -216,6 +230,7 @@ def check_outputs(
     output_attrs=(),
     extra_inputs=(),
     allow_stdout=False,
+    allow_missing_parent=False,
 ):
     """Check output paths before any work, so a run never fails or clobbers at the end.
 
@@ -252,7 +267,11 @@ def check_outputs(
     ]
     folders = [_expand_path(path) for path in map(resolve, directories) if path is not None]
     for path in files:
-        check_output_path(path, allow_stdout=allow_stdout)
+        check_output_path(
+            path,
+            allow_stdout=allow_stdout,
+            allow_missing_parent=allow_missing_parent,
+        )
     for path in folders:
         if os.path.exists(path) and not os.path.isdir(path):
             raise CommandInputError("Output directory is an existing file: %s" % path)

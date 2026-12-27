@@ -187,3 +187,23 @@ def test_assess_variant_nc_orfs_handles_trimmed_insertions_symmetrically():
         unresolved_models=[],
         result=None,
     )
+
+
+def test_nc_orf_catalog_opt_out_values_are_consistent():
+    """#989: Every nc_orf_catalog opt-out spelling disables loading consistently across modules."""
+    from isovar.dna_annotation import rna_nc_orf_catalog_scope
+    from isovar.ncorf_catalog import is_nc_orf_catalog_disabled, resolve_nc_orf_catalog
+
+    for opt_out in (None, False, "", "none", "NONE", " off ", "false", "disabled"):
+        assert is_nc_orf_catalog_disabled(opt_out) is True
+        assert resolve_nc_orf_catalog(opt_out) == (None, None)
+
+    for enabled in (True, "default", "orfdata", "/tmp/custom_catalog.json"):
+        assert is_nc_orf_catalog_disabled(enabled) is False
+
+    g102 = EnsemblRelease(102, species="mouse")
+    scope_false = rna_nc_orf_catalog_scope(False, g102)
+    assert scope_false["status"] == "disabled"
+    assert scope_false["requested"] is None
+    for opt_out in (None, "", "none", "off", "false", "disabled"):
+        assert rna_nc_orf_catalog_scope(opt_out, g102) == scope_false

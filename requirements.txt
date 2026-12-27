@@ -14,7 +14,7 @@ pyahocorasick>=2,<3
 orfdata>=0.81.0,<1
 
 # Versioned human CTA nomination with policy, reference and source provenance.
-oncoref>=1.21.0,<2
+oncoref>=1.67.36,<2
 
 # Shell tab completion for the isovar CLI.
 argcomplete>=3

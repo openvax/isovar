@@ -12,6 +12,7 @@ ranking and filtering stay later policies, and recorded filter outcomes are
 reported, not applied.
 """
 
+from collections.abc import Mapping
 import csv
 import gzip
 from pathlib import Path
@@ -396,10 +397,16 @@ def _read_groups(results, alignment_header):
             (f"{g[0]}:{g[1]}" if isinstance(g, tuple) else g): None
             for g in sorted(groups, key=lambda g: (isinstance(g, tuple), g))
         }
-    if isinstance(alignment_header, dict) and alignment_header and all(
-        isinstance(v, dict) and "RG" in v or hasattr(v, "to_dict")
-        for v in alignment_header.values()
-    ) and "RG" not in alignment_header and "HD" not in alignment_header and "SQ" not in alignment_header:
+    _SAM_HEADER_SECTIONS = frozenset(("RG", "HD", "SQ", "PG", "CO"))
+    if (
+        isinstance(alignment_header, Mapping)
+        and alignment_header
+        and not (_SAM_HEADER_SECTIONS & set(alignment_header))
+        and all(
+            isinstance(v, Mapping) or hasattr(v, "to_dict")
+            for v in alignment_header.values()
+        )
+    ):
         by_lib = {lib_id: read_group_metadata(hdr) for lib_id, hdr in alignment_header.items()}
         output = {}
         for group in sorted(groups, key=lambda g: (isinstance(g, tuple), g)):

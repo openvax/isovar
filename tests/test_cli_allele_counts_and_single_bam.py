@@ -286,3 +286,106 @@ def test_vaxrank_enable_multi_bam_args_enables_multiple_without_mutating_action_
     args = parser.parse_args(["--bam", "a.bam", "--bam", "b.bam", "--rna-multiple-samples"])
     assert args.bam == "a.bam"
     assert args.bams == ["a.bam", "b.bam"]
+
+
+def test_variant_sequences_cli_forwards_min_flank_base_quality(monkeypatch, tmp_path):
+    """#996: variant-sequences forwards --min-flank-base-quality to sequence creators."""
+    from isovar.cli import isovar_variant_sequences
+
+    captured = {}
+
+    class _FakeVariantSequenceCreator:
+        def __init__(self, **kwargs):
+            captured["variant_creator_kwargs"] = kwargs
+
+        def sequences_from_read_evidence_generator(self, gen):
+            return []
+
+    class _FakeProteinSequenceCreator:
+        def __init__(self, **kwargs):
+            captured["protein_creator_kwargs"] = kwargs
+
+        def variant_sequences_from_read_evidence_generator(self, gen):
+            return []
+
+    monkeypatch.setattr("isovar.variant_sequence_creator.VariantSequenceCreator", _FakeVariantSequenceCreator)
+    monkeypatch.setattr("isovar.protein_sequence_creator.ProteinSequenceCreator", _FakeProteinSequenceCreator)
+    monkeypatch.setattr(isovar_variant_sequences, "read_evidence_generator_from_args", lambda args: iter([]))
+    monkeypatch.setattr("isovar.dataframe_helpers.variant_sequences_generator_to_dataframe", lambda gen: pd.DataFrame())
+
+    vcf = tmp_path / "empty.vcf"
+    vcf.write_text("##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n")
+    bam = tmp_path / "dummy.bam"
+    bam.write_bytes(b"")
+    out = tmp_path / "seqs.csv"
+
+    parser = isovar_variant_sequences.make_parser()
+    parsed = parser.parse_args([
+        "--vcf", str(vcf),
+        "--bam", str(bam),
+        "--genome", "GRCh37",
+        "--min-flank-base-quality", "25",
+        "--variant-sequence-length", "30",
+        "-o", str(out),
+    ])
+    isovar_variant_sequences.variant_sequences_dataframe_from_args(parsed)
+    assert captured["variant_creator_kwargs"]["min_flank_base_quality"] == 25
+
+    parsed_default = parser.parse_args([
+        "--vcf", str(vcf),
+        "--bam", str(bam),
+        "--genome", "GRCh37",
+        "--min-flank-base-quality", "27",
+        "-o", str(out),
+    ])
+    isovar_variant_sequences.variant_sequences_dataframe_from_args(parsed_default)
+    assert captured["protein_creator_kwargs"]["min_flank_base_quality"] == 27
+
+
+def test_allele_counts_cram_auto_resolution_uses_variant_genome(monkeypatch, tmp_path):
+    """#996: allele-counts resolves genome from VariantCollection elements, not nonexistent variants.genome."""
+    from varcode import Variant, VariantCollection
+    from pyensembl import EnsemblRelease
+    from isovar.cli import isovar_allele_counts
+    from isovar.cli.validation import genome_from_variants
+
+    g37 = EnsemblRelease(75, species="human")
+    vc = VariantCollection([Variant("1", 100, "A", "G", genome=g37)])
+    assert not hasattr(vc, "genome")
+    assert genome_from_variants(vc) is g37
+
+    cram1 = tmp_path / "s1.cram"
+    cram1.write_bytes(b"")
+    fake_ref = tmp_path / "grch37.fa"
+    fake_ref.write_text(">1\nACGT\n")
+
+    seen = {}
+
+    def fake_installed_fasta(genome):
+        seen["genome"] = genome
+        return str(fake_ref) if genome is g37 else None
+
+    def fake_allele_counts_samples(variants, manifest, **kwargs):
+        seen["reference_filename"] = kwargs.get("reference_filename")
+        return pd.DataFrame([{"sample_id": "S1", "num_alt_reads": 0}])
+
+    monkeypatch.setattr("isovar.alignment_open.installed_genome_fasta_path", fake_installed_fasta)
+    monkeypatch.setattr(isovar_allele_counts, "variant_collection_from_args", lambda args: vc)
+    monkeypatch.setattr("isovar.sample_manifest.sample_allele_counts_to_dataframe", fake_allele_counts_samples)
+
+    vcf = tmp_path / "case.vcf"
+    vcf.write_text("##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n")
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps({"samples": [{"sample_id": "S1", "libraries": [{"library_id": "L1", "path": str(cram1)}]}]})
+    )
+    out = tmp_path / "counts.csv"
+    commands.run([
+        "allele-counts",
+        "--vcf", str(vcf),
+        "--genome", "GRCh37",
+        "--sample-manifest", str(manifest),
+        "-o", str(out),
+    ])
+    assert seen["genome"] is g37
+    assert seen["reference_filename"] == str(fake_ref)

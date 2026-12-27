@@ -74,21 +74,63 @@ def antigen_gene_selection(*, genes: Iterable[str] | None = None,
         return dict(kind="explicit", genes=sorted(set(selected)))
     if gene_set != CTA_GENE_SET:
         raise ValueError("Unknown antigen gene set: %r" % gene_set)
-    from oncoref import cta_selection as _cta_selection
+    from oncoref import antigens as _antigens
+    from oncoref import species_assets as _species_assets
+    from oncoref import target_selection as _target_selection
 
-    cta_selection: Any = _cta_selection
-    coverage = cta_selection.coverage(species="human")
-    if coverage["selection_status"] != "available":
+    antigens: Any = _antigens
+    species_assets: Any = _species_assets
+    target_selection: Any = _target_selection
+
+    summary_rows = json.loads(antigens.summary(species="human").to_json(orient="records"))
+    if not summary_rows or int(summary_rows[0].get("CTA", 0)) <= 0:
         raise ValueError("OncoRef's human CTA selection is unavailable")
-    rows = json.loads(cta_selection.results(species="human", category="CTA").to_json(orient="records"))
+    meta = dict(target_selection.metadata())
+    policy_id = str(meta["policy_id"])
+    data_sha256 = str(meta["data_sha256"])
+    source_snapshot_id = (
+        data_sha256 if data_sha256.startswith("sha256:") else "sha256:" + data_sha256
+    )
+    references = species_assets.registered_references("human")
+    reference = dict(references[0]["identity"]) if references else {}
+    coverage = dict(
+        summary_rows[0],
+        selection_status="available",
+        policy_id=policy_id,
+        data_sha256=data_sha256,
+        reference=reference,
+    )
+    raw_rows = json.loads(antigens.table("CTA", species="human").to_json(orient="records"))
+    rows = []
+    for raw_row in raw_rows:
+        row = dict(raw_row)
+        raw_gene_ids = row.get("member_gene_ids")
+        if raw_gene_ids is None:
+            raw_gene_ids = row.get("gene_ids")
+        if isinstance(raw_gene_ids, str):
+            parsed_gene_ids = json.loads(raw_gene_ids)
+        elif isinstance(raw_gene_ids, list):
+            parsed_gene_ids = raw_gene_ids
+        else:
+            raise ValueError("OncoRef CTA row is missing member_gene_ids")
+        row["gene_ids"] = [str(gene_id) for gene_id in parsed_gene_ids]
+        row.setdefault("source_snapshot_id", source_snapshot_id)
+        row.setdefault("policy_id", policy_id)
+        rows.append(row)
     selected = sorted({gene for row in rows for gene in row["gene_ids"]})
     if not selected:
         raise ValueError("OncoRef's human CTA selection contains no gene loci")
+    raw_sources = species_assets.asset_inventory("human")
+    sources = (
+        json.loads(raw_sources.to_json(orient="records"))
+        if hasattr(raw_sources, "to_json")
+        else list(raw_sources)
+    )
     return dict(kind="catalogue", gene_set=gene_set, genes=selected,
                 provider=dict(name="oncoref", version=version("oncoref"),
-                              api="cta_selection.results(species='human', category='CTA')"),
+                              api="antigens.table('CTA', species='human')"),
                 coverage=coverage, decisions=rows,
-                sources=json.loads(cta_selection.sources(species="human").to_json(orient="records")))
+                sources=sources)
 
 
 def _annotation_genes(

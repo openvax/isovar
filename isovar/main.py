@@ -48,6 +48,7 @@ from .dna_annotation import (
     DNAAnnotationOptions,
     annotate_input_dna_effects,
     annotate_phase_refined_dna_effects,
+    write_dna_annotation_archive,
 )
 from .effect_prediction import (
     plan_phasing_refinement_tasks,
@@ -1103,7 +1104,7 @@ def execute_isovar_run(
             )
         resolved_dna_annotation = dna_annotation
         if output_varcode_effects is not None:
-            Path(output_varcode_effects).write_text(resolved_dna_annotation.to_json())
+            write_dna_annotation_archive(resolved_dna_annotation, output_varcode_effects)
     elif need_complete_dna:
         resolved_dna_annotation = annotate_input_dna_effects(
             all_dna_variants,
