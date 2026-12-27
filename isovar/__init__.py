@@ -14,7 +14,7 @@
 
 from importlib import import_module
 
-__version__ = "2.34.8"
+__version__ = "2.34.9"
 
 # Lazily resolved top-level public API so importing ``isovar`` (or its CLI)
 # stays fast and avoids loading heavy runtime dependencies until needed.
@@ -77,6 +77,10 @@ _LAZY_EXPORTS = {
     "build_live_candidate_set": (".live_export", "build_live_candidate_set"),
     "write_live_exports": (".live_export", "write_live_exports"),
     "run_isovar_with_exports": (".live_export", "run_isovar_with_exports"),
+    "planned_live_export_paths": (".live_export", "planned_live_export_paths"),
+    "validate_live_export_paths": (".live_export", "validate_live_export_paths"),
+    "serialize_phasing_calibration": (".live_export", "serialize_phasing_calibration"),
+    "phasing_error_rates_from_metadata": (".live_export", "phasing_error_rates_from_metadata"),
     "NormalRNAEvidence": (".normal_rna", "NormalRNAEvidence"),
     "normal_rna_paths": (".normal_rna", "normal_rna_paths"),
     "LibraryInput": (".sample_manifest", "LibraryInput"),
@@ -116,6 +120,10 @@ _LAZY_EXPORTS = {
     "export_rna_candidates": (".rna_candidates", "export_rna_candidates"),
     "load_rna_candidates": (".rna_candidates", "load_rna_candidates"),
     "write_rna_candidates": (".rna_candidates", "write_rna_candidates"),
+    "validate_candidate_set_library_counts": (
+        ".rna_candidates",
+        "validate_candidate_set_library_counts",
+    ),
     "ObservedTranscriptPath": (".transcript_path_evidence", "ObservedTranscriptPath"),
     "ScopedRNAObservation": (".transcript_path_evidence", "ScopedRNAObservation"),
     "DNAHypothesisLink": (".transcript_path_evidence", "DNAHypothesisLink"),
