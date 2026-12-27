@@ -143,3 +143,158 @@ def test_strelka_indel_depth_is_declared_and_does_not_replace_block_minimum():
 def test_thresholds_require_nonnegative_integers(value):
     with pytest.raises(ValueError, match="nonnegative integers"):
         NormalEvidencePolicy(minimum_depth=value)
+
+
+def test_one_base_and_multi_base_gvcf_blocks_enforce_min_dp_distinct_from_per_site_calls(tmp_path):
+    """#1005: Single- and multi-base gVCF blocks gate on MIN_DP; per-site calls gate on DP."""
+    vcf_path = tmp_path / "gvcf_blocks.vcf"
+    vcf_path.write_text(
+        "\n".join(
+            [
+                "##fileformat=VCFv4.2",
+                "##contig=<ID=1,length=200>",
+                '##INFO=<ID=END,Number=1,Type=Integer,Description="End">',
+                '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">',
+                '##FORMAT=<ID=DP,Number=1,Type=Integer,Description="Depth">',
+                '##FORMAT=<ID=MIN_DP,Number=1,Type=Integer,Description="Minimum depth">',
+                '##FORMAT=<ID=GQ,Number=1,Type=Integer,Description="Genotype quality">',
+                "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tN",
+                # 1-base block with END=POS and low MIN_DP=1 despite DP=20
+                "1\t10\t.\tA\t<NON_REF>\t.\tPASS\tEND=10\tGT:DP:MIN_DP:GQ\t0/0:20:1:60",
+                # Multi-base block with low MIN_DP=1 despite DP=20
+                "1\t20\t.\tA\t<NON_REF>\t.\tPASS\tEND=25\tGT:DP:MIN_DP:GQ\t0/0:20:1:60",
+                # 1-base block with END=POS and missing MIN_DP
+                "1\t30\t.\tA\t<NON_REF>\t.\tPASS\tEND=30\tGT:DP:GQ\t0/0:20:60",
+                # 1-base block with END=POS and sufficient MIN_DP=15
+                "1\t40\t.\tA\t<NON_REF>\t.\tPASS\tEND=40\tGT:DP:MIN_DP:GQ\t0/0:20:15:60",
+                # 1-base block with impossible MIN_DP > DP
+                "1\t50\t.\tA\t<NON_REF>\t.\tPASS\tEND=50\tGT:DP:MIN_DP:GQ\t0/0:10:20:60",
+                # Per-site reference call (no END, no MIN_DP) uses DP
+                "1\t60\t.\tA\t<NON_REF>\t.\tPASS\t.\tGT:DP:GQ\t0/0:20:60",
+                # Ordinary literal site uses DP
+                "1\t70\t.\tA\tC\t.\tPASS\t.\tGT:DP:GQ\t0/0:20:60",
+                # Symbolic SV uses DP and never establishes reference_interval
+                "1\t80\t.\tA\t<DEL>\t.\tPASS\tEND=95\tGT:DP:GQ\t0/0:20:60",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    by_pos = {}
+    with pysam.VariantFile(vcf_path) as reader:
+        for rec in reader:
+            by_pos[rec.pos] = assess_normal_record(
+                rec, "N", Variant("1", rec.pos, "A", "C"), POLICY
+            )
+
+    # 1-base and multi-base low MIN_DP blocks both fail on MIN_DP.
+    for pos in (10, 20):
+        ev = by_pos[pos]
+        assert ev["record_kind"] == "reference_block"
+        assert ev["depth_field"] == "MIN_DP"
+        assert ev["depth"] == 1
+        assert not ev["accepted"]
+        assert "minimum_depth_unavailable_or_low" in ev["rejection_reasons"]
+        assert ev["reference_interval"] is None
+
+    # 1-base block with missing MIN_DP fails on MIN_DP.
+    assert by_pos[30]["record_kind"] == "reference_block"
+    assert by_pos[30]["depth_field"] == "MIN_DP"
+    assert by_pos[30]["depth"] is None
+    assert not by_pos[30]["accepted"]
+    assert "minimum_depth_unavailable_or_low" in by_pos[30]["rejection_reasons"]
+
+    # 1-base block with sufficient MIN_DP succeeds as a reference block.
+    assert by_pos[40]["record_kind"] == "reference_block"
+    assert by_pos[40]["depth_field"] == "MIN_DP"
+    assert by_pos[40]["depth"] == 15
+    assert by_pos[40]["accepted"]
+    assert by_pos[40]["reference_interval"] == [39, 40]
+
+    # Impossible MIN_DP > DP reports diagnostic rejection.
+    assert not by_pos[50]["accepted"]
+    assert "inconsistent_block_depth" in by_pos[50]["rejection_reasons"]
+
+    # Per-site reference call (no END, no MIN_DP) uses DP.
+    assert by_pos[60]["record_kind"] == "per_site_reference"
+    assert by_pos[60]["depth_field"] == "DP"
+    assert by_pos[60]["accepted"]
+    assert by_pos[60]["reference_interval"] == [59, 60]
+
+    # Ordinary literal site uses DP.
+    assert by_pos[70]["record_kind"] == "literal_site"
+    assert by_pos[70]["depth_field"] == "DP"
+    assert by_pos[70]["accepted"]
+    assert by_pos[70]["reference_interval"] == [69, 70]
+
+    # Symbolic SV uses DP and never claims base-level reference confidence.
+    assert by_pos[80]["record_kind"] == "symbolic_variant"
+    assert by_pos[80]["depth_field"] == "DP"
+    assert by_pos[80]["accepted"]
+    assert by_pos[80]["reference_interval"] is None
+
+
+def test_called_gvcf_placeholder_is_rejected_and_distinct_from_identified_alt():
+    """#1006: Called <NON_REF>/<*> is rejected rather than reported as other_allele_observed."""
+    target = Variant("1", 10, "A", "C")
+    header = pysam.VariantHeader()
+    header.contigs.add("1", length=200)
+    header.add_sample("N")
+    for name, kind in (("GT", "String"), ("DP", "Integer"), ("MIN_DP", "Integer"), ("GQ", "Integer")):
+        header.formats.add(name, 1, kind, name)
+
+    def make_ev(alleles, gt):
+        rec = header.new_record(contig="1", start=9, stop=10, alleles=alleles, filter="PASS")
+        rec.samples["N"].update({"GT": gt, "DP": 20, "MIN_DP": 20, "GQ": 60})
+        return assess_normal_record(rec, "N", target, POLICY)
+
+    # Called placeholder (<NON_REF> or <*>) is rejected with reason and retains genotype/symbols.
+    for symbol in ("<NON_REF>", "<*>"):
+        ev = make_ev(("A", symbol), (0, 1))
+        assert not ev["accepted"]
+        assert ev["rejection_reasons"] == ["called_non_ref_placeholder_allele"]
+        assert ev["genotype"] == [0, 1]
+        assert ev["alternates"] == [symbol]
+        assert ev["called_placeholder_indexes"] == [1]
+        st = normal_source_state([ev], (9, 10), reference_confidence=True)
+        assert st == "uncalled"
+        # Reconciliation preserves distinction and avoids fabricating a conflict with reference.
+        assert reconcile_normal_states(["confidently_reference", st]) == "confidently_reference"
+        assert reconcile_normal_states([st]) == "uncalled"
+
+    # Homozygous reference with uncalled placeholder still establishes reference confidence.
+    hom_ref = make_ev(("A", "<NON_REF>"), (0, 0))
+    assert hom_ref["accepted"] and hom_ref["called_placeholder_indexes"] == []
+    assert normal_source_state([hom_ref], (9, 10), reference_confidence=True) == "confidently_reference"
+
+    # Literal target alongside uncalled placeholder -> alternate_observed.
+    lit_target = make_ev(("A", "C", "<NON_REF>"), (0, 1))
+    assert lit_target["accepted"] and lit_target["target_allele_called"]
+    assert normal_source_state([lit_target], (9, 10), reference_confidence=True) == "alternate_observed"
+
+    # Distinct literal alternate alongside uncalled placeholder -> other_allele_observed.
+    lit_other = make_ev(("A", "G", "<NON_REF>"), (0, 1))
+    assert lit_other["accepted"] and not lit_other["target_allele_called"]
+    assert normal_source_state([lit_other], (9, 10), reference_confidence=True) == "other_allele_observed"
+    assert reconcile_normal_states(["confidently_reference", "other_allele_observed"]) == "conflicting_calls"
+
+
+def test_assess_normal_record_normalizes_lowercase_soft_masked_alleles():
+    """#988: Soft-masked lowercase REF/ALT bases in VCF/gVCF match uppercase target variants."""
+    target = Variant("1", 105, "A", "G")
+    lower_alt = record(genotype=(0, 1), alleles=("a", "g"), start=104, stop=105, minimum_depth=None)
+    ev = assess(lower_alt, target=target)
+    assert ev["accepted"]
+    assert ev["rejection_reasons"] == []
+    assert ev["target_allele_called"] is True
+    assert normal_source_state([ev], (104, 105), reference_confidence=True) == "alternate_observed"
+
+    lower_ref_block = record(genotype=(0, 0), alleles=("a", "<NON_REF>"), start=104, stop=105)
+    ev_ref = assess(lower_ref_block, target=target)
+    assert ev_ref["accepted"]
+    assert ev_ref["reference_interval"] == [104, 105]
+
+    lower_indel = record(genotype=(0, 1), alleles=("ag", "a"), start=104, stop=106, minimum_depth=None)
+    ev_indel = assess(lower_indel, target=Variant("1", 105, "AG", "A"))
+    assert ev_indel["accepted"]
+    assert ev_indel["target_allele_called"] is True
