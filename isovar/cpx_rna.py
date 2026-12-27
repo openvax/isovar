@@ -144,15 +144,15 @@ def compare_cpx_transcript(sequence, blocks, transcript, contig, cdna_by_id=None
     # PyEnsembl accepts one-based genomic positions and returns offsets
     # into the strand-oriented spliced sequence. Require both outer bases.
     reverse = transcript.strand == "-"
-    if any(block[2] != contig or block[5] != transcript.strand for block in blocks):
+    # Outer flanking anchors must belong to the host contig and transcript strand;
+    # internal blocks may be inverted (DEL/INV, DUP/INV) or from another contig (#987).
+    if any(block[2] != contig or block[5] != transcript.strand for block in (blocks[0], blocks[-1])):
         return "unassessed"
     _, _, _, first_low, first_high, _ = blocks[0]
     _, _, _, last_low, last_high, _ = blocks[-1]
     try:
         start = transcript.spliced_offset(first_high if reverse else first_low + 1)
         last = transcript.spliced_offset(last_low + 1 if reverse else last_high)
-        if last < start:
-            return "unassessed"
         if cdna_by_id is not None and transcript.id in cdna_by_id:
             cdna = cdna_by_id[transcript.id]
         else:
@@ -163,6 +163,20 @@ def compare_cpx_transcript(sequence, blocks, transcript, contig, cdna_by_id=None
         return "unassessed"
     if not cdna or len(cdna) != sum(b - a + 1 for a, b in transcript.exon_intervals):
         return "unassessed"
+    if last < start:
+        # Intragenic tandem duplication revisiting an earlier exon (#987):
+        # verify both outer anchor slices map cleanly inside cDNA with ACGT bases.
+        try:
+            first_end = transcript.spliced_offset(first_low + 1 if reverse else first_high)
+            last_start = transcript.spliced_offset(last_high if reverse else last_low + 1)
+        except ValueError:
+            return "unassessed"
+        if first_end < start or last < last_start:
+            return "unassessed"
+        anchor_ref = (cdna[start:first_end + 1] + cdna[last_start:last + 1]).upper()
+        if set(anchor_ref) - set("ACGT"):
+            return "unassessed"
+        return "sequence_difference"
     reference = cdna[start:last + 1].upper()
     if set(reference) - set("ACGT"):
         return "unassessed"
@@ -233,7 +247,9 @@ def cpx_translation(path, transcript, cdna):
             return None
         options = dict(translation_table=table.ncbi_id, starts_at_reference_start=start + offset == starts[0])
         amino, stop = translate_cdna_with_initiator(sequence[offset:], **options)
-        reference, ref_stop = translate_cdna_with_initiator(cdna[start+offset:end].upper(), **options)
+        non_monotonic = len(path["blocks"]) > 1 and end <= anchor_end
+        ref_end = stops[0] + 3 if (non_monotonic or end <= start + offset) else end
+        reference, ref_stop = translate_cdna_with_initiator(cdna[start + offset:ref_end].upper(), **options)
     except (AttributeError, ValueError, FileNotFoundError):
         # Models without annotated boundaries or a usable genetic code cannot vote.
         return None
@@ -398,9 +414,9 @@ def compare_cpx_paths(paths, transcripts, contig, budget, prefetch_transcript_id
                 path["normal_transcript_ids"] = [tid for tid, _ in by_strand[strand]]
                 path["incomplete_normal_proteins"] = list(panel.incomplete)
                 positions = path_positions(path)
-                # Only same-contig, same-strand transcripts pass the anchor check.
+                # Normalize host contig aliases while preserving foreign-contig insertions (#987).
                 name = next(iter(transcripts[strand].values())).contig
-                positions = [(name, p[1], p[2]) if p else None for p in positions]
+                positions = [(name if p[0] == contig else p[0], p[1], p[2]) if p else None for p in positions]
                 for candidate in path["protein_candidates"]:
                     budget.check()
                     candidate.update(peptide_report(panel, path["sequence"], positions, candidate, (9,)))

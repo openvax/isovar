@@ -565,20 +565,6 @@ def refine_germline_singleton_effect(
         if resolver is not None
         else MolecularPhaseResolver(IsovarReadPhasing((result, *context_results)))
     )
-    reference_transcript = getattr(predicted_effect, "reference_transcript", None)
-    if reference_transcript is not None and extra_orfs is None and annotator is None:
-        refine_fn = getattr(predicted_effect, "refine", None)
-        if callable(refine_fn):
-            return refine_fn(
-                phase_resolver=phase_resolver,
-                germline=germline,
-            )
-        return variant.effect_on_transcript(
-            reference_transcript,
-            phase_resolver=phase_resolver,
-            germline=germline,
-        )
-
     shared_kwargs = {}
     if extra_orfs is not None:
         shared_kwargs["extra_orfs"] = extra_orfs

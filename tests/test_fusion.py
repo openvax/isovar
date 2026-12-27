@@ -292,3 +292,23 @@ def test_original_osteosarc_rna_windows_remain_unresolved_not_fake_proteins():
             assert record.has_tag("SA")
         checked.append((entry["event"], entry["sample"]))
     assert len(checked) == 5
+
+
+def test_multi_codon_insertion_emits_interior_candidate_peptides():
+    """#986: Peptides lying wholly inside a multi-codon untemplated insertion are retained."""
+    # 12 bp (4 codons: A-S-G-V) inserted at cut=12 -> CDS insertion [12, 24), protein residues [4, 8).
+    insert = "GCCTCCGGCGTC"
+    fusion, refs, reads = example(cut=12, insert=insert)
+    result = reconstruct_fusion(fusion, refs, reads, peptide_lengths=(2, 3))
+    assert result["status"] == "translated"
+    protein = result["paths"][0]["translations"][0]
+    assert protein["junction_in_translated_cds"] == [12, 24]
+    by_interval = {tuple(p["protein_interval"]): p for p in protein["candidate_peptides"]}
+    # Wholly interior peptides [4, 6), [5, 7), [6, 8), [4, 7), [5, 8) must all be included.
+    for interior in ((4, 6), (5, 7), (6, 8), (4, 7), (5, 8)):
+        assert interior in by_interval
+        assert by_interval[interior]["sequence"] == protein["amino_acids"][interior[0]:interior[1]]
+    # Purely donor-side [0, 4) and purely acceptor-side [8, ...) peptides stay excluded.
+    assert (0, 2) not in by_interval
+    assert (2, 4) not in by_interval
+    assert (8, 10) not in by_interval

@@ -90,3 +90,16 @@ def test_junction_target_intervals():
         (2, 2),
         (3, 4),
     )
+
+    # #986: full amino-acid span for clean boundary, 1-bp, multi-base, and multi-codon insertions.
+    assert junction_target_intervals([{"query_interval": [9, 9]}], 0, 10) == ((3, 3),)
+    assert junction_target_intervals([{"query_interval": [9, 10]}], 0, 10) == ((3, 4),)
+    assert junction_target_intervals([{"query_interval": [9, 13]}], 0, 10) == ((3, 5),)
+    assert junction_target_intervals([{"query_interval": [9, 18]}], 0, 10) == ((3, 6),)
+    # Adjacent/touching intervals from multiple junctions merge cleanly.
+    assert junction_target_intervals(
+        [{"query_interval": [9, 9]}, {"query_interval": [9, 10]}], 0, 10
+    ) == ((3, 4),)
+    assert junction_target_intervals(
+        [{"query_interval": [6, 9]}, {"query_interval": [9, 15]}], 0, 10
+    ) == ((2, 5),)

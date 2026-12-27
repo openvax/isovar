@@ -376,11 +376,14 @@ def reconstruct_fusion(fusion, references=(), reads=(), peptide_lengths=FUSION_P
         key = (start, protein, stop, projected_start >= 0)
         if key not in groups:
             junction = [fusion.junction_start - start, fusion.junction_end - start]
+            j_start, j_end = junction
             peptides = []
             for length in lengths:
                 for i in range(len(protein) - length + 1):
-                    boundaries = [b for b in sorted(set(junction)) if 3 * i < b < 3 * (i + length)]
-                    if boundaries:
+                    p_start, p_end = 3 * i, 3 * (i + length)
+                    boundaries = [b for b in sorted(set(junction)) if p_start < b < p_end]
+                    overlaps_insertion = j_start < j_end and p_start < j_end and p_end > j_start
+                    if boundaries or overlaps_insertion:
                         peptides.append(dict(sequence=protein[i:i + length], protein_interval=[i, i + length],
                                              junction_boundaries_in_cds=boundaries))
             groups[key] = dict(translation_start=start, translation_end=start + 3 * (len(protein) + stop),

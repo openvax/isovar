@@ -70,3 +70,47 @@ def test_nonexonic_splice_transcript_has_no_rna_reference_context(monkeypatch):
         lambda **_kwargs: [transcript])
 
     assert reference_contexts_for_variant(variant, context_size=3) == []
+
+
+def test_refine_germline_singleton_effect_catches_cross_transcript_priority_shift():
+    """#977: Germline phasing re-evaluates all overlapping transcripts (CDKN2A p16 -> p14ARF PrematureStop)."""
+    from varcode import VariantCollection
+    from varcode.effects import PrematureStop
+    from varcode.germline import GermlineContext
+    from varcode.phasing import MolecularPhaseResolver
+    from isovar.effect_prediction import refine_germline_singleton_effect
+
+    class _AlwaysCisSource:
+        def has_evidence(self, variant):
+            return True
+
+        def in_cis(self, v1, v2, transcript=None):
+            return True
+
+        def partners_in_cis(self, variant):
+            return ()
+
+    somatic = Variant("9", 21971015, "A", "T", grch38)
+    germline = Variant("9", 21971017, "G", "A", grch38)
+    germline_ctx = GermlineContext.from_variants([germline])
+    resolver = MolecularPhaseResolver(_AlwaysCisSource())
+
+    pre_top = VariantCollection([somatic]).effects().top_priority_effect()
+    assert not isinstance(pre_top, PrematureStop)
+    expected_top = VariantCollection([somatic]).effects(
+        germline=germline_ctx,
+        phase_resolver=resolver,
+        collapse_cis=True,
+    ).top_priority_effect()
+    assert isinstance(expected_top, PrematureStop)
+    assert expected_top.transcript.id == "ENST00000579755"
+
+    dummy_result = SimpleNamespace(variant=somatic, predicted_effect=pre_top)
+    refined = refine_germline_singleton_effect(
+        dummy_result,
+        germline=germline_ctx,
+        resolver=resolver,
+    )
+    assert isinstance(refined, PrematureStop)
+    assert refined.transcript.id == expected_top.transcript.id
+    assert refined.short_description == expected_top.short_description
