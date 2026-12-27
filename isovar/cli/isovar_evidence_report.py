@@ -211,8 +211,6 @@ def run(args=None, *, prog=None):
         output = parsed.output.expanduser()
         per_call = (parsed.per_call or output.with_suffix(".tsv")).expanduser()
         evidence_json = (parsed.evidence_json or output.with_suffix(".json")).expanduser()
-        for path in (output, per_call, evidence_json):
-            path.parent.mkdir(parents=True, exist_ok=True)
         check_outputs(
             parsed,
             output,
@@ -228,7 +226,6 @@ def run(args=None, *, prog=None):
             raise CommandInputError("VCF contains no loaded variants")
         collector = read_collector_from_args(parsed)
         creator = protein_sequence_creator_from_args(parsed)
-        alignment = alignment_file_from_args(parsed)
         from ..ncorf_catalog import resolve_nc_orf_catalog
 
         catalog_spec = (
@@ -236,7 +233,9 @@ def run(args=None, *, prog=None):
             else (parsed.nc_orf_catalog if parsed.nc_orf_catalog is not None else DEFAULT_NC_ORF_CATALOG)
         )
         catalog, _ = resolve_nc_orf_catalog(catalog_spec, genome=variants[0].genome)
-        with alignment:
+        for path in (output, per_call, evidence_json):
+            path.parent.mkdir(parents=True, exist_ok=True)
+        with alignment_file_from_args(parsed) as alignment:
             calls, annotations, proteins = collect(
                 variants, alignment, collector, creator, sample_id=parsed.sample_id,
                 source=parsed.rna_source or parsed.bam, catalog=catalog)

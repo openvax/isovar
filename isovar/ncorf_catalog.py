@@ -14,6 +14,7 @@
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
 from .evidence_report import (
     catalog_coding_index,
@@ -50,6 +51,18 @@ def _genome_matches_catalog(genome, catalog):
     )
 
 
+NC_ORF_CATALOG_OPT_OUT_VALUES = frozenset(("", "none", "false", "off", "disabled"))
+
+
+def is_nc_orf_catalog_disabled(nc_orf_catalog: Any) -> bool:
+    """Return True when ``nc_orf_catalog`` explicitly disables ncORF assessment (#989)."""
+    if nc_orf_catalog is None or nc_orf_catalog is False:
+        return True
+    if isinstance(nc_orf_catalog, str):
+        return nc_orf_catalog.strip().lower() in NC_ORF_CATALOG_OPT_OUT_VALUES
+    return False
+
+
 def resolve_nc_orf_catalog(nc_orf_catalog, genome=None):
     """Resolve an ncORF catalog specification and its coding-block index.
 
@@ -70,7 +83,7 @@ def resolve_nc_orf_catalog(nc_orf_catalog, genome=None):
     -------
     tuple of (catalog or None, index or None)
     """
-    if nc_orf_catalog in (None, False, "none"):
+    if is_nc_orf_catalog_disabled(nc_orf_catalog):
         return None, None
     if nc_orf_catalog in ("bundled", True):
         if genome is not None:

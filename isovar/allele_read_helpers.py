@@ -216,16 +216,22 @@ def _slice_allele_read(read, start, end):
     p_keep = plen - start
     s_keep = end - (plen + alen)
     qualities = _raw_quality_scores(read)
+    sliced_blocks = AlleleRead._slice_reference_blocks(
+        read.reference_blocks, start, end
+    )
+    sliced_junctions = (
+        AlleleRead.filter_splice_junctions(read.splice_junctions, sliced_blocks)
+        if read.reference_blocks
+        else read.splice_junctions
+    )
     return AlleleRead(
         prefix=read.prefix[start:] if p_keep else "",
         allele=read.allele,
         suffix=read.suffix[:s_keep] if s_keep > 0 else "",
         name=read.name,
         source_read_count=read.source_read_count,
-        reference_blocks=AlleleRead._slice_reference_blocks(
-            read.reference_blocks, start, end
-        ),
-        splice_junctions=read.splice_junctions,
+        reference_blocks=sliced_blocks,
+        splice_junctions=sliced_junctions,
         compatible_transcript_ids=read.compatible_transcript_ids,
         source_alignments=read.source_alignments,
         source_alignment_paths=read.source_alignment_paths,

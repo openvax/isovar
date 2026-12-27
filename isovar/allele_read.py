@@ -288,6 +288,42 @@ class AlleleRead(ValueObject):
             ))
         return tuple(clipped)
 
+    @staticmethod
+    def filter_splice_junctions(raw_junctions, reference_blocks):
+        """Return only splice junctions bridged by adjacent ``reference_blocks`` (#990)."""
+        if not raw_junctions:
+            return ()
+        n_blocks = len(reference_blocks)
+        if n_blocks < 2:
+            return ()
+        if len(raw_junctions) * 6 < n_blocks:
+            kept_junctions = []
+            for j_start, j_end in raw_junctions:
+                lo = 0
+                hi = n_blocks - 1
+                while lo < hi:
+                    mid = (lo + hi) // 2
+                    if reference_blocks[mid][3] < j_start:
+                        lo = mid + 1
+                    else:
+                        hi = mid
+                if (
+                    lo < n_blocks - 1
+                    and reference_blocks[lo][3] == j_start
+                    and reference_blocks[lo + 1][2] == j_end
+                ):
+                    kept_junctions.append((j_start, j_end))
+            return tuple(kept_junctions)
+        observed_block_gaps = {
+            (left[3], right[2])
+            for left, right in zip(reference_blocks, reference_blocks[1:])
+        }
+        return tuple(
+            junction
+            for junction in raw_junctions
+            if junction in observed_block_gaps
+        )
+
     @classmethod
     def from_locus_read(cls, locus_read):
         """
@@ -364,42 +400,9 @@ class AlleleRead(ValueObject):
                        for anchor in (reference_base0_start_inclusive - 1,
                                       reference_base0_start_inclusive)):
                 return None
-        raw_junctions = locus_read.splice_junctions
-        if raw_junctions:
-            n_blocks = len(reference_blocks)
-            if n_blocks < 2:
-                splice_junctions = ()
-            elif len(raw_junctions) * 6 < n_blocks:
-                # Binary-search the few splice junctions directly instead of
-                # hashing every indel gap across long PacBio/ONT alignments.
-                kept_junctions = []
-                for j_start, j_end in raw_junctions:
-                    lo = 0
-                    hi = n_blocks - 1
-                    while lo < hi:
-                        mid = (lo + hi) // 2
-                        if reference_blocks[mid][3] < j_start:
-                            lo = mid + 1
-                        else:
-                            hi = mid
-                    if (
-                        lo < n_blocks - 1
-                        and reference_blocks[lo][3] == j_start
-                        and reference_blocks[lo + 1][2] == j_end
-                    ):
-                        kept_junctions.append((j_start, j_end))
-                splice_junctions = tuple(kept_junctions)
-            else:
-                observed_block_gaps = {
-                    (left[3], right[2])
-                    for left, right in zip(reference_blocks, reference_blocks[1:])
-                }
-                splice_junctions = tuple(
-                    junction
-                    for junction in raw_junctions
-                    if junction in observed_block_gaps)
-        else:
-            splice_junctions = ()
+        splice_junctions = cls.filter_splice_junctions(
+            locus_read.splice_junctions, reference_blocks
+        )
 
         raw_qualities = locus_read.quality_scores
         return AlleleRead(

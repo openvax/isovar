@@ -10,7 +10,7 @@ malignant cells.
 ## Where CTA membership comes from
 
 `--gene-set oncoref-cta` uses the installed OncoRef
-`cta_selection.results(species="human", category="CTA")` catalogue. OncoRef owns
+`antigens.table("CTA", species="human")` catalogue. OncoRef owns
 the evidence and selection policy; Isovar keeps every nominated gene locus,
 including all loci in a protein-equivalence group, then loads every available
 transcript from your supplied annotation. It does not collapse a gene to its

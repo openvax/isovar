@@ -735,6 +735,14 @@ def _run_cohort(manifest_path, output_dir, *, resume, render_only, source_ids, r
     or relabel results when the manifest's sample, source or settings change.
     """
     manifest_path, output = Path(manifest_path).resolve(), Path(output_dir).resolve()
+    manifest_copy = (output / "manifest.json").resolve()
+    if manifest_copy == manifest_path or (
+        manifest_copy.exists() and manifest_path.exists() and manifest_copy.samefile(manifest_path)
+    ):
+        raise ValueError(
+            "Cohort output directory %s would overwrite input manifest %s"
+            % (output, manifest_path)
+        )
     manifest = read_json(manifest_path)
     if manifest.get("schema") != SCHEMA:
         raise ValueError("Unsupported cohort manifest schema")

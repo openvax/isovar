@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+import gzip
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal
@@ -32,11 +33,23 @@ from varcode.extra_orfs import prepare_extra_orfs
 from varcode.reference_metadata import reference_metadata
 
 from .default_parameters import DEFAULT_NC_ORF_CATALOG
-from .ncorf_catalog import resolve_nc_orf_catalog
+from .ncorf_catalog import is_nc_orf_catalog_disabled, resolve_nc_orf_catalog
 from .read_phasing import IsovarReadPhasing
 
 _EMPTY_SETTINGS: Mapping[str, Any] = MappingProxyType({})
-_OPT_OUT_CATALOG_VALUES = frozenset(("none", "false"))
+
+
+def write_dna_annotation_archive(annotation: DNAAnnotation, output_path: str | Path) -> Path:
+    """Write a ``varcode.DNAAnnotation`` JSON/JSON.gz archive with home expansion and parent creation (#997)."""
+    dest = Path(output_path).expanduser()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    payload = annotation.to_json()
+    if dest.suffix.lower() == ".gz":
+        with gzip.open(dest, "wt", encoding="utf-8") as handle:
+            handle.write(payload)
+    else:
+        dest.write_text(payload, encoding="utf-8")
+    return dest
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,10 +190,7 @@ def coerce_variant_collection(variants: Any) -> VariantCollection:
 def rna_nc_orf_catalog_scope(nc_orf_catalog: Any, genome: Any) -> dict[str, Any]:
     """Describe Isovar's RNA ncORF reconstruction catalog scope for one genome."""
     ref = reference_metadata(genome) if genome is not None else {}
-    disabled = nc_orf_catalog is None or nc_orf_catalog is False or (
-        isinstance(nc_orf_catalog, str)
-        and nc_orf_catalog.strip().lower() in _OPT_OUT_CATALOG_VALUES
-    )
+    disabled = is_nc_orf_catalog_disabled(nc_orf_catalog)
     requested = (
         None
         if disabled

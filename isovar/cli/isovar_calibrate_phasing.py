@@ -184,33 +184,44 @@ def run(args=None, *, prog=None):
     options = parser.parse_args(args)
     configure_cli_logging(options.log_level)
     try:
-        check_outputs(options, "output", "report")
-        manifest_bytes = options.manifest.read_bytes()
+        output = options.output.expanduser()
+        report = options.report.expanduser()
+        check_outputs(
+            options,
+            output,
+            report,
+            output_attrs=("output", "report"),
+            allow_missing_parent=True,
+        )
+        manifest_path = options.manifest.expanduser()
+        manifest_bytes = manifest_path.read_bytes()
         manifest = json.loads(manifest_bytes)
-        calibration = _calibrate(manifest, options.manifest.resolve().parent)
-        with options.output.open("w") as handle:
+        calibration = _calibrate(manifest, manifest_path.resolve().parent)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        with output.open("w") as handle:
             json.dump(calibration.profile_rows(), handle, indent=2)
             handle.write("\n")
         files = [dict(contig=target["variant"]["contig"], start=target["variant"]["start"],
                       ref=target["variant"]["ref"], alt=target["variant"]["alt"],
                       source=entry["source"], truth=entry["truth"],
                       read_group=entry["read_group"],
-                      bam=str((options.manifest.resolve().parent / entry["bam"]).resolve()))
+                      bam=str((manifest_path.resolve().parent / entry["bam"]).resolve()))
                  for target in manifest["targets"] for entry in target["controls"]]
-        with options.report.open("w") as handle:
+        report.parent.mkdir(parents=True, exist_ok=True)
+        with report.open("w") as handle:
             json.dump({"isovar_version": __version__,
                        "manifest_sha256": sha256(manifest_bytes).hexdigest(),
                        "confidence": calibration.confidence,
                        "read_collector_options": manifest.get("read_collector_options", {}),
-                       "reference_fasta": str((options.manifest.resolve().parent /
+                       "reference_fasta": str((manifest_path.resolve().parent /
                                                 manifest["reference_fasta"]).resolve()),
                        "target_files": [dict(**target["variant"],
-                                             bam=str((options.manifest.resolve().parent /
+                                             bam=str((manifest_path.resolve().parent /
                                                       target["target_bam"]).resolve()))
                                         for target in manifest["targets"]],
                        "control_files": files, "controls": calibration.report}, handle, indent=2)
             handle.write("\n")
-        logger.info("Wrote %s and %s", options.output, options.report)
+        logger.info("Wrote %s and %s", output, report)
     except KeyError as error:
         input_error(parser, "Missing manifest entry %s" % error)
     except (OSError, TypeError, ValueError) as error:

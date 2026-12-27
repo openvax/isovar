@@ -1155,6 +1155,56 @@ def run_isovar_samples(
     from .normal_rna import normal_rna_paths
 
     output_varcode_effects = kwargs.pop("output_varcode_effects", None)
+    output_phase_refined_effects = kwargs.pop("output_phase_refined_effects", None)
+    phase_refined_paths: dict[str, Path] = {}
+    if output_phase_refined_effects is not None:
+        if isinstance(output_phase_refined_effects, Mapping):
+            unknown_keys = [
+                sid for sid in output_phase_refined_effects if sid not in set(manifest.sample_ids)
+            ]
+            if unknown_keys:
+                raise ValueError(
+                    f"output_phase_refined_effects keys {unknown_keys!r} are not in manifest "
+                    f"samples {manifest.sample_ids!r}"
+                )
+            for sid, raw_path in output_phase_refined_effects.items():
+                if raw_path is not None:
+                    phase_refined_paths[sid] = Path(os.fspath(raw_path)).expanduser()
+        elif isinstance(output_phase_refined_effects, (str, os.PathLike)):
+            template = os.fspath(output_phase_refined_effects)
+            if len(manifest.samples) > 1 and "{sample_id}" not in template:
+                raise ValueError(
+                    "output_phase_refined_effects must contain '{sample_id}' or be a per-sample "
+                    "mapping when running multiple samples"
+                )
+            for sid in manifest.sample_ids:
+                phase_refined_paths[sid] = Path(
+                    template.replace("{sample_id}", sid)
+                ).expanduser()
+        else:
+            raise TypeError(
+                "output_phase_refined_effects must be a path-like template, a per-sample mapping, "
+                f"or None; got {type(output_phase_refined_effects).__name__}"
+            )
+        from .live_export import collect_protected_export_inputs, validate_live_export_paths
+
+        planned_dna: dict[str, Path] = {
+            f"phase_refined:{sid}": p for sid, p in phase_refined_paths.items()
+        }
+        if output_varcode_effects is not None:
+            planned_dna["varcode_effects"] = Path(os.fspath(output_varcode_effects)).expanduser()
+        protected_inputs = collect_protected_export_inputs(
+            variants=variants,
+            alignment_file=[
+                lib.path
+                for sample in manifest.samples
+                for lib in sample.libraries
+                if lib.path is not None
+            ],
+            germline_variants=kwargs.get("germline_variants"),
+            sv_variants=kwargs.get("sv_variants"),
+        )
+        validate_live_export_paths(planned_dna, protected_inputs=protected_inputs)
     if output_varcode_effects is not None and kwargs.get("dna_annotation") is None:
         from varcode import DEFAULT_GERMLINE_OVERLAP, DEFAULT_GERMLINE_WINDOW_BP, load_vcf
 
@@ -1211,7 +1261,9 @@ def run_isovar_samples(
         )
         variants = loaded_variants
     elif output_varcode_effects is not None:
-        Path(output_varcode_effects).write_text(kwargs["dna_annotation"].to_json())
+        from .dna_annotation import write_dna_annotation_archive
+
+        write_dna_annotation_archive(kwargs["dna_annotation"], output_varcode_effects)
 
     controls = normal_rna_paths(
         normal_bam, normal_cram_reference, sample_ids=manifest.sample_ids,
@@ -1223,6 +1275,8 @@ def run_isovar_samples(
         sample_kwargs = dict(kwargs)
         if group.sample_id in counts_by_sample:
             sample_kwargs["library_counts"] = counts_by_sample[group.sample_id]
+        if group.sample_id in phase_refined_paths:
+            sample_kwargs["output_phase_refined_effects"] = phase_refined_paths[group.sample_id]
         results_by_sample[group.sample_id] = run_isovar(
             variants=variants,
             alignment_file=group,

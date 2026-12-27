@@ -36,13 +36,14 @@ def run(args=None, *, prog=None):
     try:
         from ..patient_background import export_patient_background_pairs
 
-        output = Path(options.output)
-        check_outputs(options, 'output')
+        output = Path(options.output).expanduser()
+        check_outputs(options, output, output_attrs=("output",), allow_missing_parent=True)
         result = export_patient_background_pairs(
             run_isovar_from_parsed_args(options), sample_id=options.sample_id,
             source=options.source or options.bam, baseline=options.baseline,
             read_collector=read_collector_from_args(options),
             filter_thresholds=filter_threshold_dict_from_args(options))
+        output.parent.mkdir(parents=True, exist_ok=True)
         with (gzip.open if output.suffix == '.gz' else open)(output, 'wt') as handle:
             json.dump(result, handle, sort_keys=True, indent=2)
             handle.write('\n')

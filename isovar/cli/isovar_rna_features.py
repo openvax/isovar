@@ -6,7 +6,7 @@ from pathlib import Path
 from .help import HelpArgumentParser
 from .input_args import add_genome_fasta_arg, add_sample_id_arg, add_source_arg
 from .rna_args import add_rna_path_args, rna_path_context
-from .validation import input_error
+from .validation import check_outputs, input_error
 from .output_args import add_force_arg, add_log_level_arg, add_output_file_arg
 from ..logging import configure_cli_logging
 
@@ -40,7 +40,8 @@ def run(args=None, prog=None):
         from ..rna_feature_measurement import measure_rna_path_features
         from ..rna_feature_support import RNAFeature, RNASamplingProfile
 
-        output = Path(options.output)
+        output = Path(options.output).expanduser()
+        check_outputs(options, output, output_attrs=("output",), allow_missing_parent=True)
         if output.exists() and not options.force:
             raise ValueError("Output already exists: %s" % output)
         request = json.loads(Path(options.features).read_text())

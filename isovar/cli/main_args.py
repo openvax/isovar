@@ -317,14 +317,13 @@ def run_isovar_from_parsed_args(args, *, alignment_file=None, read_collector=Non
     germline_variants = germline_variants_from_args(args, variants)
     dna_options, output_varcode_effects = dna_annotation_options_from_args(args, variants)
     sv_kwargs = sv_kwargs_from_args(args, variants)
+    opened_alignment = alignment_file is None
     if alignment_file is None:
         from ..alignment_open import installed_genome_fasta_path, is_cram_path
         from .rna_args import cram_reference_from_args
+        from .validation import genome_from_variants
 
-        genome = next(
-            (getattr(v, "genome", None) for v in variants if getattr(v, "genome", None) is not None),
-            None,
-        )
+        genome = genome_from_variants(variants)
         if (
             cram_reference_from_args(args) is None
             and is_cram_path(getattr(args, "bam", None))
@@ -333,41 +332,45 @@ def run_isovar_from_parsed_args(args, *, alignment_file=None, read_collector=Non
             alignment_file = alignment_file_from_args(args, genome=genome)
         else:
             alignment_file = alignment_file_from_args(args)
-    num_workers = getattr(args, "num_workers", DEFAULT_NUM_WORKERS)
-    extra = {"num_workers": num_workers} if num_workers != DEFAULT_NUM_WORKERS else {}
-    catalog = nc_orf_catalog_from_args(args)
-    if catalog != DEFAULT_NC_ORF_CATALOG:
-        extra["nc_orf_catalog"] = catalog
-    if not retain_rna_assessment:
-        extra["retain_rna_assessment"] = False
-    from .rna_args import cram_reference_from_args, normal_rna_kwargs_from_args
+    try:
+        num_workers = getattr(args, "num_workers", DEFAULT_NUM_WORKERS)
+        extra = {"num_workers": num_workers} if num_workers != DEFAULT_NUM_WORKERS else {}
+        catalog = nc_orf_catalog_from_args(args)
+        if catalog != DEFAULT_NC_ORF_CATALOG:
+            extra["nc_orf_catalog"] = catalog
+        if not retain_rna_assessment:
+            extra["retain_rna_assessment"] = False
+        from .rna_args import cram_reference_from_args, normal_rna_kwargs_from_args
 
-    extra.update(normal_rna_kwargs_from_args(args))
-    sample_id = getattr(args, "sample_id", None)
-    if sample_id is not None:
-        extra["sample_id"] = sample_id
-    source = getattr(args, "source", None)
-    if source is not None:
-        extra["source"] = source
-    cram_ref = cram_reference_from_args(args)
-    if cram_ref is not None:
-        extra["reference_filename"] = cram_ref
-    if (
-        dna_options.extra_orfs is not None
-        or dna_options.annotator is not None
-        or dna_options.raise_on_error is not None
-        or output_varcode_effects is not None
-    ):
-        extra["dna_annotation_options"] = dna_options
-    if output_varcode_effects is not None:
-        extra["output_varcode_effects"] = output_varcode_effects
-    return run_isovar(
-        variants=variants,
-        alignment_file=alignment_file,
-        read_collector=read_collector,
-        protein_sequence_creator=protein_sequence_creator,
-        filter_thresholds=filter_thresholds,
-        germline_variants=germline_variants,
-        **phasing_parameters_from_args(args, variants),
-        **sv_kwargs,
-        **extra)
+        extra.update(normal_rna_kwargs_from_args(args))
+        sample_id = getattr(args, "sample_id", None)
+        if sample_id is not None:
+            extra["sample_id"] = sample_id
+        source = getattr(args, "source", None)
+        if source is not None:
+            extra["source"] = source
+        cram_ref = cram_reference_from_args(args)
+        if cram_ref is not None:
+            extra["reference_filename"] = cram_ref
+        if (
+            dna_options.extra_orfs is not None
+            or dna_options.annotator is not None
+            or dna_options.raise_on_error is not None
+            or output_varcode_effects is not None
+        ):
+            extra["dna_annotation_options"] = dna_options
+        if output_varcode_effects is not None:
+            extra["output_varcode_effects"] = output_varcode_effects
+        return run_isovar(
+            variants=variants,
+            alignment_file=alignment_file,
+            read_collector=read_collector,
+            protein_sequence_creator=protein_sequence_creator,
+            filter_thresholds=filter_thresholds,
+            germline_variants=germline_variants,
+            **phasing_parameters_from_args(args, variants),
+            **sv_kwargs,
+            **extra)
+    finally:
+        if opened_alignment and alignment_file is not None and hasattr(alignment_file, "close"):
+            alignment_file.close()

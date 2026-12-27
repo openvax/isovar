@@ -401,17 +401,30 @@ def make_rna_reads_arg_parser(*, allow_multiple_bams=False, **kwargs):
     return parser
 
 
-def cram_reference_from_args(args, *, genome=None):
+def cram_reference_from_args(args, *, genome=None, manifest=None):
     """Resolve an optional CRAM reference FASTA path from parsed CLI args."""
-    from ..alignment_open import resolve_cram_reference
+    from ..alignment_open import is_cram_path, resolve_cram_reference
 
     explicit = getattr(args, "cram_reference", None)
     genome_fasta = getattr(args, "genome_fasta", None) or getattr(args, "reference_fasta", None)
+    candidates = []
+    bams = getattr(args, "bams", None)
+    if bams:
+        candidates.extend(bams)
     bam_path = getattr(args, "bam", None)
     if isinstance(bam_path, (list, tuple)):
-        bam_path = next((p for p in bam_path if p), None)
+        candidates.extend(bam_path)
+    elif bam_path:
+        candidates.append(bam_path)
+    if manifest is not None:
+        for sample in manifest.samples:
+            for lib in sample.libraries:
+                if lib.path is not None:
+                    candidates.append(lib.path)
+    cram_path = next((p for p in candidates if is_cram_path(p)), None)
+    effective_path = cram_path if cram_path is not None else (candidates[0] if candidates else None)
     return resolve_cram_reference(
-        bam_path,
+        effective_path,
         reference_filename=explicit,
         genome_fasta=genome_fasta,
         genome=genome,
@@ -505,14 +518,28 @@ def _read_collector_from_args(args):
 def read_evidence_generator_from_args(args):
     """
     Creates a generator of (Variant, ReadEvidence) pairs from parsed
-    arguments.
+    arguments, closing the opened alignment file when iteration ends.
     """
     read_creator = read_collector_from_args(args)
     variants = variant_collection_from_args(args)
     samfile = alignment_file_from_args(args)
-    return read_creator.read_evidence_generator(
-        variants=variants,
-        alignment_file=samfile)
+    try:
+        generator = read_creator.read_evidence_generator(
+            variants=variants,
+            alignment_file=samfile)
+    except Exception:
+        if hasattr(samfile, "close"):
+            samfile.close()
+        raise
+
+    def _stream():
+        try:
+            yield from generator
+        finally:
+            if hasattr(samfile, "close"):
+                samfile.close()
+
+    return _stream()
 
 
 def allele_counts_dataframe_from_args(args):

@@ -14,7 +14,7 @@ from .input_args import (
 )
 from .output_args import add_force_arg, add_log_level_arg, add_output_file_arg
 from .rna_args import add_rna_args, read_collector_from_args
-from .validation import input_error
+from .validation import check_outputs, input_error
 
 logger = get_logger(__name__)
 
@@ -53,7 +53,8 @@ def run(args=None, *, prog=None):
         from ..sv_rna_audit import write_json
         from ..variant_rna_paths import reconstruct_variant_rna_paths, variant_rna_path_input_from_dict
 
-        output = Path(options.output)
+        output = Path(options.output).expanduser()
+        check_outputs(options, output, output_attrs=("output",), allow_missing_parent=True)
         if output.exists() and not options.force:
             raise ValueError('Output exists; choose a new result path')
         supplied = variant_rna_path_input_from_dict(read_json(options.input))

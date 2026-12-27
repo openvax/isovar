@@ -503,3 +503,245 @@ def test_reports_allow_rerunning_explicit_sidecars_while_guarding_inputs(tmp_pat
     assert error.value.code == 2
     assert "would overwrite an input file" in capsys.readouterr().err
     assert "sample_id" in custom_tsv.read_text()
+
+
+def test_force_cannot_overwrite_inputs_in_rna_paths_features_origin_and_cohort(tmp_path, capsys):
+    """#995: --force must never overwrite inputs, and cohort refuses overwriting input manifest."""
+    from isovar.cohort import run_cohort
+
+    in_json = tmp_path / "input.json"
+    in_json.write_text('{"sentinel": true}\n')
+    in_bytes = in_json.read_bytes()
+    dummy_bam = tmp_path / "reads.bam"
+    dummy_bam.write_bytes(b"BAM_SENTINEL")
+    bam_bytes = dummy_bam.read_bytes()
+    dummy_ref = tmp_path / "ref.fa"
+    dummy_ref.write_text(">1\nACGT\n")
+
+    for argv, protected, expected in [
+        (
+            ["variant-rna-paths", "--input", str(in_json), "--bam", str(dummy_bam),
+             "--genome-fasta", str(dummy_ref), "--source", "test-src",
+             "--force", "--output", str(in_json)],
+            in_json,
+            in_bytes,
+        ),
+        (
+            ["variant-rna-paths", "--input", str(in_json), "--bam", str(dummy_bam),
+             "--genome-fasta", str(dummy_ref), "--source", "test-src",
+             "--force", "--output", str(dummy_bam)],
+            dummy_bam,
+            bam_bytes,
+        ),
+        (
+            ["rna-features", "--bam", str(dummy_bam), "--features", str(in_json),
+             "--sample-id", "S1", "--source", "test-src", "--force", "--output", str(in_json)],
+            in_json,
+            in_bytes,
+        ),
+        (
+            ["rna-origin", "--bam", str(dummy_bam), "--hypotheses", str(in_json),
+             "--sample-id", "S1", "--source", "test-src", "--force", "--output", str(in_json)],
+            in_json,
+            in_bytes,
+        ),
+    ]:
+        with pytest.raises(SystemExit) as err:
+            run(argv)
+        assert err.value.code == 2
+        assert "would overwrite an input file" in capsys.readouterr().err
+        assert protected.read_bytes() == expected
+
+    # Cohort run refuses when output_dir/manifest.json resolves to the input manifest.
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text('{"schema": "isovar.cohort_manifest.v1", "samples": [], "sources": [], "files": {}}\n')
+    manifest_bytes = manifest.read_bytes()
+    with pytest.raises(ValueError, match="overwrite input manifest"):
+        run_cohort(manifest, tmp_path, render=False)
+    assert manifest.read_bytes() == manifest_bytes
+
+
+def test_patient_background_pairs_and_calibrate_phasing_expand_tilde_and_create_parents(
+    tmp_path, monkeypatch
+):
+    """#995: patient-background-pairs and calibrate-phasing expand ~ and create parent dirs."""
+    from pathlib import Path
+    import shutil
+    from types import SimpleNamespace
+    from pyensembl import EnsemblRelease
+    from isovar.cli import isovar_calibrate_phasing
+
+    # Pin PYENSEMBL_CACHE_DIR to the real cache root before changing HOME (datacache appends "pyensembl").
+    import os
+    import datacache
+
+    if not os.environ.get("PYENSEMBL_CACHE_DIR"):
+        monkeypatch.setenv(
+            "PYENSEMBL_CACHE_DIR",
+            str(Path(datacache.get_data_dir("pyensembl")).parent),
+        )
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    data_dir = Path(__file__).parent / "data"
+    bam = tmp_path / "cal.bam"
+    bai = tmp_path / "cal.bam.bai"
+    shutil.copy2(data_dir / "primary.chr1.bam", bam)
+    shutil.copy2(data_dir / "primary.chr1.bam.bai", bai)
+    vcf = tmp_path / "somatic.vcf"
+    vcf.write_text(
+        "##fileformat=VCFv4.2\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+    )
+
+    # 1. patient-background-pairs
+    run([
+        "patient-background-pairs",
+        "--vcf", str(vcf),
+        "--bam", str(bam),
+        "--sample-id", "S1",
+        "--genome", "GRCh37",
+        "--output", "~/bg_nested/pairs.json",
+    ])
+    pairs_out = tmp_path / "bg_nested" / "pairs.json"
+    assert pairs_out.is_file()
+
+    # 2. calibrate-phasing
+    cal_manifest = tmp_path / "cal_manifest.json"
+    cal_manifest.write_text(json.dumps({
+        "schema": "isovar.phasing_calibration_manifest.v1",
+        "genome": "GRCh37",
+        "reference_fasta": "ref.fa",
+        "targets": [],
+    }))
+    monkeypatch.setattr(
+        isovar_calibrate_phasing,
+        "_calibrate",
+        lambda manifest, base_path: SimpleNamespace(
+            profile_rows=lambda: [],
+            confidence=0.95,
+            report=[],
+        ),
+    )
+    run([
+        "calibrate-phasing",
+        "--manifest", str(cal_manifest),
+        "--output", "~/cal_nested/rates.json",
+        "--report", "~/cal_nested/report.json",
+    ])
+    assert (tmp_path / "cal_nested" / "rates.json").is_file()
+    assert (tmp_path / "cal_nested" / "report.json").is_file()
+
+
+def test_cli_alignment_handles_are_closed_on_return_and_error(tmp_path, monkeypatch):
+    """#995: CLI helpers close internally opened pysam.AlignmentFile handles on return and error."""
+    from types import SimpleNamespace
+    from isovar.cli import main_args, rna_args, isovar_evidence_report
+
+    class _TrackingAlignment:
+        def __init__(self):
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.close()
+            return False
+
+    # 1. run_isovar_from_parsed_args closes internally opened handle on success and exception,
+    #    but leaves caller-supplied alignment_file open.
+    opened_handles = []
+
+    def fake_open(args, **kwargs):
+        handle = _TrackingAlignment()
+        opened_handles.append(handle)
+        return handle
+
+    monkeypatch.setattr(main_args, "read_collector_from_args", lambda args: object())
+    monkeypatch.setattr(main_args, "protein_sequence_creator_from_args", lambda args: object())
+    monkeypatch.setattr(main_args, "filter_threshold_dict_from_args", lambda args: {})
+    monkeypatch.setattr(main_args, "variant_collection_from_args", lambda args, **kw: [])
+    monkeypatch.setattr(main_args, "germline_variants_from_args", lambda args, v: None)
+    monkeypatch.setattr(
+        main_args,
+        "dna_annotation_options_from_args",
+        lambda args, v: (SimpleNamespace(extra_orfs=None, annotator=None, raise_on_error=None), None),
+    )
+    monkeypatch.setattr(main_args, "sv_kwargs_from_args", lambda args, v: {})
+    monkeypatch.setattr(main_args, "alignment_file_from_args", fake_open)
+    monkeypatch.setattr(main_args, "phasing_parameters_from_args", lambda args, v: {})
+    monkeypatch.setattr("isovar.main.run_isovar", lambda **kw: ["ok"])
+
+    dummy_args = SimpleNamespace(bam="x.bam", normal_bam=None)
+    assert main_args.run_isovar_from_parsed_args(dummy_args) == ["ok"]
+    assert len(opened_handles) == 1 and opened_handles[0].closed is True
+
+    caller_handle = _TrackingAlignment()
+    assert main_args.run_isovar_from_parsed_args(dummy_args, alignment_file=caller_handle) == ["ok"]
+    assert caller_handle.closed is False
+
+    monkeypatch.setattr("isovar.main.run_isovar", lambda **kw: (_ for _ in ()).throw(RuntimeError("boom")))
+    with pytest.raises(RuntimeError, match="boom"):
+        main_args.run_isovar_from_parsed_args(dummy_args)
+    assert len(opened_handles) == 2 and opened_handles[1].closed is True
+
+    # 2. read_evidence_generator_from_args closes samfile on exhaustion and on early close.
+    gen_handles = []
+
+    def fake_rna_open(args):
+        handle = _TrackingAlignment()
+        gen_handles.append(handle)
+        return handle
+
+    class _FakeCollector:
+        def read_evidence_generator(self, variants, alignment_file):
+            yield ("v1", "e1")
+            yield ("v2", "e2")
+
+    monkeypatch.setattr(rna_args, "read_collector_from_args", lambda args: _FakeCollector())
+    monkeypatch.setattr(rna_args, "variant_collection_from_args", lambda args: [])
+    monkeypatch.setattr(rna_args, "alignment_file_from_args", fake_rna_open)
+
+    gen1 = rna_args.read_evidence_generator_from_args(dummy_args)
+    assert list(gen1) == [("v1", "e1"), ("v2", "e2")]
+    assert gen_handles[0].closed is True
+
+    gen2 = rna_args.read_evidence_generator_from_args(dummy_args)
+    assert next(gen2) == ("v1", "e1")
+    assert gen_handles[1].closed is False
+    gen2.close()
+    assert gen_handles[1].closed is True
+
+    # 3. isovar_evidence_report resolves nc_orf_catalog BEFORE opening alignment.
+    opened_report = []
+
+    def fail_if_opened(args):
+        opened_report.append(True)
+        return _TrackingAlignment()
+
+    monkeypatch.setattr(isovar_evidence_report, "alignment_file_from_args", fail_if_opened)
+    monkeypatch.setattr(
+        isovar_evidence_report,
+        "variant_collection_from_args",
+        lambda parsed: [SimpleNamespace(genome=None)],
+    )
+    monkeypatch.setattr(
+        "isovar.ncorf_catalog.resolve_nc_orf_catalog",
+        lambda *a, **kw: (_ for _ in ()).throw(ValueError("bad catalog")),
+    )
+    vcf = tmp_path / "ev.vcf"
+    vcf.write_text("##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n")
+    bam = tmp_path / "ev.bam"
+    bam.write_bytes(b"")
+    with pytest.raises(SystemExit) as err:
+        isovar_evidence_report.run([
+            "--vcf", str(vcf),
+            "--bam", str(bam),
+            "--sample-id", "S1",
+            "--output", str(tmp_path / "report.pdf"),
+        ])
+    assert err.value.code == 2
+    assert opened_report == []
