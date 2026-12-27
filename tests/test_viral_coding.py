@@ -221,3 +221,38 @@ def test_viral_cli_warns_on_sample_mismatch_and_gdc_hint(tmp_path, hpv_inputs, c
 
     with pytest.raises(ValueError, match="--alignment-reference custom"):
         reconstruct(tmp_path, hpv_inputs, [], reference_profile="GRCh38.d1.vd1", contigs=None)
+
+
+@pytest.mark.parametrize("stop_codon", ["TAA", "TAG", "TGA"])
+def test_viral_coding_skips_zero_length_protein_when_first_codon_is_stop(stop_codon):
+    """#993: First aligned viral codon being a stop codon emits no empty amino_acids record."""
+    from isovar import candidates_from_result
+
+    model = synthetic_model()
+    sequence = stop_codon + model.coding_sequence[3:]
+    positions = [("fixture", p, "+") for p in range(len(sequence))]
+    coding_rows = viral_coding_predictions("codon0-stop", sequence, positions, [model])
+    assert coding_rows == []
+
+    viral_result = {
+        "schema": "isovar.viral_sequences.v1",
+        "sample_id": "S1",
+        "source": "rna.bam",
+        "reference": {"assembly": "custom"},
+        "support": {"target_fragments": 2},
+        "sequences": [
+            {
+                "id": "codon0-stop",
+                "sequence": sequence,
+                "viral_contigs": ["fixture"],
+                "coding": coding_rows,
+                "coding_status": "no_coding_prediction",
+                "sequence_status": "observed",
+                "rna_support": {"reads": 4, "fragments": 2},
+            }
+        ],
+    }
+    candidate_set = candidates_from_result(viral_result)
+    assert len(candidate_set) == 0
+    assert len(candidate_set.unresolved) == 1
+    assert candidate_set.unresolved[0]["sequence_id"] == "codon0-stop"

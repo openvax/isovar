@@ -130,15 +130,67 @@ def locus_allele_support_counts(allele_support: Any) -> dict[str, int]:
     return counts
 
 
-def _completeness_flags(
+def completeness_flags(
     starts_at_reference_start: bool | None,
     ends_with_stop_codon: bool,
 ) -> tuple[str, bool]:
+    """Derive coupled ``(completeness, partial)`` flags from start and stop status."""
     if starts_at_reference_start is True and ends_with_stop_codon is True:
         return "complete", False
     if starts_at_reference_start is False or ends_with_stop_codon is False:
         return "partial", True
     return "unknown", True
+
+
+def validate_string_tuple(
+    value: Any,
+    field_name: str,
+    *,
+    require_json_array: bool = False,
+) -> tuple[str, ...]:
+    """Validate a sequence (or JSON array) of nonempty strings without splitting scalars (#1002)."""
+    if require_json_array:
+        if not isinstance(value, list):
+            raise ValueError(
+                f"{field_name} must be a JSON array of nonempty strings, "
+                f"got {type(value).__name__}"
+            )
+        items = value
+    else:
+        if isinstance(value, (str, bytes, bytearray, Mapping)) or not isinstance(value, Iterable):
+            raise ValueError(
+                f"{field_name} must be a sequence of nonempty strings, "
+                f"got {type(value).__name__}"
+            )
+        items = list(value)
+    for item in items:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(
+                f"{field_name} must contain only nonempty strings, got {item!r}"
+            )
+    return tuple(items)
+
+
+def candidate_translation_kwargs(
+    kind: str,
+    *,
+    starts_at_reference_start: bool | None,
+    origin: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Return shared ``validate_translation`` options for live construction and JSON replay (#991, #1003)."""
+    sv_mode = origin.get("sv_mode")
+    is_exploratory = kind == "sv" and sv_mode == "exploratory_orf"
+    if is_exploratory:
+        start = True
+    elif origin.get("initiator_coerced") is False:
+        start = False
+    else:
+        start = bool(starts_at_reference_start)
+    return {
+        "start": start,
+        "require_atg": is_exploratory,
+        "allow_trailing_partial_codon": (kind == "viral"),
+    }
 
 
 def _nonempty_str_tuple(values: Iterable[Any], *, sort: bool = True) -> tuple[str, ...]:
@@ -261,21 +313,57 @@ class RNACandidate:
             )
         if type(self.partial) is not bool or type(self.ambiguous) is not bool:
             raise ValueError("RNACandidate.partial and ambiguous must be booleans")
+        expected_completeness, expected_partial = completeness_flags(
+            self.starts_at_reference_start, self.ends_with_stop_codon
+        )
+        if (self.completeness, self.partial) != (expected_completeness, expected_partial):
+            raise ValueError(
+                f"RNACandidate completeness={self.completeness!r} and partial={self.partial!r} "
+                f"disagree with starts_at_reference_start={self.starts_at_reference_start!r}, "
+                f"ends_with_stop_codon={self.ends_with_stop_codon!r} "
+                f"(expected completeness={expected_completeness!r}, partial={expected_partial!r})"
+            )
         if not isinstance(self.rna_support, RNASupport):
             raise TypeError("RNACandidate.rna_support must be an RNASupport instance")
         if type(self.translation_table) is not int or self.translation_table < 1:
             raise ValueError("RNACandidate.translation_table must be a positive integer")
+        if not isinstance(self.coding_support, Mapping):
+            raise ValueError("RNACandidate.coding_support must be a mapping")
+        if not isinstance(self.origin, Mapping):
+            raise ValueError("RNACandidate.origin must be a mapping")
+        origin_copy = deepcopy(dict(self.origin))
+        validate_translation(
+            self.nucleotide_sequence,
+            self.amino_acids,
+            self.ends_with_stop_codon,
+            table=self.translation_table,
+            **candidate_translation_kwargs(
+                self.kind,
+                starts_at_reference_start=self.starts_at_reference_start,
+                origin=origin_copy,
+            ),
+        )
         intervals = tuple(
             validate_interval(pair, len(self.amino_acids), name="target_interval", allow_empty=True)
             for pair in self.target_intervals
         )
         object.__setattr__(self, "target_intervals", intervals)
         object.__setattr__(self, "coding_support", deepcopy(dict(self.coding_support)))
-        object.__setattr__(self, "gene_ids", tuple(self.gene_ids))
-        object.__setattr__(self, "gene_names", tuple(self.gene_names))
-        object.__setattr__(self, "transcript_ids", tuple(self.transcript_ids))
-        object.__setattr__(self, "reasons", tuple(self.reasons))
-        object.__setattr__(self, "origin", deepcopy(dict(self.origin)))
+        object.__setattr__(
+            self, "gene_ids", validate_string_tuple(self.gene_ids, "RNACandidate.gene_ids")
+        )
+        object.__setattr__(
+            self, "gene_names", validate_string_tuple(self.gene_names, "RNACandidate.gene_names")
+        )
+        object.__setattr__(
+            self,
+            "transcript_ids",
+            validate_string_tuple(self.transcript_ids, "RNACandidate.transcript_ids"),
+        )
+        object.__setattr__(
+            self, "reasons", validate_string_tuple(self.reasons, "RNACandidate.reasons")
+        )
+        object.__setattr__(self, "origin", origin_copy)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -307,53 +395,62 @@ class RNACandidate:
     def from_dict(cls, data: Mapping[str, Any]) -> RNACandidate:
         if not isinstance(data, Mapping):
             raise ValueError("RNACandidate payload must be a JSON object")
-        kind = data["kind"]
-        dna = data["nucleotide_sequence"]
-        aa = data["amino_acids"]
-        stop = data["ends_with_stop_codon"]
-        start = data.get("starts_at_reference_start")
-        table = data.get("translation_table", 1)
-        origin = data.get("origin") or {}
-        sv_mode = origin.get("sv_mode")
-        # Re-verify nucleotide/protein consistency on load.
-        validate_translation(
-            dna,
-            aa,
-            stop,
-            table=table,
-            start=(
-                True
-                if (kind == "sv" and sv_mode == "exploratory_orf")
-                else False
-                if (kind == "variant" and origin.get("initiator_coerced") is False)
-                else bool(start)
-            ),
-            require_atg=(kind == "sv" and sv_mode == "exploratory_orf"),
-            allow_trailing_partial_codon=(kind == "viral"),
-        )
+        raw_origin = data.get("origin")
+        if raw_origin is None:
+            origin: dict[str, Any] = {}
+        elif isinstance(raw_origin, Mapping):
+            origin = dict(raw_origin)
+        else:
+            raise ValueError("RNACandidate.origin must be a JSON object")
+        raw_coding_support = data.get("coding_support")
+        if raw_coding_support is None:
+            coding_support: dict[str, Any] = {}
+        elif isinstance(raw_coding_support, Mapping):
+            coding_support = dict(raw_coding_support)
+        else:
+            raise ValueError("RNACandidate.coding_support must be a JSON object")
+        raw_intervals = data.get("target_intervals", [])
+        if not isinstance(raw_intervals, list):
+            raise ValueError("RNACandidate.target_intervals must be a JSON array")
         return cls(
             candidate_id=data["candidate_id"],
-            kind=kind,
-            amino_acids=aa,
-            nucleotide_sequence=dna,
-            target_intervals=tuple(tuple(pair) for pair in data.get("target_intervals", ())),
-            ends_with_stop_codon=stop,
-            starts_at_reference_start=start,
+            kind=data["kind"],
+            amino_acids=data["amino_acids"],
+            nucleotide_sequence=data["nucleotide_sequence"],
+            target_intervals=tuple(raw_intervals),
+            ends_with_stop_codon=data["ends_with_stop_codon"],
+            starts_at_reference_start=data.get("starts_at_reference_start"),
             completeness=data["completeness"],
             partial=data["partial"],
             ambiguous=data["ambiguous"],
             rna_support=RNASupport.from_dict(data.get("rna_support")),
-            coding_support=dict(data.get("coding_support") or {}),
-            gene_ids=tuple(data.get("gene_ids") or ()),
-            gene_names=tuple(data.get("gene_names") or ()),
-            transcript_ids=tuple(data.get("transcript_ids") or ()),
+            coding_support=coding_support,
+            gene_ids=validate_string_tuple(
+                data["gene_ids"] if "gene_ids" in data else [],
+                "RNACandidate.gene_ids",
+                require_json_array=True,
+            ),
+            gene_names=validate_string_tuple(
+                data["gene_names"] if "gene_names" in data else [],
+                "RNACandidate.gene_names",
+                require_json_array=True,
+            ),
+            transcript_ids=validate_string_tuple(
+                data["transcript_ids"] if "transcript_ids" in data else [],
+                "RNACandidate.transcript_ids",
+                require_json_array=True,
+            ),
             orf_id=data.get("orf_id"),
             species=data.get("species"),
             counterfactual_protein=data.get("counterfactual_protein"),
             reference_protein=data.get("reference_protein"),
-            translation_table=table,
-            reasons=tuple(data.get("reasons") or ()),
-            origin=dict(origin),
+            translation_table=data.get("translation_table", 1),
+            reasons=validate_string_tuple(
+                data["reasons"] if "reasons" in data else [],
+                "RNACandidate.reasons",
+                require_json_array=True,
+            ),
+            origin=origin,
         )
 
 
@@ -711,7 +808,8 @@ class RNACandidateSet:
         object.__setattr__(self, "candidates", candidates)
         object.__setattr__(self, "evidence_sets", evidence_sets)
         object.__setattr__(self, "unresolved", tuple(deepcopy(dict(u)) for u in self.unresolved))
-        object.__setattr__(self, "limitations", tuple(dict.fromkeys(self.limitations)))
+        limitations = validate_string_tuple(self.limitations, "RNACandidateSet.limitations")
+        object.__setattr__(self, "limitations", tuple(dict.fromkeys(limitations)))
         metadata_copy = deepcopy(dict(self.metadata))
         validate_candidate_set_library_counts(self.sample_id, candidates, metadata_copy)
         run_settings = metadata_copy.get("run_settings")
@@ -905,7 +1003,11 @@ class RNACandidateSet:
             species=data.get("species"),
             evidence_sets=dict(evidence_sets),
             unresolved=unresolved,
-            limitations=tuple(data.get("limitations") or ()),
+            limitations=validate_string_tuple(
+                data["limitations"] if "limitations" in data else [],
+                "RNACandidateSet.limitations",
+                require_json_array=True,
+            ),
             metadata=dict(data.get("metadata") or {}),
             sv_path_rows=tuple(dict(r) for r in validate_json_rows(data.get("sv_path_rows", []), "sv_path_rows")),
             transcript_paths=tuple(
@@ -1017,7 +1119,7 @@ def _from_protein_hypotheses(result: Mapping[str, Any]) -> RNACandidateSet:
             starts: bool | None = (
                 True if n_term == "annotated_start_codon" else False if n_term == "local_window" else None
             )
-            completeness, partial = _completeness_flags(starts, stop)
+            completeness, partial = completeness_flags(starts, stop)
             reasons: list[str] = []
             if passes_all is False:
                 reasons.append("isovar_filters_failed")
@@ -1166,7 +1268,7 @@ def _from_variant_rna_orfs(result: Mapping[str, Any]) -> RNACandidateSet:
         intervals: tuple[tuple[int, int], ...] = (
             ((m_start, m_end),) if changed is True and (m_start, m_end) != (len(aa), len(aa)) else ()
         )
-        completeness, partial = _completeness_flags(starts, stop)
+        completeness, partial = completeness_flags(starts, stop)
         ambiguous = strand is None or len(model_frames[(row["rna_candidate_id"], row["model_id"])]) > 1
         reasons: list[str] = []
         coding_sup = row.get("coding_support") or {}
@@ -1349,7 +1451,7 @@ def _sv_export_candidates(
             )
 
             starts: bool | None = True if occ.get("annotated_start") else None
-            completeness, partial = _completeness_flags(starts, stop)
+            completeness, partial = completeness_flags(starts, stop)
             transcripts = _nonempty_str_tuple(
                 c.get("transcript_id") for c in occ.get("reference_comparisons", ())
             )
@@ -1472,7 +1574,7 @@ def _from_sv_native(result: Mapping[str, Any]) -> RNACandidateSet:
                 fragments=min(frag_supports) if frag_supports else None,
                 scope="minimum_direct_junction_fragments",
             )
-            completeness, partial = _completeness_flags(row["complete_5prime"], stop)
+            completeness, partial = completeness_flags(row["complete_5prime"], stop)
             transcripts = _nonempty_str_tuple(
                 list(row.get("transcript_ids", ()))
                 + [r.get("transcript_id") for r in row.get("acceptor_frames", ())]
@@ -1592,7 +1694,7 @@ def _from_fusion(result: Mapping[str, Any]) -> RNACandidateSet:
             aa = row["amino_acids"]
             stop = row["ends_with_stop_codon"]
             validate_translation(dna, aa, stop, start=row["complete_5prime"])
-            completeness, partial = _completeness_flags(row["complete_5prime"], stop)
+            completeness, partial = completeness_flags(row["complete_5prime"], stop)
             intervals = junction_target_intervals(junctions, lo, len(aa))
             transcripts = _nonempty_str_tuple(
                 list(row.get("transcript_ids", ()))
@@ -1718,7 +1820,7 @@ def _from_viral(result: Mapping[str, Any]) -> RNACandidateSet:
             ref_proteins = {r["reference_amino_acids"] for r in ref_orfs if r.get("reference_amino_acids")}
             protein_ids = _nonempty_str_tuple(r.get("protein_id") for r in ref_orfs)
             gene_names = _nonempty_str_tuple(r.get("gene_name") for r in ref_orfs)
-            completeness, partial = _completeness_flags(starts, stop)
+            completeness, partial = completeness_flags(starts, stop)
             reasons: list[str] = []
             if coding.get("all_bases_observed") is False:
                 reasons.append("coding_interval_not_observed")
@@ -1832,7 +1934,7 @@ def _from_antigen_isoforms(result: Mapping[str, Any]) -> RNACandidateSet:
                 starts = coding["complete_start"]
                 table = coding.get("translation_table", 1)
                 validate_translation(dna, aa, stop, table=table, start=starts)
-                completeness, partial = _completeness_flags(starts, stop)
+                completeness, partial = completeness_flags(starts, stop)
                 transcript_ids = _nonempty_str_tuple(coding.get("transcript_ids", ()))
                 gene_ids = _nonempty_str_tuple(row.get("gene_ids", ()))
                 gene_names = _nonempty_str_tuple(
