@@ -168,9 +168,19 @@ write_viral_proteins(result, "viral-proteins.fa")
 
 PyEnsembl's ordinary `Genome` provides genomic DNA and its FASTA cache without
 requiring a GTF. ORFdata provides sequence-qualified `SourceRNA` and
-`TranscriptORF` models independently of human annotations. Translation exceptions,
-programmed recoding and polyprotein processing require the corresponding
-upstream models; this release does not infer them from an arbitrary RNA path.
+`TranscriptORF` models independently of human annotations. When an upstream
+ORFdata viral model declares non-ATG start codons, programmed ribosomal
+frameshifts (`-2`/`-1`/`+1`/`+2`), decoded internal stop codons (readthrough or
+selenocysteine), overlapping or polycistronic CDSs, or polyprotein mature
+cleavage products (`ProteinProduct`), Isovar projects those annotations onto
+the observed RNA sequence without filling uncovered bases from the reference,
+records applied vs disrupted/uncovered exceptions in `coding_exceptions` and
+projected cleavage slices in `mature_products`, and marks overlapping and
+polycistronic co-predictions (`overlapping_coding_ids`,
+`polycistronic_coding_ids`). Any additional upstream `RecodingEvent` kinds not
+directly modeled by translation are preserved explicitly with
+`status="unmodeled_exception"`. Isovar never infers recoding exceptions from an
+arbitrary RNA path without an explicit reference model.
 
 ## Recovering reads that lack viral alignments
 

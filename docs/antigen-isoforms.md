@@ -238,12 +238,12 @@ prove a physical RNA molecule's transcription start or polyadenylation site.
 
 [`isovar viral-rna`](viral-sequences.md) recovers observed viral nucleotide paths
 from GDC alignments without a GTF. GENCODE does not annotate those viral
-transcripts; annotated transcript/protein interpretation needs versioned,
-sequence-matched models. A composite GTF can use `--annotation-name` and its own
-`--annotation-version`; overlapping CDS, programmed frameshifts, polycistronic
-translation and mature polyprotein processing need further explicit support.
-Their general handling, noisy-read inference, and a validated real multi-sample
-CTA/viral corpus remain tracked in #465.
+transcripts; annotated transcript/protein interpretation uses versioned,
+sequence-matched ORFdata viral models (including overlapping CDSs,
+polycistronic transcripts, non-ATG starts, programmed ribosomal frameshifts,
+stop readthrough, and projected polyprotein cleavage products when declared by
+the reference model). Noisy long-read isoform assembly/quantification remains
+tracked in [#1049](https://github.com/openvax/isovar/issues/1049).
 
 Methods: [GENCODE formats](https://www.gencodegenes.org/pages/data_format.html),
 [Salmon's primary paper](https://www.nature.com/articles/nmeth.4197), and

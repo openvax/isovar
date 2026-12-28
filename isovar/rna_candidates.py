@@ -186,11 +186,19 @@ def candidate_translation_kwargs(
         start = False
     else:
         start = bool(starts_at_reference_start)
-    return {
+    kwargs: dict[str, Any] = {
         "start": start,
         "require_atg": is_exploratory,
         "allow_trailing_partial_codon": (kind == "viral"),
     }
+    if kind == "viral":
+        raw_recoded = origin.get("applied_recoded")
+        if isinstance(raw_recoded, Mapping) and raw_recoded:
+            kwargs["recoded"] = {int(k): str(v) for k, v in raw_recoded.items()}
+        start_codon = origin.get("start_codon")
+        if start and isinstance(start_codon, str) and start_codon:
+            kwargs["start_codon"] = start_codon
+    return kwargs
 
 
 def _nonempty_str_tuple(values: Iterable[Any], *, sort: bool = True) -> tuple[str, ...]:
@@ -1791,15 +1799,51 @@ def _from_viral(result: Mapping[str, Any]) -> RNACandidateSet:
                 raise ValueError(f"Invalid viral coding orientation: {orientation!r}")
             expected_dna = seq[lo:hi] if orientation == "+" else reverse_complement_dna(seq[lo:hi])
             dna = coding.get("coding_sequence", expected_dna)
-            if dna != expected_dna:
-                raise ValueError("Viral coding sequence disagrees with its query interval and orientation")
             aa = coding["amino_acids"]
             stop = coding["observed_stop"]
             starts = coding["complete_start"]
             table = coding.get("translation_table", 1)
-            validate_translation(
-                dna, aa, stop, table=table, start=starts, allow_trailing_partial_codon=True
+            raw_frameshifts = coding.get("applied_frameshifts") or ()
+            applied_frameshifts = tuple((int(off), int(shift)) for off, shift in raw_frameshifts)
+            raw_recoded = coding.get("applied_recoded") or {}
+            applied_recoded = {int(k): str(v) for k, v in raw_recoded.items()}
+            start_codon = coding.get("start_codon") if starts else None
+            has_coding_exceptions = bool(
+                applied_frameshifts
+                or applied_recoded
+                or (start_codon and start_codon not in ("ATG", "TTG", "CTG"))
             )
+            if has_coding_exceptions:
+                from orfdata import ReferenceContext, TranscriptORF
+                from orfdata.rna import SourceRNA
+
+                tmp_ctx = ReferenceContext(10239, "viruses", "observed", "isovar", "1")
+                tmp_rna = SourceRNA("viral-validate", expected_dna, tmp_ctx, "validation")
+                checked = TranscriptORF.at(
+                    tmp_rna,
+                    0,
+                    orf_id="viral-validate",
+                    source="validation",
+                    start_codon=start_codon,
+                    recoded=applied_recoded or None,
+                    translation_table=table,
+                    start_complete=starts,
+                    frameshifts=applied_frameshifts or None,
+                )
+                if checked.coding_sequence != dna:
+                    raise ValueError(
+                        "Viral coding sequence disagrees with its query interval, orientation, and frameshifts"
+                    )
+                if checked.protein_sequence != aa or checked.stop_complete != stop:
+                    raise ValueError(
+                        "Viral coding translation disagrees with its declared coding exceptions"
+                    )
+            else:
+                if dna != expected_dna:
+                    raise ValueError("Viral coding sequence disagrees with its query interval and orientation")
+                validate_translation(
+                    dna, aa, stop, table=table, start=starts, allow_trailing_partial_codon=True
+                )
             ref_orfs = validate_json_rows(coding.get("reference_orfs", []), "Viral reference ORFs")
             species_vals = {
                 r["reference_context"].get("species")
@@ -1824,6 +1868,28 @@ def _from_viral(result: Mapping[str, Any]) -> RNACandidateSet:
             reasons: list[str] = []
             if coding.get("all_bases_observed") is False:
                 reasons.append("coding_interval_not_observed")
+            origin_payload: dict[str, Any] = {
+                "sequence_id": row["id"],
+                "coding_index": idx,
+                "orientation": orientation,
+                "query_interval": [lo, hi],
+                "viral_contigs": list(row.get("viral_contigs", ())),
+                "other_contigs": list(row.get("other_contigs", ())),
+                "sequence_status": row.get("sequence_status"),
+                "coding_status": coding.get("status"),
+                "reference_orfs": deepcopy(ref_orfs),
+            }
+            for extra_key in (
+                "applied_frameshifts",
+                "applied_recoded",
+                "start_codon",
+                "coding_exceptions",
+                "mature_products",
+                "overlapping_coding_ids",
+                "polycistronic_coding_ids",
+            ):
+                if coding.get(extra_key):
+                    origin_payload[extra_key] = deepcopy(coding[extra_key])
             candidates.append(
                 RNACandidate(
                     candidate_id=coding.get("id") or f"{row['id']}:coding:{idx}",
@@ -1849,17 +1915,7 @@ def _from_viral(result: Mapping[str, Any]) -> RNACandidateSet:
                     reference_protein=next(iter(ref_proteins), None) if len(ref_proteins) == 1 else None,
                     translation_table=table,
                     reasons=tuple(reasons),
-                    origin={
-                        "sequence_id": row["id"],
-                        "coding_index": idx,
-                        "orientation": orientation,
-                        "query_interval": [lo, hi],
-                        "viral_contigs": list(row.get("viral_contigs", ())),
-                        "other_contigs": list(row.get("other_contigs", ())),
-                        "sequence_status": row.get("sequence_status"),
-                        "coding_status": coding.get("status"),
-                        "reference_orfs": deepcopy(ref_orfs),
-                    },
+                    origin=origin_payload,
                 )
             )
 
