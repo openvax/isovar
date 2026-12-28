@@ -15,7 +15,7 @@ logger = get_logger(__name__)
 
 _COLLECTOR_OPTIONS = frozenset((
     "use_secondary_alignments", "use_duplicate_reads", "min_mapping_quality",
-    "soft_clip_policy", "merge_overlapping_fragments",
+    "soft_clips", "trim_adapters", "trim_poly_a", "merge_overlapping_fragments",
     "use_reads_without_base_qualities",
 ))
 
@@ -59,7 +59,7 @@ def _calibrate(manifest, base_path=Path(".")):
     from ..file_identity import file_sha256
     from ..phasing_calibration import PhasingControl, calibrate_phasing_error_rates
     from ..read_collector import ReadCollector
-    from ..soft_clip_screening import resolve_soft_clip_policy
+    from ..soft_clip_screening import resolve_soft_clips
 
     if not isinstance(manifest, dict) or not isinstance(manifest.get("targets"), list):
         raise ValueError("Manifest needs a targets list")
@@ -70,10 +70,10 @@ def _calibrate(manifest, base_path=Path(".")):
         if key == "min_mapping_quality":
             if type(value) is not int or value < 0:
                 raise ValueError("min_mapping_quality must be a nonnegative integer")
-        elif key == "soft_clip_policy":
+        elif key == "soft_clips":
             if not isinstance(value, str):
-                raise ValueError("soft_clip_policy must be a string")
-            resolve_soft_clip_policy(value)
+                raise ValueError("soft_clips must be a string")
+            resolve_soft_clips(value)
         elif type(value) is not bool:
             raise ValueError("%s must be boolean" % key)
     collector = ReadCollector(**collector_options)

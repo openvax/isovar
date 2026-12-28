@@ -587,7 +587,6 @@ class SvObservationStore(RnaObservationStore):
     def grouped_overlapping(self, positions, lo, hi, *, sequence=None):
         """Defer impossible extenders without admitting lower-ranked replacements."""
         if (sequence is None or self.budget is None or not self.admits_soft_clips
-                or self.collector.soft_clip_policy == "rescue"
                 or self.collector.sequence_views_enabled or self.sequence_overlaps
                 or self.track_insertions or self.retained_introns):
             return super().grouped_overlapping(positions, lo, hi)
@@ -596,16 +595,27 @@ class SvObservationStore(RnaObservationStore):
             runs = position_runs(window)
             self.ranked_windows[window] = runs, self.overlap_candidates(runs)
         runs, candidates = self.ranked_windows[window]
+        clip_trim_active = (
+            self.collector.soft_clips == "auto"
+            or self.collector.trim_adapters
+            or self.collector.trim_poly_a
+        )
         # Branches can share this terminal window but differ upstream. Only the
         # ranking is reusable. Always retest a deferred record on a new branch.
         possible = []
         for identity in candidates:
             records = self.groups[identity]
             if len(records) == 1 and identity not in self.built and identity not in self.adjacency_segments:
-                self.budget.check()
-                if not can_extend_alignment(records[0], sequence, positions, runs, lo):
-                    self.deferred.add(identity)
-                    continue
+                read = records[0]
+                has_soft_clip = (
+                    read.query_alignment_start > 0
+                    or read.query_alignment_end < (read.query_length or 0)
+                )
+                if not (has_soft_clip and clip_trim_active):
+                    self.budget.check()
+                    if not can_extend_alignment(read, sequence, positions, runs, lo):
+                        self.deferred.add(identity)
+                        continue
             possible.append(identity)
         return [(o, lo + offset, members) for o, offset, members in self.build_overlap_groups(runs, possible)]
 
@@ -618,10 +628,15 @@ class SvObservationStore(RnaObservationStore):
         # the view's mutable join index, classification or diagnostic counters.
         self.budget.check()
         records = self.groups[identity]
+        policy_key = (
+            self.collector.soft_clips,
+            self.collector.trim_adapters,
+            self.collector.trim_poly_a,
+        )
         cached = self.budget.observation_cache.get(identity)
         if cached is not None:
-            collector, clip_policy, record_ids, observations, reasons = cached
-            if (collector is self.collector and clip_policy == self.collector.soft_clip_policy
+            collector, cached_policy, record_ids, observations, reasons = cached
+            if (collector is self.collector and cached_policy == policy_key
                     and len(records) == len(record_ids)
                     and all(sam_record_id(r) == key for r, key in zip(records, record_ids))):
                 self.reasons.update(reasons)
@@ -640,7 +655,7 @@ class SvObservationStore(RnaObservationStore):
         )
         self.budget.observation_cache[identity] = (
             self.collector,
-            self.collector.soft_clip_policy,
+            policy_key,
             tuple(map(sam_record_id, records)),
             observations,
             reasons,

@@ -1303,6 +1303,11 @@ def execute_isovar_run(
 
         if read_collector is None:
             read_collector = ReadCollector()
+        elif (
+            read_collector.read_end_profile == "auto"
+            and not isinstance(alignment_file, PooledAlignmentFiles)
+        ):
+            read_collector = read_collector.resolve_for_alignment(alignment_file)
 
         if protein_sequence_creator is None:
             protein_sequence_creator = ProteinSequenceCreator()

@@ -563,7 +563,7 @@ def assess_sv_rna_junction(result, bam, references, *, source, path_id, junction
     min_exon_overlap : int
         Minimum aligned block overlap for a same-record exon link.
     read_collector : ReadCollector, optional
-        Use ``soft_clip_policy="rescue"`` (default) or ``"all"`` to include clips. Record filters and
+        Use ``soft_clips="auto"`` (default) or ``"raw"`` to include clips. Record filters and
         sequence-view barriers apply before matching.
 
     Returns
@@ -640,19 +640,40 @@ def assess_sv_rna_junction(result, bam, references, *, source, path_id, junction
             aligned_start, aligned_end = read.query_alignment_start, read.query_alignment_end
             qualities = read.query_qualities
             screened = None
+            raw_bounds = None
             for offset, stop, reverse, eligible in window_occurrences(record, strands):
                 budget.check()
                 clipped = len(window) - max(0, min(stop, aligned_end) - max(offset, aligned_start))
                 if not eligible:
                     continue
                 if clipped:
-                    if collector.soft_clip_policy == "none":
+                    if collector.soft_clips == "none":
                         continue
                     if screened is None:
-                        screened = collector.screened_query_bounds(read, min_base_quality)
+                        screened = collector.screened_query_bounds(
+                            read,
+                            min_base_quality,
+                            trim_adapters=True,
+                            trim_poly_a=True,
+                            trim_low_quality=True,
+                        )
                     clip_pass = screened[0] <= offset and stop <= screened[1]
-                    if collector.soft_clip_policy == "rescue" and not clip_pass:
-                        continue
+                    if collector.soft_clips == "auto":
+                        if raw_bounds is None:
+                            raw_bounds = collector.screened_query_bounds(
+                                read, min_base_quality, trim_low_quality=True
+                            )
+                        if not (raw_bounds[0] <= offset and stop <= raw_bounds[1]):
+                            continue
+                    elif collector.read_end_profile is None and (
+                        collector.trim_adapters or collector.trim_poly_a
+                    ):
+                        if raw_bounds is None:
+                            raw_bounds = collector.screened_query_bounds(
+                                read, min_base_quality, trim_low_quality=False
+                            )
+                        if not (raw_bounds[0] <= offset and stop <= raw_bounds[1]):
+                            continue
                 else:
                     clip_pass = None
                 hits[fragment, mate] += 1
@@ -696,7 +717,7 @@ def assess_sv_rna_junction(result, bam, references, *, source, path_id, junction
     return dict(event_id=result["event_id"], path_source=result["source"], source=source, path_id=path_id,
                 reference_name=result["reference_name"], junction_index=junction_index,
                 query_interval=[start, end], window_sequence=window, anchor_bases=anchor_bases,
-                soft_clip_policy=collector.soft_clip_policy,
+                soft_clips=collector.soft_clips,
                 min_base_quality=min_base_quality, reference_match_ids=competitors,
                 path_search_status=result.get("search_status"), remote_placements_assessed=False,
                 regions=regions, budget=budget.summary(), scanned_query_bases=scanned_bases,

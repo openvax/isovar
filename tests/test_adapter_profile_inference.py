@@ -326,17 +326,86 @@ def test_bounded_stratified_bam_sampling_and_cli_integration(tmp_path):
     assert as_json["catalogue_version"] == ADAPTER_CATALOGUE_VERSION
     assert as_json["distinct_contigs_sampled"] == 3
 
-    # CLI flag --infer-adapter-profile builds a ReadCollector with inferred profile
+    # CLI flag --read-end-profile auto builds a ReadCollector with inferred profile
     parser = make_rna_reads_arg_parser()
-    args = parser.parse_args(["--bam", str(bam), "--infer-adapter-profile", "--vcf", "dummy.vcf"])
+    args = parser.parse_args(["--bam", str(bam), "--read-end-profile", "auto", "--vcf", "dummy.vcf"])
     collector = read_collector_from_args(args)
     assert collector.infer_read_ends is True
-    assert collector.trim_adapters is False  # inference stays separate from trimming!
+    assert collector.trim_adapters is True
     assert collector.read_end_profile is not None
+    assert collector.adapter_inference_report is not None
     assert any(a.name == "illumina_nextera_3p" for a in collector.read_end_profile.adapters)
+    no_trim_args = parser.parse_args([
+        "--bam", str(bam), "--read-end-profile", "auto", "--no-trim-adapters", "--vcf", "dummy.vcf"
+    ])
+    no_trim_collector = read_collector_from_args(no_trim_args)
+    assert no_trim_collector.infer_read_ends is True
+    assert no_trim_collector.trim_adapters is False
+
+    # Python ReadCollector(read_end_profile="auto") resolves once per BAM and rejects single-read use before resolution
+    auto_collector = ReadCollector(read_end_profile="auto")
+    assert auto_collector.read_end_profile_fingerprint == "auto"
+    assert auto_collector.sequence_views_enabled is True
+    with pytest.raises(ValueError, match="resolve_for_alignment"):
+        auto_collector.profile_for_read_group("")
+    resolved = auto_collector.resolve_for_alignment(bam)
+    assert resolved.adapter_inference_report is not None
+    assert any(a.name == "illumina_nextera_3p" for a in resolved.read_end_profile.adapters)
+    # Cached reuse on the same BAM path
+    assert auto_collector.resolve_for_alignment(bam) is resolved
+    # Also supported via ReadCollector.from_dict
+    from_dict_auto = ReadCollector.from_dict({"read_end_profile": "auto"})
+    assert from_dict_auto.read_end_profile == "auto"
+
+    # Invalid string values fail early
+    with pytest.raises(ValueError, match="Unsupported read_end_profile"):
+        ReadCollector(read_end_profile="guess")
 
     # Custom catalogue extension sanity check
     custom_cat = BUILTIN_ADAPTER_CATALOGUE + (
         Adapter(name="custom_test", sequence="ACGTACGTACGTACGT", end="right"),
     )
     assert len(custom_cat) == len(BUILTIN_ADAPTER_CATALOGUE) + 1
+
+
+def test_real_ont_cdna_infers_ligation_and_primers_and_rejects_tandem_repeats():
+    """Real ONT cDNA BAM infers ONT ligation adapter + SSP/VNP primers without chimeric/repeat novel hits."""
+    ont_cdna_bam = Path(__file__).parent / "data/hcc1395_colo829_original/hcc1395_srr23456710.bam"
+    report = infer_adapter_profiles_from_alignment(ont_cdna_bam)
+    assert len(report.groups) == 1
+    grp = report.groups[0]
+    assert grp.status == "supported"
+    assert {a.name for a in grp.selected_adapters} == {
+        "ont_ligation_5p",
+        "ont_cdna_ssp_5p",
+        "ont_cdna_vnp_3p",
+    }
+    assert grp.novel_candidates == ()
+
+    # Low-complexity tandem repeats (e.g. NA12878 direct-RNA TCCTCCATCCTCCATC) and
+    # 2-base-dominated runs (CATAACCCACCA) must not surface as novel adapter candidates.
+    repeat_reads = [
+        SampledRead(
+            qname=f"rep_{i}",
+            sequence=_rand_insert(3000 + i, 55) + "TCCTCCATCCTCCATC",
+            right_soft_clip=16,
+            is_mapped=True,
+            locus_key=f"loc:8:{i}",
+        )
+        for i in range(30)
+    ]
+    rep_repeat = infer_adapter_profiles_from_reads(repeat_reads)
+    assert rep_repeat.groups[0].novel_candidates == ()
+
+    two_base_reads = [
+        SampledRead(
+            qname=f"tb_{i}",
+            sequence=_rand_insert(3100 + i, 55) + "CATAACCCACCACATA",
+            right_soft_clip=16,
+            is_mapped=True,
+            locus_key=f"loc:9:{i}",
+        )
+        for i in range(30)
+    ]
+    rep_two_base = infer_adapter_profiles_from_reads(two_base_reads)
+    assert rep_two_base.groups[0].novel_candidates == ()

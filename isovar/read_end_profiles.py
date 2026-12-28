@@ -259,13 +259,13 @@ def read_end_profile_file_id(value: Any) -> str | None:
     return value['file_id']
 
 
-def resolve_read_end_profile(value: Any, files: Mapping[str, Path]) -> ReadEndProfile | dict[str, ReadEndProfile] | None:
-    """Use the same profiles for typed callers, inline JSON and pinned file IDs.
+def resolve_read_end_profile(value: Any, files: Mapping[str, Path]) -> ReadEndProfile | dict[str, ReadEndProfile] | Literal['auto'] | None:
+    """Use the same profiles for typed callers, ``"auto"``, inline JSON and pinned file IDs.
 
     The caller verifies manifest file digests; referenced FASTA files are checked
     by the profile loader. No directory or nearest-kit fallback is inferred.
     """
-    if value is None or isinstance(value, ReadEndProfile):
+    if value is None or value == 'auto' or isinstance(value, ReadEndProfile):
         return value
     identifier = read_end_profile_file_id(value)
     if identifier is not None:
@@ -273,7 +273,7 @@ def resolve_read_end_profile(value: Any, files: Mapping[str, Path]) -> ReadEndPr
             raise ValueError('Read-end profile refers to undeclared file ID: ' + identifier)
         return read_end_profiles_from_json(files[identifier])
     if not isinstance(value, Mapping):
-        raise ValueError('Read-end profile must be a typed profile, inline mapping or file_id')
+        raise ValueError("Read-end profile must be 'auto', a typed profile, inline mapping or file_id")
     if all(isinstance(profile, ReadEndProfile) for profile in value.values()):
         return dict(value)
     return read_end_profiles_from_dict(value)

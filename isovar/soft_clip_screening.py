@@ -33,8 +33,8 @@ from typing import Any, Sequence
 
 from .adapter_profile_inference import BUILTIN_ADAPTER_CATALOGUE
 from .default_parameters import (
-    SOFT_CLIP_POLICIES as SOFT_CLIP_POLICIES,
-    SOFT_CLIP_POLICY,
+    SOFT_CLIP_MODES as SOFT_CLIP_MODES,
+    SOFT_CLIPS,
 )
 from .dna import reverse_complement_dna
 from .variant_helpers import (
@@ -50,6 +50,7 @@ MIN_CLIP_CONSENSUS_FRAGMENTS = 2
 MIN_CLIP_BASE_QUALITY = 10
 MIN_EXACT_TAIL_BASES = 5
 MIN_POLY_A_CLIP_LENGTH = 8
+MIN_POLY_GC_DARK_CYCLE_LENGTH = 10
 MAX_HOMOPOLYMER_FRACTION = 0.85
 MIN_ADAPTER_EXACT_EDGE = 8
 MIN_ADAPTER_FUZZY_OVERLAP = 10
@@ -68,38 +69,38 @@ def _builtin_adapter_sequences() -> tuple[str, ...]:
     return tuple(seen)
 
 
-def resolve_soft_clip_policy(
-    soft_clip_policy: str | None = None,
+def resolve_soft_clips(
+    soft_clips: str | None = None,
     *,
-    default: str = SOFT_CLIP_POLICY,
+    default: str = SOFT_CLIPS,
 ) -> str:
-    """Validate and resolve a ``soft_clip_policy`` string.
+    """Validate and resolve a ``soft_clips`` mode string.
 
     Parameters
     ----------
-    soft_clip_policy : str or None, optional
-        Explicit policy: ``"rescue"`` (keep biological/mutational soft clips
-        while stripping technical artifacts), ``"all"`` (keep all raw terminal
-        soft clips verbatim), or ``"none"`` (discard terminal soft clips).
+    soft_clips : str or None, optional
+        Explicit mode: ``"auto"`` (use biological/mutational soft clips with
+        consensus/length gating), ``"none"`` (strictly aligned bases only), or
+        ``"raw"`` (keep terminal soft clips without consensus/length gating).
     default : str, optional
-        Policy used when ``soft_clip_policy`` is ``None``.
+        Mode used when ``soft_clips`` is ``None``.
 
     Returns
     -------
     str
-        Validated policy name from :data:`SOFT_CLIP_POLICIES`.
+        Validated mode name from :data:`SOFT_CLIP_MODES`.
     """
-    if default not in SOFT_CLIP_POLICIES:
+    if default not in SOFT_CLIP_MODES:
         raise ValueError(
-            f"Unsupported default soft_clip_policy {default!r}; expected one of {SOFT_CLIP_POLICIES}"
+            f"Unsupported default soft_clips {default!r}; expected one of {SOFT_CLIP_MODES}"
         )
-    if soft_clip_policy is None:
+    if soft_clips is None:
         return default
-    if soft_clip_policy not in SOFT_CLIP_POLICIES:
+    if soft_clips not in SOFT_CLIP_MODES:
         raise ValueError(
-            f"Unsupported soft_clip_policy {soft_clip_policy!r}; expected one of {SOFT_CLIP_POLICIES}"
+            f"Unsupported soft_clips {soft_clips!r}; expected one of {SOFT_CLIP_MODES}"
         )
-    return soft_clip_policy
+    return soft_clips
 
 
 def normalize_adapter_sequences(extra_adapters: Sequence[str] = ()) -> tuple[str, ...]:
@@ -130,40 +131,72 @@ def is_low_complexity_homopolymer(seq: str) -> bool:
 def poly_a_tail_length(edge: str, base: str = "A") -> int:
     """Measure an A or T tail from the outermost base towards the anchor.
 
-    Require both global purity and local support at the cut. Otherwise
-    a long tail dilutes errors enough to swallow a genuine adjacent clip.
+    Require both global purity and local support at the cut so a long tail
+    cannot dilute errors enough to swallow a genuine adjacent clip. Exact
+    5-7 bp runs are trimmed only when the entire clip is pure A/T (e.g. short
+    reads running off into a poly-A tail); mixed clips require at least
+    ``MIN_POLY_A_CLIP_LENGTH`` (8) bases to avoid nibbling AT-rich exons.
     """
+    n = len(edge)
+    if MIN_EXACT_TAIL_BASES <= n < MIN_POLY_A_CLIP_LENGTH and edge.count(base) == n:
+        return n
     best = matches = local = 0
     for length, observed in enumerate(edge, 1):
         matches += observed == base
         local += observed == base
         if length > MIN_POLY_A_CLIP_LENGTH:
             local -= edge[length - MIN_POLY_A_CLIP_LENGTH - 1] == base
-        if length < MIN_POLY_A_CLIP_LENGTH:
-            if length >= MIN_EXACT_TAIL_BASES and matches == length:
-                best = length
-        elif (matches >= MAX_HOMOPOLYMER_FRACTION * length
-              and local >= MAX_HOMOPOLYMER_FRACTION * MIN_POLY_A_CLIP_LENGTH
-              and (observed == base or length == len(edge))):
+        if (
+            length >= MIN_POLY_A_CLIP_LENGTH
+            and matches >= MAX_HOMOPOLYMER_FRACTION * length
+            and local >= MAX_HOMOPOLYMER_FRACTION * MIN_POLY_A_CLIP_LENGTH
+            and (observed == base or length == n)
+        ):
             best = length
     return best
+
+
+def dark_cycle_gc_tail_length(edge: str, base: str = "G") -> int:
+    """Measure an outer 2-color dark-cycle poly-G (or RC poly-C) tail (>= 10 bp)."""
+    n = len(edge)
+    if n < MIN_POLY_GC_DARK_CYCLE_LENGTH:
+        return 0
+    best = matches = local = 0
+    for length, observed in enumerate(edge, 1):
+        matches += observed == base
+        local += observed == base
+        if length > MIN_POLY_GC_DARK_CYCLE_LENGTH:
+            local -= edge[length - MIN_POLY_GC_DARK_CYCLE_LENGTH - 1] == base
+        if (
+            length >= MIN_POLY_GC_DARK_CYCLE_LENGTH
+            and matches >= MAX_HOMOPOLYMER_FRACTION * length
+            and local >= MAX_HOMOPOLYMER_FRACTION * MIN_POLY_GC_DARK_CYCLE_LENGTH
+            and (observed == base or length == n)
+        ):
+            best = length
+    return best
+
+
+def trim_dark_cycle_gc_tail(clip: str, *, side: str) -> tuple[int, int]:
+    """Return retained bounds after stripping outer 2-color poly-G/C dark-cycle tails."""
+    n = len(clip)
+    if n < MIN_POLY_GC_DARK_CYCLE_LENGTH:
+        return 0, n
+    edge = clip if side == "left" else clip[::-1]
+    best = max(dark_cycle_gc_tail_length(edge, "G"), dark_cycle_gc_tail_length(edge, "C"))
+    return (best, n) if side == "left" else (0, n - best)
 
 
 def is_poly_at_tail(edge: str) -> bool:
     """Return True if an outer-to-anchor clip segment is a poly(A) or poly(T) tail."""
     if not edge:
         return False
-    if edge[0] in "AT" and edge.count(edge[0]) == len(edge):
-        return True
     return bool(poly_a_tail_length(edge, "A") or poly_a_tail_length(edge, "T"))
 
 
 def trim_poly_at_tail(clip: str, *, side: str) -> tuple[int, int]:
     """Return retained bounds after screening the outer A or T tail."""
     n = len(clip)
-    # Even a shorter pure overhang supplies no distinctive sequence.
-    if n and clip[0] in "AT" and clip.count(clip[0]) == n:
-        return (n, n) if side == "left" else (0, 0)
     edge = clip if side == "left" else clip[::-1]
     best = max(poly_a_tail_length(edge), poly_a_tail_length(edge, "T"))
     return (best, n) if side == "left" else (0, n - best)
@@ -295,13 +328,17 @@ def screen_terminal_soft_clip(
     extra_adapters: Sequence[str] = (),
     min_base_quality: int = MIN_CLIP_BASE_QUALITY,
     clip_reference=None,
+    trim_adapters: bool = True,
+    trim_poly_a: bool = True,
+    trim_low_quality: bool = True,
 ) -> tuple[int, int]:
-    """Screen a single terminal soft clip, stripping technical artifacts.
+    """Screen a single terminal soft clip, stripping enabled technical artifacts.
 
-    Removes outer low-quality decay (``Q < min_base_quality``) and ``N`` bases,
-    terminal poly-A/T tails, known kit adapters/primers, and low-complexity
-    homopolymer clips. Preserves biological sequence adjacent to the genomic
-    alignment anchor.
+    Removes outer low-quality decay (``Q < min_base_quality``) and ``N`` bases
+    when ``trim_low_quality`` is True, terminal poly-A/T tails and low-complexity
+    homopolymer clips when ``trim_poly_a`` is True, and known library
+    adapters/primers when ``trim_adapters`` is True. Preserves biological
+    sequence adjacent to the genomic alignment anchor.
 
     Returns ``(screened_start, screened_end)`` in original query coordinates.
     An empty interval ``(anchor, anchor)`` means the entire clip was technical.
@@ -314,25 +351,26 @@ def screen_terminal_soft_clip(
 
     lo, hi = clip_start, clip_end
     # 1. Strip outer low-Q decay and N bases inward from the read end.
-    if side == "right":
-        while hi > lo:
-            base = sequence[hi - 1]
-            q = None if base_qualities is None else base_qualities[hi - 1]
-            if base == "N" or base == "n" or (q is not None and q < min_base_quality):
-                hi -= 1
-            else:
-                break
-    else:
-        while lo < hi:
-            base = sequence[lo]
-            q = None if base_qualities is None else base_qualities[lo]
-            if base == "N" or base == "n" or (q is not None and q < min_base_quality):
-                lo += 1
-            else:
-                break
+    if trim_low_quality:
+        if side == "right":
+            while hi > lo:
+                base = sequence[hi - 1]
+                q = None if base_qualities is None else base_qualities[hi - 1]
+                if base == "N" or base == "n" or (q is not None and q < min_base_quality):
+                    hi -= 1
+                else:
+                    break
+        else:
+            while lo < hi:
+                base = sequence[lo]
+                q = None if base_qualities is None else base_qualities[lo]
+                if base == "N" or base == "n" or (q is not None and q < min_base_quality):
+                    lo += 1
+                else:
+                    break
 
-    if hi <= lo:
-        return anchor, anchor
+        if hi <= lo:
+            return anchor, anchor
 
     # Preserve independently placed clips after base-quality filtering.
     # Anchor, allele and fragment support checks still apply downstream.
@@ -341,34 +379,46 @@ def screen_terminal_soft_clip(
         if sequence[lo:hi].upper() in clip_reference.matches:
             return lo, hi
 
+    # 1b. Strip outer Illumina 2-color dark-cycle poly-G (or RC poly-C) tails (>= 10 bp).
+    if trim_low_quality:
+        clip_seq = sequence[lo:hi].upper()
+        g_lo, g_hi = trim_dark_cycle_gc_tail(clip_seq, side=side)
+        lo += g_lo
+        hi = lo + (g_hi - g_lo)
+        if hi <= lo:
+            return anchor, anchor
+
     # 2. Strip outer poly-A / poly-T tail.
-    clip_seq = sequence[lo:hi].upper()
-    p_lo, p_hi = trim_poly_at_tail(clip_seq, side=side)
-    lo += p_lo
-    hi = lo + (p_hi - p_lo)
-    if hi <= lo:
-        return anchor, anchor
+    if trim_poly_a:
+        clip_seq = sequence[lo:hi].upper()
+        p_lo, p_hi = trim_poly_at_tail(clip_seq, side=side)
+        lo += p_lo
+        hi = lo + (p_hi - p_lo)
+        if hi <= lo:
+            return anchor, anchor
 
     # 3. Strip known library adapters/primers from the outer edge.
-    adapters = normalize_adapter_sequences(extra_adapters)
-    clip_seq = sequence[lo:hi].upper()
-    a_lo, a_hi = trim_adapter_from_clip(clip_seq, side=side, adapters=adapters)
-    lo += a_lo
-    hi = lo + (a_hi - a_lo)
-    if hi <= lo:
-        return anchor, anchor
+    if trim_adapters:
+        adapters = normalize_adapter_sequences(extra_adapters)
+        clip_seq = sequence[lo:hi].upper()
+        a_lo, a_hi = trim_adapter_from_clip(clip_seq, side=side, adapters=adapters)
+        lo += a_lo
+        hi = lo + (a_hi - a_lo)
+        if hi <= lo:
+            return anchor, anchor
 
     # 4. Re-check poly-A/T (e.g., poly-A sitting right before a 3' adapter!).
-    clip_seq = sequence[lo:hi].upper()
-    p_lo, p_hi = trim_poly_at_tail(clip_seq, side=side)
-    lo += p_lo
-    hi = lo + (p_hi - p_lo)
-    if hi <= lo:
-        return anchor, anchor
+    if trim_poly_a and trim_adapters:
+        clip_seq = sequence[lo:hi].upper()
+        p_lo, p_hi = trim_poly_at_tail(clip_seq, side=side)
+        lo += p_lo
+        hi = lo + (p_hi - p_lo)
+        if hi <= lo:
+            return anchor, anchor
 
     # 5. Reject if any remaining N sits adjacent to the anchor or remaining clip is homopolymer.
     clip_seq = sequence[lo:hi].upper()
-    if "N" in clip_seq or is_low_complexity_homopolymer(clip_seq):
+    if (trim_low_quality and "N" in clip_seq) or (trim_poly_a and is_low_complexity_homopolymer(clip_seq)):
         return anchor, anchor
 
     return lo, hi
@@ -497,6 +547,8 @@ def resolve_soft_clipped_variant_interval(
     extra_adapters: Sequence[str] = (),
     min_base_quality: int = MIN_CLIP_BASE_QUALITY,
     clip_reference=None,
+    trim_adapters: bool = True,
+    trim_poly_a: bool = True,
 ) -> SoftClipVariantRescue | None:
     """Rescue a one-sided soft-clipped read whose screened clip matches ``target.trimmed_alt``.
 
@@ -533,7 +585,10 @@ def resolve_soft_clipped_variant_interval(
                 right_clip_end,
                 side="right",
                 extra_adapters=extra_adapters,
-                min_base_quality=min_base_quality, clip_reference=clip_reference,
+                min_base_quality=min_base_quality,
+                clip_reference=clip_reference,
+                trim_adapters=trim_adapters,
+                trim_poly_a=trim_poly_a,
             )
             if s_hi > s_lo:
                 q_var_start = q_left + 1
@@ -596,7 +651,10 @@ def resolve_soft_clipped_variant_interval(
                 query_alignment_start,
                 side="left",
                 extra_adapters=extra_adapters,
-                min_base_quality=min_base_quality, clip_reference=clip_reference,
+                min_base_quality=min_base_quality,
+                clip_reference=clip_reference,
+                trim_adapters=trim_adapters,
+                trim_poly_a=trim_poly_a,
             )
             if s_hi > s_lo:
                 q_var_end = q_right

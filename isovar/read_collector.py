@@ -15,6 +15,7 @@
 import array
 from collections.abc import Iterable, Iterator, Mapping
 from itertools import groupby
+import os
 from pathlib import Path
 from typing import Any
 from hashlib import sha256
@@ -27,8 +28,7 @@ from .default_parameters import (
     USE_SECONDARY_ALIGNMENTS,
     USE_DUPLICATE_READS,
     MIN_READ_MAPPING_QUALITY,
-    SOFT_CLIP_POLICY,
-    RESCUE_ANNOTATED_SPLICE_CLIPS,
+    SOFT_CLIPS,
     USE_READS_WITHOUT_BASE_QUALITIES,
     MERGE_OVERLAPPING_FRAGMENTS,
     INFER_READ_ENDS, TRIM_ADAPTERS, TRIM_POLY_A, READ_END_PROFILE, MATCH_MITOCHONDRION_BY_LENGTH,
@@ -38,7 +38,7 @@ from .soft_clip_screening import (
     MIN_CLIP_BASE_QUALITY,
     MIN_CLIP_CONSENSUS_BASES,
     PendingSoftClip,
-    resolve_soft_clip_policy,
+    resolve_soft_clips,
     resolve_soft_clipped_variant_interval,
     screen_terminal_soft_clip,
     select_consensus_soft_clips,
@@ -523,8 +523,7 @@ class ReadCollector:
         trim_poly_a=TRIM_POLY_A,
         read_filter=None,
         match_mitochondrion_by_length=MATCH_MITOCHONDRION_BY_LENGTH,
-        rescue_annotated_splice_clips=RESCUE_ANNOTATED_SPLICE_CLIPS,
-        soft_clip_policy=SOFT_CLIP_POLICY,
+        soft_clips=SOFT_CLIPS,
         clip_reference=None,
     ):
         """
@@ -539,14 +538,15 @@ class ReadCollector:
         min_mapping_quality : int
             Minimum MAPQ (mapping quality) to use a read
 
-        soft_clip_policy : {"rescue", "all", "none"}, optional
-            How to handle terminal soft-clipped bases: ``"rescue"`` (default)
-            keeps biological/mutational soft clips (large indels/complex
-            variants, annotated splice junctions, SV breakpoints, and
-            >=2-fragment consensus flanks) while stripping technical read-end
-            artifacts (adapters/primers, poly-A/T tails, low-Q decay, singleton
-            junk); ``"all"`` retains all raw terminal soft-clipped bases
-            verbatim; ``"none"`` discards terminal soft-clipped bases.
+        soft_clips : {"auto", "none", "raw"}, optional
+            How to handle terminal soft-clipped bases: ``"auto"`` (default)
+            uses biological/mutational soft clips (ALT-matched large indels and
+            complex variants, annotated splice junctions, SV breakpoints/exons,
+            and >=2-fragment consensus flanks) while dropping singleton junk
+            and short (<6 bp) terminal overhangs; ``"none"`` uses strictly
+            aligned bases only; ``"raw"`` keeps terminal soft clips without
+            consensus/length/low-Q gating (still respecting ``trim_adapters``
+            and ``trim_poly_a`` when enabled).
 
         merge_overlapping_fragments : bool
             Merge overlapping paired-end reads from the same fragment into one
@@ -561,17 +561,25 @@ class ReadCollector:
         clip_reference : ClipReference, optional
             Independently searched reference for the nominated clips.
         infer_read_ends : bool
-            Attach original-query adapter/poly-A/T candidates without trimming.
-            Supplying a profile or enabling trimming also enables annotation.
+            Attach original-query adapter/poly-A/T candidates on each read's
+            ``ReadSequenceView``. Supplying ``read_end_profile`` or
+            ``clip_reference`` also enables sequence views.
 
-        read_end_profile : ReadEndProfile or mapping of RG to ReadEndProfile
-            Explicit kit configuration, optionally per read group. Missing groups
-            remain unknown; no adapter profile is guessed from the instrument.
+        read_end_profile : ReadEndProfile, mapping of RG to ReadEndProfile, ``"auto"``, or None
+            Explicit kit configuration (optionally per read group), or
+            ``"auto"`` for bounded held-out adapter inference from the
+            alignment file. Missing groups remain unknown; no kit is guessed
+            from the instrument.
 
-        trim_adapters, trim_poly_a : bool
-            Opt-in terminal cuts and, for explicit internal motifs, barriers to
-            spanning inference. Original alignments and insertion hypotheses are
-            retained; unresolved internal candidates are not called technical.
+        trim_adapters : bool
+            Strip known Illumina/ONT adapters from soft-clipped read ends
+            (default True). When ``read_end_profile`` is supplied, also applies
+            explicit kit-specific and internal motif rules.
+
+        trim_poly_a : bool
+            Strip terminal poly-A/T homopolymer tails from soft-clipped read
+            ends (default True). Original alignments and aligned bases are
+            never modified.
 
         match_mitochondrion_by_length : bool
             Under GRCh37, match a BAM's ``chrM``/``M`` of 16,569 bp to ``MT``:
@@ -589,30 +597,100 @@ class ReadCollector:
         self.use_secondary_alignments = use_secondary_alignments
         self.use_duplicate_reads = use_duplicate_reads
         self.min_mapping_quality = min_mapping_quality
-        self.soft_clip_policy = resolve_soft_clip_policy(
-            soft_clip_policy=soft_clip_policy,
-            default=SOFT_CLIP_POLICY,
+        self.soft_clips = resolve_soft_clips(
+            soft_clips=soft_clips,
+            default=SOFT_CLIPS,
         )
-        self.rescue_annotated_splice_clips = bool(rescue_annotated_splice_clips)
         self.merge_overlapping_fragments = merge_overlapping_fragments
         self.use_reads_without_base_qualities = use_reads_without_base_qualities
-        if read_end_profile is not None:
+        if read_end_profile is not None and read_end_profile != "auto":
+            if isinstance(read_end_profile, (str, bytes)):
+                raise ValueError(
+                    f"Unsupported read_end_profile {read_end_profile!r}; expected None, "
+                    "'auto', a ReadEndProfile, or a mapping of read groups to ReadEndProfile"
+                )
             profiles = read_end_profile.values() if isinstance(read_end_profile, Mapping) else (read_end_profile,)
             if any(not isinstance(profile, ReadEndProfile) for profile in profiles):
                 raise TypeError("read_end_profile must contain ReadEndProfile objects")
-        if trim_adapters and read_end_profile is None:
-            raise ValueError("Adapter trimming requires an explicit read_end_profile")
         self.clip_reference = clip_reference
-        self.infer_read_ends = infer_read_ends
+        self.infer_read_ends = bool(infer_read_ends)
         self.read_end_profile = read_end_profile
-        self.trim_adapters = trim_adapters
-        self.trim_poly_a = trim_poly_a
+        self.trim_adapters = bool(trim_adapters)
+        self.trim_poly_a = bool(trim_poly_a)
         if read_filter is not None and not callable(read_filter):
             raise TypeError("read_filter must be callable or None")
         self.read_filter = read_filter
         self.match_mitochondrion_by_length = bool(match_mitochondrion_by_length)
+        self.adapter_inference_report = None
         self._contig_cache = AlignmentContigCache(mitochondrion_by_length=self.match_mitochondrion_by_length)
         self._read_end_cache = ReadEndInferenceCache()
+        self._auto_profile_cache: dict[Any, ReadCollector] = {}
+
+    def __getstate__(self):
+        state = dict(self.__dict__)
+        state["_auto_profile_cache"] = {}
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        if "_auto_profile_cache" not in self.__dict__:
+            self._auto_profile_cache = {}
+        if "adapter_inference_report" not in self.__dict__:
+            self.adapter_inference_report = None
+
+    def resolve_for_alignment(
+        self,
+        alignment_file,
+        *,
+        reference_filename=None,
+    ) -> "ReadCollector":
+        """Resolve ``read_end_profile="auto"`` against ``alignment_file`` once.
+
+        Returns ``self`` unchanged when ``read_end_profile != "auto"``.
+        When ``read_end_profile == "auto"``, runs bounded held-out adapter
+        inference on ``alignment_file`` (cached per alignment identity on this
+        collector) and returns a concrete :class:`ReadCollector` with
+        ``read_end_profile`` set to the inferred profile and
+        ``adapter_inference_report`` populated.
+        """
+        if self.read_end_profile != "auto":
+            return self
+        if isinstance(alignment_file, (str, os.PathLike)):
+            cache_key: Any = ("path", os.path.abspath(os.fspath(alignment_file)), reference_filename)
+        else:
+            raw_name = getattr(alignment_file, "filename", None)
+            if isinstance(raw_name, bytes):
+                raw_name = raw_name.decode("utf-8", errors="replace")
+            cache_key = ("handle", id(alignment_file), raw_name)
+        cached = self._auto_profile_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        from .adapter_profile_inference import infer_adapter_profiles_from_alignment
+
+        report = infer_adapter_profiles_from_alignment(
+            alignment_file,
+            reference_filename=reference_filename,
+        )
+        resolved = ReadCollector(
+            use_secondary_alignments=self.use_secondary_alignments,
+            use_duplicate_reads=self.use_duplicate_reads,
+            min_mapping_quality=self.min_mapping_quality,
+            merge_overlapping_fragments=self.merge_overlapping_fragments,
+            use_reads_without_base_qualities=self.use_reads_without_base_qualities,
+            infer_read_ends=True,
+            read_end_profile=report.read_end_profile,
+            trim_adapters=self.trim_adapters,
+            trim_poly_a=self.trim_poly_a,
+            read_filter=self.read_filter,
+            match_mitochondrion_by_length=self.match_mitochondrion_by_length,
+            soft_clips=self.soft_clips,
+            clip_reference=self.clip_reference,
+        )
+        resolved.adapter_inference_report = report
+        if len(self._auto_profile_cache) >= 16:
+            self._auto_profile_cache.clear()
+        self._auto_profile_cache[cache_key] = resolved
+        return resolved
 
     @classmethod
     def for_rna_paths(cls, parameters: Mapping[str, Any] | None = None, *,
@@ -716,16 +794,19 @@ class ReadCollector:
 
     @property
     def sequence_views_enabled(self) -> bool:
-        """Whether the caller requested any read-end annotation or exclusion."""
-        return bool(self.infer_read_ends or self.read_end_profile is not None
-                    or self.trim_adapters or self.trim_poly_a or self.clip_reference is not None)
+        """Whether full ReadSequenceView annotation or explicit profile/reference rules are active."""
+        return bool(
+            self.infer_read_ends
+            or self.read_end_profile is not None
+            or self.clip_reference is not None
+        )
 
     @property
     def read_end_profile_fingerprint(self):
-        """Fingerprint of the read-end profile(s): a hash, a hash per read group, or None."""
+        """Fingerprint of the read-end profile(s): a hash, a hash per read group, ``"auto"``, or None."""
         profile = self.read_end_profile
-        if profile is None:
-            return None
+        if profile is None or profile == "auto":
+            return profile
         if isinstance(profile, Mapping):
             return {group: value.fingerprint for group, value in sorted(profile.items())}
         return profile.fingerprint
@@ -748,7 +829,7 @@ class ReadCollector:
             min_mapping_quality=self.min_mapping_quality,
             use_duplicate_reads=self.use_duplicate_reads,
             use_secondary_alignments=self.use_secondary_alignments,
-            soft_clip_policy=self.soft_clip_policy,
+            soft_clips=self.soft_clips,
             use_reads_without_base_qualities=self.use_reads_without_base_qualities,
             merge_overlapping_fragments=self.merge_overlapping_fragments,
             infer_read_ends=self.infer_read_ends,
@@ -761,8 +842,6 @@ class ReadCollector:
         if self.match_mitochondrion_by_length:
             # Recorded only when set, so existing results and their provenance are unchanged.
             parameters["match_mitochondrion_by_length"] = True
-        if not self.rescue_annotated_splice_clips:
-            parameters["rescue_annotated_splice_clips"] = False
         return parameters
 
     def _extra_adapter_sequences(self, pysam_aligned_segment) -> tuple[str, ...]:
@@ -773,7 +852,15 @@ class ReadCollector:
             return ()
         return tuple(adapter.sequence for adapter in profile.adapters if adapter.sequence)
 
-    def screened_query_bounds(self, read, min_base_quality=MIN_CLIP_BASE_QUALITY):
+    def screened_query_bounds(
+        self,
+        read,
+        min_base_quality=MIN_CLIP_BASE_QUALITY,
+        *,
+        trim_adapters=None,
+        trim_poly_a=None,
+        trim_low_quality=None,
+    ):
         """Return half-open original query bounds after screening both soft clips."""
         sequence = read.query_sequence
         if not sequence:
@@ -781,14 +868,23 @@ class ReadCollector:
         start, end = read.query_alignment_start, read.query_alignment_end
         if start == 0 and end == len(sequence):
             return start, end
-        adapters = self._extra_adapter_sequences(read)
+        use_trim_adapters = self.trim_adapters if trim_adapters is None else bool(trim_adapters)
+        use_trim_poly_a = self.trim_poly_a if trim_poly_a is None else bool(trim_poly_a)
+        use_trim_low_q = (self.soft_clips == "auto") if trim_low_quality is None else bool(trim_low_quality)
+        if not (use_trim_adapters or use_trim_poly_a or use_trim_low_q):
+            return 0, len(sequence)
+        adapters = self._extra_adapter_sequences(read) if use_trim_adapters else ()
         qualities = read.query_qualities
         lo, _ = screen_terminal_soft_clip(
             sequence, qualities, 0, start, side="left", extra_adapters=adapters,
-            min_base_quality=min_base_quality, clip_reference=self.clip_reference)
+            min_base_quality=min_base_quality, clip_reference=self.clip_reference,
+            trim_adapters=use_trim_adapters, trim_poly_a=use_trim_poly_a,
+            trim_low_quality=use_trim_low_q)
         _, hi = screen_terminal_soft_clip(
             sequence, qualities, end, len(sequence), side="right", extra_adapters=adapters,
-            min_base_quality=min_base_quality, clip_reference=self.clip_reference)
+            min_base_quality=min_base_quality, clip_reference=self.clip_reference,
+            trim_adapters=use_trim_adapters, trim_poly_a=use_trim_poly_a,
+            trim_low_quality=use_trim_low_q)
         return lo, hi
 
     def _try_soft_clip_variant_rescue(
@@ -800,7 +896,7 @@ class ReadCollector:
         variant_clip_target,
     ):
         if (
-            self.soft_clip_policy == "none"
+            self.soft_clips == "none"
             or variant_clip_target is None
             or not reference_blocks
         ):
@@ -829,6 +925,8 @@ class ReadCollector:
             target=resolved_target,
             clip_reference=self.clip_reference,
             extra_adapters=self._extra_adapter_sequences(pysam_aligned_segment),
+            trim_adapters=self.trim_adapters,
+            trim_poly_a=self.trim_poly_a,
         )
 
     def _record_pending_soft_clips(
@@ -849,7 +947,7 @@ class ReadCollector:
     ):
         if (
             pending_clips is None
-            or self.soft_clip_policy != "rescue"
+            or self.soft_clips != "auto"
             or not reference_blocks
             or not source_alignments
         ):
@@ -866,7 +964,10 @@ class ReadCollector:
                 view_start,
                 retained_start,
                 side="left",
-                extra_adapters=extra_adapters, clip_reference=self.clip_reference,
+                extra_adapters=extra_adapters,
+                clip_reference=self.clip_reference,
+                trim_adapters=self.trim_adapters,
+                trim_poly_a=self.trim_poly_a,
             )
             if s_hi - s_lo >= MIN_CLIP_CONSENSUS_BASES:
                 pending_clips.append(
@@ -889,7 +990,10 @@ class ReadCollector:
                 retained_end,
                 view_end,
                 side="right",
-                extra_adapters=extra_adapters, clip_reference=self.clip_reference,
+                extra_adapters=extra_adapters,
+                clip_reference=self.clip_reference,
+                trim_adapters=self.trim_adapters,
+                trim_poly_a=self.trim_poly_a,
             )
             if s_hi - s_lo >= MIN_CLIP_CONSENSUS_BASES:
                 pending_clips.append(
@@ -1010,6 +1114,11 @@ class ReadCollector:
     def profile_for_read_group(self, group: str) -> ReadEndProfile | None:
         """Resolve only the supplied RG, with an unknown fallback for absent groups."""
         profile = self.read_end_profile
+        if profile == "auto":
+            raise ValueError(
+                "ReadCollector(read_end_profile='auto') must be resolved against an alignment "
+                "file via resolve_for_alignment(alignment_file) before inspecting individual reads"
+            )
         return profile.get(group) if isinstance(profile, Mapping) else profile
 
     def raw_sequence_view(self, sequence: str, *, read_group: str = '', mate: int = 0,
@@ -1325,9 +1434,13 @@ class ReadCollector:
                     return None
                 view_start, view_end = candidates[0]
         retained_start, retained_end = view_start, view_end
-        if self.soft_clip_policy != "all":
+        if self.soft_clips != "raw":
             retained_start = max(retained_start, pysam_aligned_segment.query_alignment_start)
             retained_end = min(retained_end, pysam_aligned_segment.query_alignment_end)
+        elif self.read_end_profile is None and (self.trim_adapters or self.trim_poly_a):
+            lo, hi = self.screened_query_bounds(pysam_aligned_segment, trim_low_quality=False)
+            retained_start = max(retained_start, lo)
+            retained_end = min(retained_end, hi)
         if view is not None:
             view = view._replace(start=retained_start, end=retained_end)
         return retained_start, retained_end, view, view_start, view_end
@@ -1380,8 +1493,7 @@ class ReadCollector:
         blocks = None
         if (
             splice_clip_targets is not None
-            and self.soft_clip_policy != "all"
-            and self.rescue_annotated_splice_clips
+            and self.soft_clips == "auto"
             and (
                 (retained_start > view_start and retained_start == pysam_aligned_segment.query_alignment_start)
                 or (retained_end < view_end and retained_end == pysam_aligned_segment.query_alignment_end)
@@ -1422,7 +1534,7 @@ class ReadCollector:
                         right_rescued = True
                     if view is not None:
                         view = view._replace(start=retained_start, end=retained_end)
-        if pending_clips is not None and self.soft_clip_policy == "rescue":
+        if pending_clips is not None and self.soft_clips == "auto":
             if blocks is None:
                 blocks = AlleleRead._reference_blocks(base0_reference_positions)
             self._record_pending_soft_clips(
@@ -1794,8 +1906,7 @@ class ReadCollector:
                 view = view._replace(start=retained_start, end=retained_end)
         if (
             splice_clip_targets is not None
-            and self.soft_clip_policy != "all"
-            and self.rescue_annotated_splice_clips
+            and self.soft_clips == "auto"
             and (
                 (retained_start > view_start and retained_start == pysam_aligned_segment.query_alignment_start)
                 or (retained_end < view_end and retained_end == pysam_aligned_segment.query_alignment_end)
@@ -1829,7 +1940,7 @@ class ReadCollector:
                     right_rescued = True
                 if (left_rescue is not None or right_rescue is not None) and view is not None:
                     view = view._replace(start=retained_start, end=retained_end)
-        if pending_clips is not None and self.soft_clip_policy == "rescue":
+        if pending_clips is not None and self.soft_clips == "auto":
             self._record_pending_soft_clips(
                 pending_clips,
                 pysam_aligned_segment,
@@ -1985,6 +2096,21 @@ class ReadCollector:
         unmodified. Compaction drops each per-base coordinate list after
         converting it to a handful of aligned blocks.
         """
+        if self.read_end_profile == "auto":
+            return self.resolve_for_alignment(alignment_file).collect_locus_reads_with_optional_compaction(
+                alignment_file=alignment_file,
+                chromosome=chromosome,
+                base0_start_inclusive=base0_start_inclusive,
+                base0_end_exclusive=base0_end_exclusive,
+                trimmed_base1_start=trimmed_base1_start,
+                trimmed_ref=trimmed_ref,
+                trimmed_alt=trimmed_alt,
+                compact=compact,
+                library_id=library_id,
+                splice_clip_targets=splice_clip_targets,
+                variant_clip_target=variant_clip_target,
+                records=records,
+            )
         logger.debug(
             "Gathering reads at locus %s:%d-%d",
             chromosome,
@@ -1992,7 +2118,7 @@ class ReadCollector:
             base0_end_exclusive,
         )
         reads = []
-        pending_clips = [] if self.soft_clip_policy == "rescue" else None
+        pending_clips = [] if self.soft_clips == "auto" else None
         total_count = 0
         # Deep reads repeat the same coordinates millions of times. Share only
         # immutable integers, never lists or read evidence, through a cache
@@ -2178,11 +2304,11 @@ class ReadCollector:
             and "get_locus_reads" not in self.__dict__
         )
         if compact or has_stock_get_locus_reads:
-            if self.rescue_annotated_splice_clips and self.soft_clip_policy != "all":
+            if self.soft_clips == "auto":
                 kwargs["splice_clip_targets"] = _LazyClipTarget(
                     _annotated_splice_clip_targets_for_variant, variant
                 )
-            if self.soft_clip_policy != "none":
+            if self.soft_clips != "none":
                 kwargs["variant_clip_target"] = _LazyClipTarget(
                     variant_clip_target_for_variant, variant
                 )
@@ -2236,6 +2362,13 @@ class ReadCollector:
                     )
                 )
             return pooled_reads
+
+        if self.read_end_profile == "auto":
+            return self.resolve_for_alignment(alignment_file).allele_reads_overlapping_variant(
+                variant=variant,
+                alignment_file=alignment_file,
+                library_id=library_id,
+            )
 
         if self._can_use_compact_evidence_path():
             locus_reads = self._locus_reads_overlapping_variant(
@@ -2463,8 +2596,7 @@ class ReadCollector:
         out_junctions = splice_junctions
         if (
             splice_clip_targets is not None
-            and self.soft_clip_policy != "all"
-            and self.rescue_annotated_splice_clips
+            and self.soft_clips == "auto"
             and (
                 (retained_start > view_start and retained_start == pysam_aligned_segment.query_alignment_start)
                 or (retained_end < view_end and retained_end == pysam_aligned_segment.query_alignment_end)
@@ -2498,7 +2630,7 @@ class ReadCollector:
                     right_rescued = True
                 if (left_rescue is not None or right_rescue is not None) and view is not None:
                     view = view._replace(start=retained_start, end=retained_end)
-        if pending_clips is not None and self.soft_clip_policy == "rescue":
+        if pending_clips is not None and self.soft_clips == "auto":
             self._record_pending_soft_clips(
                 pending_clips,
                 pysam_aligned_segment,
@@ -2562,19 +2694,19 @@ class ReadCollector:
         in ``batch`` (#89, #922).
         """
         per_variant_reads = [[] for _ in batch]
-        collect_consensus_clips = include_consensus_clips and self.soft_clip_policy == "rescue"
+        collect_consensus_clips = include_consensus_clips and self.soft_clips == "auto"
         per_variant_pending_clips = (
             [[] for _ in batch] if collect_consensus_clips else [None] * len(batch)
         )
         per_variant_splice_targets = [
             _LazyClipTarget(_annotated_splice_clip_targets_for_variant, variant)
-            if (self.rescue_annotated_splice_clips and self.soft_clip_policy != "all")
+            if self.soft_clips == "auto"
             else None
             for variant, _v_before, _v_after, _args in batch
         ]
         per_variant_clip_targets = [
             _LazyClipTarget(variant_clip_target_for_variant, variant)
-            if self.soft_clip_policy != "none"
+            if self.soft_clips != "none"
             else None
             for variant, _v_before, _v_after, _args in batch
         ]
@@ -2728,7 +2860,7 @@ class ReadCollector:
         allowed_query_names_by_variant : mapping or None
             Optional per-variant set of SAM ``QNAME`` values to retain during
             windowed collection (requires ``include_consensus_clips=False``
-            when ``soft_clip_policy == "rescue"`` so consensus flank rescue
+            when ``soft_clips == "auto"`` so consensus flank rescue
             never loses peer fragments).
 
         include_consensus_clips : bool, optional
@@ -2764,6 +2896,16 @@ class ReadCollector:
                 )
             return
 
+        if self.read_end_profile == "auto":
+            yield from self.resolve_for_alignment(alignment_file).read_evidence_generator(
+                variants=variants,
+                alignment_file=alignment_file,
+                library_id=library_id,
+                allowed_query_names_by_variant=allowed_query_names_by_variant,
+                include_consensus_clips=include_consensus_clips,
+            )
+            return
+
         if not self.supports_windowed_evidence_fetch():
             for variant in variants:
                 if library_id is None:
@@ -2778,7 +2920,7 @@ class ReadCollector:
             allowed_query_names_by_variant
             if (
                 allowed_query_names_by_variant is not None
-                and (not include_consensus_clips or self.soft_clip_policy != "rescue")
+                and (not include_consensus_clips or self.soft_clips != "auto")
             )
             else None
         )

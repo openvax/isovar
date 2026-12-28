@@ -250,7 +250,7 @@ def test_colo829_dynll2_original_rna_separates_merged_and_single_read_spans():
     candidate = max(candidates, key=lambda p: p['rna_support']['fragments'])
     assert candidate['reference_protein_window'] == 'MPSLGALRCVCLWCV'
     assert candidate['mutation_interval'] == [4, 5]
-    # Under default soft_clip_policy='rescue', SRR8615617.62501082 retains its
+    # Under default soft_clips='auto', SRR8615617.62501082 retains its
     # multi-fragment-supported 30-bp tandem-repeat prefix at chr17:58089846,
     # truthfully separating that non-linear molecule from the 34 linear c17norep133 fragments.
     assert candidate['rna_support']['fragments'] == 34
@@ -262,7 +262,7 @@ def test_colo829_dynll2_original_rna_separates_merged_and_single_read_spans():
 
     # Strict none policy discards the 30-bp tandem-repeat clip, recovering the pre-#827 linear count.
     with pysam.AlignmentFile(path) as bam:
-        none_evidence = ReadCollector(soft_clip_policy='none').read_evidence_for_variant(variant, bam)
+        none_evidence = ReadCollector(soft_clips='none').read_evidence_for_variant(variant, bam)
     none_result = reconstruct_variant_orfs(variant, none_evidence, [reference], sample_id='COLO829', source='SRR8615617')
     none_candidate = max(
         (p for p in none_result['protein_candidates'] if p['protein_sequence'] == 'MPSLEALRCVCLWCV'),

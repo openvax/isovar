@@ -10,8 +10,10 @@ read_collector = ReadCollector(
     min_mapping_quality=1,
     use_duplicate_reads=False,
     use_secondary_alignments=True,
-    # Rescue biological/mutational soft clips while stripping technical artifacts.
-    soft_clip_policy="rescue",
+    # Use biological soft clips (auto), trimming adapters and poly-A/T tails.
+    soft_clips="auto",
+    trim_adapters=True,
+    trim_poly_a=True,
     # Merge overlapping mates of one fragment into a single observation.
     merge_overlapping_fragments=True,
     # Keep reads without QUAL; their base qualities stay unknown.
@@ -126,21 +128,24 @@ missing qualities.
 A read that ends at an insertion supports the reference allele only if both
 flanking reference bases are aligned.
 
-`soft_clip_policy` controls terminal soft-clipped bases: `"rescue"` (default)
-keeps biological soft clips (large indels and complex variants, annotated
-splices, SV and exon-anchored clips, and anchor-locked multi-fragment consensus
-flanks) while stripping adapters, poly-A/T tails, low-quality decay, and
-singleton junk; `"all"` keeps all raw terminal soft-clipped bases verbatim;
-`"none"` discards terminal soft clips. Keeping soft clips does not realign them.
+`soft_clips` controls how terminal soft-clipped bases are used: `"auto"`
+(default) uses biological soft clips (ALT-matched large indels and complex
+variants, annotated splices, SV and exon-anchored clips, and anchor-locked
+multi-fragment consensus flanks) while dropping singleton junk and short
+(<6 bp) terminal overhangs; `"none"` uses strictly aligned bases only; `"raw"`
+keeps terminal soft clips without consensus, length, or low-quality gating.
+Technical end trimming is controlled separately via `trim_adapters` (default
+`True`) and `trim_poly_a` (default `True`), both of which apply to soft-clipped
+ends without modifying aligned bases. Keeping soft clips does not realign them.
 
 ## Optional read annotations
 
-These are off by default and leave raw counts unchanged:
-
-- [Adapter and poly-A trimming](read-end-inference.md): the `ReadCollector`
-  settings `infer_read_ends`, `read_end_profile`, `trim_adapters` and
-  `trim_poly_a`. Original BAM records and aligned or inserted bases are never
-  modified.
+- [Adapter and poly-A trimming](read-end-inference.md): `trim_adapters` and
+  `trim_poly_a` default to `True` on terminal soft clips (disable with
+  `--no-trim-adapters` / `--no-trim-poly-a`). Explicit kit profiles, bounded
+  auto-inference (`read_end_profile="auto"` / `--read-end-profile auto`), and
+  per-read annotations (`infer_read_ends`) are opt-in.
+  Original BAM records and aligned or inserted bases are never modified.
 - [Base-quality assessments](base-quality.md) report focal-allele support that
   meets an explicit threshold alongside raw counts. Missing qualities remain
   unknown, and reconstruction uses the same pipeline across platforms.

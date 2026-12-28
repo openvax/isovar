@@ -455,8 +455,8 @@ def test_frozen_junction_witnesses_are_local_and_require_one_placement(tmp_path,
                 result, bam, [ref], source="second", path_id="p", junction_index=0,
                 budget=SVSearchBudget(flank=1000, **limits), junction_flank=20, anchor_bases=10,
                 read_collector=read_collector)
-        # Under soft_clip_policy="none", the 20S clip witness is excluded.
-        value_none = check(read_collector=ReadCollector(soft_clip_policy="none"))
+        # Under soft_clips="none", the 20S clip witness is excluded.
+        value_none = check(read_collector=ReadCollector(soft_clips="none"))
         assert value_none["sequence_fragments"] == value_none["exon_linked_fragments"] == 3
         assert value_none["clipped_fragments"] == 0
         assert value_none["both_anchor_fragments"] == value_none["exact_placement_fragments"] == 2
@@ -464,14 +464,14 @@ def test_frozen_junction_witnesses_are_local_and_require_one_placement(tmp_path,
         assert value_none["regional_annotated_splice_fragments"] == 2
         assert len(value_none["witnesses"]) == 4
         assert all(w["reverse_complement"] == reverse for w in value_none["witnesses"])
-        # Default soft_clip_policy="rescue" admits the clean 20-bp biological clip witness
+        # Default soft_clips="auto" admits the clean 20-bp biological clip witness
         # without turning it into a placed anchor.
-        value_rescue = check()
-        assert value_rescue["sequence_fragments"] == value_rescue["exon_linked_fragments"] == 4
-        assert value_rescue["clipped_fragments"] == 1
-        assert value_rescue["both_anchor_fragments"] == value_rescue["exact_placement_fragments"] == 2
-        assert len(value_rescue["witnesses"]) == 5
-        assert all(w["reverse_complement"] == reverse for w in value_rescue["witnesses"])
+        value_auto = check()
+        assert value_auto["sequence_fragments"] == value_auto["exon_linked_fragments"] == 4
+        assert value_auto["clipped_fragments"] == 1
+        assert value_auto["both_anchor_fragments"] == value_auto["exact_placement_fragments"] == 2
+        assert len(value_auto["witnesses"]) == 5
+        assert all(w["reverse_complement"] == reverse for w in value_auto["witnesses"])
         with pytest.raises(SVBudgetExceeded, match="scanned_record_limit"):
             check(max_scanned_records=3)
         with pytest.raises(SVBudgetExceeded, match="query_base_limit"):
@@ -526,7 +526,7 @@ def test_adaptive_junction_clips_require_one_screened_anchored_segment(tmp_path,
             return assess_sv_rna_junction(
                 result, bam, models, source="other", path_id="p", junction_index=0,
                 budget=SVSearchBudget(flank=10), anchor_bases=10, query_interval=interval,
-                read_collector=ReadCollector(soft_clip_policy="all",
+                read_collector=ReadCollector(soft_clips="raw",
                                              use_reads_without_base_qualities=True, **kwargs))
 
         value = check()
@@ -553,7 +553,7 @@ def test_adaptive_junction_clips_require_one_screened_anchored_segment(tmp_path,
 
         # An adapter on the clipped side cannot validate even an exact, high-Q match.
         profile = ReadEndProfile("test", "1", (Adapter("test", seq[20:]),))
-        screened = check(read_end_profile=profile)
+        screened = check(read_end_profile=profile, trim_adapters=False)
         assert not any(w["compatible_clip"] for w in screened["witnesses"] if w["has_sa_tag"])
         trimmed = check(read_end_profile=profile, trim_adapters=True)
         assert not any(w["has_sa_tag"] for w in trimmed["witnesses"])

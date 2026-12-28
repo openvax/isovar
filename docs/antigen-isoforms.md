@@ -120,8 +120,8 @@ same collector, and `collection` records the effective settings/profile digest.
 
 The reconstruction CLI accepts the common `--min-mapping-quality`,
 `--use-duplicate-reads`, `--drop-secondary-alignments`, `--require-base-qualities`,
-`--soft-clip-policy`, `--infer-read-ends`, `--read-end-profile`,
-`--trim-adapters` and `--trim-poly-a` options. Adapter profiles are explicit;
+`--soft-clips`, `--infer-read-ends`, `--read-end-profile`,
+`--trim-adapters`/`--no-trim-adapters`, and `--trim-poly-a`/`--no-trim-poly-a` options. Adapter profiles are explicit;
 see [technical-sequence evidence](read-end-inference.md). Original read records
 remain unchanged. Original mate/segment identities are retained; small-variant
 mate-merging overrides are not controls for this path workflow and are rejected.

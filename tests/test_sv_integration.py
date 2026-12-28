@@ -207,7 +207,7 @@ def test_run_isovar_with_sv_vcf_produces_unified_isovar_result(tmp_path, monkeyp
         alignment_file=str(bam_path),
         sv_variants=str(sv_vcf),
         sv_genome=genome,
-        read_collector=ReadCollector(soft_clip_policy="all"),
+        read_collector=ReadCollector(soft_clips="raw"),
         protein_sequence_creator=ProteinSequenceCreator(),
         nc_orf_catalog=None,
     )
@@ -249,7 +249,7 @@ def test_sv_contig_alias_adaptation_chr_vcf_against_non_chr_bam(tmp_path, monkey
         alignment_file=str(bam_path),
         sv_variants=sv_vcf,
         sv_genome=genome,
-        read_collector=ReadCollector(soft_clip_policy="all"),
+        read_collector=ReadCollector(soft_clips="raw"),
         nc_orf_catalog=None,
     )
     assert len(results) == 1
@@ -276,7 +276,7 @@ def test_sv_variants_accepts_bare_structural_variant_and_exploratory_orfs(tmp_pa
                 [sv],
                 bam,
                 genome=genome,
-                read_collector=ReadCollector(soft_clip_policy="all"),
+                read_collector=ReadCollector(soft_clips="raw"),
                 protein_sequence_creator=ProteinSequenceCreator(max_protein_sequences_per_variant=0),
                 sv_options={"include_exploratory_orfs": True},
             )
@@ -309,7 +309,7 @@ def test_run_isovar_auto_partitions_structural_variants_from_variants(tmp_path, 
     results = run_isovar(
         variants=loaded_svs,
         alignment_file=str(bam_path),
-        read_collector=ReadCollector(soft_clip_policy="all"),
+        read_collector=ReadCollector(soft_clips="raw"),
         protein_sequence_creator=ProteinSequenceCreator(),
         nc_orf_catalog=None,
     )
@@ -327,7 +327,7 @@ def test_run_isovar_auto_partitions_structural_variants_from_variants(tmp_path, 
     mixed = run_isovar(
         variants=VariantCollection([snv, sv, unresolved_bnd]),
         alignment_file=str(bam_path),
-        read_collector=ReadCollector(soft_clip_policy="all"),
+        read_collector=ReadCollector(soft_clips="raw"),
         protein_sequence_creator=ProteinSequenceCreator(),
         nc_orf_catalog=None,
     )
@@ -344,7 +344,7 @@ def test_run_isovar_auto_partitions_structural_variants_from_variants(tmp_path, 
     from_path = run_isovar(
         variants=sv_vcf_with_ref,
         alignment_file=str(bam_path),
-        read_collector=ReadCollector(soft_clip_policy="all"),
+        read_collector=ReadCollector(soft_clips="raw"),
         nc_orf_catalog=None,
     )
     assert len(from_path) == 1
@@ -367,7 +367,7 @@ def test_cli_run_and_protein_sequences_with_sv_in_vcf_standalone_and_combined(tm
         "--vcf", str(sv_vcf),
         "--genome", "GRCh38",
         "--bam", str(bam_path),
-        "--soft-clip-policy", "all",
+        "--soft-clips", "raw",
         "--output", str(run_out),
         "--log-level", "ERROR",
     ])
@@ -383,7 +383,7 @@ def test_cli_run_and_protein_sequences_with_sv_in_vcf_standalone_and_combined(tm
         "--vcf", str(sv_vcf),
         "--genome", "GRCh38",
         "--bam", str(bam_path),
-        "--soft-clip-policy", "all",
+        "--soft-clips", "raw",
         "--output", str(prot_out),
         "--log-level", "ERROR",
     ])
@@ -786,11 +786,11 @@ def test_symbolic_ins_sequence_resolved_and_rna_discovered(tmp_path, monkeypatch
     assert clip_results[0].top_protein_sequence.amino_acids == EXPECTED_CHIMERIC_AA
     assert clip_results[0].num_alt_fragments == 3
 
-    # Explicit soft_clip_policy="none" is strictly honored!
+    # Explicit soft_clips="none" is strictly honored!
     dropped_results = run_isovar(
         variants=[ins_clip_sv],
         alignment_file=str(bam_clip),
-        read_collector=ReadCollector(soft_clip_policy="none"),
+        read_collector=ReadCollector(soft_clips="none"),
         nc_orf_catalog=None,
     )
     assert len(dropped_results) == 1
@@ -1319,7 +1319,7 @@ def test_unavailable_local_allele_never_queries_deleted_sequence(monkeypatch, kw
     assert local_allele_for_nomination(record, resolve_sv_adjacencies(call), genome, resolver, {}) is None
 
 
-@pytest.mark.parametrize("clip", ["A" * 4, "A" * 6, "A" * 24, "T" * 24, "AAAC" + "A" * 16, "A" * 12 + "C" + "A" * 10])
+@pytest.mark.parametrize("clip", ["A" * 5, "A" * 6, "A" * 24, "T" * 24, "AAAC" + "A" * 16, "A" * 12 + "C" + "A" * 10])
 def test_default_sv_discovery_cannot_translate_a_tail_alone(tmp_path, monkeypatch, clip):
     genome, *_ = _make_single_contig_multi_exon_genome()
     monkeypatch.setattr(StructuralVariant, "effects", lambda self: [])
@@ -1335,20 +1335,24 @@ def test_default_sv_discovery_cannot_translate_a_tail_alone(tmp_path, monkeypatc
     collector = ReadCollector()
     kwargs = dict(variants=[variant], alignment_file=str(bam), nc_orf_catalog=None)
     result, = run_isovar(**kwargs, read_collector=collector)
-    assert collector.soft_clip_policy == "rescue"
+    assert collector.soft_clips == "auto"
     assert result.num_alt_fragments == 0 and result.top_protein_sequence is None
     assert any(v["read_path_notes"].get("poly_a_or_t_clip_screened") == 3 for v in result.sv_rna_result["views"])
     for view in result.sv_rna_result["views"]:
         policy = view["parameters"]["read_collection"]
-        assert policy["soft_clip_policy"] == "rescue"
+        assert policy["soft_clips"] == "auto"
+        assert policy["trim_adapters"] is True
+        assert policy["trim_poly_a"] is True
         assert "use_soft_clipped_bases" not in policy
         assert "include_screened_soft_clips" not in view["parameters"]
         replay_collector = ReadCollector.from_dict(
             {k: v for k, v in policy.items() if k not in ("read_end_profile_sha256", "custom_read_filter")}
         )
-        assert replay_collector.soft_clip_policy == "rescue"
-    raw, = run_isovar(**kwargs, read_collector=ReadCollector(soft_clip_policy="all"))
-    assert raw.num_alt_fragments == 3 and raw.top_protein_sequence is not None
+        assert replay_collector.soft_clips == "auto"
+    raw_trimmed, = run_isovar(**kwargs, read_collector=ReadCollector(soft_clips="raw"))
+    assert raw_trimmed.num_alt_fragments == 0 and raw_trimmed.top_protein_sequence is None
+    raw_untouched, = run_isovar(**kwargs, read_collector=ReadCollector(soft_clips="raw", trim_poly_a=False))
+    assert raw_untouched.num_alt_fragments == 3 and raw_untouched.top_protein_sequence is not None
 
 
 def test_reciprocal_placement_preserves_genomic_a_rich_sequence():
@@ -1367,7 +1371,7 @@ def test_reciprocal_placement_preserves_genomic_a_rich_sequence():
         Counter(),
         {},
     )
-    assert collector.soft_clip_policy == "rescue"
+    assert collector.soft_clips == "auto"
     assert any(o.sequence == bases and all(o.positions) for o in observations)
 
 
@@ -1413,7 +1417,7 @@ def test_run_isovar_samples_and_manifest_cli_preserve_vcf_ids_and_info(tmp_path,
 
     monkeypatch.setattr(main_mod, "nominate_variants", spy_nominate)
     opts = dict(
-        read_collector=ReadCollector(soft_clip_policy="all"),
+        read_collector=ReadCollector(soft_clips="raw"),
         protein_sequence_creator=ProteinSequenceCreator(),
         nc_orf_catalog=None,
     )
@@ -1449,7 +1453,7 @@ def test_run_isovar_samples_and_manifest_cli_preserve_vcf_ids_and_info(tmp_path,
             "--vcf", str(sv_vcf),
             "--genome", "GRCh38",
             "--sample-manifest", str(manifest_tsv),
-            "--soft-clip-policy", "all",
+            "--soft-clips", "raw",
             "--sv-review",
             "--output", str(review_out),
             "--log-level", "ERROR",
@@ -1476,7 +1480,7 @@ def test_run_isovar_samples_replays_one_shot_sv_and_variant_iterators(tmp_path, 
 
     loaded_svs = load_vcf(str(sv_vcf), genome=genome, parse_structural_variants=True)
     opts = dict(
-        read_collector=ReadCollector(soft_clip_policy="all"),
+        read_collector=ReadCollector(soft_clips="raw"),
         protein_sequence_creator=ProteinSequenceCreator(),
         sv_genome=genome,
         nc_orf_catalog=None,
@@ -1676,7 +1680,7 @@ def test_parallel_sv_reconstruction_matches_serial(tmp_path, monkeypatch, caplog
     monkeypatch.setattr("isovar.main.linux_worker_budget", lambda requested: requested)
 
     opts = dict(
-        read_collector=ReadCollector(soft_clip_policy="all"),
+        read_collector=ReadCollector(soft_clips="raw"),
         protein_sequence_creator=ProteinSequenceCreator(),
         nc_orf_catalog=None,
     )
@@ -1727,7 +1731,7 @@ def test_parallel_sv_reconstruction_matches_serial(tmp_path, monkeypatch, caplog
         str(sv_vcf),
         str(bam_path),
         genome=genome,
-        read_collector=ReadCollector(soft_clip_policy="all"),
+        read_collector=ReadCollector(soft_clips="raw"),
         protein_sequence_creator=ProteinSequenceCreator(),
         num_workers=2,
     )
@@ -1757,7 +1761,7 @@ def test_parallel_sv_reconstruction_falls_back_on_unpicklable_genome(tmp_path, m
     monkeypatch.setattr("isovar.main.linux_worker_budget", lambda requested: requested)
 
     opts = dict(
-        read_collector=ReadCollector(soft_clip_policy="all"),
+        read_collector=ReadCollector(soft_clips="raw"),
         protein_sequence_creator=ProteinSequenceCreator(),
         nc_orf_catalog=None,
     )
@@ -1812,7 +1816,7 @@ def test_parallel_sv_reconstruction_pickles_used_read_collector(tmp_path, monkey
     monkeypatch.setattr(StructuralVariant, "effects", lambda self: [])
     monkeypatch.setattr("isovar.main.linux_worker_budget", lambda requested: requested)
 
-    collector = ReadCollector(soft_clip_policy="all", match_mitochondrion_by_length=True)
+    collector = ReadCollector(soft_clips="raw", match_mitochondrion_by_length=True)
     # Simulate Phase 1 SNV collection populating AlignmentContigCache with a pysam.AlignmentHeader.
     with pysam.AlignmentFile(str(bam_path), "rb") as bam:
         resolution = collector.resolve_contig(bam, "1")

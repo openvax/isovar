@@ -164,12 +164,12 @@ def test_mates_do_not_need_or_share_a_supplementary_path():
     assert count_reads(reads) == 2 and len(fragment_ids(reads)) == 1
 
 
-@pytest.mark.parametrize("soft_clip_policy", ["none", "rescue", "all"])
-def test_overlapping_pieces_phase_only_outside_ambiguous_query_overlap(soft_clip_policy):
+@pytest.mark.parametrize("soft_clips", ["none", "auto", "raw"])
+def test_overlapping_pieces_phase_only_outside_ambiguous_query_overlap(soft_clips):
     first, second = link(record(cigar="35M25S"), record(200, "30H30M", 2048))
-    assert_placement_phasing(results([first, second], soft_clip_policy=soft_clip_policy), 1, {"split"})
+    assert_placement_phasing(results([first, second], soft_clips=soft_clips), 1, {"split"})
     assert_placement_phasing(results([first, second], (("1", 133), ("1", 215)),
-                                    soft_clip_policy=soft_clip_policy), 1, set())
+                                    soft_clips=soft_clips), 1, set())
 
 
 def test_minimap2_span_summary_does_not_replace_actual_indel_cigar():

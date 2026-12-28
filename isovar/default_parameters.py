@@ -141,29 +141,26 @@ PROTEIN_SEQUENCE_DEFAULTS = MappingProxyType(dict(
     min_flank_base_quality=MIN_FLANK_BASE_QUALITY,
 ))
 
-# Default soft-clip policy for ReadCollector:
-# - "rescue": keep biological/mutational soft clips (large indels/complex
-#   variants, annotated splice junctions, SV breakpoints, and >=2-fragment
-#   anchor-locked consensus flanks) while stripping technical read-end
-#   artifacts (adapters/primers, poly-A/T tails, low-Q decay, singleton junk)
-# - "all": keep all raw terminal soft-clipped bases verbatim
-# - "none": discard terminal soft-clipped bases (retaining annotated splice
-#   rescue when rescue_annotated_splice_clips=True)
-SOFT_CLIP_POLICIES = ("rescue", "all", "none")
-SOFT_CLIP_POLICY = "rescue"
-
-# When soft_clip_policy != "all", rescue terminal soft-clipped bases
-# whose alignment terminates at an annotated exon splice boundary and whose
-# sequence matches the adjacent annotated exon across the splice junction
-RESCUE_ANNOTATED_SPLICE_CLIPS = True
+# Default soft-clip handling for ReadCollector:
+# - "auto": use biological/mutational soft clips (ALT-matched large indels and
+#   complex variants, annotated splice junctions, SV breakpoints/exons, and
+#   >=2-fragment anchor-locked consensus flanks) while dropping singleton junk
+#   and short (<6 bp) terminal overhang stubs
+# - "none": strictly aligned bases only (no terminal soft clips)
+# - "raw": keep terminal soft clips without consensus/length/low-Q gating
+#   (still respects trim_adapters and trim_poly_a when enabled)
+SOFT_CLIP_MODES = ("auto", "none", "raw")
+SOFT_CLIPS = "auto"
 
 # Missing QUAL is unknown confidence, not evidence that the sequence is bad.
 USE_READS_WITHOUT_BASE_QUALITIES = True
 
-# End annotation and derived trimming are opt-in; raw alignments never change.
+# Technical read-end trimming on soft-clipped ends is enabled by default on
+# ReadCollector; raw alignments never change. Explicit read_end_profile adds
+# kit-specific and internal motif rules.
 INFER_READ_ENDS = False
-TRIM_ADAPTERS = False
-TRIM_POLY_A = False
+TRIM_ADAPTERS = True
+TRIM_POLY_A = True
 
 # Treat a GRCh37 BAM contig named chrM or M as the rCRS (matching MT) when its
 # header length is 16,569 bp, as in GENCODE's GRCh37, rather than by name alone.
@@ -320,7 +317,7 @@ SV_INCLUSION_MAPQ_255_IS_UNIQUE = True
 RNA_PATH_READ_COLLECTOR_DEFAULTS = dict(
     use_secondary_alignments=True,
     min_mapping_quality=0,
-    soft_clip_policy="none",
+    soft_clips="none",
     use_reads_without_base_qualities=True,
 )
 

@@ -13,7 +13,6 @@ from typing import Callable, Literal, NamedTuple, Sequence
 
 import pysam
 
-from .default_parameters import TRIM_ADAPTERS, TRIM_POLY_A
 from .dna import reverse_complement_dna
 from .read_end_profiles import (  # Compatibility imports for existing callers.
     UNKNOWN_PROFILE,
@@ -410,7 +409,7 @@ def infer_read_ends(sequence: str, qualities: Sequence[int] | None = None,
                     profile: ReadEndProfile | None = None, *, reverse: bool = False,
                     mate: int = 0, mate_sequence: str | None = None, hard_clips: tuple[int, int] = (0, 0),
                     soft_clip_bounds: tuple[int, int] | None = None,
-                    trim_adapters: bool = TRIM_ADAPTERS, trim_poly_a: bool = TRIM_POLY_A,
+                    trim_adapters: bool = False, trim_poly_a: bool = False,
                     upstream_poly_a_length: int | None = None,
                     cache: ReadEndInferenceCache | None = None,
                     genomic_evidence: GenomicQueryEvidence | Callable[[], GenomicQueryEvidence] | None = None
@@ -544,8 +543,8 @@ def infer_read_ends(sequence: str, qualities: Sequence[int] | None = None,
 
 
 def read_sequence_view_from_alignment(read: pysam.AlignedSegment, profile: ReadEndProfile | None = None, *,
-                                      trim_adapters: bool = TRIM_ADAPTERS,
-                                      trim_poly_a: bool = TRIM_POLY_A,
+                                      trim_adapters: bool = False,
+                                      trim_poly_a: bool = False,
                                       cache: ReadEndInferenceCache | None = None,
                                       clip_reference=None) -> ReadSequenceView:
     """Build an original-query view without altering the pysam record or tags."""

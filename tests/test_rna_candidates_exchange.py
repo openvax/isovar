@@ -262,7 +262,7 @@ def test_candidates_from_sv_and_small_variant_results_validate_and_infer_scope(t
         alignment_file=str(bam_path),
         sv_variants=str(sv_vcf),
         sv_genome=genome,
-        read_collector=ReadCollector(soft_clip_policy="all"),
+        read_collector=ReadCollector(soft_clips="raw"),
         protein_sequence_creator=ProteinSequenceCreator(),
         nc_orf_catalog=None,
     )
@@ -292,7 +292,7 @@ def test_candidates_from_sv_and_small_variant_results_validate_and_infer_scope(t
         alignment_file=str(bam_path),
         sv_variants=str(sv_vcf),
         sv_genome=genome,
-        read_collector=ReadCollector(soft_clip_policy="all"),
+        read_collector=ReadCollector(soft_clips="raw"),
         protein_sequence_creator=ProteinSequenceCreator(),
         nc_orf_catalog=None,
         sample_id="A",

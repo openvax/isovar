@@ -45,7 +45,7 @@ def usage_error(capsys, args):
     (["run", "--vcf", VCF, "--bam", data_path("data/primary.chr1.unsorted.bam")], "has no index"),
     (["run", "--vcf", VCF, "--bam", data_path("data/b16.f10/b16.combined.sam")], "is not BAM or CRAM"),
     (["run", "--vcf", VCF, "--bam", VCF], "does not contain alignment data"),
-    (["run", "--vcf", VCF, "--bam", BAM, "--trim-adapters"], "read_end_profile"),
+    (["run", "--vcf", VCF, "--bam", BAM, "--read-end-profile", "nope.json"], "nope.json"),
     (["variant-sequences", "--vcf", VCF, "--bam", BAM, "--variant-sequence-length", "-5"], "positive integer"),
     (["protein-sequences", "--vcf", VCF, "--bam", BAM, "--protein-sequence-length", "0"], "positive integer"),
     (["run", "--vcf", VCF, "--bam", BAM, "--min-alt-rna-fraction", "2.0"], "between 0 and 1"),

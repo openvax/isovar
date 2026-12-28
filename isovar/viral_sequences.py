@@ -203,6 +203,7 @@ def reconstruct_viral_sequences(
         identity["viral_panel"] = panel
     regions = {name: [(0, lengths[name], "+")] for name in contigs}
     collector = read_collector if read_collector is not None else ReadCollector.for_rna_paths()
+    collector = collector.resolve_for_alignment(bam)
     if not collector.merge_overlapping_fragments:
         raise ValueError('merge_overlapping_fragments is not a control for original RNA paths')
     with TemporaryDirectory(dir=scratch_dir, prefix="isovar-viral-") as directory, original_library_context(

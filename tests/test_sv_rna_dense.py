@@ -133,7 +133,7 @@ def test_splice_ambiguous_event_joins_survive_abundant_breakpoint_clips(tmp_path
             donor=FusionBreakpoint("1", 100, "+"), acceptor=FusionBreakpoint("1", 200, "+"),
             regions=[], references=[], sample_id="sample", source="pinned-original",
             event_provenance={"test": "dense-splice-priority"}, dense_support=True, assemble=False, max_records=2,
-            read_collector=ReadCollector(soft_clip_policy="all"))
+            read_collector=ReadCollector(soft_clips="raw"))
     path, = [p for p in result["paths"] if p["sequence"] == sequence]
     assert path["junctions"][0]["relation"] == "splice_ambiguous_event_junction"
     assert path["full_interval_support"]["fragments"] == 7
@@ -310,7 +310,7 @@ def test_structural_cache_shares_positions_but_preserves_bases_and_quality(rever
     from isovar import sv_rna
     from isovar.read_identity import segment_identity
 
-    collector, cache = ReadCollector(soft_clip_policy="all"), {}
+    collector, cache = ReadCollector(soft_clips="raw"), {}
     reads = [record('read-%d' % i, '1', 100, '5S40M100N50M5S', 'A' * 100,
                     flag=16 if reverse else 0, qualities=i != 2) for i in range(3)]
     reads[1].query_sequence = 'A' * 60 + 'C' + 'A' * 39
@@ -349,7 +349,7 @@ def test_clip_discovery_and_support_use_actual_aligned_edges(tmp_path, dense, le
     contig, start, cigar = ('2', 5995, '50S5%s50M' % operation) if leading else (
         '1', 2100, '50M5%s50S' % operation)
     reads = [record('terminal-%d' % i, contig, start, cigar, scenario.sequence[200:300]) for i in range(3)]
-    options = dict(dense_support=dense, assemble=False, read_collector=ReadCollector(soft_clip_policy="all"))
+    options = dict(dense_support=dense, assemble=False, read_collector=ReadCollector(soft_clips="raw"))
     result = scenario.run(write_bam(tmp_path / 'terminal.bam', reads), *scenario.exact, **options)
     path = candidate(result)
     assert path['junctions'][0]['relation'] == 'breakpoint_clip_partner_unplaced'
@@ -363,21 +363,23 @@ def test_clip_discovery_and_support_use_actual_aligned_edges(tmp_path, dense, le
 
 
 @pytest.mark.parametrize('dense', [False, True])
-def test_rescue_soft_clips_admit_biological_clips_and_drop_poly_a_by_default(tmp_path, dense):
+def test_auto_soft_clips_admit_biological_clips_and_drop_poly_a_by_default(tmp_path, dense):
     scenario = Scenario()
     reads = [record(f'bio-{i}', '1', 2100, '50M50S', scenario.sequence[200:300]) for i in range(3)]
     reads += [record(f'tail-{i}', '1', 2100, '50M20S', scenario.sequence[200:250] + 'A' * 20) for i in range(3)]
     collector = ReadCollector()
     result = scenario.run(
-        write_bam(tmp_path / 'rescue.bam', reads),
+        write_bam(tmp_path / 'auto.bam', reads),
         *scenario.exact,
         dense_support=dense,
         assemble=False,
         read_collector=collector,
     )
-    assert collector.soft_clip_policy == 'rescue'
+    assert collector.soft_clips == 'auto'
     assert 'include_screened_soft_clips' not in result['parameters']
-    assert result['parameters']['read_collection']['soft_clip_policy'] == 'rescue'
+    assert result['parameters']['read_collection']['soft_clips'] == 'auto'
+    assert result['parameters']['read_collection']['trim_adapters'] is True
+    assert result['parameters']['read_collection']['trim_poly_a'] is True
     assert 'use_soft_clipped_bases' not in result['parameters']['read_collection']
     path = candidate(result)
     assert path['sequence'] == scenario.sequence[200:300]
@@ -653,7 +655,7 @@ def test_original_short_read_fixture_keeps_pinned_translation_and_support(tmp_pa
     assert export_sv_rna_orfs(result)['support_acquisition'] == result['support_acquisition']
     profile = ReadEndProfile('TruSeq', '1', (Adapter('TruSeq', 'AGATCGGAAGAGCACACGTCTGAACTCCAGTCAC'),))
     trimmed = run_corpus(bam, inputs, dense_support=True, max_records=10, read_collector=ReadCollector(
-        soft_clip_policy="all", read_end_profile=profile, trim_adapters=True))
+        soft_clips="raw", read_end_profile=profile, trim_adapters=True))
     assert [p['sequence'] for p in trimmed['paths']] == [path['sequence']]
 
 
@@ -715,7 +717,7 @@ def test_placed_rare_event_precedes_unlinked_breakpoint_clips(tmp_path):
     reads += aligned('rare-linked', scenario.sequence[200:300], scenario.positions[200:300])
     result = scenario.run(write_bam(tmp_path / 'clips.bam', reads), *scenario.exact,
                           dense_support=True, max_records=2, assemble=False,
-                          read_collector=ReadCollector(soft_clip_policy="all"))
+                          read_collector=ReadCollector(soft_clips="raw"))
     path = candidate(result)
     assert path['sequence'] == scenario.sequence[200:300]
     assert path['event_linkage']['status'] == 'breakpoint_junction'
@@ -734,7 +736,7 @@ def test_dense_exon_clip_priority_and_complete_original_support(tmp_path):
     reads += [record('background-%d' % i, '1', 2010, '50M', scenario.donor_ref.sequence[10:60])
               for i in range(30)]
     bam = write_bam(tmp_path / 'dense-exon-clip.bam', reads)
-    options = dict(read_collector=ReadCollector(min_mapping_quality=0, soft_clip_policy="all"),
+    options = dict(read_collector=ReadCollector(min_mapping_quality=0, soft_clips="raw"),
                    include_regional_candidates=False, exon_anchored_clips=True)
 
     limited = scenario.run(bam, dense_support=True, max_records=4, **options)
@@ -774,7 +776,7 @@ def test_dense_exon_clips_replay_original_hcc1395_reads():
                    donor=FusionBreakpoint('chr13', 52688329, '+'),
                    acceptor=FusionBreakpoint('chr13', 60966095, '+'),
                    regions=[], references=references, event_provenance={'dna_call_id': 'chr13'},
-                   read_collector=ReadCollector(min_mapping_quality=20, soft_clip_policy="all"),
+                   read_collector=ReadCollector(min_mapping_quality=20, soft_clips="raw"),
                    max_records=5000, max_queries=100, max_paths=20,
                    include_regional_candidates=False, exon_anchored_clips=True)
     with pysam.AlignmentFile(str(bam)) as alignment:

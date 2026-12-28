@@ -268,7 +268,7 @@ def test_exon_clipped_cloud_assembles_a_distant_intronic_fusion(
     partner[0].mapping_quality = 1  # Placement uncertainty is retained for SV assembly.
     reads += partner
     bam = write_bam(tmp_path / "exon-clips.bam", reads)
-    collector = ReadCollector(min_mapping_quality=0, soft_clip_policy="all")
+    collector = ReadCollector(min_mapping_quality=0, soft_clips="raw")
     without = s.run(bam, read_collector=collector, include_regional_candidates=False)
     assert not without["paths"]
     result = s.run(bam, read_collector=collector, include_regional_candidates=False,
@@ -296,7 +296,7 @@ def test_two_exon_clips_bridge_an_unplaced_inserted_or_cryptic_exon(tmp_path):
     reads += aligned("acceptor", s.sequence[250:350], s.positions[250:350])
     result = s.run(write_bam(tmp_path / "inserted-clouds.bam", reads),
                    read_collector=ReadCollector(min_mapping_quality=0,
-                                                soft_clip_policy="all"),
+                                                soft_clips="raw"),
                    include_regional_candidates=False, exon_anchored_clips=True)
     assert result["status"] == "event_linked_candidates"
     path, = result["paths"]
@@ -320,7 +320,7 @@ def test_exon_clips_bridge_a_placed_cryptic_exon_without_reference_padding(tmp_p
                      donor[-20:] + cryptic + acceptor[:20])]
     result = s.run(write_bam(tmp_path / "cryptic-exon.bam", reads),
                    read_collector=ReadCollector(min_mapping_quality=0,
-                                                soft_clip_policy="all"),
+                                                soft_clips="raw"),
                    include_regional_candidates=False, exon_anchored_clips=True)
     path = next(path for path in result["paths"]
                 if path["sequence"] == donor + cryptic + acceptor)
@@ -343,7 +343,7 @@ def test_exon_clipped_mode_retains_a_tandem_exon_duplication_join(tmp_path):
                    acceptor=FusionBreakpoint("1", 2000, "+"),
                    references=[s.donor_ref],
                    read_collector=ReadCollector(min_mapping_quality=0,
-                                                soft_clip_policy="all"),
+                                                soft_clips="raw"),
                    include_regional_candidates=False, exon_anchored_clips=True)
     assert result["status"] == "event_linked_candidates"
     assert any(path["sequence"] == sequence for path in result["paths"])
@@ -360,7 +360,7 @@ def test_exon_clipped_ordinary_splice_does_not_become_an_sv_protein(tmp_path):
     reads += aligned("donor", s.donor_ref.sequence[160:250], s.donor_positions[160:250])
     reads += aligned("ordinary", s.donor_ref.sequence[250:350], s.donor_positions[250:350])
     result = s.run(write_bam(tmp_path / "ordinary.bam", reads),
-                   read_collector=ReadCollector(min_mapping_quality=0, soft_clip_policy="all"),
+                   read_collector=ReadCollector(min_mapping_quality=0, soft_clips="raw"),
                    include_regional_candidates=False, exon_anchored_clips=True)
     assert result["status"] != "event_linked_candidates"
     assert not any(p["translations"] for p in result["paths"])
@@ -384,24 +384,24 @@ def test_sequence_bridge_keeps_repeated_partner_placements_separate():
     assert all(path[0] == sequence + "T" * 10 for path in paths)
 
 
-def test_exon_clips_require_models_and_soft_clip_policy(tmp_path):
+def test_exon_clips_require_models_and_soft_clips(tmp_path):
     s = Scenario()
     bam = write_bam(tmp_path / "empty.bam", [])
-    with pytest.raises(ValueError, match="reference models and soft_clip_policy"):
+    with pytest.raises(ValueError, match="reference models and soft_clips"):
         with pysam.AlignmentFile(str(bam)) as alignments:
             reconstruct_sv_rna(
                 alignments, event_id="D--A", reference_name="test", donor=s.donor,
                 acceptor=s.acceptor, regions=[], references=[], sample_id="sample",
                 source=str(bam), event_provenance={"caller": "synthetic"},
-                read_collector=ReadCollector(soft_clip_policy="all"),
+                read_collector=ReadCollector(soft_clips="raw"),
                 exon_anchored_clips=True)
-    with pytest.raises(ValueError, match="reference models and soft_clip_policy"):
-        s.run(bam, exon_anchored_clips=True, read_collector=ReadCollector(soft_clip_policy="none"))
-    # Default soft_clip_policy="rescue" and explicit "all" both allow exon-anchored clips.
-    rescued = s.run(bam, exon_anchored_clips=True)
-    assert rescued["status"] == "no_candidate_paths"
+    with pytest.raises(ValueError, match="reference models and soft_clips"):
+        s.run(bam, exon_anchored_clips=True, read_collector=ReadCollector(soft_clips="none"))
+    # Default soft_clips="auto" and explicit "raw" both allow exon-anchored clips.
+    auto_res = s.run(bam, exon_anchored_clips=True)
+    assert auto_res["status"] == "no_candidate_paths"
     dense = s.run(bam, exon_anchored_clips=True, dense_support=True,
-                  read_collector=ReadCollector(soft_clip_policy="all"))
+                  read_collector=ReadCollector(soft_clips="raw"))
     assert dense['status'] == 'no_candidate_paths'
 
 
@@ -425,7 +425,7 @@ def test_exon_clip_search_replays_hcc1395_original_sv_reads(gene, call, donor, a
             source="SRA:SRR23456709", donor=FusionBreakpoint(*donor),
             acceptor=FusionBreakpoint(*acceptor), regions=[], references=references,
             event_provenance={"call_set": "Talsania_2022_S4", "dna_call_id": call},
-            read_collector=ReadCollector(min_mapping_quality=20, soft_clip_policy="all"),
+            read_collector=ReadCollector(min_mapping_quality=20, soft_clips="raw"),
             max_records=5000, max_queries=100, max_paths=20,
             include_regional_candidates=False, exon_anchored_clips=True)
     junctions = [j for path in result["paths"] for j in path["junctions"]
@@ -487,8 +487,8 @@ def test_sa_tag_without_its_observed_record_creates_no_junction(tmp_path):
     assert result["status"] == "no_candidate_paths" and result["paths"] == []
     assert result["read_path_notes"]["SA_declared_piece_not_linked"] > 0
     # A soft clip at the nominated breakpoint is unplaced sequence, not a partner.
-    # Default soft_clip_policy="rescue" retains the biological clip; "none" excludes it.
-    assert s.run(bam, *s.exact, read_collector=ReadCollector(soft_clip_policy="none"))["paths"] == []
+    # Default soft_clips="auto" retains the biological clip; "none" excludes it.
+    assert s.run(bam, *s.exact, read_collector=ReadCollector(soft_clips="none"))["paths"] == []
     result = s.run(bam, *s.exact)
     assert result["status"] == "event_linked_candidates"
     assert {p["event_linkage"]["status"] for p in result["paths"]} == {"breakpoint_clip_partner_unplaced"}
@@ -513,8 +513,9 @@ def test_breakpoint_soft_clips_inside_terminal_hard_clips(tmp_path, side, flag):
         read = record("clip", "2", 6000, "10H20S50M", sequence, flag)
     bam = write_bam(tmp_path / "clip.bam", [read])
     assert s.run(bam, *s.exact)["paths"] == []
-    assert s.run(bam, *s.exact, read_collector=ReadCollector(soft_clip_policy="none"))["paths"] == []
-    result = s.run(bam, *s.exact, read_collector=ReadCollector(soft_clip_policy="all"))
+    assert s.run(bam, *s.exact, read_collector=ReadCollector(soft_clips="none"))["paths"] == []
+    assert s.run(bam, *s.exact, read_collector=ReadCollector(soft_clips="raw"))["paths"] == []
+    result = s.run(bam, *s.exact, read_collector=ReadCollector(soft_clips="raw", trim_poly_a=False))
     path, = result["paths"]
     assert path["sequence"] == sequence
     junction, = path["junctions"]
@@ -1052,8 +1053,8 @@ def test_cli_writes_the_api_result(tmp_path):
     assert result["schema"] == "isovar.sv_rna_candidates.v5"
     assert result["parameters"]["read_collection"] == dict(
         min_mapping_quality=1, use_duplicate_reads=False, use_secondary_alignments=True,
-        soft_clip_policy="rescue", use_reads_without_base_qualities=True, merge_overlapping_fragments=True,
-        infer_read_ends=False, trim_adapters=False, trim_poly_a=False, read_end_profile_sha256=None,
+        soft_clips="auto", use_reads_without_base_qualities=True, merge_overlapping_fragments=True,
+        infer_read_ends=False, trim_adapters=True, trim_poly_a=True, read_end_profile_sha256=None,
         custom_read_filter=False)
     assert all(set(p["end_reasons"]) == {"5prime", "3prime"} and all(p["end_reasons"].values())
                for p in result["paths"])
@@ -1113,14 +1114,14 @@ def test_original_short_reads_reproduce_the_validated_atp5mg_kmt2a_translation(t
     assert ({sam.split("\t")[0] for sam in result["original_records"].values()}
             == {r["sam"].split("\t")[0] for r in data["original_records"]})
 
-    # Soft-clipped read-through adapter makes a second, technical path under
-    # soft_clip_policy="all" until the explicit TruSeq profile trims it;
-    # default soft_clip_policy="rescue" strips the adapter automatically.
-    clipped = run_corpus(bam, inputs, read_collector=ReadCollector(soft_clip_policy="all"))
+    # Soft-clipped read-through adapter makes a second, technical path when
+    # adapter trimming is disabled (soft_clips="raw", trim_adapters=False);
+    # both default trimming and an explicit TruSeq profile trim it cleanly.
+    clipped = run_corpus(bam, inputs, read_collector=ReadCollector(soft_clips="raw", trim_adapters=False))
     assert len(clipped["paths"]) == 2
     profile = ReadEndProfile("TruSeq", "1", (Adapter("TruSeq", "AGATCGGAAGAGCACACGTCTGAACTCCAGTCAC"),))
     trimmed = run_corpus(bam, inputs, read_collector=ReadCollector(
-        soft_clip_policy="all", read_end_profile=profile, trim_adapters=True))
+        soft_clips="raw", read_end_profile=profile, trim_adapters=True))
     assert [p["sequence"] for p in trimmed["paths"]] == [path["sequence"]]
 
 
@@ -1128,13 +1129,13 @@ def test_sa_only_long_reads_do_not_become_a_placed_bcr_abl1_junction(tmp_path):
     data, bam, inputs = corpus_bam(tmp_path, "BCR--ABL1")
     supplied, = reconstruct_fusion(*fusion_from_dict(fusion_input(data)))["paths"][0]["translations"]
     # Without soft clips, primaries whose SA partners were not acquired yield no candidate paths.
-    none_result = run_corpus(bam, inputs, read_collector=ReadCollector(soft_clip_policy="none"))
+    none_result = run_corpus(bam, inputs, read_collector=ReadCollector(soft_clips="none"))
     assert none_result["status"] == "no_candidate_paths"
     assert none_result["read_path_notes"]["SA_declared_piece_not_linked"] == 2
-    # Under both default soft_clip_policy="rescue" and "all", the breakpoint clips stay unplaced
+    # Under both default soft_clips="auto" and "raw", the breakpoint clips stay unplaced
     # (never fabricated as a placed SA partner) while recovering the fusion peptide candidates.
-    for policy in ("rescue", "all"):
-        clipped = run_corpus(bam, inputs, read_collector=ReadCollector(soft_clip_policy=policy))
+    for mode in ("auto", "raw"):
+        clipped = run_corpus(bam, inputs, read_collector=ReadCollector(soft_clips=mode))
         assert clipped["read_path_notes"]["SA_declared_piece_not_linked"] == 2
         assert clipped["status"] == "event_linked_candidates" and len(clipped["paths"]) == 2  # One per CCS read.
         assert {p["event_linkage"]["status"] for p in clipped["paths"]} == {"breakpoint_clip_partner_unplaced"}
@@ -1275,7 +1276,7 @@ def kinnex_sv3(tmp_path, dense, name, query_bases):
             donor=FusionBreakpoint("chr1", 224595102, "+"), acceptor=FusionBreakpoint("chr1", 224598323, "+"),
             regions=[], references=references, sample_id="COLO829", source="SMAFI23EHXSO",
             event_provenance={"vcf": "colo829-sv-grch38.vcf"}, include_regional_candidates=False,
-            read_collector=ReadCollector(soft_clip_policy="all"), budget=budget, dense_support=dense)
+            read_collector=ReadCollector(soft_clips="raw"), budget=budget, dense_support=dense)
     if budget is not None:
         assert budget.query_bases == query_bases
         assert budget.read_groups == result["observation_counts"]["built_reads"]
@@ -1419,7 +1420,7 @@ def test_colo829_sv3_bounded_discovery_keeps_placed_join(tmp_path):
             acceptor=FusionBreakpoint("chr1", 224598323, "+"),
             regions=[], references=references, sample_id="COLO829", source="SRR8615617",
             event_provenance={"vcf": "colo829-sv-grch38.vcf"},
-            read_collector=ReadCollector(soft_clip_policy="all"),
+            read_collector=ReadCollector(soft_clips="raw"),
             budget=SVSearchBudget(flank=10000, timeout_seconds=180), max_paths=1)
     path, = result["paths"]
     assert path["event_linkage"]["status"] == "breakpoint_junction"

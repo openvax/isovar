@@ -165,13 +165,13 @@ Use `isovar.cli.sv_kwargs_from_args` to forward search limits and
 The evidence report, protein hypotheses and patient background pairs
 commands explicitly retain all proteins by default for inspection.
 
-For example, to use only primary alignments, include all raw soft-clipped bases,
-require at least three reads at every retained cDNA base, and decompress the BAM
-with four threads:
+For example, to use only primary alignments, keep terminal soft-clipped bases
+without consensus gating, require at least three reads at every retained cDNA
+base, and decompress the BAM with four threads:
 
 ```sh
 isovar run --vcf somatic-variants.vcf --bam rnaseq.bam \
-    --drop-secondary-alignments --soft-clip-policy all \
+    --drop-secondary-alignments --soft-clips raw \
     --min-variant-sequence-coverage 3 --num-rna-decompression-threads 4 \
     --output isovar-results.csv
 ```
