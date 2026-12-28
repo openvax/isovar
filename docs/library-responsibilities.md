@@ -147,22 +147,23 @@ elements in cancer immunology.
 | Stage | Owner | Standard fields | Biological meaning |
 |---|---|---|---|
 | 1. RNA support and transcript reconstruction | Isovar | `reads`, `fragments`, `umis`, `cells`, reconstructed spliced transcripts | Observed RNA support and sequence hypotheses (`isovar.antigen_isoforms`, `isovar.rna_initiation`, `RNACandidateSet`, `from_rna_result`). Does not establish translation or steady-state protein presence. |
-| 2. mRNA abundance (linear TPM) | Isovar (Salmon wrapper) / upstream quantification | `tpm`, `gene_tpm`, `transcript_tpm`, `peptide_tpm`, `alt_tpm` | Transcript- or locus-level linear mRNA abundance in transcripts per million. |
-| 3. Per-transcript translation efficiency (log scale) | ORFdata | `log2_translation_efficiency`, `translation_efficiency_residual` | Log-scale translation efficiency before exponentiation: calibrated `log2(RPF / mRNA)` (units `"log2_translation_efficiency"`) or natural-log compositional regression residual from ORFdata RiboNN / simple models (units `"compositional_regression_residual"`). |
-| 4. Per-mRNA linear translation multiplier | ORFdata / Topiary | `translation_rate`, `relative_translation_weight` | Turnover-free linear multiplier per mRNA (neutral `1.0`): calibrated proteins translated per mRNA (`RPF / mRNA` or `2^(alpha * log2_translation_efficiency)`) or dimensionless `exp(translation_efficiency_residual)`. |
-| 5. Nascent protein synthesis flux | Topiary / Vaxrank | `protein_synthesis`, `alt_protein_synthesis`, `relative_protein_synthesis` | Turnover-free mRNA abundance times linear multiplier, summed per coding transcript. `relative_protein_synthesis` is weighted TPM for ranking and is never labeled as calibrated copies per cell per hour. |
-| 6. Steady-state protein abundance | MS proteomics / ORFdata / Vaxrank | `protein_abundance` | Measured steady-state protein level incorporating turnover and half-life; missing (`NaN`) is distinct from `0.0`. |
+| 2. mRNA abundance (linear TPM) | Isovar (Salmon wrapper) / upstream quantification | `tpm`, `gene_tpm`, `transcript_tpm`, `peptide_tpm`, `alt_tpm` | Transcript- or locus-level linear mRNA abundance in transcripts per million (`peptide_tpm` summed across transcripts whose ORF encodes the peptide). |
+| 3. Per-transcript translation efficiency (scale-prefixed) | ORFdata | `ln_translation_efficiency_residual`, `ln_translation_efficiency`, `log2_translation_efficiency`, `linear_translation_rate` | Scale-explicit translation scores before combining with mRNA abundance: natural-log compositional regression residual (units `"ln_compositional_regression_residual"`, also accepting `orfdata 0.85.x` `"compositional_regression_residual"`), natural-log translation efficiency (units `"ln_translation_efficiency"`), classical Ribo-seq `log2(RPF / mRNA)` (units `"log2_translation_efficiency"`), or direct linear `RPF / mRNA` / pulse-SILAC (units `"linear_translation_rate"`). Polysome Mean Ribosome Load (units `"linear_mean_ribosome_load"`) stays linear and is never exponentiated. |
+| 4. Per-mRNA linear translation multiplier | ORFdata / Topiary | `translation_rate`, `relative_translation_weight` | Turnover-free linear multiplier per mRNA (neutral `1.0`): calibrated proteins translated per mRNA (`linear_translation_rate`, `exp(alpha * ln_translation_efficiency)`, or `2^(alpha * log2_translation_efficiency)`) or dimensionless `exp(ln_translation_efficiency_residual)`. |
+| 5. Nascent protein synthesis rate | Topiary / Vaxrank | `protein_synthesis_rate`, `alt_protein_synthesis_rate`, `relative_protein_synthesis_rate` | Turnover-free mRNA abundance times linear multiplier, summed per coding transcript. `relative_protein_synthesis_rate` is weighted TPM for ranking and is never labeled as calibrated copies per cell per hour. |
+| 6. Steady-state protein abundance | MS proteomics / ORFdata / Vaxrank | `protein_abundance` | Measured steady-state protein level incorporating turnover and half-life (`protein_synthesis_rate * protein_half_life`); missing (`NaN`) is distinct from `0.0`. |
 
 Isovar hands reconstructed spliced transcripts, coding hypotheses, and scoped
 RNA support (`isovar.antigen_isoforms`, `isovar.rna_initiation`,
 `RNACandidateSet`, and `from_rna_result`) to ORFdata and downstream ranking
 layers. Optional Salmon quantification in `isovar.antigen_isoforms` attaches
 stage 2 `transcript_tpm` and `peptide_tpm` estimates; downstream ORFdata
-models score reconstructed transcript sequences for stage 3
-`translation_efficiency_residual` or `log2_translation_efficiency`, and
-Topiary or Vaxrank combine those multipliers with mRNA abundance for stage 5
-`protein_synthesis` or `relative_protein_synthesis` while keeping stage 6
-`protein_abundance` separate.
+models score reconstructed transcript sequences with scale-prefixed stage 3
+fields (`ln_translation_efficiency_residual`, `ln_translation_efficiency`,
+`log2_translation_efficiency`, or `linear_translation_rate`), and Topiary or
+Vaxrank combine those linear multipliers with mRNA abundance for stage 5
+`protein_synthesis_rate` or `relative_protein_synthesis_rate` while keeping
+stage 6 `protein_abundance` strictly for steady-state MS proteomics.
 
 ## Other library guides
 

@@ -84,7 +84,7 @@ along with coding coverage and the focal-allele counterfactual. No RNA-derived
 entry gains ORFdata protein-expression evidence. Start/stop completeness describes
 a sequence hypothesis, not observed initiation or translation. Similarly,
 `from_rna_result` and `RNACandidateSet` supply RNA support and coding sequence
-hypotheses rather than `protein_synthesis` or `protein_abundance`; see the
+hypotheses rather than `protein_synthesis_rate` or `protein_abundance`; see the
 [cross-library abundance and translation handoff](library-responsibilities.md#cross-library-abundance-and-translation-handoff).
 
 Recorded builds must agree with the supplied genomic ReferenceContext. Complete
