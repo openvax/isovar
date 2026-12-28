@@ -770,6 +770,8 @@ def reconstruct_cpx_rna(
     budget = SVSearchBudget(SV_BREAKPOINT_WINDOW, max_scanned_records, max_read_groups,
                             max_query_bases, timeout_seconds)
     collector = read_collector or ReadCollector()
+    if collector.read_end_profile == "auto":
+        collector = collector.resolve_for_alignment(bam)
     limits = set()
     if isinstance(bam, PooledAlignmentFiles):
         sample_id = bam.sample_id

@@ -57,7 +57,7 @@ def test_compact_cigar_walk_matches_public_locus_reads_without_position_list(tmp
             {"name": "r_del", "seq": "ACGTACGTACGT", "ref_start": 100, "cigar": [(0, 5), (2, 2), (0, 7)]},
         ],
     )
-    collector = ReadCollector(soft_clip_policy="none", merge_overlapping_fragments=False)
+    collector = ReadCollector(soft_clips="none", merge_overlapping_fragments=False)
     with pysam.AlignmentFile(bam_path, "rb") as af:
         for start, end in [(102, 103), (105, 105), (105, 107), (108, 109)]:
             public = collector.collect_locus_reads_with_optional_compaction(

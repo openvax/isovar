@@ -89,10 +89,10 @@ def test_adapter_policy_changes_paths_without_changing_original_records(family, 
     body = source[2][0].reference.sequence[40:140]
     path = write_bam(tmp_path / 'adapter.bam', [record('adapter', '1', 140, '100M34S', body + adapter)])
     source = path, source[1], source[2]
-    collector = ReadCollector.for_rna_paths({'soft_clip_policy': 'all'})
+    collector = ReadCollector.for_rna_paths({'soft_clips': 'raw', 'trim_adapters': False})
     original = reconstruct(family, source, tmp_path, read_collector=collector)
     profile = ReadEndProfile('explicit-kit', adapters=(Adapter('adapter', adapter),))
-    collector = ReadCollector.for_rna_paths({'soft_clip_policy': 'all', 'read_end_profile': profile,
+    collector = ReadCollector.for_rna_paths({'soft_clips': 'raw', 'read_end_profile': profile,
                                            'trim_adapters': True})
     trimmed = reconstruct(family, source, tmp_path, read_collector=collector)
     field = 'partial_sequences' if family == 'isoforms' else 'sequences'

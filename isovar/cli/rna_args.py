@@ -14,15 +14,16 @@
 Common command-line arguments for all Isovar commands which use RNA
 """
 
-from argparse import Action, ArgumentTypeError
+from argparse import Action, ArgumentTypeError, BooleanOptionalAction
 from contextlib import ExitStack, contextmanager
+import os
 
 from ..default_parameters import (
     MIN_READ_MAPPING_QUALITY,
     USE_DUPLICATE_READS,
     USE_SECONDARY_ALIGNMENTS,
-    SOFT_CLIP_POLICIES,
-    SOFT_CLIP_POLICY,
+    SOFT_CLIP_MODES,
+    SOFT_CLIPS,
     USE_READS_WITHOUT_BASE_QUALITIES,
     MERGE_OVERLAPPING_FRAGMENTS,
     NUM_RNA_DECOMPRESSION_THREADS,
@@ -36,7 +37,9 @@ from .validation import CommandInputError, non_negative_int, positive_int, varia
 
 
 def read_end_profile_argument(filename):
-    """Report explicit profile errors as argument errors, not tracebacks."""
+    """Parse ``--read-end-profile`` as ``"auto"`` or an explicit JSON profile path."""
+    if filename == "auto":
+        return "auto"
     from ..read_end_inference import read_end_profiles_from_json
 
     try:
@@ -217,7 +220,7 @@ def add_rna_args(
     *,
     include_fragment_merging=True,
     allow_multiple_bams=False,
-    default_soft_clip_policy=SOFT_CLIP_POLICY,
+    default_soft_clips=SOFT_CLIPS,
 ):
     """
     Extends an ArgumentParser instance with the following commandline arguments:
@@ -225,12 +228,12 @@ def add_rna_args(
         --min-mapping-quality
         --use-duplicate-reads
         --drop-secondary-alignments
-        --soft-clip-policy
+        --soft-clips
         --require-base-qualities
         --infer-read-ends
         --read-end-profile
-        --trim-adapters
-        --trim-poly-a
+        --trim-adapters / --no-trim-adapters
+        --trim-poly-a / --no-trim-poly-a
         --no-merge-overlapping-fragments
         --num-rna-decompression-threads
     """
@@ -275,15 +278,16 @@ def add_rna_args(
             "Drop secondary alignments (default %(default)s)."))
 
     rna_group.add_argument(
-        "--soft-clip-policy",
-        choices=SOFT_CLIP_POLICIES,
-        default=default_soft_clip_policy,
+        "--soft-clips",
+        choices=SOFT_CLIP_MODES,
+        default=default_soft_clips,
         help=(
-            "How to handle terminal soft-clipped bases: 'rescue' keeps biological soft clips "
+            "How to handle terminal soft-clipped bases: 'auto' uses biological soft clips "
             "(large indels/complex variants, annotated splices, SV/exon-anchored clips, and "
-            "anchor-locked multi-fragment consensus flanks) while stripping adapters, poly-A/T, "
-            "low-Q decay, and singleton junk; 'all' keeps all raw terminal soft clips verbatim; "
-            "'none' discards terminal soft clips (default: %(default)s)."
+            "anchor-locked multi-fragment consensus flanks) while dropping singleton junk and "
+            "short (<6 bp) terminal overhangs; 'none' uses strictly aligned bases only; "
+            "'raw' keeps terminal soft clips without consensus/length/low-Q gating "
+            "(default: %(default)s)."
         ),
     )
 
@@ -296,20 +300,18 @@ def add_rna_args(
 
     rna_group.add_argument(
         "--infer-read-ends", action="store_true", default=INFER_READ_ENDS,
-        help="Annotate candidate adapter/poly-A/T ends without changing read sequence.")
+        help="Annotate candidate adapter/poly-A/T ends on ReadSequenceView without changing BAM records.")
     rna_group.add_argument(
         "--read-end-profile", type=read_end_profile_argument, default=READ_END_PROFILE,
-        help="JSON adapter/kit profile, optionally keyed by read_groups; also enables end annotation.")
+        help="JSON adapter/kit profile (optionally keyed by read_groups), or 'auto' for bounded "
+             "held-out adapter inference from the alignment file; also enables end annotation.")
     rna_group.add_argument(
-        "--infer-adapter-profile", action="store_true", default=False,
-        help="Opt-in bounded adapter-profile inference from sampled reads when --read-end-profile "
-             "is not supplied (validates on held-out reads; never auto-trims novel unvalidated motifs).")
+        "--trim-adapters", action=BooleanOptionalAction, default=TRIM_ADAPTERS,
+        help="Trim known adapters from terminal soft clips, plus configured kit/internal motifs when "
+             "--read-end-profile is given (default: %(default)s; raw BAM unchanged).")
     rna_group.add_argument(
-        "--trim-adapters", action="store_true", default=TRIM_ADAPTERS,
-        help="Trim eligible terminal adapters and withhold spanning inference across configured internal motifs (requires --read-end-profile or --infer-adapter-profile; raw BAM unchanged).")
-    rna_group.add_argument(
-        "--trim-poly-a", action="store_true", default=TRIM_POLY_A,
-        help="Trim candidate poly-A/T tails from terminal soft clips; enables inference, preserves aligned bases.")
+        "--trim-poly-a", action=BooleanOptionalAction, default=TRIM_POLY_A,
+        help="Trim poly-A/T tails from terminal soft clips (default: %(default)s; preserves aligned bases).")
     rna_group.add_argument(
         "--match-mitochondrion-by-length", action="store_true", default=MATCH_MITOCHONDRION_BY_LENGTH,
         help="Under GRCh37, treat a BAM chrM/M of 16,569 bp as the rCRS (matching MT), as in GENCODE's GRCh37; "
@@ -340,7 +342,7 @@ def add_rna_path_args(parser):
     group = add_rna_args(
         parser,
         include_fragment_merging=False,
-        default_soft_clip_policy=defaults["soft_clip_policy"],
+        default_soft_clips=defaults["soft_clips"],
     )
     parser.set_defaults(min_mapping_quality=defaults["min_mapping_quality"],
                         drop_secondary_alignments=not defaults["use_secondary_alignments"],
@@ -471,32 +473,19 @@ def read_collector_from_args(args):
 
 def _read_collector_from_args(args):
     from ..read_collector import ReadCollector
+    from ..soft_clip_screening import resolve_soft_clips
 
     read_end_profile = getattr(args, "read_end_profile", READ_END_PROFILE)
-    infer_profile = bool(getattr(args, "infer_adapter_profile", False))
-    if infer_profile:
-        if read_end_profile is not None:
-            raise ValueError("Cannot combine --infer-adapter-profile with explicit --read-end-profile")
-        bam_path = getattr(args, "bam", None)
-        if not bam_path:
-            raise ValueError("--infer-adapter-profile requires a --bam input")
-        from ..adapter_profile_inference import infer_adapter_profiles_from_alignment
-
-        report = infer_adapter_profiles_from_alignment(bam_path)
-        read_end_profile = report.read_end_profile
-
-    from ..soft_clip_screening import resolve_soft_clip_policy
-
-    soft_clip_policy = resolve_soft_clip_policy(
-        soft_clip_policy=getattr(args, "soft_clip_policy", None),
-        default=SOFT_CLIP_POLICY,
+    soft_clips = resolve_soft_clips(
+        soft_clips=getattr(args, "soft_clips", None),
+        default=SOFT_CLIPS,
     )
-    return ReadCollector(
+    collector = ReadCollector(
         min_mapping_quality=args.min_mapping_quality,
         use_duplicate_reads=args.use_duplicate_reads,
         use_secondary_alignments=not args.drop_secondary_alignments,
-        soft_clip_policy=soft_clip_policy,
-        infer_read_ends=getattr(args, "infer_read_ends", INFER_READ_ENDS) or infer_profile,
+        soft_clips=soft_clips,
+        infer_read_ends=getattr(args, "infer_read_ends", INFER_READ_ENDS),
         read_end_profile=read_end_profile,
         trim_adapters=getattr(args, "trim_adapters", TRIM_ADAPTERS),
         trim_poly_a=getattr(args, "trim_poly_a", TRIM_POLY_A),
@@ -506,6 +495,14 @@ def _read_collector_from_args(args):
             args, "use_reads_without_base_qualities", USE_READS_WITHOUT_BASE_QUALITIES),
         merge_overlapping_fragments=getattr(
             args, "merge_overlapping_fragments", MERGE_OVERLAPPING_FRAGMENTS))
+    if read_end_profile == "auto":
+        bam_path = getattr(args, "bam", None)
+        if isinstance(bam_path, (str, os.PathLike)):
+            collector = collector.resolve_for_alignment(
+                bam_path,
+                reference_filename=cram_reference_from_args(args),
+            )
+    return collector
 
 
 def read_evidence_generator_from_args(args):

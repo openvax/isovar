@@ -213,6 +213,7 @@ def reconstruct_antigen_isoforms(
         if r.contig not in lengths or r.exons[-1][1] > lengths[r.contig]:
             raise ValueError("Target transcript lies outside the BAM reference: %s" % r.transcript_id)
     collector = read_collector if read_collector is not None else ReadCollector.for_rna_paths()
+    collector = collector.resolve_for_alignment(bam)
     if not collector.merge_overlapping_fragments:
         raise ValueError('merge_overlapping_fragments is not a control for original RNA paths')
     regions = defaultdict(set)

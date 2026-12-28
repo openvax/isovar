@@ -72,12 +72,12 @@ Unknown keys are rejected, so a misspelled field fails immediately. From Python,
 `isovar.sv_rna.sv_rna_input_from_dict(data)` decodes the same document and
 `isovar.reconstruct_sv_rna(bam, source=..., **inputs)` runs the reconstruction.
 All the usual RNA read options apply, such as `--min-mapping-quality`,
-`--soft-clip-policy` and `--read-end-profile`.
+`--soft-clips`, `--trim-adapters`/`--no-trim-adapters`, and `--read-end-profile`.
 
 For SV discovery, a low MAPQ on a supplementary alignment may describe an
 ambiguous placement of a real clipped sequence against the unrearranged
 reference. To keep these candidates, use `--min-mapping-quality 0` with
-`--soft-clip-policy rescue` (default) or `--soft-clip-policy all`, then
+`--soft-clips auto` (default) or `--soft-clips raw`, then
 inspect original read sequence, junction agreement, alternative placements
 and normal splice explanations. MAPQ is
 alignment-placement provenance, not a direct measure of whether the RNA bases
@@ -93,8 +93,8 @@ defines clipping and supplementary records; their actual records, rather than
 SA tags alone, are needed to reconstruct a query.
 
 The optional `--exon-anchored-clips` mode also starts from a terminal soft clip
-beside a supplied reference exon. Use it with `--soft-clip-policy rescue`
-(default) or `--soft-clip-policy all`; for exploratory SV searches,
+beside a supplied reference exon. Use it with `--soft-clips auto`
+(default) or `--soft-clips raw`; for exploratory SV searches,
 `--min-mapping-quality 0` retains uncertain partner
 placements. It joins read clouds through an exact 12-base clipped seed only
 when the whole shared sequence meets `--min-overlap` (20 bases by default),
@@ -161,7 +161,7 @@ Each junction's `relation` says how it relates to the nominated event, strongest
 |---|---|
 | `breakpoint_junction` | The RNA join reproduces the DNA adjacency, allowing up to `--max-breakpoint-shift` (10) homologous bases to sit on either side |
 | `event_compatible_junction` | Donor side joined to acceptor side, but not exactly at the breakpoint, as when splicing removes an intronic breakpoint |
-| `breakpoint_clip_partner_unplaced` | Unaligned (soft-clipped) sequence starting exactly at a breakpoint; active under `--soft-clip-policy rescue` (default) or `all` |
+| `breakpoint_clip_partner_unplaced` | Unaligned (soft-clipped) sequence starting exactly at a breakpoint; active under `--soft-clips auto` (default) or `raw` |
 | `splice_ambiguous_event_junction` | Crosses the event, but splicing or read-through of the unrearranged genome could make the same join (for example adjacent genes on one strand) |
 | `regional_novel_junction` | An unannotated join near the event that does not cross it |
 
@@ -336,7 +336,7 @@ reported as `not_assessed`.
    (junction homology) are kept but unplaced. A CIGAR `N` shorter than 21 bases is
    treated as a deletion (STAR's `alignIntronMin`).
 3. **Seed.** Paths start at unannotated junctions: CIGAR `N` gaps or
-   supplementary splits. Under `--soft-clip-policy rescue` (default) or `all`,
+   supplementary splits. Under `--soft-clips auto` (default) or `raw`,
    clipped sequence exactly at a breakpoint also seeds. Joins at or across the
    event may rest on one
    fragment. Other joins need `--min-alternative-fragments` (2). Joins within
@@ -815,15 +815,17 @@ DNA coordinates or sequence:
 | Single breakends (`T.`, `.T`, `ACGT.`, `.ACGT`) | GRIDSS, Severus, SvABA | Single-ended `reconstruct_sv_rna()` recovering breakpoint soft clips, chimeric `SA:` split-read partners discovered from RNA, and retained introns (`single_breakend_partner_unplaced`) |
 | `<CN0>`, `<CN1>`, `<CN3>`+, untyped `<CNV>` (`END > POS`) | GATK gCNV, DRAGEN CNV, CNVkit, Control-FREEC | Deletion junction for `<CN0>`/`<CN1>`, tandem-duplication hypothesis for `<CN3>`+, both hypotheses for untyped `<CNV>`; copy-neutral `<CN2>` is skipped with a warning |
 
-Under the default `ReadCollector()` (`soft_clip_policy="rescue"`),
-`reconstruct_sv_rna()` and `run_sv_variants()` screen terminal sequence before
-accepting a soft clip at an exact breakpoint. A poly(A/T) overhang alone cannot
-supply a novel insertion or protein. A reciprocal alignment can still place
-those bases. Inspect each view’s `read_path_notes` for
-`poly_a_or_t_clip_screened` and `terminal_soft_clip_screened`. These count
-screening decisions within that view. The same alignment can occur in multiple
-views. Explicit `soft_clip_policy="all"` admits raw clips after any requested
-trimming. `soft_clip_policy="none"` excludes them. For a processed read,
+Under the default `ReadCollector()` (`soft_clips="auto"`, `trim_adapters=True`,
+`trim_poly_a=True`), `reconstruct_sv_rna()` and `run_sv_variants()` trim
+technical tails and short overhangs before accepting a soft clip at an exact
+breakpoint. A poly(A/T) overhang alone cannot supply a novel insertion or
+protein. A reciprocal alignment can still place those bases. Inspect each
+view’s `read_path_notes` for `poly_a_or_t_clip_screened` and
+`terminal_soft_clip_screened`. These count screening decisions within that view.
+The same alignment can occur in multiple views. Explicit `soft_clips="raw"`
+admits terminal clips without consensus/length/low-Q gating (still applying
+`trim_adapters` and `trim_poly_a` unless disabled). `soft_clips="none"`
+excludes all soft clips. For a processed read,
 [check the genomic end for internal priming](read-end-inference.md#check-for-internal-priming-after-tail-removal)
 even when no clip remains.
 
@@ -1131,9 +1133,10 @@ An unaligned read or a remote mate outside the search is unevaluated.
 Use an independently observed path. Choose a zero-based, half-open
 `query_interval` on that path to include unequal flanks. Each flank must
 include at least `anchor_bases` bases. The outer anchors must be placed on
-the path. Under the default `soft_clip_policy="rescue"`, clips passing terminal
-screening are checked; pass `soft_clip_policy="all"` to include raw clips or
-`soft_clip_policy="none"` to exclude clips.
+the path. Under the default `soft_clips="auto"`, clips passing terminal
+screening are checked; pass `soft_clips="raw"` to admit clips without low-Q
+gating (and `trim_adapters=False, trim_poly_a=False` for untouched clips) or
+`soft_clips="none"` to exclude clips.
 
 ```python
 from isovar import ReadCollector, SVSearchBudget, assess_sv_rna_junction
@@ -1143,7 +1146,7 @@ check = assess_sv_rna_junction(
     kinnex_result, star_cram, references, source="SRR8615617-STAR",
     path_id=path["path_id"], junction_index=1, query_interval=(0, 55),
     anchor_bases=18, min_base_quality=20, budget=SVSearchBudget(flank=1000),
-    read_collector=ReadCollector(soft_clip_policy="all"),
+    read_collector=ReadCollector(soft_clips="raw"),
 )
 print(check["compatible_clip_fragments"], check["exact_placement_fragments"])
 ```
@@ -1212,7 +1215,7 @@ order only. It supplies no evidence of a rearrangement.
 In the COLO829T Kinnex FLNC replay (SMAFI23EHXSO), the four-read skip
 previously ranked 43rd among 65 deferred ambiguous joins. The search used
 CNIH3 Ensembl 87 models, GRCh38 chr1 boundaries 224595102 and 224598323,
-`include_regional_candidates=False`, `ReadCollector(soft_clip_policy="all")`,
+`include_regional_candidates=False`, `ReadCollector(soft_clips="raw")`,
 and `SVSearchBudget(flank=10000)`. The default limits of 100 paths, 200
 extension segments and 5,000,000 query bases remained in effect. Only after
 discovery did we compare each path to the 319-base Illumina window.

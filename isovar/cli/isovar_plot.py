@@ -107,7 +107,7 @@ def run(args=None, *, prog=None):
         min_mapping_quality=collector.min_mapping_quality,
         use_duplicate_reads=collector.use_duplicate_reads,
         use_secondary_alignments=collector.use_secondary_alignments,
-        soft_clip_policy=collector.soft_clip_policy,
+        soft_clips=collector.soft_clips,
         use_reads_without_base_qualities=collector.use_reads_without_base_qualities,
         merge_overlapping_fragments=collector.merge_overlapping_fragments,
         infer_read_ends=collector.infer_read_ends,
@@ -116,6 +116,7 @@ def run(args=None, *, prog=None):
         read_end_profile=(
             {group: asdict(profile) for group, profile in collector.read_end_profile.items()}
             if isinstance(collector.read_end_profile, Mapping) else
+            collector.read_end_profile if isinstance(collector.read_end_profile, str) else
             asdict(collector.read_end_profile) if collector.read_end_profile is not None else None))
     directory = save_variant_figures(data, timestamped_run_directory(args.output_dir),
                       view=args.view, max_rows=args.max_rows, dpi=args.dpi)

@@ -63,13 +63,15 @@ def test_explicit_rna_options_and_legacy_namespace():
     args = make_isovar_arg_parser().parse_args([
         "--bam", "unused.bam", "--min-mapping-quality", "17",
         "--use-duplicate-reads", "--drop-secondary-alignments",
-        "--soft-clip-policy", "all", "--no-merge-overlapping-fragments",
+        "--soft-clips", "raw", "--no-trim-adapters", "--no-trim-poly-a",
+        "--no-merge-overlapping-fragments",
         "--require-base-qualities",
     ])
     cli = rna_args.read_collector_from_args(args)
     api = ReadCollector(
         min_mapping_quality=17, use_duplicate_reads=True, use_secondary_alignments=False,
-        soft_clip_policy="all", merge_overlapping_fragments=False, use_reads_without_base_qualities=False)
+        soft_clips="raw", trim_adapters=False, trim_poly_a=False,
+        merge_overlapping_fragments=False, use_reads_without_base_qualities=False)
     for name in signature(ReadCollector).parameters:
         assert getattr(cli, name) == getattr(api, name), name
     del args.merge_overlapping_fragments

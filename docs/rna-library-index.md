@@ -12,7 +12,7 @@ a complete template; it does not turn the unsequenced insert into observed RNA.
 import pysam
 from isovar import ReadCollector, prepare_rna_library, reconstruct_sv_rna
 
-collector = ReadCollector(min_mapping_quality=1, soft_clip_policy="all")
+collector = ReadCollector(min_mapping_quality=1, soft_clips="raw")
 prepared = prepare_rna_library(
     "tumor.bam", "rna-indexes", reference_name="GRCh38",
     read_collector=collector)

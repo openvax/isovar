@@ -49,7 +49,7 @@ SEQUENCE = LEFT + MOTIF + RIGHT
 
 
 def collector():
-    return ReadCollector(read_end_profile=PROFILE, trim_adapters=True, soft_clip_policy="all")
+    return ReadCollector(read_end_profile=PROFILE, trim_adapters=True, soft_clips="raw")
 
 
 @pytest.mark.parametrize('reverse', [False, True])
@@ -266,7 +266,7 @@ def test_dense_and_bounded_reconstruction_apply_the_same_internal_policy(tmp_pat
     scenario = Scenario()
     profile = ReadEndProfile('simulated-join-motif', adapters=(Adapter(
         'synthetic', scenario.sequence[235:265], placement='internal', role='linker'),))
-    policy = ReadCollector(read_end_profile=profile, trim_adapters=True, soft_clip_policy="all")
+    policy = ReadCollector(read_end_profile=profile, trim_adapters=True, soft_clips="raw")
     bam_path = write_bam(tmp_path / 'original.bam', scenario.reads())
     bounded = scenario.run(bam_path, read_collector=policy)
     dense = scenario.run(bam_path, read_collector=policy, dense_support=True)

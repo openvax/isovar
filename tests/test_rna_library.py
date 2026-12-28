@@ -153,7 +153,7 @@ def test_collector_policy_is_checked_and_public_snapshots_cannot_mutate_counts(t
         assert index.statistics['records_scanned'] == 7
         index.validate_eligibility(collector)
         # Assembly/read-end choices are separate from original-record eligibility.
-        collector.soft_clip_policy = "all"
+        collector.soft_clips = "raw"
         index.validate_eligibility(collector)
         collector.min_mapping_quality += 1
         with pytest.raises(ValueError, match='eligibility differs'):

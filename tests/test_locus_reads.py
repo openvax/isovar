@@ -47,7 +47,7 @@ def test_soft_clip_policy_preserves_large_cigar_indels(compact, soft_clips, inse
         seq="TT" + "ACCA" + allele + "CGGT" + "AA",
         cigar="2S4M128%s4M2S" % ("I" if insertion else "D"), mapq=60)
     bam = MockAlignmentFile(["1"], [read])
-    collector = ReadCollector(soft_clip_policy="all" if soft_clips else "none")
+    collector = ReadCollector(soft_clips="raw" if soft_clips else "none")
     locus, = collector.collect_locus_reads_with_optional_compaction(
         bam, "1", 4, 4 if insertion else 132, compact=compact)
     assert locus.sequence[locus.read_base0_start_inclusive:locus.read_base0_end_exclusive] == allele
@@ -57,7 +57,7 @@ def test_soft_clip_policy_preserves_large_cigar_indels(compact, soft_clips, inse
 @pytest.mark.parametrize("soft_clips", [False, True])
 def test_soft_clips_do_not_supply_an_unaligned_insertion_anchor(soft_clips):
     read = make_pysam_read(seq="ACCA" + "GT" * 64, cigar="4M128S", mapq=60)
-    collector = ReadCollector(soft_clip_policy="all" if soft_clips else "none")
+    collector = ReadCollector(soft_clips="raw" if soft_clips else "none")
     # No mapped base after the insertion: the clipped allele is not recovered.
     locus, = collector.get_locus_reads(MockAlignmentFile(["1"], [read]), "1", 4, 4)
     assert locus.read_base0_start_inclusive is locus.read_base0_end_exclusive is None
@@ -338,7 +338,7 @@ def test_missing_base_qualities_preserve_sequence_alignment_and_explicit_unknown
     read = make_pysam_read("AACCGTGA", "1S6M1S", mapq=30)
     read.query_qualities = None
     bam = MockAlignmentFile(["1"], [read])
-    collector = ReadCollector(soft_clip_policy="all" if soft_clips else "none")
+    collector = ReadCollector(soft_clips="raw" if soft_clips else "none")
     locus, = collector.collect_locus_reads_with_optional_compaction(bam, "1", 2, 3, compact=compact)
     assert locus.sequence == ("AACCGTGA" if soft_clips else "ACCGTG")
     assert list(locus.quality_scores) == [None] * len(locus.sequence)

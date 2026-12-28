@@ -27,19 +27,25 @@ def test_extend_parser():
     assert args.bam == "xyz.bam"
 
 
-def test_soft_clip_policy_default_rescue():
+def test_soft_clips_default_auto():
     parser = make_rna_reads_arg_parser()
     args = parser.parse_args(["--vcf", "x.vcf", "--bam", "x.bam"])
     rc = read_collector_from_args(args)
-    assert rc.soft_clip_policy == "rescue"
+    assert rc.soft_clips == "auto"
+    assert rc.trim_adapters is True
+    assert rc.trim_poly_a is True
 
 
-def test_soft_clip_policy_cli_overrides():
+def test_soft_clips_and_trimming_cli_overrides():
     parser = make_rna_reads_arg_parser()
-    for policy in ("all", "none", "rescue"):
+    for mode in ("auto", "none", "raw"):
         args = parser.parse_args([
             "--vcf", "x.vcf",
             "--bam", "x.bam",
-            "--soft-clip-policy", policy])
+            "--soft-clips", mode,
+            "--no-trim-adapters",
+            "--no-trim-poly-a"])
         rc = read_collector_from_args(args)
-        assert rc.soft_clip_policy == policy
+        assert rc.soft_clips == mode
+        assert rc.trim_adapters is False
+        assert rc.trim_poly_a is False

@@ -188,7 +188,7 @@ def _record_placements(read, view, intern):
     return placements, kinds
 
 
-def _single_record_geometry(read, view, clip_policy, intern):
+def _single_record_geometry(read, view, clip_mode, intern):
     """Construct single-record geometry by CIGAR runs without per-base dictionaries."""
     blocks = list(_aligned_blocks(read))
     visible = [(max(q, view.start), min(q + n, view.end), r - q)
@@ -196,9 +196,9 @@ def _single_record_geometry(read, view, clip_policy, intern):
     if not visible:
         return None
     aligned_start, aligned_end = visible[0][0], visible[-1][1]
-    if clip_policy == "all":
+    if clip_mode == "raw":
         first, last = view.start, view.end
-    elif clip_policy == "rescue":
+    elif clip_mode == "auto":
         first = view.start if (aligned_start - view.start) >= MIN_CLIP_CONSENSUS_BASES else aligned_start
         last = view.end if (view.end - aligned_end) >= MIN_CLIP_CONSENSUS_BASES else aligned_end
     else:
@@ -289,8 +289,31 @@ class _SegmentPath(NamedTuple):
 
 
 def admits_soft_clips(collector) -> bool:
-    """Whether ``collector`` admits terminal soft-clipped bases (``"rescue"`` or ``"all"``)."""
-    return collector.soft_clip_policy != "none"
+    """Whether ``collector`` admits terminal soft-clipped bases (``"auto"`` or ``"raw"``)."""
+    return collector.soft_clips != "none"
+
+
+def _alignment_view(read, collector) -> ReadSequenceView:
+    """Build a full ``ReadSequenceView`` when enabled, or a lightweight raw view."""
+    if collector.sequence_views_enabled:
+        return collector.read_sequence_view(read)
+    sequence = read.query_sequence
+    if sequence is None:
+        raise ValueError("Cannot annotate unavailable SEQ")
+    cigar = read.cigartuples or ()
+    hard_clips = (
+        cigar[0][1] if cigar and cigar[0][0] == 5 else 0,
+        cigar[-1][1] if cigar and cigar[-1][0] == 5 else 0,
+    )
+    qualities = None if read.query_qualities is None else tuple(read.query_qualities)
+    return ReadSequenceView(
+        sequence,
+        qualities,
+        0,
+        len(sequence),
+        reverse=read.is_reverse,
+        hard_clips=hard_clips,
+    )
 
 
 def _segment_path(records, collector, intern, cache=None, views=None):
@@ -300,9 +323,9 @@ def _segment_path(records, collector, intern, cache=None, views=None):
     base's quality is the lowest any record reports, or a rejection reason.
     """
     if views is None:
-        views = [collector.read_sequence_view(read) for read in records]
-    clip_policy = collector.soft_clip_policy
-    key = (clip_policy, tuple(
+        views = [_alignment_view(read, collector) for read in records]
+    clip_mode = collector.soft_clips
+    key = (clip_mode, tuple(
         (read.reference_name, read.reference_start, read.is_reverse, read.cigarstring,
          view.sequence if len(records) > 1 else None,
          view.sequenced_interval(0, len(view.sequence))) for read, view in zip(records, views)))
@@ -311,7 +334,7 @@ def _segment_path(records, collector, intern, cache=None, views=None):
         start, end = view.sequenced_interval(0, len(view.sequence))
         geometry = cache.get(key) if cache is not None else None
         if geometry is None:
-            built = _single_record_geometry(read, view, clip_policy, intern)
+            built = _single_record_geometry(read, view, clip_mode, intern)
             if built is None:
                 return 'no_unique_placement'
             geometry = (None, *built)
@@ -366,9 +389,9 @@ def _segment_path(records, collector, intern, cache=None, views=None):
     if not unique:
         return "no_unique_placement"
     placed_lo, placed_hi = min(unique), max(unique) + 1
-    if clip_policy == "all":
+    if clip_mode == "raw":
         lo, hi = min(bases), max(bases) + 1
-    elif clip_policy == "rescue":
+    elif clip_mode == "auto":
         raw_lo, raw_hi = min(bases), max(bases) + 1
         lo = raw_lo if (placed_lo - raw_lo) >= MIN_CLIP_CONSENSUS_BASES else placed_lo
         hi = raw_hi if (raw_hi - placed_hi) >= MIN_CLIP_CONSENSUS_BASES else placed_hi
@@ -479,9 +502,10 @@ def build_segment_observations(
         do not supply sequence. Conflicting placements remain alternatives.
     collector : ReadCollector
         Explicit read/end policy, applied to original alignments. Under
-        ``soft_clip_policy == "rescue"``, terminal soft clips are retained
-        after stripping technical adapters, poly(A/T) tails, and low-quality
-        overhangs; ``"all"`` keeps raw clips verbatim; ``"none"`` excludes them.
+        ``soft_clips == "auto"``, terminal soft clips are retained after
+        enabled adapter/poly(A/T)/low-quality screening and short-stub trimming;
+        ``"raw"`` keeps terminal clips without length/low-Q gating (still
+        applying enabled adapter/poly(A/T) trimming); ``"none"`` excludes clips.
     reasons : mutable counter
         Receives explicit rejection/limitation counts; not RNA-support counts.
     intern : mutable mapping
@@ -496,12 +520,20 @@ def build_segment_observations(
         Both views have the same original segment identity; technical barriers
         produce separate eligible intervals, never synthetic spanning reads.
     """
-    screen_clips = collector.soft_clip_policy == "rescue"
+    clip_mode = collector.soft_clips
+    screen_clips = (
+        clip_mode == "auto"
+        or (
+            clip_mode == "raw"
+            and collector.read_end_profile is None
+            and (collector.trim_adapters or collector.trim_poly_a)
+        )
+    )
     observations = []
     for members in _segment_groupings(sorted(records, key=sam_record_id), reasons):
         if len(records) > 1 and len(members) == 1 and members[0].has_tag("SA"):
             reasons["SA_declared_piece_not_linked"] += 1
-        views = [collector.read_sequence_view(read) for read in members]
+        views = [_alignment_view(read, collector) for read in members]
         if screen_clips:
             for i, (read, view) in enumerate(zip(members, views)):
                 lo, hi = collector.screened_query_bounds(read)
@@ -614,6 +646,7 @@ def alignment_gaps(read, collector=None):
     """
     gaps, last, previous_query = [], None, None
     view = (collector.read_sequence_view(read) if collector is not None
+            and collector.sequence_views_enabled
             and (collector.trim_adapters or collector.trim_poly_a) else None)
     for q, r, n, gap, inserted in _aligned_blocks(read):
         eligible = view is None or (previous_query is not None and view.contains_usable_interval(previous_query, q + 1))
@@ -642,6 +675,7 @@ def alignment_insertions(read, collector=None):
     """
     insertions, last, previous_query = [], None, None
     view = (collector.read_sequence_view(read) if collector is not None
+            and collector.sequence_views_enabled
             and (collector.trim_adapters or collector.trim_poly_a) else None)
     for q, r, n, gap, inserted in _aligned_blocks(read):
         eligible = view is None or (previous_query is not None and view.contains_usable_interval(previous_query, q + 1))

@@ -53,12 +53,13 @@ from .read_end_profiles import (
 )
 from .read_identity import read_group as pysam_read_group, segment_identity
 
-ADAPTER_CATALOGUE_VERSION = "1.0"
-ADAPTER_INFERENCE_METHOD_VERSION = "1.0"
+ADAPTER_CATALOGUE_VERSION = "1.1"
+ADAPTER_INFERENCE_METHOD_VERSION = "1.1"
 
 _ILLUMINA_DOC = "Illumina Adapter Sequences Document #1000000002694"
 _TENX_DOC = "10x Genomics Chromium & Clontech SMARTer technical documentation"
 _ONT_DOC = "Oxford Nanopore Technologies Dorado cDNA primer profiles"
+_ONT_LIGATION_DOC = "Oxford Nanopore Technologies Ligation Sequencing Kit (LSK109/LSK110/LSK114/PCS109)"
 _PACBIO_DOC = "PacBio Iso-Seq / Kinnex Clontech primer documentation"
 
 BUILTIN_ADAPTER_CATALOGUE: tuple[Adapter, ...] = (
@@ -141,6 +142,16 @@ BUILTIN_ADAPTER_CATALOGUE: tuple[Adapter, ...] = (
         max_error_rate=0.20,
         role="primer",
         source=_ONT_DOC,
+    ),
+    Adapter(
+        name="ont_ligation_5p",
+        sequence="TGTACTTCGTTCAGTTACGTATTGCT",
+        end="left",
+        mate=0,
+        min_overlap=12,
+        max_error_rate=0.15,
+        role="adapter",
+        source=_ONT_LIGATION_DOC,
     ),
     Adapter(
         name="pacbio_isoseq_5p",
@@ -392,6 +403,7 @@ def sample_reads_for_adapter_inference(
     max_reads: int = 400,
     max_inspected_records: int = 4000,
     regions: Sequence[str] | None = None,
+    reference_filename: str | os.PathLike[str] | None = None,
 ) -> tuple[list[SampledRead], str, int, int]:
     """Sample a bounded, spatially stratified set of reads from a BAM/CRAM.
 
@@ -401,8 +413,40 @@ def sample_reads_for_adapter_inference(
     if max_reads < 1 or max_inspected_records < 1:
         raise ValueError("max_reads and max_inspected_records must be positive integers")
 
+    libraries = getattr(alignment_file, "libraries", None)
+    if libraries is not None and not isinstance(alignment_file, (str, os.PathLike)):
+        libs = list(libraries)
+        if not libs:
+            return [], "pooled_empty", 0, 0
+        per_lib_reads = max(1, math.ceil(max_reads / len(libs)))
+        per_lib_inspected = max(1, math.ceil(max_inspected_records / len(libs)))
+        all_sampled: list[SampledRead] = []
+        total_inspected = 0
+        max_contigs = 0
+        for _lib_id, lib_bam in libs:
+            sub_reads, _sub_scope, sub_insp, sub_contigs = sample_reads_for_adapter_inference(
+                lib_bam,
+                max_reads=per_lib_reads,
+                max_inspected_records=per_lib_inspected,
+                regions=regions,
+                reference_filename=reference_filename,
+            )
+            all_sampled.extend(sub_reads)
+            total_inspected += sub_insp
+            max_contigs = max(max_contigs, sub_contigs)
+        return all_sampled[:max_reads], "pooled_libraries", total_inspected, max_contigs
+
     owns_handle = isinstance(alignment_file, (str, os.PathLike))
-    bam = pysam.AlignmentFile(os.fspath(alignment_file)) if owns_handle else alignment_file
+    if owns_handle:
+        from .alignment_open import open_alignment_file
+
+        bam = open_alignment_file(
+            os.fspath(alignment_file),
+            reference_filename=None if reference_filename is None else os.fspath(reference_filename),
+            alignment_file_cls=pysam.AlignmentFile,
+        )
+    else:
+        bam = alignment_file
     try:
         sampled: list[SampledRead] = []
         seen_segments: set[Any] = set()
@@ -537,17 +581,48 @@ def _hit_is_aligned_only(read: SampledRead, hit_start: int, hit_end: int) -> boo
 
 
 def _is_low_complexity_or_polya(seq: str) -> bool:
-    """Reject homopolymer poly-A/T tails and simple dinucleotide repeats as novel adapters."""
-    if not seq:
+    """Reject homopolymers, 2-base-dominated runs, and short tandem repeats."""
+    n = len(seq)
+    if not n:
         return True
     counts = Counter(seq)
-    if counts.most_common(1)[0][1] / len(seq) >= 0.70:
+    most = counts.most_common(2)
+    if most[0][1] / n >= 0.70:
         return True
-    if len(seq) >= 8:
-        di = Counter(seq[i : i + 2] for i in range(0, len(seq) - 1, 2))
-        if di.most_common(1)[0][1] / max(1, len(seq) // 2) >= 0.75:
-            return True
+    if len(most) == 2 and (most[0][1] + most[1][1]) / n >= 0.85:
+        return True
+    # Reject short tandem repeats (period 1..7, e.g. dinucleotide, trinucleotide, or 7-mer repeats).
+    max_period = min(7, n // 2)
+    for period in range(2, max_period + 1):
+        comparable = n - period
+        if comparable >= period:
+            matches = sum(seq[i] == seq[i - period] for i in range(period, n))
+            if matches / comparable >= 0.75:
+                return True
     return False
+
+
+def _explained_by_known_sequences(motif: str, known_sequences: set[str], min_piece: int = 8) -> bool:
+    """Return True if >= 70% of ``motif`` is covered by known adapters (e.g. stacked adapter junctions)."""
+    if not known_sequences or not motif:
+        return False
+    if any(motif in known or known in motif for known in known_sequences):
+        return True
+    n = len(motif)
+    covered = [False] * n
+    for known in known_sequences:
+        if len(known) < min_piece:
+            continue
+        for start in range(0, n - min_piece + 1):
+            if motif[start : start + min_piece] not in known:
+                continue
+            # Extend right while substring remains in known.
+            end = start + min_piece
+            while end < n and motif[start : end + 1] in known:
+                end += 1
+            for idx in range(start, end):
+                covered[idx] = True
+    return sum(covered) / n >= 0.70
 
 
 def _discover_novel_terminal_motifs(
@@ -633,7 +708,9 @@ def _discover_novel_terminal_motifs(
                     break
                 consensus.insert(0, base)
             motif = "".join(consensus)
-            if _is_low_complexity_or_polya(motif):
+            if _is_low_complexity_or_polya(motif) or _explained_by_known_sequences(
+                motif, matched_sequences
+            ):
                 continue
 
             # Validate on held-out split across diverse biological inserts.
@@ -750,7 +827,7 @@ def infer_adapter_profiles_from_reads(
         discovery = greads[0::2]
         heldout = greads[1::2]
         evidence_rows: list[AdapterCandidateEvidence] = []
-        passing_by_end: dict[str, list[AdapterCandidateEvidence]] = defaultdict(list)
+        passing_by_end_role: dict[tuple[str, str], list[AdapterCandidateEvidence]] = defaultdict(list)
 
         for adapter in catalogue:
             if adapter.mate != 0 and mate != 0 and adapter.mate != mate:
@@ -838,11 +915,11 @@ def infer_adapter_profiles_from_reads(
             if best_row is not None:
                 evidence_rows.append(best_row)
                 if best_row.accepted:
-                    passing_by_end[adapter.end].append(best_row)
+                    passing_by_end_role[(adapter.end, adapter.role)].append(best_row)
 
         selected: list[Adapter] = []
         tied_names: list[str] = []
-        for end, passing in sorted(passing_by_end.items()):
+        for (_end, _role), passing in sorted(passing_by_end_role.items()):
             # Deduplicate identical sequences (e.g., TruSeq R1 vs TruSeq Universal).
             by_seq: dict[str, AdapterCandidateEvidence] = {}
             for cand in passing:
@@ -968,6 +1045,7 @@ def infer_adapter_profiles_from_alignment(
     max_reads: int = 400,
     max_inspected_records: int = 4000,
     regions: Sequence[str] | None = None,
+    reference_filename: str | os.PathLike[str] | None = None,
     **inference_kwargs,
 ) -> AdapterInferenceReport:
     """Sample a bounded subset of reads from ``alignment_file`` and infer adapter profiles."""
@@ -976,6 +1054,7 @@ def infer_adapter_profiles_from_alignment(
         max_reads=max_reads,
         max_inspected_records=max_inspected_records,
         regions=regions,
+        reference_filename=reference_filename,
     )
     return infer_adapter_profiles_from_reads(
         sampled,

@@ -285,7 +285,7 @@ def _validate_sv_rna_inputs(config: _SvConfig) -> _SvConfig:
     collector = ReadCollector() if config.read_collector is None else config.read_collector
     if config.exon_anchored_clips and (
             not references or not admits_soft_clips(collector)):
-        raise ValueError("Exon-anchored clips require reference models and soft_clip_policy 'rescue' or 'all'")
+        raise ValueError("Exon-anchored clips require reference models and soft_clips 'auto' or 'raw'")
     return replace(
         config,
         peptide_lengths=lengths,
@@ -923,7 +923,7 @@ def reconstruct_sv_rna(bam, *, event_id, reference_name, donor, acceptor, region
     exon_anchored_clips : bool
         Also seed paths from terminal soft clips on versioned reference exons
         and extend them through exact sequence-only overlaps. Requires supplied
-        reference models and ``soft_clip_policy`` of ``"rescue"`` or ``"all"``. This exploratory mode
+        reference models and ``soft_clips`` of ``"auto"`` or ``"raw"``. This exploratory mode
         can find mature junctions away from DNA breakpoints; a bridge alone
         does not establish event causation or a resolved isoform.
     breakpoint_window : int
@@ -988,6 +988,8 @@ def reconstruct_sv_rna(bam, *, event_id, reference_name, donor, acceptor, region
         examples from discovery, separate from single-observation counts.
         This is not the validated supplied-fusion result consumed by Vaxrank.
     """
+    if read_collector is not None and read_collector.read_end_profile == "auto":
+        read_collector = read_collector.resolve_for_alignment(bam)
     config = _validate_sv_rna_inputs(_SvConfig(
         event_id=event_id, reference_name=reference_name, donor=donor, acceptor=acceptor,
         regions=regions, references=references, sample_id=sample_id, source=source,

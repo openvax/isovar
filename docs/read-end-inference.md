@@ -35,21 +35,23 @@ results or quantify existing transcripts do not recollect reads. For example:
 ```sh
 isovar run --vcf variants.vcf --bam rna.bam --output results.csv \
     --read-end-profile library.json --trim-adapters --trim-poly-a \
-    --soft-clip-policy all
+    --soft-clips raw
 ```
 
 | Option | Effect |
 |---|---|
-| `--infer-read-ends` | Annotate candidate adapter and poly-A/T ends without a profile; nothing is trimmed |
-| `--read-end-profile FILE.json` | Use this library's adapters; also turns on annotation |
-| `--trim-adapters` | Trim eligible terminal adapters and apply internal-motif barriers; needs an explicit profile |
-| `--trim-poly-a` | Trim candidate poly-A/T tails from terminal soft clips; turns on annotation |
+| `--infer-read-ends` | Annotate candidate adapter and poly-A/T ends on `ReadSequenceView` |
+| `--read-end-profile FILE.json \| auto` | Use this library's explicit adapters (and internal motifs), or `auto` for bounded held-out adapter inference from the alignment file; also turns on annotation |
+| `--trim-adapters` / `--no-trim-adapters` | Trim known adapters from terminal soft clips (default on), plus configured kit/internal motifs when `--read-end-profile` is supplied |
+| `--trim-poly-a` / `--no-trim-poly-a` | Trim poly-A/T tails from terminal soft clips (default on; preserves aligned bases) |
 
-For variant reconstruction, keep the default `--soft-clip-policy rescue`
-to rescue biological soft clips while stripping candidate technical tails from
-clip rescue and SV assembly. `--soft-clip-policy all` admits all clips
-remaining after any explicit trimming. Use `--soft-clip-policy none` to
-exclude clips.
+For variant reconstruction, keep the default `--soft-clips auto` (with
+`--trim-adapters` and `--trim-poly-a` on) to use biological soft clips while
+excluding technical tails, singleton junk, and short (<6 bp) terminal overhangs.
+`--soft-clips raw` keeps terminal soft clips without consensus/length/low-Q
+gating (still respecting `--trim-adapters` / `--trim-poly-a`; pair with
+`--no-trim-adapters --no-trim-poly-a` for completely untouched clips). Use
+`--soft-clips none` for strictly aligned bases only.
 
 ## The profile
 
@@ -117,7 +119,7 @@ profile = ReadEndProfile(
     name="explicit-library", version="1",
     adapters=(Adapter("R2", "AGATCGGAAGAGCGTCGTGTAGGGAAAGAGTGT", mate=2),))
 collector = ReadCollector(
-    soft_clip_policy="all", read_end_profile=profile,
+    soft_clips="raw", read_end_profile=profile,
     trim_adapters=True, trim_poly_a=True)
 view = collector.read_sequence_view(pysam_read)
 print(view.annotations, view.sequence)
@@ -174,7 +176,7 @@ profile = ReadEndProfile(
     adapters=(Adapter("linker-A", sequence=actual_linker_sequence,
                       role="linker", placement="internal", source=sequence_source),))
 collector = ReadCollector(read_end_profile=profile, trim_adapters=True,
-                          soft_clip_policy="all")
+                          soft_clips="raw")
 view = collector.read_sequence_view(original_read)
 pieces = [view.original_sequence[start:end] for start, end in view.usable_intervals]
 # Keep pieces separate. Joining this list would fabricate a biological junction.

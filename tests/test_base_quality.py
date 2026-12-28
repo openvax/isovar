@@ -70,7 +70,7 @@ def test_trimming_preserves_full_vector_and_original_coordinates():
     assert footprint.query_interval == footprint.canonical_query_interval == (3, 4)
     assert footprint.quality_indices == (3,) and footprint.quality_scores == (3,)
     _, with_clips = observation("NTACGTAN", "2S4M2S", 1, 2, qualities=tuple(range(8)),
-                               soft_clip_policy="all")
+                               soft_clips="raw")
     assert with_clips.sequence == "TACGTA" and with_clips.quality_scores == (1, 2, 3, 4, 5, 6)
     assert with_clips.source_allele_qualities == read.source_allele_qualities
 

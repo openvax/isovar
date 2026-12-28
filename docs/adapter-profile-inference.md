@@ -7,9 +7,11 @@ existing CIGAR-safe read-end matcher (`read-end-inference.md`).
 
 ## Design principles
 
-- **Opt-in and separate from trimming.** Defaults stay off. Inference produces
-  a `ReadEndProfile` and a structured `AdapterInferenceReport`; enabling
-  trimming still requires explicit `--trim-adapters` / `trim_adapters=True`.
+- **Opt-in profile inference, orthogonal trimming.** Profile inference is off
+  by default and produces a validated `ReadEndProfile` and
+  `AdapterInferenceReport`. Adapter trimming (`--trim-adapters` /
+  `--no-trim-adapters`, default on) is controlled independently, and novel
+  unvalidated motifs are never added to active trimming profiles.
 - **Bounded, spatially stratified sampling.** For indexed BAM/CRAM inputs,
   `sample_reads_for_adapter_inference` spreads a bounded quota (default
   `max_reads=400`, `max_inspected_records=4000`) across mapped contigs rather
@@ -33,14 +35,25 @@ existing CIGAR-safe read-end matcher (`read-end-inference.md`).
 
 ## Python API
 
+Pass `read_end_profile="auto"` directly to `ReadCollector` (resolved once per
+BAM/CRAM in `run_isovar`, `read_evidence_for_variant`, `read_evidence_generator`,
+`reconstruct_sv_rna`, or explicitly via `collector.resolve_for_alignment(bam)`),
+or inspect the full `AdapterInferenceReport` directly:
+
 ```python
 from isovar import ReadCollector, infer_adapter_profiles_from_alignment
 
+# Automatic per-BAM resolution inside ReadCollector / run_isovar:
+collector = ReadCollector(read_end_profile="auto")
+resolved = collector.resolve_for_alignment("tumor_rna.bam")
+print(resolved.adapter_inference_report)
+
+# Or run inference directly for annotation-only inspection:
 report = infer_adapter_profiles_from_alignment("tumor_rna.bam")
 collector = ReadCollector(
     read_end_profile=report.read_end_profile,
     infer_read_ends=True,
-    trim_adapters=False,  # opt-in separately if desired
+    trim_adapters=False,
 )
 ```
 
@@ -48,5 +61,5 @@ collector = ReadCollector(
 
 ```sh
 isovar run --vcf somatic.vcf --bam tumor_rna.bam \
-    --infer-adapter-profile --output results.csv
+    --read-end-profile auto --output results.csv
 ```

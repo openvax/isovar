@@ -293,9 +293,9 @@ def test_splice_verified_soft_clip_rescue_right_and_overaligned(tmp_path):
         assert locus_reads["r_over1"].sequence == alt_exon1 + clip_good
         assert locus_reads["r_over1"].reference_positions[-24:] == list(range(500, 524))
 
-        # Disabling rescue restores strict clip exclusion and records setting
-        rc_off = ReadCollector(rescue_annotated_splice_clips=False)
-        assert rc_off.collection_parameters()["rescue_annotated_splice_clips"] is False
+        # soft_clips="none" strictly excludes all soft clips including annotated splice clips
+        rc_off = ReadCollector(soft_clips="none")
+        assert rc_off.collection_parameters()["soft_clips"] == "none"
         ev_off = rc_off.read_evidence_for_variant(wrapped_variant, bam)
         off_by_name = {r.name: r for r in ev_off.alt_reads}
         assert off_by_name["r_exact"].suffix == "C" * 14

@@ -192,7 +192,7 @@ def test_colo829_kinnex_keeps_four_original_witnesses_without_assigning_frame(tm
                                  genome=87, convert_ucsc_contig_names=True)
     with pysam.AlignmentFile(source, index_filename=index) as bam:
         result = reconstruct_cpx_rna(
-            bam, variant, read_collector=ReadCollector(soft_clip_policy="all"),
+            bam, variant, read_collector=ReadCollector(soft_clips="raw"),
             record_id="COLO829_SOMATIC_SV3_DEL", sample_id="COLO829", source="SMAFI23EHXSO")
     path, = result["paths"]
     assert {name.split("/")[1] for _, name in path["spanning_fragment_ids"]} == {
@@ -207,7 +207,7 @@ def test_colo829_kinnex_keeps_four_original_witnesses_without_assigning_frame(tm
         check = assess_sv_rna_junction(
             result, bam, models, source="regional", path_id=path["path_id"], junction_index=1,
             query_interval=(0, 55), budget=SVSearchBudget(flank=1000, max_scanned_records=5000),
-            read_collector=ReadCollector(soft_clip_policy="all"))
+            read_collector=ReadCollector(soft_clips="raw"))
     assert check["source"] == "regional" and check["path_source"] == "SMAFI23EHXSO"
     assert check["reference_match_ids"] == []
     assert check["clipped_fragments"] == 4 and check["quality_clipped_fragments"] == 3
@@ -225,7 +225,7 @@ def test_kinnex_adaptive_sv3_one_scan_per_original_record(tmp_path):
                                  genome=87, convert_ucsc_contig_names=True)
     with pysam.AlignmentFile(source, index_filename=index) as bam:
         traced = RecordingBam(bam)
-        result = reconstruct_cpx_rna(traced, variant, read_collector=ReadCollector(soft_clip_policy="all"),
+        result = reconstruct_cpx_rna(traced, variant, read_collector=ReadCollector(soft_clips="raw"),
                                      max_scanned_records=5, max_read_groups=5, max_query_bases=19034)
     assert result["search_status"] == "complete"
     assert result["acquisition"]["queries"] > 1
@@ -313,7 +313,7 @@ def test_kinnex_direct_path_survives_budget_without_a_complete_match_table(tmp_p
                                  genome=87, convert_ucsc_contig_names=True)
     with pysam.AlignmentFile(source, index_filename=index) as bam:
         result = reconstruct_cpx_rna(
-            bam, variant, read_collector=ReadCollector(soft_clip_policy="all"),
+            bam, variant, read_collector=ReadCollector(soft_clips="raw"),
             max_paths=1, max_query_bases=16749, max_path_matches=100)
     assert result["search_status"] == "unassessed" and result["status"] == "flanks_connected"
     assert set(result["limitations"]) == {"query_base_limit", "path_matches_unassessed"}

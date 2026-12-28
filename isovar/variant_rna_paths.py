@@ -256,6 +256,7 @@ def reconstruct_variant_rna_paths(
     if len({r.transcript_id for r in references}) != len(references):
         raise ValueError("Transcript IDs must be unique")
     collector = read_collector or variant_path_read_collector()
+    collector = collector.resolve_for_alignment(bam)
     contig, resolved, search, diagnostics = _resolved_context(
         bam, variant, reference_name, references, regions, flank, collector.match_mitochondrion_by_length)
     models = tuple(TranscriptPathModel(reference) for reference in resolved)

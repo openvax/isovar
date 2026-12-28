@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pysam
 import pytest
 
-from isovar import ReadCollector, SOFT_CLIP_POLICIES, screen_terminal_soft_clip
+from isovar import ReadCollector, SOFT_CLIP_MODES, screen_terminal_soft_clip
 from isovar.cli.isovar_main import make_parser
 from isovar.cli.rna_args import read_collector_from_args
 from isovar.soft_clip_screening import (
@@ -179,14 +179,14 @@ def test_one_sided_soft_clip_rescues_large_insertion_and_complex_delins(tmp_path
     )
 
     with pysam.AlignmentFile(bam_path, "rb") as bam:
-        # Default rescue policy rescues BOTH one-sided clipped alt reads and rejects the adapter clip
-        ev_rescue = ReadCollector().read_evidence_for_variant(variant, bam)
-        assert {r.name for r in ev_rescue.alt_reads} == {"r_right_clip", "r_left_clip"}
-        assert {r.name for r in ev_rescue.ref_reads} == {"r_ref"}
-        assert all(r.allele == large_ins for r in ev_rescue.alt_reads)
+        # Default auto soft_clips rescues BOTH one-sided clipped alt reads and rejects the adapter clip
+        ev_auto = ReadCollector().read_evidence_for_variant(variant, bam)
+        assert {r.name for r in ev_auto.alt_reads} == {"r_right_clip", "r_left_clip"}
+        assert {r.name for r in ev_auto.ref_reads} == {"r_ref"}
+        assert all(r.allele == large_ins for r in ev_auto.alt_reads)
 
-        # Strict none policy misses both one-sided clipped alt reads
-        ev_none = ReadCollector(soft_clip_policy="none").read_evidence_for_variant(variant, bam)
+        # Strict none mode misses both one-sided clipped alt reads
+        ev_none = ReadCollector(soft_clips="none").read_evidence_for_variant(variant, bam)
         assert ev_none.alt_reads == []
         assert {r.name for r in ev_none.ref_reads} == {"r_ref"}
 
@@ -295,41 +295,106 @@ def test_anchor_locked_consensus_and_sa_split_clips_vs_singletons_and_adapters(t
         assert len(reads["sa_singleton"].suffix) == 19  # singleton SA artifact dropped
 
 
-def test_soft_clip_policy_api_and_cli_options():
-    assert SOFT_CLIP_POLICIES == ("rescue", "all", "none")
+def test_soft_clips_and_trimming_api_and_cli_options(tmp_path):
+    assert SOFT_CLIP_MODES == ("auto", "none", "raw")
     rc_default = ReadCollector()
-    assert rc_default.soft_clip_policy == "rescue"
+    assert rc_default.soft_clips == "auto"
+    assert rc_default.trim_adapters is True
+    assert rc_default.trim_poly_a is True
     assert not hasattr(rc_default, "use_soft_clipped_bases")
-    assert rc_default.collection_parameters()["soft_clip_policy"] == "rescue"
-    assert "use_soft_clipped_bases" not in rc_default.collection_parameters()
+    assert not hasattr(rc_default, "soft_clip_policy")
+    assert not hasattr(rc_default, "rescue_annotated_splice_clips")
+    params = rc_default.collection_parameters()
+    assert params["soft_clips"] == "auto"
+    assert params["trim_adapters"] is True
+    assert params["trim_poly_a"] is True
+    assert "use_soft_clipped_bases" not in params
+    assert "soft_clip_policy" not in params
 
-    rc_none = ReadCollector(soft_clip_policy="none")
-    assert rc_none.soft_clip_policy == "none"
-    assert rc_none.collection_parameters()["soft_clip_policy"] == "none"
+    rc_none = ReadCollector(soft_clips="none")
+    assert rc_none.soft_clips == "none"
+    assert rc_none.collection_parameters()["soft_clips"] == "none"
 
-    rc_all = ReadCollector(soft_clip_policy="all")
-    assert rc_all.soft_clip_policy == "all"
-    assert rc_all.collection_parameters()["soft_clip_policy"] == "all"
+    rc_raw = ReadCollector(soft_clips="raw", trim_adapters=False, trim_poly_a=False)
+    assert rc_raw.soft_clips == "raw"
+    assert rc_raw.trim_adapters is False
+    assert rc_raw.trim_poly_a is False
+    assert rc_raw.collection_parameters()["soft_clips"] == "raw"
 
     with pytest.raises(TypeError):
         ReadCollector(use_soft_clipped_bases=True)
-    with pytest.raises(ValueError, match="Unsupported soft_clip_policy"):
-        ReadCollector(soft_clip_policy="invalid")
-    with pytest.raises(ValueError, match="Unsupported soft_clip_policy"):
-        ReadCollector(soft_clip_policy="screened")
+    with pytest.raises(TypeError):
+        ReadCollector(soft_clip_policy="rescue")
+    with pytest.raises(TypeError):
+        ReadCollector(rescue_annotated_splice_clips=False)
+    with pytest.raises(ValueError, match="Unsupported soft_clips"):
+        ReadCollector(soft_clips="invalid")
+    with pytest.raises(ValueError, match="Unsupported soft_clips"):
+        ReadCollector(soft_clips="rescue")
+
+    # Orthogonal behavior: raw + default trimming strips TruSeq adapters and poly-A while
+    # keeping singleton / short biological clips; raw + trim_adapters=False + trim_poly_a=False
+    # keeps completely untouched clips verbatim.
+    exon = "ACGTACGTAC" + "G" + "TGCATGCATGCATGCATGC"
+    truseq = "AGATCGGAAGAGCACACGTCTGAACTCC"
+    poly_a = "A" * 18
+    short_stub = "CTAG"
+    variant = _fake_variant("chr1", 1011, "A", "G")
+    bam_path = _write_indexed_bam(
+        tmp_path / "orthogonal.bam",
+        [
+            {"name": "r_adap", "ref_start": 1000, "cigar": f"30M{len(truseq)}S", "seq": exon + truseq},
+            {"name": "r_polya", "ref_start": 1000, "cigar": f"30M{len(poly_a)}S", "seq": exon + poly_a},
+            {"name": "r_stub", "ref_start": 1000, "cigar": f"30M{len(short_stub)}S", "seq": exon + short_stub},
+        ],
+    )
+    with pysam.AlignmentFile(bam_path, "rb") as bam:
+        raw_trimmed = {
+            r.name: r
+            for r in ReadCollector(soft_clips="raw").allele_reads_overlapping_variant(variant, bam)
+        }
+        assert len(raw_trimmed["r_adap"].suffix) == 19
+        assert len(raw_trimmed["r_polya"].suffix) == 19
+        assert raw_trimmed["r_stub"].suffix.endswith(short_stub)
+
+        raw_untouched = {
+            r.name: r
+            for r in ReadCollector(
+                soft_clips="raw", trim_adapters=False, trim_poly_a=False
+            ).allele_reads_overlapping_variant(variant, bam)
+        }
+        assert raw_untouched["r_adap"].suffix.endswith(truseq)
+        assert raw_untouched["r_polya"].suffix.endswith(poly_a)
+        assert raw_untouched["r_stub"].suffix.endswith(short_stub)
+
+        # Turning off only adapter trimming leaves adapters intact in raw mode while still trimming poly-A
+        raw_no_adap = {
+            r.name: r
+            for r in ReadCollector(
+                soft_clips="raw", trim_adapters=False, trim_poly_a=True
+            ).allele_reads_overlapping_variant(variant, bam)
+        }
+        assert raw_no_adap["r_adap"].suffix.endswith(truseq)
+        assert len(raw_no_adap["r_polya"].suffix) == 19
 
     parser = make_parser()
     rc_cli_default = read_collector_from_args(parser.parse_args(["--bam", "x.bam"]))
-    assert rc_cli_default.soft_clip_policy == "rescue"
+    assert rc_cli_default.soft_clips == "auto"
+    assert rc_cli_default.trim_adapters is True
+    assert rc_cli_default.trim_poly_a is True
 
-    rc_cli_none = read_collector_from_args(parser.parse_args(["--bam", "x.bam", "--soft-clip-policy", "none"]))
-    assert rc_cli_none.soft_clip_policy == "none"
+    rc_cli_none = read_collector_from_args(parser.parse_args(["--bam", "x.bam", "--soft-clips", "none"]))
+    assert rc_cli_none.soft_clips == "none"
 
-    rc_cli_all = read_collector_from_args(parser.parse_args(["--bam", "x.bam", "--soft-clip-policy", "all"]))
-    assert rc_cli_all.soft_clip_policy == "all"
+    rc_cli_raw = read_collector_from_args(
+        parser.parse_args(["--bam", "x.bam", "--soft-clips", "raw", "--no-trim-adapters", "--no-trim-poly-a"])
+    )
+    assert rc_cli_raw.soft_clips == "raw"
+    assert rc_cli_raw.trim_adapters is False
+    assert rc_cli_raw.trim_poly_a is False
 
     with pytest.raises(SystemExit):
-        parser.parse_args(["--bam", "x.bam", "--use-soft-clipped-bases"])
+        parser.parse_args(["--bam", "x.bam", "--soft-clip-policy", "rescue"])
 
 
 def test_resolve_soft_clipped_variant_interval_handles_micro_overalignment():
@@ -449,11 +514,59 @@ def test_consensus_soft_clip_preserves_paired_mate_merging(tmp_path):
 
 
 @pytest.mark.parametrize("side", ["left", "right"])
-@pytest.mark.parametrize("length", [5, 7, 24, 100])
+@pytest.mark.parametrize("length", [8, 12, 24, 100])
 def test_mixed_clip_preserves_sequence_next_to_a_tail(side, length):
     clip = "CGTAGG" + "A" * length if side == "right" else "T" * length + "CCTACG"
     lo, hi = screen_terminal_soft_clip(clip, None, 0, len(clip), side=side)
-    assert (lo, hi) == ((0, 6) if side == "right" else (length, length+6))
+    assert (lo, hi) == ((0, 6) if side == "right" else (length, length + 6))
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+@pytest.mark.parametrize("length", [5, 6, 7])
+def test_short_exact_poly_a_trimmed_only_when_whole_clip(side, length):
+    # Whole-clip 5-7 bp pure A/T tails (e.g. COLO829 CNIH3 reads) are trimmed,
+    # while 5-7 bp A/T edges on longer mixed biological clips are preserved.
+    pure = "A" * length if side == "right" else "T" * length
+    lo, hi = screen_terminal_soft_clip(pure, None, 0, len(pure), side=side)
+    assert hi == lo
+
+    mixed = "CGTAGGTCCTTCGC" + "A" * length if side == "right" else "A" * length + "TCCTTCATAAGACTTTGG"
+    lo_m, hi_m = screen_terminal_soft_clip(mixed, None, 0, len(mixed), side=side)
+    assert (lo_m, hi_m) == (0, len(mixed))
+
+
+def test_dark_cycle_poly_g_and_rc_poly_c_tails_trimmed_when_low_quality_enabled():
+    # Real COLO829 2-color NextSeq/NovaSeq dark-cycle poly-G / RC poly-C tails (>= 10 bp)
+    right_g = "TCCAACTAGGGGGGGGGGG"
+    lo, hi = screen_terminal_soft_clip(right_g, None, 0, len(right_g), side="right", trim_low_quality=True)
+    assert right_g[lo:hi] == "TCCAACTA"
+    # Noisy G-rich boundary (13/14 = 92.8% G) trims cleanly back past the single miscall
+    real_colo_g = "TCCAAGGCGGGGGGGGGGG"
+    lo_r, hi_r = screen_terminal_soft_clip(real_colo_g, None, 0, len(real_colo_g), side="right", trim_low_quality=True)
+    assert real_colo_g[lo_r:hi_r] == "TCCAA"
+    # Left untouched when trim_low_quality=False (soft_clips="raw")
+    lo_raw, hi_raw = screen_terminal_soft_clip(right_g, None, 0, len(right_g), side="right", trim_low_quality=False)
+    assert (lo_raw, hi_raw) == (0, len(right_g))
+
+    left_c = "CCCCCCCCCCAGGCCCTCCCGAATCAGAAA"
+    lo_c, hi_c = screen_terminal_soft_clip(left_c, None, 0, len(left_c), side="left", trim_low_quality=True)
+    assert left_c[lo_c:hi_c] == "AGGCCCTCCCGAATCAGAAA"
+
+    # Shorter (<10 bp) G/C edges are preserved
+    short_g = "TCCAACTAGGGGGGGGG"  # 9 G's
+    lo_s, hi_s = screen_terminal_soft_clip(short_g, None, 0, len(short_g), side="right", trim_low_quality=True)
+    assert (lo_s, hi_s) == (0, len(short_g))
+
+
+def test_ont_ligation_adapter_trimmed_from_soft_clip_including_behind_polya():
+    # Real ONT cDNA clip from HCC1395 SRR23456710: 15-bp poly-A + ONT ligation Y-adapter RC
+    clip = "ACGTCGAT" + "TGTACTTCGTTCAGTTACGTATTGCT"
+    lo, hi = screen_terminal_soft_clip(clip, None, 0, len(clip), side="right")
+    assert clip[lo:hi] == "ACGTCGAT"
+
+    polya_plus_lsk_rc = "AAAAAAAAAAAAAAAGACGATAGAATGACCAGTAGCAATACGTAACTGAACGAAGTACA"
+    lo2, hi2 = screen_terminal_soft_clip(polya_plus_lsk_rc, None, 0, len(polya_plus_lsk_rc), side="right")
+    assert hi2 < len(polya_plus_lsk_rc)
 
 
 def test_lazy_clip_targets_skip_transcript_loading_until_soft_clip_occurs(tmp_path):
@@ -480,7 +593,7 @@ def test_lazy_clip_targets_skip_transcript_loading_until_soft_clip_occurs(tmp_pa
             return getattr(self._inner, name)
 
     counting_v = _CountingVariant(base_variant)
-    rc = ReadCollector()  # default soft_clip_policy="rescue", rescue_annotated_splice_clips=True
+    rc = ReadCollector()  # default soft_clips="auto"
 
     # 1. Zero-read locus: both single-variant and windowed batch paths avoid .transcripts.
     empty_bam = _write_indexed_bam(tmp_path / "empty.bam", [])
@@ -514,21 +627,21 @@ def test_lazy_clip_targets_skip_transcript_loading_until_soft_clip_occurs(tmp_pa
     assert access_count > 0
 
 
-def test_resolve_soft_clip_policy_and_cli_default_help_consistency():
-    """Public resolve_soft_clip_policy validates policies and CLI parsers declare explicit defaults."""
-    from isovar import resolve_soft_clip_policy
+def test_resolve_soft_clips_and_cli_default_help_consistency():
+    """Public resolve_soft_clips validates modes and CLI parsers declare explicit defaults."""
+    from isovar import resolve_soft_clips
     from isovar.cli import isovar_isoforms, isovar_variant_rna_paths, isovar_viral
 
-    assert resolve_soft_clip_policy() == "rescue"
-    assert resolve_soft_clip_policy(default="none") == "none"
-    assert resolve_soft_clip_policy(soft_clip_policy="none") == "none"
-    assert resolve_soft_clip_policy(soft_clip_policy="all") == "all"
-    assert resolve_soft_clip_policy(soft_clip_policy="rescue") == "rescue"
+    assert resolve_soft_clips() == "auto"
+    assert resolve_soft_clips(default="none") == "none"
+    assert resolve_soft_clips(soft_clips="none") == "none"
+    assert resolve_soft_clips(soft_clips="raw") == "raw"
+    assert resolve_soft_clips(soft_clips="auto") == "auto"
 
-    with pytest.raises(ValueError, match="soft_clip_policy"):
-        resolve_soft_clip_policy(soft_clip_policy="bogus")
-    with pytest.raises(ValueError, match="soft_clip_policy"):
-        resolve_soft_clip_policy(default="bogus")
+    with pytest.raises(ValueError, match="soft_clips"):
+        resolve_soft_clips(soft_clips="bogus")
+    with pytest.raises(ValueError, match="soft_clips"):
+        resolve_soft_clips(default="bogus")
 
     # Subcommands defaulting to none must show (default: none) in --help and attach no shadow attrs.
     viral_parser = isovar_viral.make_parser()
@@ -539,7 +652,8 @@ def test_resolve_soft_clip_policy_and_cli_default_help_consistency():
     assert not hasattr(viral_args, "_default_soft_clip_policy")
     assert not hasattr(viral_args, "default_soft_clip_policy")
     assert not hasattr(viral_args, "use_soft_clipped_bases")
-    assert read_collector_from_args(viral_args).soft_clip_policy == "none"
+    assert not hasattr(viral_args, "soft_clip_policy")
+    assert read_collector_from_args(viral_args).soft_clips == "none"
 
     isoform_parser = isovar_isoforms.make_parser()
     reconstruct_sub = next(
@@ -560,21 +674,18 @@ def test_resolve_soft_clip_policy_and_cli_default_help_consistency():
             "--output-dir", "out",
         ]
     )
-    assert not hasattr(iso_args, "_default_soft_clip_policy")
-    assert not hasattr(iso_args, "default_soft_clip_policy")
-    assert read_collector_from_args(iso_args).soft_clip_policy == "none"
+    assert not hasattr(iso_args, "soft_clip_policy")
+    assert read_collector_from_args(iso_args).soft_clips == "none"
 
     vrp_parser = isovar_variant_rna_paths.make_parser()
     assert "(default: none)" in vrp_parser.format_help()
     vrp_args = vrp_parser.parse_args(
         ["--bam", "x.bam", "--input", "in.json", "--source", "lib1", "--output", "out.json"]
     )
-    assert not hasattr(vrp_args, "_default_soft_clip_policy")
-    assert not hasattr(vrp_args, "default_soft_clip_policy")
-    assert read_collector_from_args(vrp_args).soft_clip_policy == "none"
+    assert not hasattr(vrp_args, "soft_clip_policy")
+    assert read_collector_from_args(vrp_args).soft_clips == "none"
 
-    # Default main parser defaults to rescue.
+    # Default main parser defaults to auto.
     main_args = make_parser().parse_args(["--vcf", "v.vcf", "--bam", "x.bam"])
-    assert not hasattr(main_args, "_default_soft_clip_policy")
-    assert not hasattr(main_args, "default_soft_clip_policy")
-    assert read_collector_from_args(main_args).soft_clip_policy == "rescue"
+    assert not hasattr(main_args, "soft_clip_policy")
+    assert read_collector_from_args(main_args).soft_clips == "auto"

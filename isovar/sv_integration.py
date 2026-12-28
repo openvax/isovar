@@ -638,7 +638,7 @@ def reconstruct_nomination(
     refs = adapt_prepared_references(prepared.references, bam_resolver, transcript_id_whitelist)
     use_exon_clips = bool(
         exon_anchored_clips
-        and getattr(read_collector, "soft_clip_policy", "none") != "none"
+        and getattr(read_collector, "soft_clips", "none") != "none"
     )
 
     results_by_view = {}

@@ -77,7 +77,7 @@ def test_original_locus_and_allele_reads_match_182(case, mode, merge):
     for cls in (UnsharedCollector, ReadCollector):
         with pysam.AlignmentFile(sid_data.path("osteosarc/expansion/corpus/" + case["bam" if mode == "defaults" else "primary_bam"])) as bam:
             chromosome = ReadCollector().resolve_contig(bam, record["chrom"]).resolved_name
-            results.append(cls(merge_overlapping_fragments=merge, soft_clip_policy="none").get_locus_reads(
+            results.append(cls(merge_overlapping_fragments=merge, soft_clips="none").get_locus_reads(
                 bam, chromosome, start, end, position, ref, alt))
     assert_same_reads(*results)
 
@@ -103,7 +103,7 @@ def test_randomized_flags_qualities_mates_splices_and_indels(
             read.query_qualities = None
         reads.append(read)
     options = dict(merge_overlapping_fragments=merge,
-                   soft_clip_policy="all" if soft_clips else "none",
+                   soft_clips="raw" if soft_clips else "none",
                    use_secondary_alignments=secondary, use_duplicate_reads=duplicates, min_mapping_quality=min_mapq)
     for start, end, position, ref, alt in [(10025, 10026, 10026, "A", "C"),
                                           (10025, 10025, 10025, "", "AC"),
