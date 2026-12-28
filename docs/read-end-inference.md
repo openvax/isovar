@@ -15,8 +15,9 @@ trim eligible terminal sequence or mark internal barriers in a derived view.
 
 ## Quick start
 
-Describe your library's adapters in a profile. Use the actual sequences from
-the kit you used; Isovar does not guess the kit:
+Describe your library's adapters in a profile using the actual sequences from
+the kit you used, or pass `--read-end-profile auto` for bounded held-out
+inference against the built-in adapter catalogue:
 
 ```json
 {
@@ -164,6 +165,28 @@ are not used to invent sequence or place a cut. `upstream_poly_a_status` separat
 `estimate`, `estimation_failed`, `invalid_tag` and `not_reported`; malformed tags
 do not discard the RNA read.
 
+### Homopolymer tail thresholds
+
+Soft-clip screening (`isovar.soft_clip_screening`) and read-end inference
+(`isovar.read_end_inference`) share the same sliding-window scanner,
+`isovar.homopolymer_tail_match`, while applying different thresholds for
+soft-clip-bounded ends versus full-read scanning:
+
+| Path | Bases | Length rule | Max error | Mismatch penalty | Where applied |
+|---|---|---|---|---|---|
+| Soft-clip poly-A/T (`poly_a_tail_length`) | `A`, `T` | `5-7 bp` whole-clip pure run, or `>= 8 bp` mixed clip | `0.15` | `2` | Terminal soft clips under `soft_clips="auto"` and unprofiled / unknown-auto `soft_clips="raw"` when `trim_poly_a=True`, plus `ClipReference.three_prime_end` |
+| Soft-clip 2-color dark-cycle (`dark_cycle_gc_tail_length`) | `G`, `C` | `>= 10 bp` | `0.15` | `2` | Terminal soft clips under `soft_clips="auto"` (`trim_low_quality=True`) for Illumina 2-color dark-cycle poly-G / reverse-complement poly-C tails |
+| Full-read / profile poly-A/T (`poly_a_matches`) | `A`, `T` | `>= 12 bp` (`min_poly_a_length`) | `0.10` (`max_poly_a_error_rate`) | `4` | `infer_read_ends`, `read_sequence_view_from_alignment`, and `soft_clips="raw"` with an explicit or matched auto `ReadEndProfile` |
+
+Both paths require the seed window at the read or clip edge and every subsequent
+sliding window of `min_length` bases to stay within `max_error_rate`, stopping
+at the highest-scoring cut so a single mismatch does not pull the trim boundary
+into adjacent biological bases. `ReadEndProfile` keeps stricter defaults
+(`12 bp` / `10%`, configurable per profile) because full-read scanning examines
+aligned and unaligned read ends where shorter `8 bp` / `15%` rules match
+genomic AT-rich exons. `ReadEndProfile` does not implicitly trim 2-color G/C
+runs.
+
 ## Internal motifs and genomic competitors
 
 Declare internal placement only for a source-backed library hypothesis:
@@ -266,7 +289,10 @@ them through the Python API.
 
 ## Not handled
 
-- Identifying an unknown kit automatically ([#309](https://github.com/openvax/isovar/issues/309))
+- Auto-trimming novel, uncatalogued motifs (`--read-end-profile auto` runs
+  bounded held-out inference against the built-in adapter catalogue and leaves
+  novel motifs labelled-only; per-kit calibration remains open in
+  [#838](https://github.com/openvax/isovar/issues/838))
 - Estimating tails from raw signal
 - Exhaustive whole-genome competition for unplaced clips. Input CIGAR/MD claims
   and explicitly supplied reference evidence are available; missing context

@@ -181,6 +181,22 @@ alone cannot establish whole-transcriptome TPM. Keep background paralogs and
 other transcripts in the FASTA, and use reads from the declared sample/library.
 The reconstruction and quantification input identities are recorded separately.
 
+Salmon output provides stage 2 linear mRNA abundance (`transcript_tpm` and
+`peptide_tpm`, alongside `tpm` / `gene_tpm` / `alt_tpm` in downstream tables).
+It is neither nascent protein synthesis nor steady-state protein abundance.
+When reconstructed spliced transcripts are passed downstream,
+[ORFdata](https://github.com/openvax/orfdata) computes per-transcript
+translation models (`translation_efficiency_residual` or
+`log2_translation_efficiency`, converted to linear
+`relative_translation_weight` or `translation_rate`), and
+[Topiary](https://github.com/openvax/topiary) or
+[Vaxrank](https://github.com/openvax/vaxrank) combine those with mRNA
+abundance into `relative_protein_synthesis` or `protein_synthesis`, separate
+from mass-spectrometry `protein_abundance` (where missing `NaN` is not `0.0`).
+See the
+[cross-library abundance and translation handoff](library-responsibilities.md#cross-library-abundance-and-translation-handoff)
+for the complete six-stage vocabulary.
+
 ## Python
 
 ```python
