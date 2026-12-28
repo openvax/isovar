@@ -145,6 +145,7 @@ def test_checksum_pinned_real_alignment_preservation():
         assessed = trimmed = conflicts = 0
         default_trimmed = default_conflicts = 0
         auto_trimmed = auto_conflicts = 0
+        auto_screened_trimmed = auto_screened_conflicts = 0
         with pysam.AlignmentFile(path) as bam:
             for read in bam:
                 if read.is_unmapped or not read.query_sequence:
@@ -153,6 +154,7 @@ def test_checksum_pinned_real_alignment_preservation():
                 view = challenge.read_sequence_view(read)
                 lo, hi = default_auto.screened_query_bounds(read)
                 auto_view = resolved_auto.read_sequence_view(read)
+                alo, ahi = resolved_auto.screened_query_bounds(read)
                 assert read.to_string() == original
                 assessed += 1
                 trimmed += int(
@@ -175,11 +177,19 @@ def test_checksum_pinned_real_alignment_preservation():
                         read.query_alignment_start, read.query_alignment_end
                     )
                 )
+                auto_screened_trimmed += int(alo > 0 or ahi < len(read.query_sequence))
+                auto_screened_conflicts += int(
+                    not (alo <= read.query_alignment_start <= read.query_alignment_end <= ahi)
+                )
         assert (assessed, trimmed, conflicts) == tuple(
             int(case[field]) for field in ("mapped_queries", "trimmed", "aligned_conflicts")
         )
         assert (default_trimmed, default_conflicts) == (int(case["default_auto_trimmed"]), 0)
         assert (auto_trimmed, auto_conflicts) == (int(case["auto_profile_trimmed"]), 0)
+        assert (auto_screened_trimmed, auto_screened_conflicts) == (
+            int(case["auto_screened_trimmed"]),
+            0,
+        )
         assert conflicts == 0
 
 

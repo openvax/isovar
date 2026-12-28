@@ -662,6 +662,12 @@ def test_read_end_profile_auto_run_isovar_multiprocessing_workers(tmp_path):
         )
     bam = _write_bam(tmp_path / "workers_auto.bam", header, specs)
 
+    import pickle
+
+    resolved_workers = ReadCollector(soft_clips="raw", read_end_profile="auto").resolve_for_alignment(bam)
+    assert resolved_workers.read_end_profile.calibration is not None
+    assert pickle.loads(pickle.dumps(resolved_workers)).read_end_profile == resolved_workers.read_end_profile
+
     res_serial = run_isovar(
         variants=[v1, v2],
         alignment_file=str(bam),
@@ -850,3 +856,184 @@ def test_read_end_profile_auto_lazy_resolution_across_rna_producers(tmp_path):
         )
         _assert_concrete_sha(viral_res["collection"])
         assert all(nextera not in row["sequence"] for row in viral_res["sequences"])
+
+
+def test_calibrate_library_across_real_multiplatform_bams():
+    """#1051: empirical calibration separates Illumina, PacBio, and ONT without @RG PL guessing."""
+    data = Path(__file__).parent / "data"
+
+    # Illumina STAR (nM tag only, no NM tag)
+    rep_star = infer_adapter_profiles_from_alignment(data / "real_rna/illumina_star.sam.gz")
+    assert rep_star.calibration.error_rate_source == "star_nm_tag"
+    assert rep_star.calibration.empirical_error_rate <= 0.05
+    assert rep_star.calibration.median_read_length == 75
+    assert rep_star.calibration.min_clip_base_quality == 10
+    assert rep_star.calibration.trim_dark_cycle_poly_g is True
+    assert "calibration" in rep_star.to_dict()
+
+    # Illumina COLO829 & binned WLOS0001
+    rep_colo = infer_adapter_profiles_from_alignment(data / "hcc1395_colo829_original/colo829_srr8615617.bam")
+    assert rep_colo.calibration.error_rate_source == "nm_tag"
+    assert rep_colo.calibration.empirical_error_rate <= 0.05
+    assert rep_colo.calibration.trim_dark_cycle_poly_g is True
+
+    rep_wlos = infer_adapter_profiles_from_alignment(data / "wlos0001_tp53/wlos0001-tp53.bam")
+    assert rep_wlos.calibration.empirical_error_rate <= 0.03
+    assert rep_wlos.calibration.aligned_core_median_quality >= 35
+    assert rep_wlos.calibration.min_clip_base_quality == 10
+
+    # PacBio Iso-Seq: low error rate, long reads, 2-color poly-G disabled
+    rep_pb = infer_adapter_profiles_from_alignment(data / "real_rna/pacbio_minimap2.sam.gz")
+    assert rep_pb.calibration.empirical_error_rate <= 0.04
+    assert rep_pb.calibration.is_long_read is True
+    assert rep_pb.calibration.trim_dark_cycle_poly_g is False
+
+    # ONT R9 cDNA and direct-RNA: higher empirical error rate, 2-color poly-G disabled, noisy tails rescued
+    rep_ont_cdna = infer_adapter_profiles_from_alignment(data / "hcc1395_colo829_original/hcc1395_srr23456710.bam")
+    assert rep_ont_cdna.calibration.empirical_error_rate >= 0.07
+    assert rep_ont_cdna.calibration.is_long_read is True
+    assert rep_ont_cdna.calibration.trim_dark_cycle_poly_g is False
+
+    rep_ont_drna = infer_adapter_profiles_from_alignment(data / "hcc1395_colo829_original/hcc1395_srr23456709.bam")
+    assert rep_ont_drna.calibration.empirical_error_rate >= 0.08
+    assert rep_ont_drna.calibration.trim_dark_cycle_poly_g is False
+    # Verify real 22-bp noisy direct-RNA poly-A tail (SRR23456709.52124) is rescued cleanly
+    with pysam.AlignmentFile(data / "hcc1395_colo829_original/hcc1395_srr23456709.bam", "rb") as bam:
+        rc_drna = ReadCollector(read_end_profile="auto").resolve_for_alignment(bam)
+        found = False
+        for read in bam:
+            if read.query_name == "SRR23456709.52124":
+                found = True
+                view = rc_drna.read_sequence_view(read)
+                assert view.end == read.query_alignment_end
+                assert view.contains_usable_interval(read.query_alignment_start, read.query_alignment_end)
+                assert any(a.kind == "poly_a" and a.errors >= 2 for a in view.annotations)
+        assert found
+
+    # Verify real 39-bp noisy ONT R9 poly-T tail (SRR23456710.86891) is rescued cleanly
+    with pysam.AlignmentFile(data / "hcc1395_colo829_original/hcc1395_srr23456710.bam", "rb") as bam:
+        rc_cdna = ReadCollector(read_end_profile="auto").resolve_for_alignment(bam)
+        found_t = False
+        for read in bam:
+            if (
+                read.query_name == "SRR23456710.86891"
+                and not read.is_secondary
+                and not read.is_supplementary
+            ):
+                found_t = True
+                view = rc_cdna.read_sequence_view(read)
+                assert view.start == 39
+                assert view.contains_usable_interval(read.query_alignment_start, read.query_alignment_end)
+                assert any(a.kind == "poly_a" and a.name == "poly-T" and a.errors >= 3 for a in view.annotations)
+        assert found_t
+
+    # Older NA12878 ONT direct-RNA: median aligned Q=12 -> calibrated min_clip_base_quality=6
+    rep_ont_old = infer_adapter_profiles_from_alignment(data / "real_rna/ont_minimap2.sam.gz")
+    assert rep_ont_old.calibration.empirical_error_rate >= 0.12
+    assert rep_ont_old.calibration.aligned_core_median_quality <= 14
+    assert rep_ont_old.calibration.min_clip_base_quality == 6
+    assert rep_ont_old.calibration.trim_dark_cycle_poly_g is False
+
+
+def test_calibration_ignores_rg_pl_and_instrument_metadata(tmp_path):
+    """#1051: misleading @RG PL / PM metadata has zero effect on LibraryCalibration."""
+    def _build_bam(path: Path, pl: str | None) -> Path:
+        header: dict = {"HD": {"VN": "1.6"}, "SQ": [{"SN": "chr1", "LN": 5000}]}
+        if pl is not None:
+            header["RG"] = [{"ID": "RG1", "PL": pl, "PM": f"FAKE_{pl}"}]
+        with pysam.AlignmentFile(path, "wb", header=header) as out:
+            for i in range(25):
+                r = pysam.AlignedSegment(out.header)
+                r.query_name = f"r{i}"
+                r.flag = 0
+                r.reference_id = 0
+                r.reference_start = 100 + i * 20
+                r.mapping_quality = 60
+                r.query_sequence = ("ACGTACGTTGCATGCA" * 6) + "ACGT"
+                r.cigarstring = "100M"
+                r.query_qualities = pysam.qualitystring_to_array("I" * 100)
+                r.set_tag("NM", 1)
+                if pl is not None:
+                    r.set_tag("RG", "RG1")
+                out.write(r)
+        pysam.index(str(path))
+        return path
+
+    b_ill = _build_bam(tmp_path / "ill.bam", "ILLUMINA")
+    b_ont = _build_bam(tmp_path / "ont.bam", "ONT")
+    b_none = _build_bam(tmp_path / "none.bam", None)
+
+    cal_ill = infer_adapter_profiles_from_alignment(b_ill).calibration
+    cal_ont = infer_adapter_profiles_from_alignment(b_ont).calibration
+    cal_none = infer_adapter_profiles_from_alignment(b_none).calibration
+    assert cal_ill == cal_ont == cal_none
+    assert cal_ill.empirical_error_rate == 0.02
+    assert cal_ill.error_rate_source == "nm_tag"
+
+
+def test_calibrated_base_quality_floor_preserves_low_q_ont_and_strips_binned_novaseq_decay(tmp_path):
+    """#1051: calibrated Q floor preserves Q6-Q9 clips on low-Q ONT, strips NovaSeq Q2 bins, and keeps missing QUAL."""
+    data = Path(__file__).parent / "data"
+    ont_path = data / "real_rna/ont_minimap2.sam.gz"
+    with pysam.AlignmentFile(ont_path) as bam:
+        rc_auto = ReadCollector(read_end_profile="auto").resolve_for_alignment(bam)
+    rc_default = ReadCollector()
+    def_trimmed = cal_trimmed = 0
+    with pysam.AlignmentFile(ont_path) as bam:
+        for read in bam:
+            if read.is_unmapped or not read.query_sequence:
+                continue
+            dlo, dhi = rc_default.screened_query_bounds(read)
+            clo, chi = rc_auto.screened_query_bounds(read)
+            def_trimmed += int(dlo > 0 or dhi < len(read.query_sequence))
+            cal_trimmed += int(clo > 0 or chi < len(read.query_sequence))
+            assert clo <= read.query_alignment_start <= read.query_alignment_end <= chi
+    assert cal_trimmed < def_trimmed
+
+    # Synthetic NovaSeq X binned qualities {2, 11, 25, 37}: Q2 decay stripped, Q11 clip preserved
+    binned_bam = tmp_path / "novaseq_binned.bam"
+    header = {"HD": {"VN": "1.6"}, "SQ": [{"SN": "chr1", "LN": 5000}]}
+    with pysam.AlignmentFile(binned_bam, "wb", header=header) as out:
+        for i in range(25):
+            r = pysam.AlignedSegment(out.header)
+            r.query_name = f"nx_{i}"
+            r.flag = 0
+            r.reference_id = 0
+            r.reference_start = 100 + i * 20
+            r.mapping_quality = 60
+            r.query_sequence = ("ACGTACGTTGCATGCA" * 5) + "CTAGTCGA" + "GCTAGCTA"
+            r.cigarstring = "80M16S"
+            # 80 aligned bases in {11, 25, 37}, 8 good clip bases at Q11, 8 outer decay bases at Q2
+            r.query_qualities = [37, 25, 37, 11] * 20 + [11] * 8 + [2] * 8
+            r.set_tag("NM", 1)
+            out.write(r)
+    pysam.index(str(binned_bam))
+    with pysam.AlignmentFile(binned_bam, "rb") as bam:
+        rc_nx = ReadCollector(read_end_profile="auto").resolve_for_alignment(bam)
+        cal_nx = rc_nx.adapter_inference_report.calibration
+        assert cal_nx.min_clip_base_quality == 10
+        first = next(bam.fetch("chr1"))
+        lo, hi = rc_nx.screened_query_bounds(first)
+        assert (lo, hi) == (0, 88)  # Q2 outer 8 bp stripped, Q11 inner 8 bp preserved
+
+    # Missing QUAL BAM: calibration keeps aligned_core_median_quality=None and never drops clips by quality
+    noq_bam = tmp_path / "no_qual.bam"
+    with pysam.AlignmentFile(noq_bam, "wb", header=header) as out:
+        for i in range(25):
+            r = pysam.AlignedSegment(out.header)
+            r.query_name = f"nq_{i}"
+            r.flag = 0
+            r.reference_id = 0
+            r.reference_start = 100 + i * 20
+            r.mapping_quality = 60
+            r.query_sequence = ("ACGTACGTTGCATGCA" * 5) + "CTAGTCGAGCTA"
+            r.cigarstring = "80M12S"
+            r.query_qualities = None
+            r.set_tag("NM", 1)
+            out.write(r)
+    pysam.index(str(noq_bam))
+    with pysam.AlignmentFile(noq_bam, "rb") as bam:
+        rc_nq = ReadCollector(read_end_profile="auto").resolve_for_alignment(bam)
+        assert rc_nq.adapter_inference_report.calibration.aligned_core_median_quality is None
+        first = next(bam.fetch("chr1"))
+        assert rc_nq.screened_query_bounds(first) == (0, 92)

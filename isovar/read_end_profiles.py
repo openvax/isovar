@@ -19,6 +19,120 @@ from .default_parameters import (
 from .file_identity import file_sha256
 
 TechnicalRole = Literal['adapter', 'primer', 'linker']
+CalibrationErrorRateSource = Literal[
+    'default',
+    'nm_tag',
+    'star_nm_tag',
+    'cigar_ops',
+    'base_quality',
+]
+_VALID_ERROR_RATE_SOURCES = frozenset(
+    ('default', 'nm_tag', 'star_nm_tag', 'cigar_ops', 'base_quality')
+)
+DEFAULT_CALIBRATED_ERROR_RATE = 0.05
+DEFAULT_MIN_CLIP_BASE_QUALITY = 10
+
+
+@dataclass(frozen=True)
+class LibraryCalibration:
+    """Empirical per-library sequence and quality calibration inferred from reads.
+
+    Estimated directly from aligned read cores and terminal clips without
+    consulting BAM ``@RG PL`` or instrument metadata. Serializes cleanly to
+    JSON and participates in :attr:`ReadEndProfile.fingerprint`.
+    """
+
+    empirical_error_rate: float = DEFAULT_CALIBRATED_ERROR_RATE
+    background_at_fraction: float = 0.50
+    median_read_length: int = 0
+    aligned_core_median_quality: int | None = None
+    min_clip_base_quality: int = DEFAULT_MIN_CLIP_BASE_QUALITY
+    adapter_max_error_rate: float = MAX_ADAPTER_ERROR_RATE
+    trim_dark_cycle_poly_g: bool = True
+    sampled_reads: int = 0
+    error_rate_source: CalibrationErrorRateSource = 'default'
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.empirical_error_rate, (int, float))
+            or isinstance(self.empirical_error_rate, bool)
+            or not 0.0 < float(self.empirical_error_rate) < 0.5
+        ):
+            raise ValueError(
+                f'empirical_error_rate must be in (0, 0.5), got {self.empirical_error_rate!r}'
+            )
+        if (
+            not isinstance(self.background_at_fraction, (int, float))
+            or isinstance(self.background_at_fraction, bool)
+            or not 0.05 <= float(self.background_at_fraction) <= 0.95
+        ):
+            raise ValueError(
+                f'background_at_fraction must be in [0.05, 0.95], got {self.background_at_fraction!r}'
+            )
+        if type(self.median_read_length) is not int or self.median_read_length < 0:
+            raise ValueError(
+                f'median_read_length must be a nonnegative int, got {self.median_read_length!r}'
+            )
+        if self.aligned_core_median_quality is not None and (
+            type(self.aligned_core_median_quality) is not int
+            or not 0 <= self.aligned_core_median_quality <= 93
+        ):
+            raise ValueError(
+                f'aligned_core_median_quality must be None or int in [0, 93], '
+                f'got {self.aligned_core_median_quality!r}'
+            )
+        if (
+            type(self.min_clip_base_quality) is not int
+            or not 0 <= self.min_clip_base_quality <= 93
+        ):
+            raise ValueError(
+                f'min_clip_base_quality must be an int in [0, 93], '
+                f'got {self.min_clip_base_quality!r}'
+            )
+        if (
+            not isinstance(self.adapter_max_error_rate, (int, float))
+            or isinstance(self.adapter_max_error_rate, bool)
+            or not 0.0 <= float(self.adapter_max_error_rate) < 0.5
+        ):
+            raise ValueError(
+                f'adapter_max_error_rate must be in [0, 0.5), got {self.adapter_max_error_rate!r}'
+            )
+        if type(self.trim_dark_cycle_poly_g) is not bool:
+            raise ValueError(
+                f'trim_dark_cycle_poly_g must be a bool, got {self.trim_dark_cycle_poly_g!r}'
+            )
+        if type(self.sampled_reads) is not int or self.sampled_reads < 0:
+            raise ValueError(
+                f'sampled_reads must be a nonnegative int, got {self.sampled_reads!r}'
+            )
+        if self.error_rate_source not in _VALID_ERROR_RATE_SOURCES:
+            raise ValueError(
+                f'Invalid error_rate_source {self.error_rate_source!r}'
+            )
+        object.__setattr__(self, 'empirical_error_rate', float(self.empirical_error_rate))
+        object.__setattr__(self, 'background_at_fraction', float(self.background_at_fraction))
+        object.__setattr__(self, 'adapter_max_error_rate', float(self.adapter_max_error_rate))
+
+    def background_freq(self, base: str) -> float:
+        """Return empirical background frequency for canonical nucleotide ``base``."""
+        b = base.upper()
+        if b in ('A', 'T'):
+            return self.background_at_fraction / 2.0
+        if b in ('G', 'C'):
+            return (1.0 - self.background_at_fraction) / 2.0
+        raise ValueError(f'Expected A, C, G, or T, got {base!r}')
+
+    @property
+    def is_long_read(self) -> bool:
+        """True when median sampled read length indicates a long-read library (>= 300 bp)."""
+        return self.median_read_length >= 300
+
+    @classmethod
+    def from_dict(cls, values: Mapping[str, Any]) -> 'LibraryCalibration':
+        return cls(**dict(values))
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
 
 
 def _text(value: object, name: str, optional: bool = False) -> None:
@@ -138,6 +252,7 @@ class ReadEndProfile:
     max_poly_a_error_rate: float = MAX_POLY_A_ERROR_RATE
     provenance: ReadLibraryProvenance = ReadLibraryProvenance()
     expected_adapter_order: tuple[str, ...] = ()
+    calibration: LibraryCalibration | None = None
 
     def __post_init__(self) -> None:
         _text(self.name, 'Profile name')
@@ -152,6 +267,7 @@ class ReadEndProfile:
                 or not isinstance(self.max_poly_a_error_rate, (int, float))
                 or not 0 <= self.max_poly_a_error_rate < 0.5
                 or not isinstance(self.provenance, ReadLibraryProvenance)
+                or (self.calibration is not None and not isinstance(self.calibration, LibraryCalibration))
                 or any(not isinstance(adapter, Adapter) for adapter in self.adapters)
                 or any(adapter.placement == 'terminal' and len(adapter.sequence) > self.end_window
                        for adapter in self.adapters)):
@@ -167,6 +283,8 @@ class ReadEndProfile:
         fields['adapters'] = tuple(Adapter(**adapter) for adapter in fields.get('adapters', ()))
         if 'provenance' in fields:
             fields['provenance'] = ReadLibraryProvenance.from_dict(fields['provenance'])
+        if fields.get('calibration') is not None and not isinstance(fields['calibration'], LibraryCalibration):
+            fields['calibration'] = LibraryCalibration.from_dict(fields['calibration'])
         return cls(**fields)
 
     @cached_property

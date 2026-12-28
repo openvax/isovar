@@ -35,7 +35,6 @@ from .default_parameters import (
     RNA_PATH_READ_COLLECTOR_DEFAULTS,
 )
 from .soft_clip_screening import (
-    MIN_CLIP_BASE_QUALITY,
     MIN_CLIP_CONSENSUS_BASES,
     PendingSoftClip,
     resolve_soft_clips,
@@ -66,7 +65,7 @@ from .chimeric_alignment import source_alignment_paths_from_pysam
 from .read_end_inference import (
     ReadEndProfile, ReadEndInferenceCache, ReadSequenceView, infer_read_ends, read_sequence_view_from_alignment,
 )
-from .read_end_profiles import resolve_read_end_profile
+from .read_end_profiles import LibraryCalibration, resolve_read_end_profile
 from .contig_resolution import (
     AlignmentContigCache, require_resolved_contig, resolve_reference_contig, variant_reference_name, variant_source_contig,
 )
@@ -863,6 +862,13 @@ class ReadCollector:
         profile = self.profile_for_read_group(read_group(read))
         return profile is None or not profile.adapters
 
+    def calibration_for_read(self, read) -> LibraryCalibration | None:
+        """Return the empirical :class:`LibraryCalibration` for ``read`` if available."""
+        if self.read_end_profile is None or self.read_end_profile == "auto":
+            return None
+        profile = self.profile_for_read_group(read_group(read))
+        return None if profile is None else profile.calibration
+
     def _extra_adapter_sequences(self, pysam_aligned_segment) -> tuple[str, ...]:
         if self.read_end_profile is None:
             return ()
@@ -874,7 +880,7 @@ class ReadCollector:
     def screened_query_bounds(
         self,
         read,
-        min_base_quality=MIN_CLIP_BASE_QUALITY,
+        min_base_quality=None,
         *,
         trim_adapters=None,
         trim_poly_a=None,
@@ -893,17 +899,19 @@ class ReadCollector:
         if not (use_trim_adapters or use_trim_poly_a or use_trim_low_q):
             return 0, len(sequence)
         adapters = self._extra_adapter_sequences(read) if use_trim_adapters else ()
+        calibration = self.calibration_for_read(read)
+        is_reverse = bool(getattr(read, "is_reverse", False))
         qualities = read.query_qualities
         lo, _ = screen_terminal_soft_clip(
             sequence, qualities, 0, start, side="left", extra_adapters=adapters,
             min_base_quality=min_base_quality, clip_reference=self.clip_reference,
             trim_adapters=use_trim_adapters, trim_poly_a=use_trim_poly_a,
-            trim_low_quality=use_trim_low_q)
+            trim_low_quality=use_trim_low_q, is_reverse=is_reverse, calibration=calibration)
         _, hi = screen_terminal_soft_clip(
             sequence, qualities, end, len(sequence), side="right", extra_adapters=adapters,
             min_base_quality=min_base_quality, clip_reference=self.clip_reference,
             trim_adapters=use_trim_adapters, trim_poly_a=use_trim_poly_a,
-            trim_low_quality=use_trim_low_q)
+            trim_low_quality=use_trim_low_q, is_reverse=is_reverse, calibration=calibration)
         return lo, hi
 
     def _try_soft_clip_variant_rescue(
@@ -946,6 +954,8 @@ class ReadCollector:
             extra_adapters=self._extra_adapter_sequences(pysam_aligned_segment),
             trim_adapters=self.trim_adapters,
             trim_poly_a=self.trim_poly_a,
+            is_reverse=bool(getattr(pysam_aligned_segment, "is_reverse", False)),
+            calibration=self.calibration_for_read(pysam_aligned_segment),
         )
 
     def _record_pending_soft_clips(
@@ -974,6 +984,8 @@ class ReadCollector:
         source_alignment = source_alignments[0]
         frag_key = source_alignment[0][:2]
         has_sa = hasattr(pysam_aligned_segment, "has_tag") and pysam_aligned_segment.has_tag("SA")
+        is_reverse = bool(getattr(pysam_aligned_segment, "is_reverse", False))
+        calibration = self.calibration_for_read(pysam_aligned_segment)
         extra_adapters = None
         if not left_rescued and retained_start > view_start:
             extra_adapters = self._extra_adapter_sequences(pysam_aligned_segment)
@@ -987,6 +999,8 @@ class ReadCollector:
                 clip_reference=self.clip_reference,
                 trim_adapters=self.trim_adapters,
                 trim_poly_a=self.trim_poly_a,
+                is_reverse=is_reverse,
+                calibration=calibration,
             )
             if s_hi - s_lo >= MIN_CLIP_CONSENSUS_BASES:
                 pending_clips.append(
@@ -1013,6 +1027,8 @@ class ReadCollector:
                 clip_reference=self.clip_reference,
                 trim_adapters=self.trim_adapters,
                 trim_poly_a=self.trim_poly_a,
+                is_reverse=is_reverse,
+                calibration=calibration,
             )
             if s_hi - s_lo >= MIN_CLIP_CONSENSUS_BASES:
                 pending_clips.append(

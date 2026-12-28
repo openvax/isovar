@@ -168,24 +168,29 @@ do not discard the RNA read.
 ### Homopolymer tail thresholds
 
 Soft-clip screening (`isovar.soft_clip_screening`) and read-end inference
-(`isovar.read_end_inference`) share the same sliding-window scanner,
-`isovar.homopolymer_tail_match`, while applying different thresholds for
-soft-clip-bounded ends versus full-read scanning:
+(`isovar.read_end_inference`) share the same log-likelihood ratio (LLR) and
+X-drop scanner, `isovar.homopolymer_tail_match`, while applying different
+evidence thresholds for soft-clip-bounded ends versus full-read scanning:
 
-| Path | Bases | Length rule | Max error | Mismatch penalty | Where applied |
-|---|---|---|---|---|---|
-| Soft-clip poly-A/T (`poly_a_tail_length`) | `A`, `T` | `5-7 bp` whole-clip pure run, or `>= 8 bp` mixed clip | `0.15` | `2` | Terminal soft clips under `soft_clips="auto"` and unprofiled / unknown-auto `soft_clips="raw"` when `trim_poly_a=True`, plus `ClipReference.three_prime_end` |
-| Soft-clip 2-color dark-cycle (`dark_cycle_gc_tail_length`) | `G`, `C` | `>= 10 bp` | `0.15` | `2` | Terminal soft clips under `soft_clips="auto"` (`trim_low_quality=True`) for Illumina 2-color dark-cycle poly-G / reverse-complement poly-C tails |
-| Full-read / profile poly-A/T (`poly_a_matches`) | `A`, `T` | `>= 12 bp` (`min_poly_a_length`) | `0.10` (`max_poly_a_error_rate`) | `4` | `infer_read_ends`, `read_sequence_view_from_alignment`, and `soft_clips="raw"` with an explicit or matched auto `ReadEndProfile` |
+| Path | Bases | Scoring / threshold | Where applied |
+|---|---|---|---|
+| Soft-clip poly-A/T (`poly_a_tail_length`) | `A`, `T` | LLR `>= 15.0` bits (or `>= 5 bp` whole-clip pure run) | Terminal soft clips under `soft_clips="auto"` and unprofiled / unknown-auto `soft_clips="raw"` when `trim_poly_a=True`, plus `ClipReference.three_prime_end` |
+| Soft-clip 2-color dark-cycle (`dark_cycle_gc_tail_length`) | `G` on forward 3′ right clips, `C` on reverse 3′ left clips | LLR `>= 19.0` bits | Terminal soft clips under `soft_clips="auto"` (`trim_low_quality=True`) on short-read libraries or libraries with empirical 3′-G soft-clip enrichment; disabled on calibrated long-read libraries |
+| Full-read / profile poly-A/T (`poly_a_matches`) | `A`, `T` | Calibrated `ReadEndProfile`: LLR `>= 21.5` bits using `LibraryCalibration`; explicit uncalibrated `ReadEndProfile`: `min_poly_a_length=12`, `max_poly_a_error_rate=0.10` | `infer_read_ends`, `read_sequence_view_from_alignment`, and `soft_clips="raw"` with an explicit or matched auto `ReadEndProfile` |
 
-Both paths require the seed window at the read or clip edge and every subsequent
-sliding window of `min_length` bases to stay within `max_error_rate`, stopping
-at the highest-scoring cut so a single mismatch does not pull the trim boundary
-into adjacent biological bases. `ReadEndProfile` keeps stricter defaults
-(`12 bp` / `10%`, configurable per profile) because full-read scanning examines
-aligned and unaligned read ends where shorter `8 bp` / `15%` rules match
-genomic AT-rich exons. `ReadEndProfile` does not implicitly trim 2-color G/C
-runs.
+Under LLR + X-drop scoring, matching bases add `log2((1 - error_rate) / background_freq)`
+bits and mismatches subtract `log2((1 - background_freq) / error_rate)` bits;
+extension stops once the score drops more than `xdrop_bits` below its running
+peak, and the returned cut always ends on a matching base. When
+`read_end_profile="auto"` resolves a BAM/CRAM, `calibrate_library_from_reads`
+estimates `LibraryCalibration` directly from the same 400-read sample (aligned
+error rate from `NM`/`nM`/CIGAR/`QUAL`, AT/GC base composition, aligned-core
+median quality floor, read-length regime, and 3′-end G soft-clip asymmetry,
+never `@RG PL` or instrument names) and records it in `ReadEndProfile.fingerprint`.
+Higher-error ONT libraries tolerate noisier poly-A/T tails and lower their
+clip quality floor (`min(10, max(3, median_q // 2))`), while high-accuracy
+Illumina/PacBio libraries apply stricter mismatch penalties and skip 2-color
+poly-G trimming on long reads.
 
 ## Internal motifs and genomic competitors
 

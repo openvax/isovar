@@ -892,51 +892,74 @@ def test_resolve_soft_clips_and_cli_default_help_consistency():
 
 
 def test_homopolymer_tail_match_unifies_soft_clip_and_read_end_scanners():
-    """#1043: soft-clip screening and read-end inference share homopolymer_tail_match."""
-    from isovar import ReadEndProfile, homopolymer_tail_match, infer_read_ends
+    """#1043 / #1051: soft-clip screening and read-end inference share LLR + X-drop homopolymer_tail_match."""
+    from isovar import LibraryCalibration, ReadEndProfile, homopolymer_tail_match, infer_read_ends
     from isovar.read_end_inference import poly_a_matches
     from isovar.soft_clip_screening import (
+        DARK_CYCLE_GC_MIN_LLR_BITS,
+        DEFAULT_TAIL_ERROR_RATE,
+        FULL_READ_POLY_A_MIN_LLR_BITS,
         MAX_HOMOPOLYMER_ERROR_RATE,
         MIN_EXACT_TAIL_BASES,
         MIN_POLY_A_CLIP_LENGTH,
-        MIN_POLY_GC_DARK_CYCLE_LENGTH,
+        SOFT_CLIP_POLY_A_MIN_LLR_BITS,
         dark_cycle_gc_tail_length,
         poly_a_tail_length,
     )
 
     # Case-insensitive normalization and fail-early parameter validation
-    assert homopolymer_tail_match("aaaaaaaa", "a", min_length=8, max_error_rate=0.15) == (8, 0)
+    assert homopolymer_tail_match("aaaaaaaa", "a") == (8, 0)
+    assert homopolymer_tail_match("aaaaaaaa", "a", min_length=8, max_error_rate=0.0, min_llr_bits=0.0) == (8, 0)
     for bad_kwargs in (
-        dict(edge="AAAAAAAA", base="AA", min_length=8, max_error_rate=0.15),
-        dict(edge="AAAAAAAA", base="A", min_length=0, max_error_rate=0.15),
-        dict(edge="AAAAAAAA", base="A", min_length=8, max_error_rate=1.0),
-        dict(edge="AAAAAAAA", base="A", min_length=8, max_error_rate=0.15, min_whole_clip_exact_length=0),
-        dict(edge="AAAAAAAA", base="A", min_length=8, max_error_rate=0.15, mismatch_penalty=-1),
+        dict(edge="AAAAAAAA", base="AA"),
+        dict(edge="AAAAAAAA", base="A", error_rate=0.0),
+        dict(edge="AAAAAAAA", base="A", error_rate=0.5),
+        dict(edge="AAAAAAAA", base="A", background_freq=0.0),
+        dict(edge="AAAAAAAA", base="A", background_freq=0.96, error_rate=0.05),
+        dict(edge="AAAAAAAA", base="A", min_llr_bits=-1.0),
+        dict(edge="AAAAAAAA", base="A", xdrop_bits=0.0),
+        dict(edge="AAAAAAAA", base="A", min_whole_clip_exact_length=0),
+        dict(edge="AAAAAAAA", base="A", min_length=0),
+        dict(edge="AAAAAAAA", base="A", max_error_rate=1.0),
     ):
         with pytest.raises(ValueError):
             homopolymer_tail_match(**bad_kwargs)
 
-    # Soft-clip A/T and dark-cycle G/C helpers delegate directly to homopolymer_tail_match
+    # Soft-clip A/T and dark-cycle G/C helpers delegate directly to LLR homopolymer_tail_match
     for seq in ("AAAAA", "AAAAAAAC", "AAAAAAAA", "AAAAAAAACAAA", "A" * 10 + "C" + "A" * 12):
         assert poly_a_tail_length(seq, "A") == homopolymer_tail_match(
             seq,
             "A",
-            min_length=MIN_POLY_A_CLIP_LENGTH,
-            max_error_rate=MAX_HOMOPOLYMER_ERROR_RATE,
+            error_rate=DEFAULT_TAIL_ERROR_RATE,
+            background_freq=0.25,
+            min_llr_bits=SOFT_CLIP_POLY_A_MIN_LLR_BITS,
             min_whole_clip_exact_length=MIN_EXACT_TAIL_BASES,
-            mismatch_penalty=2,
         )[0]
     for seq in ("GGGGGGGGG", "GGGGGGGGGG", "GGGGGGGGGGCGG", "GGGGGGGGGGCGGG"):
         assert dark_cycle_gc_tail_length(seq, "G") == homopolymer_tail_match(
             seq,
             "G",
-            min_length=MIN_POLY_GC_DARK_CYCLE_LENGTH,
-            max_error_rate=MAX_HOMOPOLYMER_ERROR_RATE,
-            mismatch_penalty=2,
+            error_rate=DEFAULT_TAIL_ERROR_RATE,
+            background_freq=0.25,
+            min_llr_bits=DARK_CYCLE_GC_MIN_LLR_BITS,
         )[0]
 
-    # mismatch_penalty=2 preserves 1-2 biological bases behind a mismatch while
-    # still trimming genuine internal miscalls (>=3 matching bases behind it).
+    # LLR monotonicity & inner-boundary guarantee: adding a mismatch never creates a tail
+    # from a non-tail, and every returned tail length terminates strictly on `base`.
+    for err in (0.02, 0.05, 0.10, 0.15):
+        for k in range(1, 15):
+            pure = "A" * k + "CGTACGTACG"
+            noisy = "C" + "A" * k + "CGTACGTACG"
+            pure_len, _ = homopolymer_tail_match(pure, "A", error_rate=err, min_llr_bits=FULL_READ_POLY_A_MIN_LLR_BITS)
+            noisy_len, _ = homopolymer_tail_match(noisy, "A", error_rate=err, min_llr_bits=FULL_READ_POLY_A_MIN_LLR_BITS)
+            if pure_len == 0:
+                assert noisy_len == 0
+            if pure_len > 0:
+                assert pure[pure_len - 1] == "A"
+            if noisy_len > 0:
+                assert noisy[noisy_len - 1] == "A"
+
+    # Preserves 1-2 biological bases behind a mismatch while trimming genuine noisy tails.
     preserved_clip = "CGTACGTCGA" + "C" + "A" * 20
     lo, hi = screen_terminal_soft_clip(preserved_clip, None, 0, len(preserved_clip), side="right")
     assert preserved_clip[lo:hi] == "CGTACGTCGA" + "C"
@@ -945,12 +968,35 @@ def test_homopolymer_tail_match_unifies_soft_clip_and_read_end_scanners():
         lo_t, hi_t = screen_terminal_soft_clip(noisy_tail, None, 0, len(noisy_tail), side="right")
         assert lo_t == hi_t
 
-    # Cross-path agreement: ReadEndProfile shares the same scanner while keeping
-    # stricter default thresholds (12 bp / 10%) for full-read annotation.
-    at_rich_exon = "CGTACGTCGAAAGAAAAA"
-    assert infer_read_ends(at_rich_exon, trim_poly_a=True).sequence == at_rich_exon
-    assert not poly_a_matches(at_rich_exon, ReadEndProfile())
+    # Real ONT R9 / direct-RNA noisy tails are rescued under ONT calibration, while
+    # strict Illumina calibration rejects them and aligned AT-rich exons stay untouched.
+    ont_cal = LibraryCalibration(empirical_error_rate=0.10, background_at_fraction=0.46, median_read_length=900)
+    illumina_cal = LibraryCalibration(empirical_error_rate=0.02, background_at_fraction=0.46, median_read_length=101)
+    ont_r9_noisy_t = "TCATTTTCTTTTTTTTTATTTTTT" + "CGTACGTACGTACG"
+    assert homopolymer_tail_match(
+        ont_r9_noisy_t, "T", error_rate=ont_cal.empirical_error_rate,
+        background_freq=ont_cal.background_freq("T"), min_llr_bits=FULL_READ_POLY_A_MIN_LLR_BITS
+    ) == (24, 4)
+    assert homopolymer_tail_match(
+        ont_r9_noisy_t, "T", error_rate=illumina_cal.empirical_error_rate,
+        background_freq=illumina_cal.background_freq("T"), min_llr_bits=FULL_READ_POLY_A_MIN_LLR_BITS
+    ) == (0, 0)
 
+    ont_r9_noisy_t_read = "TCATTTTCTTTTTTTTTATTTTTT" + "CGTACGTACGTACG"
+    ont_profile = ReadEndProfile("ont-cal", calibration=ont_cal)
+    illumina_profile = ReadEndProfile("illumina-cal", calibration=illumina_cal)
+    assert infer_read_ends(ont_r9_noisy_t_read, profile=ont_profile, trim_poly_a=True).sequence == "CGTACGTACGTACG"
+    assert infer_read_ends(ont_r9_noisy_t_read, profile=illumina_profile, trim_poly_a=True).sequence == ont_r9_noisy_t_read
+    ont_drna_noisy_a = "CGTACGTACG" + "AAAAAAAAGAACAAAAAAAAAT"
+    assert infer_read_ends(ont_drna_noisy_a, profile=ont_profile, trim_poly_a=True).sequence == "CGTACGTACG"
+
+    # Aligned AT-rich exons never trigger false poly-A hits across calibrations or defaults.
+    for exon_seq in ("CGTACGTCGAAAGAAAAA", "CGTACGTCGAGAAAAAA", "TTTTTCTTTCGTACGTCG"):
+        assert infer_read_ends(exon_seq, trim_poly_a=True).sequence == exon_seq
+        assert infer_read_ends(exon_seq, profile=ont_profile, trim_poly_a=True).sequence == exon_seq
+        assert infer_read_ends(exon_seq, profile=illumina_profile, trim_poly_a=True).sequence == exon_seq
+
+    # Explicit ReadEndProfile(min_poly_a_length, max_poly_a_error_rate) still honors explicit bounds.
     clip_with_8a = "CGTACGTC" + "A" * 8
     lo8, hi8 = screen_terminal_soft_clip(clip_with_8a, None, 0, len(clip_with_8a), side="right")
     assert clip_with_8a[lo8:hi8] == "CGTACGTC"
@@ -964,3 +1010,53 @@ def test_homopolymer_tail_match_unifies_soft_clip_and_read_end_scanners():
     assert len(matches) == 1
     assert (matches[0].start, matches[0].end, matches[0].errors) == (8, 16, 0)
     assert infer_read_ends(clip_with_8a, profile=relaxed_profile, trim_poly_a=True).sequence == "CGTACGTC"
+
+
+def test_dark_cycle_poly_g_is_strand_aware_and_gated_by_library_calibration():
+    """#1051: 2-color dark-cycle poly-G targets only 3' sequencing ends and respects long-read calibration."""
+    from pathlib import Path
+    from isovar import LibraryCalibration, ReadCollector
+
+    bio = "TCCAACTAGC"
+    # Forward read (is_reverse=False): 3' sequencing end is BAM right clip -> only right G trimmed
+    fwd_r_g = bio + "G" * 12
+    lo, hi = screen_terminal_soft_clip(fwd_r_g, None, 0, len(fwd_r_g), side="right", is_reverse=False)
+    assert fwd_r_g[lo:hi] == bio
+    fwd_l_g = "G" * 12 + bio
+    assert screen_terminal_soft_clip(fwd_l_g, None, 0, len(fwd_l_g), side="left", is_reverse=False) == (0, len(fwd_l_g))
+    fwd_r_c = bio + "C" * 12
+    assert screen_terminal_soft_clip(fwd_r_c, None, 0, len(fwd_r_c), side="right", is_reverse=False) == (0, len(fwd_r_c))
+    fwd_l_c = "C" * 12 + bio
+    assert screen_terminal_soft_clip(fwd_l_c, None, 0, len(fwd_l_c), side="left", is_reverse=False) == (0, len(fwd_l_c))
+
+    # Reverse read (is_reverse=True): 3' sequencing end is BAM left clip (RC of G = C) -> only left C trimmed
+    rev_l_c = "C" * 12 + bio
+    lo, hi = screen_terminal_soft_clip(rev_l_c, None, 0, len(rev_l_c), side="left", is_reverse=True)
+    assert rev_l_c[lo:hi] == bio
+    rev_r_g = bio + "G" * 12
+    assert screen_terminal_soft_clip(rev_r_g, None, 0, len(rev_r_g), side="right", is_reverse=True) == (0, len(rev_r_g))
+    rev_l_g = "G" * 12 + bio
+    assert screen_terminal_soft_clip(rev_l_g, None, 0, len(rev_l_g), side="left", is_reverse=True) == (0, len(rev_l_g))
+    rev_r_c = bio + "C" * 12
+    assert screen_terminal_soft_clip(rev_r_c, None, 0, len(rev_r_c), side="right", is_reverse=True) == (0, len(rev_r_c))
+
+    # Calibrated long-read library disables 2-color poly-G trimming, preserving GC-rich 5' UTR clips
+    long_cal = LibraryCalibration(median_read_length=1500, trim_dark_cycle_poly_g=False)
+    assert screen_terminal_soft_clip(
+        fwd_r_g, None, 0, len(fwd_r_g), side="right", is_reverse=False, calibration=long_cal
+    ) == (0, len(fwd_r_g))
+    assert screen_terminal_soft_clip(
+        rev_l_c, None, 0, len(rev_l_c), side="left", is_reverse=True, calibration=long_cal
+    ) == (0, len(rev_l_c))
+
+    # Real Illumina TP53 proline-rich BAM (wlos0001) incurs zero false poly-G/C cuts under calibration
+    wlos_bam = Path(__file__).parent / "data/wlos0001_tp53/wlos0001-tp53.bam"
+    with pysam.AlignmentFile(wlos_bam, "rb") as bam:
+        rc = ReadCollector(read_end_profile="auto").resolve_for_alignment(bam)
+        assert rc.adapter_inference_report is not None
+        assert rc.adapter_inference_report.calibration.trim_dark_cycle_poly_g is True
+        for read in bam:
+            if read.is_unmapped or not read.query_sequence:
+                continue
+            lo_b, hi_b = rc.screened_query_bounds(read)
+            assert lo_b <= read.query_alignment_start <= read.query_alignment_end <= hi_b
