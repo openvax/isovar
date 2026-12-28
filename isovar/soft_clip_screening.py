@@ -29,6 +29,7 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass
 from functools import lru_cache
+import math
 from typing import Any, Sequence
 
 from .adapter_profile_inference import BUILTIN_ADAPTER_CATALOGUE
@@ -51,6 +52,7 @@ MIN_CLIP_BASE_QUALITY = 10
 MIN_EXACT_TAIL_BASES = 5
 MIN_POLY_A_CLIP_LENGTH = 8
 MIN_POLY_GC_DARK_CYCLE_LENGTH = 10
+MAX_HOMOPOLYMER_ERROR_RATE = 0.15
 MAX_HOMOPOLYMER_FRACTION = 0.85
 MIN_ADAPTER_EXACT_EDGE = 8
 MIN_ADAPTER_FUZZY_OVERLAP = 10
@@ -128,53 +130,126 @@ def is_low_complexity_homopolymer(seq: str) -> bool:
     return False
 
 
-def poly_a_tail_length(edge: str, base: str = "A") -> int:
-    """Measure an A or T tail from the outermost base towards the anchor.
+def homopolymer_tail_match(
+    edge: str,
+    base: str,
+    *,
+    min_length: int,
+    max_error_rate: float,
+    min_whole_clip_exact_length: int | None = None,
+    mismatch_penalty: int = 4,
+) -> tuple[int, int]:
+    """Measure a terminal homopolymer run from outer edge toward the anchor.
 
-    Require both global purity and local support at the cut so a long tail
-    cannot dilute errors enough to swallow a genuine adjacent clip. Exact
-    5-7 bp runs are trimmed only when the entire clip is pure A/T (e.g. short
-    reads running off into a poly-A tail); mixed clips require at least
-    ``MIN_POLY_A_CLIP_LENGTH`` (8) bases to avoid nibbling AT-rich exons.
+    Shared core scanner used by both soft-clip screening
+    (:func:`poly_a_tail_length`, :func:`dark_cycle_gc_tail_length`) and
+    read-end inference (:func:`isovar.read_end_inference.poly_a_matches`) so
+    all homopolymer tail checks follow identical sliding-window semantics.
+
+    Parameters
+    ----------
+    edge : str
+        Uppercase sequence oriented from the outermost read/clip base inward
+        toward the alignment anchor.
+    base : str
+        Single homopolymer nucleotide (``"A"``, ``"T"``, ``"G"``, or ``"C"``).
+    min_length : int
+        Minimum tail length and local sliding-window width for mixed or
+        error-tolerant tails.
+    max_error_rate : float
+        Maximum allowed fraction of non-``base`` positions both globally and
+        within every sliding window of ``min_length`` bases.
+    min_whole_clip_exact_length : int or None, optional
+        When set, an exact pure-``base`` run covering all of ``edge`` with
+        length in ``[min_whole_clip_exact_length, min_length)`` also matches.
+    mismatch_penalty : int, optional
+        Score penalty per non-``base`` position (matching bases score ``+1``).
+        Stopping at the highest-scoring valid cut prevents bridging across a
+        mismatch into adjacent biological bases.
+
+    Returns
+    -------
+    tuple[int, int]
+        ``(tail_length, errors)``; ``(0, 0)`` if no tail meets thresholds.
     """
     n = len(edge)
-    if MIN_EXACT_TAIL_BASES <= n < MIN_POLY_A_CLIP_LENGTH and edge.count(base) == n:
-        return n
-    best = matches = local = 0
+    if len(base) != 1:
+        raise ValueError(f"Expected a single homopolymer base, got {base!r}")
+    if min_length < 1:
+        raise ValueError(f"min_length must be >= 1, got {min_length!r}")
+    if not 0.0 <= max_error_rate < 1.0:
+        raise ValueError(f"max_error_rate must be in [0, 1), got {max_error_rate!r}")
+    if min_whole_clip_exact_length is not None and min_whole_clip_exact_length < 1:
+        raise ValueError(
+            f"min_whole_clip_exact_length must be >= 1, got {min_whole_clip_exact_length!r}"
+        )
+    if mismatch_penalty < 0:
+        raise ValueError(f"mismatch_penalty must be >= 0, got {mismatch_penalty!r}")
+    edge = edge.upper()
+    base = base.upper()
+    if (
+        min_whole_clip_exact_length is not None
+        and min_whole_clip_exact_length <= n < min_length
+        and edge.count(base) == n
+    ):
+        return n, 0
+    if n < min_length:
+        return 0, 0
+    local_budget = math.floor(min_length * max_error_rate + 1e-12)
+    errors = score = local_errors = 0
+    best: tuple[int, int, int] | None = None
     for length, observed in enumerate(edge, 1):
-        matches += observed == base
-        local += observed == base
-        if length > MIN_POLY_A_CLIP_LENGTH:
-            local -= edge[length - MIN_POLY_A_CLIP_LENGTH - 1] == base
+        is_match = observed == base
+        if not is_match:
+            errors += 1
+            local_errors += 1
+        if length > min_length and edge[length - min_length - 1] != base:
+            local_errors -= 1
+        # Require an end seed and continuous local support so a distant run
+        # cannot bridge across real biological sequence.
+        if length >= min_length and local_errors > local_budget:
+            break
+        score += 1 if is_match else -mismatch_penalty
         if (
-            length >= MIN_POLY_A_CLIP_LENGTH
-            and matches >= MAX_HOMOPOLYMER_FRACTION * length
-            and local >= MAX_HOMOPOLYMER_FRACTION * MIN_POLY_A_CLIP_LENGTH
-            and (observed == base or length == n)
+            is_match
+            and length >= min_length
+            and errors <= length * max_error_rate + 1e-12
+            and (best is None or score > best[0])
         ):
-            best = length
-    return best
+            best = (score, length, errors)
+    if best is None:
+        return 0, 0
+    return best[1], best[2]
+
+
+def poly_a_tail_length(edge: str, base: str = "A") -> int:
+    """Measure an A or T tail on a soft clip from outer edge toward the anchor.
+
+    Exact 5-7 bp runs match only when covering the entire clip (for example
+    short reads running into a poly-A site); mixed clips require at least
+    ``MIN_POLY_A_CLIP_LENGTH`` (8) bases at <= 15% error globally and locally.
+    """
+    length, _errors = homopolymer_tail_match(
+        edge,
+        base,
+        min_length=MIN_POLY_A_CLIP_LENGTH,
+        max_error_rate=MAX_HOMOPOLYMER_ERROR_RATE,
+        min_whole_clip_exact_length=MIN_EXACT_TAIL_BASES,
+        mismatch_penalty=2,
+    )
+    return length
 
 
 def dark_cycle_gc_tail_length(edge: str, base: str = "G") -> int:
     """Measure an outer 2-color dark-cycle poly-G (or RC poly-C) tail (>= 10 bp)."""
-    n = len(edge)
-    if n < MIN_POLY_GC_DARK_CYCLE_LENGTH:
-        return 0
-    best = matches = local = 0
-    for length, observed in enumerate(edge, 1):
-        matches += observed == base
-        local += observed == base
-        if length > MIN_POLY_GC_DARK_CYCLE_LENGTH:
-            local -= edge[length - MIN_POLY_GC_DARK_CYCLE_LENGTH - 1] == base
-        if (
-            length >= MIN_POLY_GC_DARK_CYCLE_LENGTH
-            and matches >= MAX_HOMOPOLYMER_FRACTION * length
-            and local >= MAX_HOMOPOLYMER_FRACTION * MIN_POLY_GC_DARK_CYCLE_LENGTH
-            and (observed == base or length == n)
-        ):
-            best = length
-    return best
+    length, _errors = homopolymer_tail_match(
+        edge,
+        base,
+        min_length=MIN_POLY_GC_DARK_CYCLE_LENGTH,
+        max_error_rate=MAX_HOMOPOLYMER_ERROR_RATE,
+        mismatch_penalty=2,
+    )
+    return length
 
 
 def trim_dark_cycle_gc_tail(clip: str, *, side: str) -> tuple[int, int]:

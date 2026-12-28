@@ -99,6 +99,24 @@ def test_local_tail_support_tolerates_terminal_and_internal_errors(tail):
     assert infer_read_ends(BODY + tail, trim_poly_a=True).sequence == BODY
 
 
+def test_poly_a_never_trims_inner_mismatch_to_reach_min_length():
+    # 11 A's is below the 12-bp default threshold; the preceding biological 'G'
+    # must never be consumed as the 12th base to satisfy min_poly_a_length.
+    short_right = BODY + "A" * 11
+    view_right = infer_read_ends(short_right, trim_poly_a=True)
+    assert view_right.sequence == short_right
+    assert not view_right.annotations
+
+    short_left = reverse_complement(short_right)
+    view_left = infer_read_ends(short_left, trim_poly_a=True)
+    assert view_left.sequence == short_left
+    assert not view_left.annotations
+
+    # A 12-bp noisy tail whose inner boundary is 'A' still trims cleanly.
+    internal_err = BODY + "A" + "C" + "A" * 10
+    assert infer_read_ends(internal_err, trim_poly_a=True).sequence == BODY
+
+
 def test_combined_adapter_and_tail_never_stitches_across_internal_sequence():
     sequence = BODY + "A" * 25 + MOTIF
     assert infer_read_ends(sequence, profile=PROFILE, trim_poly_a=True).sequence == sequence

@@ -14,7 +14,7 @@
 
 from importlib import import_module
 
-__version__ = "2.36.1"
+__version__ = "2.36.2"
 
 # Lazily resolved top-level public API so importing ``isovar`` (or its CLI)
 # stays fast and avoids loading heavy runtime dependencies until needed.
@@ -161,6 +161,7 @@ _LAZY_EXPORTS = {
     "ReadCollector": (".read_collector", "ReadCollector"),
     "SOFT_CLIP_MODES": (".default_parameters", "SOFT_CLIP_MODES"),
     "resolve_soft_clips": (".soft_clip_screening", "resolve_soft_clips"),
+    "homopolymer_tail_match": (".soft_clip_screening", "homopolymer_tail_match"),
     "screen_terminal_soft_clip": (".soft_clip_screening", "screen_terminal_soft_clip"),
     "Adapter": (".read_end_inference", "Adapter"),
     "ReadEndProfile": (".read_end_inference", "ReadEndProfile"),

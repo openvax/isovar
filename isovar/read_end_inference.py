@@ -27,6 +27,7 @@ from .read_sequence_origin import (
     OriginState,
     genomic_query_evidence_from_alignment,
 )
+from .soft_clip_screening import homopolymer_tail_match
 
 
 class ReadEndAnnotation(NamedTuple):
@@ -235,32 +236,24 @@ def adapter_matches(sequence: str, adapter: Adapter, window: int) -> tuple[ReadE
 
 def poly_a_matches(sequence: str, profile: ReadEndProfile, start: int = 0,
                    end: int | None = None) -> tuple[ReadEndAnnotation, ...]:
-    """Infer locally supported A/T runs; no biological-origin claim is made."""
+    """Infer locally supported A/T runs using the shared homopolymer tail scanner."""
     end = len(sequence) if end is None else end
     matches = []
-    support_length = profile.min_poly_a_length
-    local_budget = math.floor(support_length * profile.max_poly_a_error_rate)
     for side in ("left", "right"):
-        part = sequence[start:min(end, start + profile.end_window)] if side == "left" else sequence[max(start, end - profile.end_window):end][::-1]
+        part = (
+            sequence[start:min(end, start + profile.end_window)]
+            if side == "left"
+            else sequence[max(start, end - profile.end_window):end][::-1]
+        )
         for base in "AT":
-            errors = score = local_errors = 0
-            best = None
-            for length, observed in enumerate(part, 1):
-                errors += observed != base
-                local_errors += observed != base
-                if length > support_length:
-                    local_errors -= part[length - support_length - 1] != base
-                # Require an end seed and continuous local support. Do not
-                # cross real sequence just because a distant tail is long.
-                if length >= support_length and local_errors > local_budget:
-                    break
-                score += 1 if observed == base else -4
-                if (length >= profile.min_poly_a_length
-                        and errors <= length * profile.max_poly_a_error_rate
-                        and (best is None or score > best[0])):
-                    best = (score, length, errors)
-            if best is not None:
-                _, length, errors = best
+            length, errors = homopolymer_tail_match(
+                part,
+                base,
+                min_length=profile.min_poly_a_length,
+                max_error_rate=profile.max_poly_a_error_rate,
+                mismatch_penalty=4,
+            )
+            if length > 0:
                 left, right = (start, start + length) if side == "left" else (end - length, end)
                 # Window saturation is a lower bound, not a resolved boundary.
                 saturated = length == profile.end_window and end - start > length

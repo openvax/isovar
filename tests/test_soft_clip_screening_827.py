@@ -540,10 +540,15 @@ def test_dark_cycle_poly_g_and_rc_poly_c_tails_trimmed_when_low_quality_enabled(
     right_g = "TCCAACTAGGGGGGGGGGG"
     lo, hi = screen_terminal_soft_clip(right_g, None, 0, len(right_g), side="right", trim_low_quality=True)
     assert right_g[lo:hi] == "TCCAACTA"
-    # Noisy G-rich boundary (13/14 = 92.8% G) trims cleanly back past the single miscall
+    # Single mismatch with only 2 G's behind it preserves "TCCAAGGC" rather than
+    # bridging across the C into adjacent sequence; >=3 G's behind a single
+    # miscall trims the noisy poly-G cleanly.
     real_colo_g = "TCCAAGGCGGGGGGGGGGG"
     lo_r, hi_r = screen_terminal_soft_clip(real_colo_g, None, 0, len(real_colo_g), side="right", trim_low_quality=True)
-    assert real_colo_g[lo_r:hi_r] == "TCCAA"
+    assert real_colo_g[lo_r:hi_r] == "TCCAAGGC"
+    noisy_g = "TCCAAGGGGCGGGGGGGGGGG"
+    lo_n, hi_n = screen_terminal_soft_clip(noisy_g, None, 0, len(noisy_g), side="right", trim_low_quality=True)
+    assert noisy_g[lo_n:hi_n] == "TCCAA"
     # Left untouched when trim_low_quality=False (soft_clips="raw")
     lo_raw, hi_raw = screen_terminal_soft_clip(right_g, None, 0, len(right_g), side="right", trim_low_quality=False)
     assert (lo_raw, hi_raw) == (0, len(right_g))
@@ -884,3 +889,78 @@ def test_resolve_soft_clips_and_cli_default_help_consistency():
     main_args = make_parser().parse_args(["--vcf", "v.vcf", "--bam", "x.bam"])
     assert not hasattr(main_args, "soft_clip_policy")
     assert read_collector_from_args(main_args).soft_clips == "auto"
+
+
+def test_homopolymer_tail_match_unifies_soft_clip_and_read_end_scanners():
+    """#1043: soft-clip screening and read-end inference share homopolymer_tail_match."""
+    from isovar import ReadEndProfile, homopolymer_tail_match, infer_read_ends
+    from isovar.read_end_inference import poly_a_matches
+    from isovar.soft_clip_screening import (
+        MAX_HOMOPOLYMER_ERROR_RATE,
+        MIN_EXACT_TAIL_BASES,
+        MIN_POLY_A_CLIP_LENGTH,
+        MIN_POLY_GC_DARK_CYCLE_LENGTH,
+        dark_cycle_gc_tail_length,
+        poly_a_tail_length,
+    )
+
+    # Case-insensitive normalization and fail-early parameter validation
+    assert homopolymer_tail_match("aaaaaaaa", "a", min_length=8, max_error_rate=0.15) == (8, 0)
+    for bad_kwargs in (
+        dict(edge="AAAAAAAA", base="AA", min_length=8, max_error_rate=0.15),
+        dict(edge="AAAAAAAA", base="A", min_length=0, max_error_rate=0.15),
+        dict(edge="AAAAAAAA", base="A", min_length=8, max_error_rate=1.0),
+        dict(edge="AAAAAAAA", base="A", min_length=8, max_error_rate=0.15, min_whole_clip_exact_length=0),
+        dict(edge="AAAAAAAA", base="A", min_length=8, max_error_rate=0.15, mismatch_penalty=-1),
+    ):
+        with pytest.raises(ValueError):
+            homopolymer_tail_match(**bad_kwargs)
+
+    # Soft-clip A/T and dark-cycle G/C helpers delegate directly to homopolymer_tail_match
+    for seq in ("AAAAA", "AAAAAAAC", "AAAAAAAA", "AAAAAAAACAAA", "A" * 10 + "C" + "A" * 12):
+        assert poly_a_tail_length(seq, "A") == homopolymer_tail_match(
+            seq,
+            "A",
+            min_length=MIN_POLY_A_CLIP_LENGTH,
+            max_error_rate=MAX_HOMOPOLYMER_ERROR_RATE,
+            min_whole_clip_exact_length=MIN_EXACT_TAIL_BASES,
+            mismatch_penalty=2,
+        )[0]
+    for seq in ("GGGGGGGGG", "GGGGGGGGGG", "GGGGGGGGGGCGG", "GGGGGGGGGGCGGG"):
+        assert dark_cycle_gc_tail_length(seq, "G") == homopolymer_tail_match(
+            seq,
+            "G",
+            min_length=MIN_POLY_GC_DARK_CYCLE_LENGTH,
+            max_error_rate=MAX_HOMOPOLYMER_ERROR_RATE,
+            mismatch_penalty=2,
+        )[0]
+
+    # mismatch_penalty=2 preserves 1-2 biological bases behind a mismatch while
+    # still trimming genuine internal miscalls (>=3 matching bases behind it).
+    preserved_clip = "CGTACGTCGA" + "C" + "A" * 20
+    lo, hi = screen_terminal_soft_clip(preserved_clip, None, 0, len(preserved_clip), side="right")
+    assert preserved_clip[lo:hi] == "CGTACGTCGA" + "C"
+
+    for noisy_tail in ("AAAC" + "A" * 16, "A" * 12 + "C" + "A" * 10):
+        lo_t, hi_t = screen_terminal_soft_clip(noisy_tail, None, 0, len(noisy_tail), side="right")
+        assert lo_t == hi_t
+
+    # Cross-path agreement: ReadEndProfile shares the same scanner while keeping
+    # stricter default thresholds (12 bp / 10%) for full-read annotation.
+    at_rich_exon = "CGTACGTCGAAAGAAAAA"
+    assert infer_read_ends(at_rich_exon, trim_poly_a=True).sequence == at_rich_exon
+    assert not poly_a_matches(at_rich_exon, ReadEndProfile())
+
+    clip_with_8a = "CGTACGTC" + "A" * 8
+    lo8, hi8 = screen_terminal_soft_clip(clip_with_8a, None, 0, len(clip_with_8a), side="right")
+    assert clip_with_8a[lo8:hi8] == "CGTACGTC"
+
+    relaxed_profile = ReadEndProfile(
+        "clip-like",
+        min_poly_a_length=MIN_POLY_A_CLIP_LENGTH,
+        max_poly_a_error_rate=MAX_HOMOPOLYMER_ERROR_RATE,
+    )
+    matches = poly_a_matches(clip_with_8a, relaxed_profile)
+    assert len(matches) == 1
+    assert (matches[0].start, matches[0].end, matches[0].errors) == (8, 16, 0)
+    assert infer_read_ends(clip_with_8a, profile=relaxed_profile, trim_poly_a=True).sequence == "CGTACGTC"

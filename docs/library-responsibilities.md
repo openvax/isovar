@@ -85,10 +85,11 @@ and several expressed paths can coexist. When a resource limit stops a search,
 the unexamined hypotheses must be reported as unexamined, not as unsupported.
 
 Technical sequence must not become fusion evidence merely because it aligns
-somewhere. Explicit adapter/poly-A annotation and trimming are available
-([read-end inference](read-end-inference.md)); recognizing adapter-derived
-sequence in reused soft clips remains [#302](https://github.com/openvax/isovar/issues/302),
-and inferring an unknown kit remains [#309](https://github.com/openvax/isovar/issues/309).
+somewhere. Default variant reconstruction screens terminal soft clips with
+`soft_clips="auto"` (`trim_adapters=True`, `trim_poly_a=True`), and explicit
+profiles or bounded held-out inference (`read_end_profile="auto"`) are
+available ([read-end inference](read-end-inference.md)); per-kit calibration
+remains tracked in [#838](https://github.com/openvax/isovar/issues/838).
 High base quality does not establish biological origin, and missing qualities do
 not by themselves reject an otherwise usable observation.
 
@@ -132,6 +133,36 @@ support can justify a partial protein without resolving a full mature
 transcript. Transfer structures and evidence to Varcode for consequence
 prediction; Topiary builds fragments and enumerates peptides from those altered
 intervals; Vaxrank applies evidence policies and constructs the vaccine.
+
+## Cross-library abundance and translation handoff
+
+Across the OpenVax stack ([ORFdata](https://github.com/openvax/orfdata),
+Isovar, Topiary, Vaxrank, and [OncoRef](https://github.com/openvax/oncoref)),
+RNA observations, mRNA abundance, per-transcript translation models, nascent
+synthesis flux, and steady-state protein measurements stay separated under
+explicit, fully expanded field names. Abbreviated `te` / `TE` identifiers are
+avoided across all schemas and exports because `TE` collides with transposable
+elements in cancer immunology.
+
+| Stage | Owner | Standard fields | Biological meaning |
+|---|---|---|---|
+| 1. RNA support and transcript reconstruction | Isovar | `reads`, `fragments`, `umis`, `cells`, reconstructed spliced transcripts | Observed RNA support and sequence hypotheses (`isovar.antigen_isoforms`, `isovar.rna_initiation`, `RNACandidateSet`, `from_rna_result`). Does not establish translation or steady-state protein presence. |
+| 2. mRNA abundance (linear TPM) | Isovar (Salmon wrapper) / upstream quantification | `tpm`, `gene_tpm`, `transcript_tpm`, `peptide_tpm`, `alt_tpm` | Transcript- or locus-level linear mRNA abundance in transcripts per million. |
+| 3. Per-transcript translation efficiency (log scale) | ORFdata | `log2_translation_efficiency`, `translation_efficiency_residual` | Log-scale translation efficiency before exponentiation: calibrated `log2(RPF / mRNA)` (units `"log2_translation_efficiency"`) or natural-log compositional regression residual from ORFdata RiboNN / simple models (units `"compositional_regression_residual"`). |
+| 4. Per-mRNA linear translation multiplier | ORFdata / Topiary | `translation_rate`, `relative_translation_weight` | Turnover-free linear multiplier per mRNA (neutral `1.0`): calibrated proteins translated per mRNA (`RPF / mRNA` or `2^(alpha * log2_translation_efficiency)`) or dimensionless `exp(translation_efficiency_residual)`. |
+| 5. Nascent protein synthesis flux | Topiary / Vaxrank | `protein_synthesis`, `alt_protein_synthesis`, `relative_protein_synthesis` | Turnover-free mRNA abundance times linear multiplier, summed per coding transcript. `relative_protein_synthesis` is weighted TPM for ranking and is never labeled as calibrated copies per cell per hour. |
+| 6. Steady-state protein abundance | MS proteomics / ORFdata / Vaxrank | `protein_abundance` | Measured steady-state protein level incorporating turnover and half-life; missing (`NaN`) is distinct from `0.0`. |
+
+Isovar hands reconstructed spliced transcripts, coding hypotheses, and scoped
+RNA support (`isovar.antigen_isoforms`, `isovar.rna_initiation`,
+`RNACandidateSet`, and `from_rna_result`) to ORFdata and downstream ranking
+layers. Optional Salmon quantification in `isovar.antigen_isoforms` attaches
+stage 2 `transcript_tpm` and `peptide_tpm` estimates; downstream ORFdata
+models score reconstructed transcript sequences for stage 3
+`translation_efficiency_residual` or `log2_translation_efficiency`, and
+Topiary or Vaxrank combine those multipliers with mRNA abundance for stage 5
+`protein_synthesis` or `relative_protein_synthesis` while keeping stage 6
+`protein_abundance` separate.
 
 ## Other library guides
 
