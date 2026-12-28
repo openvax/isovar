@@ -43,6 +43,7 @@ def target_models(strand="+"):
 
 
 def reconstruct(tmp_path, reads, targets=None, **kwargs):
+    tmp_path.mkdir(parents=True, exist_ok=True)
     targets = target_models()[0] if targets is None else targets
     path = write_bam(tmp_path / "reads.bam", reads)
     with pysam.AlignmentFile(path) as bam:
@@ -515,3 +516,264 @@ def test_isoforms_assembly_mismatch_annotation_inference_and_sample_warning(tmp_
              "--annotation-version", "test", "--alignment-reference", "custom",
              "--reference-cache", str(tmp_path / "cache-warn"), "--output-dir", str(output)])
     assert any("differs from BAM @RG SM" in entry.getMessage() for entry in caplog.records)
+
+
+def _mutate_base(seq: str, idx: int) -> str:
+    alt = "A" if seq[idx] != "A" else "C"
+    return seq[:idx] + alt + seq[idx + 1 :]
+
+
+def _noisy_read(name, seq, positions, *, sub_positions=(), del_pos=None, flag=0, group="a"):
+    s = list(seq)
+    p = list(positions)
+    for idx in sub_positions:
+        s[idx] = "A" if s[idx] != "A" else "C"
+    if del_pos is not None:
+        del s[del_pos]
+        del p[del_pos]
+    return aligned(name, "".join(s), p, flag=flag, group=group)
+
+
+@pytest.mark.parametrize("strand", ["+", "-"])
+def test_error_tolerant_polishes_noisy_long_reads_while_preserving_phased_alleles(tmp_path, strand):
+    """#1049: error-tolerant mode polishes random ONT/PacBio errors while keeping phased alleles distinct."""
+    targets, paths = target_models(strand)
+    t1_seq, t2_seq = targets[0].reference.sequence, targets[1].reference.sequence
+    t1_pos, t2_pos = paths[0], paths[1]
+
+    # Genuine phased 2-SNP mutant haplotype on T1 (coding positions 60 and 200, well away from random errors)
+    hap2_seq = _mutate_base(_mutate_base(t1_seq, 60), 200)
+    assert hap2_seq != t1_seq
+
+    reads = []
+    # 8 noisy T1 reads (each with 3 random substitutions + 1-bp intra-exon sequencing deletion)
+    for i in range(8):
+        subs = (15 + i * 7, 90 + i * 9, 250 + i * 11)
+        reads.extend(_noisy_read(f"t1_noisy_{i}", t1_seq, t1_pos, sub_positions=subs, del_pos=130 + i * 5))
+    # 4 noisy reads of phased 2-SNP mutant T1 haplotype
+    for i in range(4):
+        subs = (20 + i * 8, 105 + i * 7, 300 + i * 9)
+        reads.extend(_noisy_read(f"hap2_noisy_{i}", hap2_seq, t1_pos, sub_positions=subs))
+    # 4 noisy T2 (exon-skipping) reads
+    for i in range(4):
+        subs = (25 + i * 9, 140 + i * 8)
+        reads.extend(_noisy_read(f"t2_noisy_{i}", t2_seq, t2_pos, sub_positions=subs, del_pos=80 + i * 4))
+
+    # Default exact mode leaves noisy reads as 16 distinct error hypotheses (T1/T2 unobserved)
+    exact_res = reconstruct(tmp_path / "exact", reads, targets)
+    assert len(exact_res["isoforms"]) > 3
+
+    # Error-tolerant mode polishes random errors cleanly into T1, phased hap2, and T2
+    et_res = reconstruct(
+        tmp_path / "tolerant",
+        reads,
+        targets,
+        discovery_partition="gene" if strand == "-" else "panel",
+        error_tolerant=True,
+        max_error_rate=0.05,
+        min_allele_support=2,
+        min_allele_fraction=0.20,
+    )
+    assert "error_tolerant_consensus_reconstruction" in et_res["limitations"]
+    assert et_res["support"]["target_fragments"] == 16
+    assert et_res["support"]["unassigned_target_fragments"] == 0
+    assert {r["sequence"] for r in et_res["isoforms"]} == {t1_seq, hap2_seq, t2_seq}
+    by_seq = {r["sequence"]: r for r in et_res["isoforms"]}
+    assert by_seq[t1_seq]["unique_fragments"] == 8
+    assert by_seq[hap2_seq]["unique_fragments"] == 4
+    assert by_seq[t2_seq]["unique_fragments"] == 4
+    assert by_seq[t1_seq]["error_tolerant_compatible_fragments"] == 8
+    assert by_seq[t1_seq]["exact_compatible_fragments"] == 0
+    assert by_seq[hap2_seq]["origin"] == "observed_assembly"
+    assert by_seq[hap2_seq]["coding"][0]["status"] == "complete_CDS"
+
+
+def test_error_tolerant_preserves_paralog_and_shared_exon_ambiguity(tmp_path):
+    """#1049: competing paralogs and shared exons stay ambiguous; incompatible splice chains never match."""
+    targets, paths = target_models("+")
+    t1, t2 = targets
+    paralog = IsoformTarget("P", "PARALOG", replace(t1.reference, transcript_id="P1", contig="2"))
+    paralog_path = [("2", p, s) for _, p, s in paths[0]]
+
+    # 1. Noisy read with equal-edit secondary placement on paralog -> must stay ambiguous (unique=0)
+    paralog_reads = _noisy_read("ambig_paralog", t1.reference.sequence, paths[0], sub_positions=(45, 110))
+    paralog_reads += _noisy_read(
+        "ambig_paralog", t1.reference.sequence, paralog_path, sub_positions=(45, 110), flag=256
+    )
+    # 2. Noisy read covering only shared exon 1 (0..120) -> compatible with T1, T2 (and not P1 since on chr1)
+    shared_reads = _noisy_read("shared_exon1", t1.reference.sequence[:120], paths[0][:120], sub_positions=(50,))
+    # 3. Noisy T2 exon-skipping read -> must match T2 ONLY, never T1 despite low edit rate
+    t2_reads = _noisy_read("t2_skip", t2.reference.sequence, paths[1], sub_positions=(35, 145))
+
+    res = reconstruct(
+        tmp_path,
+        paralog_reads + shared_reads + t2_reads,
+        [t1, t2, paralog],
+        error_tolerant=True,
+        max_error_rate=0.05,
+    )
+    by_tx = {r["annotated_transcript_ids"][0]: r for r in res["isoforms"] if r["annotated_transcript_ids"]}
+    assert by_tx["T2"]["unique_fragments"] == 1
+    assert by_tx["T1"]["unique_fragments"] == 0
+    assert by_tx["P1"]["unique_fragments"] == 0
+    w_by_name = {w["fragment"][1]: w for w in res["support"]["witnesses"]}
+    assert set(w_by_name["ambig_paralog"]["compatible_isoforms"]) == {by_tx["T1"]["id"], by_tx["P1"]["id"]}
+    assert set(w_by_name["shared_exon1"]["compatible_isoforms"]) == {by_tx["T1"]["id"], by_tx["T2"]["id"]}
+    assert w_by_name["t2_skip"]["compatible_isoforms"] == [by_tx["T2"]["id"]]
+
+
+def test_quantify_long_read_isoforms_em_mixture_and_cli(tmp_path):
+    """#1049: EM resolves shared-exon long-read mixtures accurately, preserves safeguards, and works via CLI."""
+    from isovar import quantify_long_read_isoforms
+
+    targets, paths = target_models("+")
+    t1_seq, t2_seq = targets[0].reference.sequence, targets[1].reference.sequence
+    # 80/20 mixture: 16 unique noisy T1 reads, 4 unique noisy T2 reads, plus 10 noisy shared-exon1 reads
+    reads = []
+    for i in range(16):
+        reads.extend(_noisy_read(f"t1_{i}", t1_seq, paths[0], sub_positions=(10 + i * 9, 190 + i * 11)))
+    for i in range(4):
+        reads.extend(_noisy_read(f"t2_{i}", t2_seq, paths[1], sub_positions=(22 + i * 9, 150 + i * 7)))
+    for i in range(10):
+        reads.extend(_noisy_read(f"sh_{i}", t1_seq[:120], paths[0][:120], sub_positions=(10 + i * 10,)))
+
+    res = reconstruct(tmp_path / "rec", reads, targets, error_tolerant=True, max_error_rate=0.05)
+    by_tx = {r["annotated_transcript_ids"][0]: r for r in res["isoforms"]}
+    t1_id, t2_id = by_tx["T1"]["id"], by_tx["T2"]["id"]
+
+    # 1. Within-panel EM scope (no total_library_fragments)
+    quantify_long_read_isoforms(res)
+    q = res["quantification"]
+    assert q["method"] == "long_read_em"
+    assert q["em_converged"] is True
+    assert q["normalization_scope"] == "reconstructed_panel_only"
+    assert q["assigned_full_transcript_fragments"] == 30
+    assert q["estimates"][t1_id]["estimated_fragments"] == pytest.approx(24.0, abs=0.2)
+    assert q["estimates"][t2_id]["estimated_fragments"] == pytest.approx(6.0, abs=0.2)
+    assert q["estimates"][t1_id]["panel_fraction"] == pytest.approx(0.80, abs=0.01)
+    assert q["estimates"][t2_id]["panel_fraction"] == pytest.approx(0.20, abs=0.01)
+    gene, = q["genes"]
+    assert gene["dominant_isoform_id"] == t1_id
+    assert gene["isoform_fractions"][t1_id] == pytest.approx(0.80, abs=0.01)
+    assert sum(p["peptide_tpm"] for p in q["proteins"]) == pytest.approx(1_000_000.0, rel=1e-4)
+    assert "protein_synthesis_rate" in q["interpretation"]
+
+    # 2. Whole-library denominator scope (explicit total_library_fragments=100_000)
+    quantify_long_read_isoforms(res, total_library_fragments=100_000)
+    q_lib = res["quantification"]
+    assert q_lib["normalization_scope"] == "declared_library_fragments"
+    assert q_lib["estimates"][t1_id]["transcript_tpm"] == pytest.approx(240.0, abs=2.0)
+    assert q_lib["estimates"][t2_id]["transcript_tpm"] == pytest.approx(60.0, abs=2.0)
+
+    # 3. Indistinguishable / shared-only reads must never assert a dominant isoform
+    ambig_res = reconstruct(tmp_path / "ambig", reads[-10:], targets, error_tolerant=True, max_error_rate=0.05)
+    quantify_long_read_isoforms(ambig_res)
+    assert ambig_res["quantification"]["genes"][0]["dominant_isoform_id"] is None
+    assert ambig_res["quantification"]["genes"][0]["dominance"] == "unresolved"
+
+    # 4. CLI quantify-long-reads writes isoforms.json and long_read_quant.tsv
+    in_json = tmp_path / "input_isoforms.json"
+    in_json.write_text(json.dumps(res))
+    cli_out = tmp_path / "lr_quant_out"
+    run([
+        "isoforms", "quantify-long-reads",
+        "--input", str(in_json),
+        "--output-dir", str(cli_out),
+        "--total-library-fragments", "100000",
+    ])
+    assert (cli_out / "isoforms.json").is_file()
+    tsv_text = (cli_out / "long_read_quant.tsv").read_text()
+    assert "transcript_tpm" in tsv_text and "declared_library_fragments" in tsv_text
+    assert t1_id in tsv_text and t2_id in tsv_text
+
+
+def test_error_tolerant_keeps_novel_splice_singleton_and_rejects_intron_retention(tmp_path):
+    """#1049: singleton novel splice isoforms stay preserved, while intron-retention reads never match spliced models."""
+    targets, paths = target_models("+")
+    t1 = targets[0].reference
+    # Genuine singleton novel internal splice removing 30 coding bases (not matching T1 or T2)
+    novel_seq = t1.sequence[:210] + t1.sequence[240:]
+    novel_pos = paths[0][:210] + paths[0][240:]
+    novel_reads = aligned("novel_singleton", novel_seq, novel_pos)
+
+    # Intron-retention read running straight from exon 1 (100..280) into intron 1 (280..350)
+    intron_seq = t1.sequence[:180] + "A" * 70
+    intron_pos = list(paths[0][:180]) + [("1", p, "+") for p in range(280, 350)]
+    intron_reads = aligned("intron_ret", intron_seq, intron_pos)
+
+    res = reconstruct(
+        tmp_path,
+        novel_reads + intron_reads,
+        targets,
+        error_tolerant=True,
+        max_error_rate=0.05,
+    )
+    novel_rows = [r for r in res["isoforms"] if r["origin"] == "observed_assembly"]
+    assert len(novel_rows) == 1
+    assert novel_rows[0]["sequence"] == novel_seq
+    assert novel_rows[0]["unique_fragments"] == 1
+
+    # Intron-retention read must NOT be attributed as compatible OR supporting for spliced T1/T2
+    by_tx = {r["annotated_transcript_ids"][0]: r for r in res["isoforms"] if r["annotated_transcript_ids"]}
+    assert by_tx["T1"]["compatible_fragments"] == 0
+    assert by_tx["T1"]["supporting_fragments"] == 0
+    assert by_tx["T2"]["compatible_fragments"] == 0
+    assert by_tx["T2"]["supporting_fragments"] == 0
+
+
+def test_cli_isoforms_error_tolerant_and_library_cpm_quantify_long_reads(tmp_path):
+    """#1049: end-to-end CLI reconstruct --error-tolerant --library-cpm feeds quantify-long-reads."""
+    fasta, gtf, _ = reference_fixture(tmp_path)
+    targets, paths = target_models("+")
+    t1_seq, t2_seq = targets[0].reference.sequence, targets[1].reference.sequence
+    reads = []
+    for i in range(6):
+        reads.extend(_noisy_read(f"t1_{i}", t1_seq, paths[0], sub_positions=(20 + i * 9, 200 + i * 7)))
+    for i in range(2):
+        reads.extend(_noisy_read(f"t2_{i}", t2_seq, paths[1], sub_positions=(30 + i * 11,)))
+    with pysam.AlignmentFile(tmp_path / "input.bam") as ref_bam:
+        header = ref_bam.header
+    noisy_bam = write_bam(tmp_path / "noisy.bam", reads, header)
+
+    rec_dir = tmp_path / "et_cli_out"
+    run([
+        "isoforms", "reconstruct",
+        "--bam", str(noisy_bam),
+        "--gene", "CTA",
+        "--sample-id", "sample",
+        "--genome-fasta", str(fasta),
+        "--gtf", str(gtf),
+        "--annotation-version", "test",
+        "--alignment-reference", "custom",
+        "--reference-cache", str(tmp_path / "cli-et-cache"),
+        "--error-tolerant",
+        "--library-cpm",
+        "--output-dir", str(rec_dir),
+    ])
+    rec_json = json.loads((rec_dir / "isoforms.json").read_text())
+    assert rec_json["library_counts"]["aligned_fragments"] == 8
+    assert rec_json["support"]["unassigned_target_fragments"] == 0
+
+    quant_dir = tmp_path / "et_quant_out"
+    run([
+        "isoforms", "quantify-long-reads",
+        "--input", str(rec_dir / "isoforms.json"),
+        "--output-dir", str(quant_dir),
+    ])
+    quant_json = json.loads((quant_dir / "isoforms.json").read_text())
+    q = quant_json["quantification"]
+    # Embedded library_counts automatically sets whole-library scope
+    assert q["normalization_scope"] == "declared_library_fragments"
+    assert q["denominator_fragments"] == 8
+    by_tx = {r["annotated_transcript_ids"][0]: r for r in quant_json["isoforms"]}
+    assert q["estimates"][by_tx["T1"]["id"]]["transcript_tpm"] == pytest.approx(750_000.0, rel=1e-4)
+    assert q["estimates"][by_tx["T2"]["id"]]["transcript_tpm"] == pytest.approx(250_000.0, rel=1e-4)
+
+    # Genuine 2-read shared SNP is preserved as observed_assembly (unlike depth-2 single-read errors)
+    snp_seq = _mutate_base(t2_seq, 70)
+    snp_reads = aligned("snp_a", snp_seq, paths[1]) + aligned("snp_b", snp_seq, paths[1])
+    snp_res = reconstruct(tmp_path / "shared_snp", snp_reads, targets, error_tolerant=True)
+    observed_snps = [r for r in snp_res["isoforms"] if r["origin"] == "observed_assembly"]
+    assert len(observed_snps) == 1
+    assert observed_snps[0]["sequence"] == snp_seq
+    assert observed_snps[0]["unique_fragments"] == 2

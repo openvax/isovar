@@ -197,6 +197,42 @@ strictly separate from mass-spectrometry `protein_abundance` (where missing
 [cross-library abundance and translation handoff](library-responsibilities.md#cross-library-abundance-and-translation-handoff)
 for the complete six-stage vocabulary.
 
+## Long-read consensus and quantification
+
+For noisy long reads (ONT cDNA / direct-RNA or PacBio Iso-Seq / Kinnex), pass
+`--error-tolerant` (`error_tolerant=True` in `reconstruct_antigen_isoforms`) to
+cluster reads by splice-junction chain, separate well-supported phased alleles
+(`--min-allele-support`, `--min-allele-fraction`) from single-read sequencing
+errors, polish each haplotype strictly over observed coordinates (never filling
+uncovered gaps from the reference), and assign noisy reads up to
+`--max-error-rate` (default `0.05`) to the lowest-edit splice-compatible
+candidate(s) while preserving ties across competing paralogs and shared exons.
+Exact and error-tolerant compatible fragment counts remain reported separately.
+
+```sh
+isovar isoforms reconstruct \
+    --bam tumor-ont.bam --sample-id tumor-1 \
+    --gene-set oncoref-cta --error-tolerant --library-cpm \
+    --genome-fasta GRCh38.d1.vd1.fa \
+    --gtf gencode.v50.primary_assembly.annotation.gtf.gz \
+    --annotation-version 50 \
+    --output-dir tumor-1-ont-isoforms
+
+isovar isoforms quantify-long-reads \
+    --input tumor-1-ont-isoforms/isoforms.json \
+    --output-dir tumor-1-ont-abundance
+```
+
+`quantify_long_read_isoforms` (`isovar isoforms quantify-long-reads`) runs
+expectation-maximization (EM) directly over `support.equivalence_classes`
+without short-read fragment-length bias. When a whole-library fragment
+denominator is supplied (`--total-library-fragments` or embedded
+`library_counts` from `--library-cpm`), it emits whole-library `transcript_tpm`
+and `peptide_tpm` (`normalization_scope="declared_library_fragments"`);
+otherwise it reports within-panel relative abundance explicitly under
+`normalization_scope="reconstructed_panel_only"`. Indistinguishable isoform
+groups stay unresolved, and partial-only fragments are reported separately.
+
 ## Python
 
 ```python
@@ -229,12 +265,13 @@ inventing an ORF; ambiguous reference bases make that transcript unavailable.
 
 ## Current boundaries
 
-This first part of [#465](https://github.com/openvax/isovar/issues/465) uses exact
-coordinate-anchored overlaps. It preserves observed sequence differences; it
-does not decide whether each difference is an allele or a sequencing error.
-Noisy long reads can therefore remain unassigned or yield additional hypotheses.
-Overlap assembly is not end-to-end phasing, and reaching annotated ends does not
-prove a physical RNA molecule's transcription start or polyadenylation site.
+By default (`error_tolerant=False`), `reconstruct_antigen_isoforms` uses exact
+coordinate-anchored overlaps and preserves every observed base difference
+verbatim. Enable `error_tolerant=True` (`--error-tolerant`) for noisy ONT and
+PacBio reads to separate random sequencing errors from well-supported phased
+alleles. Overlap assembly is not end-to-end phasing across uncovered gaps, and
+reaching annotated ends does not prove a physical RNA molecule's transcription
+start or polyadenylation site.
 
 [`isovar viral-rna`](viral-sequences.md) recovers observed viral nucleotide paths
 from GDC alignments without a GTF. GENCODE does not annotate those viral
@@ -242,8 +279,7 @@ transcripts; annotated transcript/protein interpretation uses versioned,
 sequence-matched ORFdata viral models (including overlapping CDSs,
 polycistronic transcripts, non-ATG starts, programmed ribosomal frameshifts,
 stop readthrough, and projected polyprotein cleavage products when declared by
-the reference model). Noisy long-read isoform assembly/quantification remains
-tracked in [#1049](https://github.com/openvax/isovar/issues/1049).
+the reference model).
 
 Methods: [GENCODE formats](https://www.gencodegenes.org/pages/data_format.html),
 [Salmon's primary paper](https://www.nature.com/articles/nmeth.4197), and

@@ -97,6 +97,34 @@ def make_parser(prog="isovar isoforms"):
         help="Compute whole-library N_total and N_aligned denominators via fast "
              "htslib flagstat and attach RPM/FPM rates to isoforms.json.",
     )
+    reconstruct.add_argument(
+        "--error-tolerant",
+        action="store_true",
+        default=False,
+        help="Enable error-tolerant long-read splice-chain consensus, true-allele "
+             "phasing, and edit-bounded support attribution (default: off).",
+    )
+    reconstruct.add_argument(
+        "--max-error-rate",
+        type=float,
+        default=0.05,
+        help="Maximum alignment edit rate for error-tolerant long-read support "
+             "attribution when --error-tolerant is set (default: %(default)s).",
+    )
+    reconstruct.add_argument(
+        "--min-allele-support",
+        type=int,
+        default=2,
+        help="Minimum distinct fragments required to retain a segregating allele "
+             "during --error-tolerant consensus phasing (default: %(default)s).",
+    )
+    reconstruct.add_argument(
+        "--min-allele-fraction",
+        type=float,
+        default=0.20,
+        help="Minimum covering-fragment fraction required to treat an allele as "
+             "segregating during --error-tolerant consensus phasing (default: %(default)s).",
+    )
     quantify = actions.add_parser("quantify", help="Run installed Salmon against the complete competing transcriptome")
     add_input_arg(quantify, required=True, help="Reconstruction isoforms.json")
     quantify.add_argument("--transcriptome", required=True, help="Full matching background transcript FASTA")
@@ -105,7 +133,27 @@ def make_parser(prog="isovar isoforms"):
     add_output_dir_arg(quantify, required=True, help="New directory for Salmon inputs, estimates and report")
     quantify.add_argument("--threads", type=int, default=1, help="Salmon threads (default: %(default)s)")
     quantify.add_argument("--salmon", default="salmon", help="Installed Salmon executable (default: %(default)s)")
-    for action in (reconstruct, quantify):
+    quantify_lr = actions.add_parser(
+        "quantify-long-reads",
+        help="Estimate long-read isoform transcript_tpm and peptide_tpm via equivalence-class EM",
+    )
+    add_input_arg(quantify_lr, required=True, help="Reconstruction isoforms.json")
+    add_output_dir_arg(quantify_lr, required=True, help="New directory for updated isoforms.json and long_read_quant.tsv")
+    add_force_arg(quantify_lr, help="Allow writing into an existing --output-dir")
+    quantify_lr.add_argument(
+        "--total-library-fragments",
+        type=int,
+        default=None,
+        help="Optional whole-library aligned fragment denominator for whole-library transcript_tpm "
+             "(defaults to embedded library_counts if present, otherwise within-panel scope).",
+    )
+    quantify_lr.add_argument(
+        "--max-iterations",
+        type=int,
+        default=200,
+        help="Maximum EM iterations (default: %(default)s).",
+    )
+    for action in (reconstruct, quantify, quantify_lr):
         add_log_level_arg(action)
     return parser
 
@@ -118,7 +166,11 @@ def run(args=None, prog=None):
     from ..antigen_isoforms import reconstruct_antigen_isoforms
     from ..antigen_targets import prepare_antigen_reference
     from ..file_identity import file_sha256 as digest
-    from ..isoform_quantification import quantify_antigen_isoforms, write_isoform_fastas
+    from ..isoform_quantification import (
+        quantify_antigen_isoforms,
+        quantify_long_read_isoforms,
+        write_isoform_fastas,
+    )
     from ..json_files import publish_json
 
     try:
@@ -127,6 +179,53 @@ def run(args=None, prog=None):
             quantify_antigen_isoforms(result, transcriptome=options.transcriptome, reads1=options.reads1,
                                      reads2=options.reads2, output_dir=options.output_dir,
                                      salmon=options.salmon, threads=options.threads)
+            return
+        if options.action == "quantify-long-reads":
+            input_path = Path(options.input).expanduser()
+            output = Path(options.output_dir).expanduser()
+            if output.exists() and not options.force:
+                raise ValueError("Output directory already exists: %s" % output)
+            check_outputs(
+                options,
+                output / "isoforms.json",
+                output / "long_read_quant.tsv",
+                directories=("output_dir",),
+                output_attrs=("output_dir",),
+                allow_missing_parent=True,
+            )
+            result = json.loads(input_path.read_text())
+            quantify_long_read_isoforms(
+                result,
+                total_library_fragments=options.total_library_fragments,
+                max_iterations=options.max_iterations,
+                provenance={"input": str(input_path.resolve()), "input_sha256": digest(input_path)},
+            )
+            output.mkdir(parents=True, exist_ok=options.force)
+            publish_json(output / "isoforms.json", result)
+            tsv_lines = [
+                "isoform_id\torigin\tgenes\ttranscripts\tlength\tunique_fragments\tcompatible_fragments\testimated_fragments\tpanel_fraction\ttranscript_tpm\tnormalization_scope\n"
+            ]
+            q = result["quantification"]
+            scope = q["normalization_scope"]
+            for row in result["isoforms"]:
+                est = q["estimates"][row["id"]]
+                tsv_lines.append(
+                    "%s\t%s\t%s\t%s\t%d\t%d\t%d\t%.6f\t%.6f\t%.6f\t%s\n"
+                    % (
+                        row["id"],
+                        row["origin"],
+                        ",".join(row.get("gene_ids", ())) or "none",
+                        ",".join(row.get("annotated_transcript_ids", ())) or "none",
+                        est["Length"],
+                        est["unique_fragments"],
+                        est["compatible_fragments"],
+                        est["estimated_fragments"],
+                        est["panel_fraction"],
+                        est["transcript_tpm"],
+                        scope,
+                    )
+                )
+            (output / "long_read_quant.tsv").write_text("".join(tsv_lines))
             return
         output = Path(options.output_dir).expanduser()
         # Created only after reconstruction succeeds, so a failed run can simply be repeated.
@@ -171,7 +270,11 @@ def run(args=None, prog=None):
                 max_paths=options.max_paths, min_overlap=options.min_overlap, scratch_dir=options.scratch_dir,
                 discovery_partition=options.discovery_partition,
                 read_collector=collector, library_index=library,
-                library_counts=lib_counts)
+                library_counts=lib_counts,
+                error_tolerant=options.error_tolerant,
+                max_error_rate=options.max_error_rate,
+                min_allele_support=options.min_allele_support,
+                min_allele_fraction=options.min_allele_fraction)
             result["input"]["sha256"] = digest(bam_path)
             result["target_selection"] = prepared.target_selection
         output.mkdir(parents=True, exist_ok=options.force)

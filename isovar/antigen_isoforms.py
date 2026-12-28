@@ -86,7 +86,20 @@ def _candidate(sequence, positions, targets, models, model_index, annotated=()):
                 coding=_coding(sequence, positions, models))
 
 
-def _discover_gene_paths(groups, targets, collector, max_discovery_reads, max_paths, min_overlap):
+def _discover_gene_paths(
+    groups,
+    targets,
+    collector,
+    max_discovery_reads,
+    max_paths,
+    min_overlap,
+    *,
+    error_tolerant=False,
+    min_allele_support=2,
+    min_allele_fraction=0.20,
+    reference_paths=(),
+    max_error_rate=0.05,
+):
     """Budget each gene independently, then reconcile/support the combined paths."""
     by_gene = defaultdict(lambda: defaultdict(set))
     for target in targets:
@@ -95,14 +108,31 @@ def _discover_gene_paths(groups, targets, collector, max_discovery_reads, max_pa
             (reference.exons[0][0], reference.exons[-1][1], reference.strand))
     paths, searches = {}, []
     for gene_id, regions in sorted(by_gene.items()):
-        found, discovery = discover_rna_paths(groups, regions, collector, max_discovery_reads, max_paths, min_overlap)
+        found, discovery = discover_rna_paths(
+            groups,
+            regions,
+            collector,
+            max_discovery_reads,
+            max_paths,
+            min_overlap,
+            error_tolerant=error_tolerant,
+            min_allele_support=min_allele_support,
+            min_allele_fraction=min_allele_fraction,
+            reference_paths=reference_paths,
+            max_error_rate=max_error_rate,
+        )
         paths.update((path, None) for path in found)
         searches.append(dict(gene_id=gene_id, paths=len(found), **discovery))
     # A segment can occur in several gene partitions. Keep those counts local;
     # the one subsequent support pass supplies unique panel fragment counts.
-    return list(paths), dict(scope='per_gene', genes=searches,
-                            max_discovery_reads=max_discovery_reads, max_paths=max_paths,
-                            min_overlap=min_overlap, truncated=any(row['truncated'] for row in searches))
+    summary = dict(scope='per_gene', genes=searches,
+                   max_discovery_reads=max_discovery_reads, max_paths=max_paths,
+                   min_overlap=min_overlap, truncated=any(row['truncated'] for row in searches))
+    if error_tolerant:
+        summary["consensus_mode"] = "error_tolerant"
+        summary["min_allele_support"] = min_allele_support
+        summary["min_allele_fraction"] = min_allele_fraction
+    return list(paths), summary
 
 
 def _protein_groups(candidates, support):
@@ -133,7 +163,11 @@ def reconstruct_antigen_isoforms(
         discovery_partition: Literal['panel', 'gene'] = 'panel',
         scratch_dir: str | Path | None = None, read_collector: ReadCollector | None = None,
         library_index: RnaLibraryIndex | None = None, read_filter_identity: str | None = None,
-        library_counts: VariantLibraryCounts | None = None) -> dict[str, Any]:
+        library_counts: VariantLibraryCounts | None = None,
+        error_tolerant: bool = False,
+        max_error_rate: float = 0.05,
+        min_allele_support: int = 2,
+        min_allele_fraction: float = 0.20) -> dict[str, Any]:
     """Reconstruct targeted RNA without a nominated mutation.
 
     Parameters
@@ -172,13 +206,25 @@ def reconstruct_antigen_isoforms(
         ``reads_per_million`` / ``fragments_per_million`` (and ``aligned_*``
         rates) to isoforms, partial sequences, and protein groups without
         rescanning the BAM/CRAM.
+    error_tolerant : bool, optional
+        Enable error-tolerant long-read splice-chain consensus, phased allele
+        separation, and edit-bounded support attribution (default False).
+    max_error_rate : float, optional
+        Maximum alignment edit rate for error-tolerant support attribution
+        when ``error_tolerant=True`` (default 0.05).
+    min_allele_support : int, optional
+        Minimum distinct fragments required to call a segregating allele
+        during ``error_tolerant=True`` phasing (default 2).
+    min_allele_fraction : float, optional
+        Minimum covering-fragment fraction required to treat an allele as
+        segregating during ``error_tolerant=True`` phasing (default 0.20).
 
     Returns
     -------
     dict
         Versioned sequence/evidence result. Compatible fragments are not TPM or
-        independent molecules. Noisy reads may support structure without an
-        exact sequence match; this initial workflow leaves them unassigned.
+        independent molecules. Exact mode leaves noisy reads unassigned unless
+        ``error_tolerant=True`` is enabled.
     """
     targets = tuple(targets)
     if discovery_partition not in {'panel', 'gene'}:
@@ -201,9 +247,13 @@ def reconstruct_antigen_isoforms(
         raise ValueError("The BAM declares multiple samples; reconstruct each sample separately")
     if len({t.reference.reference_name for t in targets}) != 1:
         raise ValueError("Targets must share one alignment assembly")
-    for name, value in (("max_discovery_reads", max_discovery_reads), ("max_paths", max_paths), ("min_overlap", min_overlap)):
+    for name, value in (("max_discovery_reads", max_discovery_reads), ("max_paths", max_paths), ("min_overlap", min_overlap), ("min_allele_support", min_allele_support)):
         if type(value) is not int or value < 1:
             raise ValueError("%s must be a positive integer" % name)
+    if isinstance(max_error_rate, bool) or not isinstance(max_error_rate, (int, float)) or not 0.0 <= float(max_error_rate) < 0.5:
+        raise ValueError("max_error_rate must be in [0.0, 0.5)")
+    if isinstance(min_allele_fraction, bool) or not isinstance(min_allele_fraction, (int, float)) or not 0.0 < float(min_allele_fraction) <= 0.5:
+        raise ValueError("min_allele_fraction must be in (0.0, 0.5]")
     names = [t.reference.transcript_id for t in targets]
     if len(set(names)) != len(names):
         raise ValueError("Reference transcript IDs must be unique")
@@ -222,14 +272,42 @@ def reconstruct_antigen_isoforms(
         regions[r.contig].add((r.exons[0][0], r.exons[-1][1], r.strand))
     models = [TranscriptPathModel(t.reference) for t in targets]
     model_index = PlacementIndex({i: model.positions for i, model in enumerate(models)})
+    reference_paths = tuple(
+        (target.reference.sequence, tuple(model.positions))
+        for target, model in zip(targets, models)
+    )
     with TemporaryDirectory(dir=scratch_dir, prefix="isovar-isoforms-") as directory, original_library_context(
             bam, collector, directory, library_index=library_index,
             reference_name=targets[0].reference.reference_name, read_filter_identity=read_filter_identity) as groups:
         statistics = groups.statistics
         if discovery_partition == 'gene':
-            paths, discovery = _discover_gene_paths(groups, targets, collector, max_discovery_reads, max_paths, min_overlap)
+            paths, discovery = _discover_gene_paths(
+                groups,
+                targets,
+                collector,
+                max_discovery_reads,
+                max_paths,
+                min_overlap,
+                error_tolerant=error_tolerant,
+                min_allele_support=min_allele_support,
+                min_allele_fraction=min_allele_fraction,
+                reference_paths=reference_paths,
+                max_error_rate=float(max_error_rate),
+            )
         else:
-            paths, discovery = discover_rna_paths(groups, regions, collector, max_discovery_reads, max_paths, min_overlap)
+            paths, discovery = discover_rna_paths(
+                groups,
+                regions,
+                collector,
+                max_discovery_reads,
+                max_paths,
+                min_overlap,
+                error_tolerant=error_tolerant,
+                min_allele_support=min_allele_support,
+                min_allele_fraction=min_allele_fraction,
+                reference_paths=reference_paths,
+                max_error_rate=float(max_error_rate),
+            )
         candidates = {}
         for target, model in zip(targets, models):
             r = target.reference
@@ -252,7 +330,16 @@ def reconstruct_antigen_isoforms(
             else:
                 candidates[key] = row
         candidates = sorted(candidates.values(), key=lambda c: c["id"])
-        support = support_rna_paths(groups, candidates + partial, regions, collector, bam.header.to_dict(), sample_id, source)
+        support = support_rna_paths(
+            groups,
+            candidates + partial,
+            regions,
+            collector,
+            bam.header.to_dict(),
+            sample_id,
+            source,
+            max_error_rate=float(max_error_rate) if error_tolerant else 0.0,
+        )
         full_ids = {c["id"] for c in candidates}
         support["fragments_without_full_transcript_assignment"] = sum(
             row["fragments"] for row in support["equivalence_classes"] if not full_ids.intersection(row["isoform_ids"]))
@@ -287,6 +374,13 @@ def reconstruct_antigen_isoforms(
             group["compatible_aligned_fragments_per_million"] = group_rates[
                 "aligned_fragments_per_million"
             ]
+    limitations = [
+        "error_tolerant_consensus_reconstruction" if error_tolerant else "exact_overlap_reconstruction",
+        "RNA_does_not_establish_translation",
+        "fragment_counts_are_not_molecule_counts",
+        "unreported_alignments_not_recovered",
+        "overlap_assembly_does_not_establish_end_to_end_phase",
+    ]
     payload = dict(schema="isovar.antigen_isoforms.v1", sample_id=sample_id, source=source,
                 collection=dict(collector.collection_parameters(), read_filter_identity=read_filter_identity),
                 reference=reference_identity or {}, targets=[asdict(t) for t in targets],
@@ -294,10 +388,7 @@ def reconstruct_antigen_isoforms(
                            eligible_segments=statistics['eligible_segments'], excluded_records=statistics['excluded_records'], header=bam.header.to_dict()),
                 discovery=discovery, isoforms=candidates, partial_sequences=partial, support=support,
                 protein_groups=protein_groups, quantification=None,
-                limitations=["exact_overlap_reconstruction", "RNA_does_not_establish_translation",
-                             "fragment_counts_are_not_molecule_counts",
-                             "unreported_alignments_not_recovered",
-                             "overlap_assembly_does_not_establish_end_to_end_phase"])
+                limitations=limitations)
     if library_counts is not None:
         payload["library_counts"] = library_counts.to_dict()
     return payload

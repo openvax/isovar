@@ -280,3 +280,244 @@ def quantify_antigen_isoforms(result, *, transcriptome, reads1, output_dir, read
     add_isoform_abundances(result, quant / "quant.sf", provenance=provenance)
     publish_json(output / "isoforms.json", result)
     return result
+
+
+def quantify_long_read_isoforms(
+    result: dict[str, Any],
+    *,
+    library_counts=None,
+    total_library_fragments: int | None = None,
+    max_iterations: int = 200,
+    tolerance: float = 1e-8,
+    provenance: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Estimate long-read isoform RNA abundance via EM over equivalence classes (#1049).
+
+    Resolves multi-isoform and shared-exon long-read fragment ambiguity across
+    ``result["support"]["equivalence_classes"]`` using expectation-maximization
+    without short-read fragment-length bias. Indistinguishable isoform groups
+    remain unresolved, and partial-only fragments are reported separately
+    rather than assigned to full isoforms.
+
+    When ``total_library_fragments`` or ``library_counts`` (or embedded
+    ``result["library_counts"]``) supplies a whole-library fragment denominator,
+    reports whole-library ``transcript_tpm`` and ``peptide_tpm`` with
+    ``normalization_scope="declared_library_fragments"``; otherwise reports
+    within-panel estimates with ``normalization_scope="reconstructed_panel_only"``.
+
+    Returns the updated ``result`` dict in place (``result["quantification"]``).
+    """
+    if result.get("schema") != "isovar.antigen_isoforms.v1":
+        raise ValueError("Unsupported isoform result schema")
+    if type(max_iterations) is not int or max_iterations < 1:
+        raise ValueError("max_iterations must be a positive integer")
+    if (
+        isinstance(tolerance, bool)
+        or not isinstance(tolerance, (int, float))
+        or float(tolerance) <= 0.0
+    ):
+        raise ValueError("tolerance must be a positive float")
+    if total_library_fragments is not None and (
+        type(total_library_fragments) is not int or total_library_fragments < 1
+    ):
+        raise ValueError("total_library_fragments must be a positive integer")
+
+    denom: int | None = total_library_fragments
+    denom_source = "explicit_total_library_fragments" if denom is not None else None
+    if denom is None and library_counts is not None:
+        aligned = getattr(library_counts, "aligned_fragments", None)
+        if isinstance(aligned, int) and aligned > 0:
+            denom = aligned
+            denom_source = "library_counts.aligned_fragments"
+    if denom is None and isinstance(result.get("library_counts"), dict):
+        embedded = result["library_counts"].get("aligned_fragments")
+        if isinstance(embedded, int) and embedded > 0:
+            denom = embedded
+            denom_source = "result.library_counts.aligned_fragments"
+
+    rows = result["isoforms"]
+    full_ids = {row["id"] for row in rows}
+    eq_classes: list[tuple[tuple[str, ...], int]] = []
+    assigned_total = 0
+    for eq in result["support"]["equivalence_classes"]:
+        frags = int(eq["fragments"])
+        if frags <= 0:
+            continue
+        compat = tuple(sorted(cid for cid in eq["isoform_ids"] if cid in full_ids))
+        if compat:
+            eq_classes.append((compat, frags))
+            assigned_total += frags
+
+    active_ids = sorted({cid for compat, _ in eq_classes for cid in compat})
+    theta: dict[str, float] = {row["id"]: 0.0 for row in rows}
+    em_iterations = 0
+    em_converged = True
+    if active_ids and assigned_total > 0:
+        init = 1.0 / len(active_ids)
+        for cid in active_ids:
+            theta[cid] = init
+        em_converged = False
+        for iteration in range(1, max_iterations + 1):
+            em_iterations = iteration
+            expected: dict[str, float] = {cid: 0.0 for cid in active_ids}
+            for compat, frags in eq_classes:
+                weight_sum = sum(theta[cid] for cid in compat)
+                if weight_sum <= 0.0:
+                    share = frags / len(compat)
+                    for cid in compat:
+                        expected[cid] += share
+                else:
+                    for cid in compat:
+                        expected[cid] += frags * (theta[cid] / weight_sum)
+            total_exp = sum(expected.values()) or 1.0
+            new_theta = {cid: expected[cid] / total_exp for cid in active_ids}
+            max_delta = max(abs(new_theta[cid] - theta[cid]) for cid in active_ids)
+            theta.update(new_theta)
+            if max_delta < float(tolerance):
+                em_converged = True
+                break
+
+    if denom is not None:
+        normalization_scope = "declared_library_fragments"
+        tpm_denom = float(denom)
+    else:
+        normalization_scope = "reconstructed_panel_only"
+        tpm_denom = float(assigned_total) if assigned_total > 0 else 0.0
+
+    estimates: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        cid = row["id"]
+        panel_frac = theta[cid]
+        est_frags = panel_frac * assigned_total
+        transcript_tpm = (1_000_000.0 * est_frags / tpm_denom) if tpm_denom > 0.0 else 0.0
+        estimates[cid] = {
+            "Length": len(row["sequence"]),
+            "estimated_fragments": est_frags,
+            "panel_fraction": panel_frac,
+            "transcript_tpm": transcript_tpm,
+            "TPM": transcript_tpm,
+            "NumReads": est_frags,
+            "unique_fragments": row.get("unique_fragments", 0),
+            "compatible_fragments": row.get("compatible_fragments", 0),
+        }
+
+    groups = _indistinguishable(result)
+    genes = []
+    for gene in sorted({g for row in rows for g in row["gene_ids"]}):
+        members = [row for row in rows if gene in row["gene_ids"]]
+        ids = {row["id"] for row in members}
+        total_tpm = sum(estimates[cid]["transcript_tpm"] for cid in ids)
+        ranked: list[dict[str, Any]] = sorted(
+            (
+                dict(
+                    isoform_ids=[cid for cid in group if cid in ids],
+                    transcript_tpm=sum(estimates[cid]["transcript_tpm"] for cid in group if cid in ids),
+                    tpm=sum(estimates[cid]["transcript_tpm"] for cid in group if cid in ids),
+                    estimated_fragments=sum(
+                        estimates[cid]["estimated_fragments"] for cid in group if cid in ids
+                    ),
+                    also_compatible_with_other_genes=any(cid not in ids for cid in group),
+                )
+                for group in groups
+                if ids.intersection(group)
+            ),
+            key=lambda g: (-g["transcript_tpm"], g["isoform_ids"]),
+        )
+        for group in ranked:
+            group["fraction"] = group["transcript_tpm"] / total_tpm if total_tpm else None
+        top = ranked[0] if ranked and total_tpm else None
+        supported = top is not None and any(
+            row["unique_fragments"] for row in members if row["id"] in top["isoform_ids"]
+        )
+        unresolved_paths = any(
+            gene in row["gene_ids"] and not row["compatible_models"]
+            for row in result["partial_sequences"]
+        )
+        unavailable = any(
+            row["gene_id"] == gene
+            for row in result.get("target_selection", {}).get("unavailable_transcripts", [])
+        )
+        searches = [
+            row
+            for row in result["discovery"].get("genes", [result["discovery"]])
+            if row.get("gene_id", gene) == gene
+        ]
+        stopped = any("repeated_genomic_position" in row.get("limitations", ()) for row in searches)
+        dominant = (
+            top["isoform_ids"][0]
+            if top is not None
+            and supported
+            and len(top["isoform_ids"]) == 1
+            and not top["also_compatible_with_other_genes"]
+            and all(row["gene_ids"] == [gene] for row in members if row["id"] in top["isoform_ids"])
+            and (len(ranked) == 1 or top["transcript_tpm"] > ranked[1]["transcript_tpm"])
+            and not result["discovery"]["truncated"]
+            and not stopped
+            and not unresolved_paths
+            and not unavailable
+            else None
+        )
+        genes.append(
+            dict(
+                gene_id=gene,
+                gene_tpm=total_tpm,
+                tpm=total_tpm,
+                groups=ranked,
+                dominant_isoform_id=dominant,
+                dominance="estimated" if dominant else "unresolved" if total_tpm else "not_observed",
+                isoform_fractions={
+                    cid: estimates[cid]["transcript_tpm"] / total_tpm if total_tpm else None
+                    for cid in sorted(ids)
+                },
+            )
+        )
+
+    proteins: dict[str, dict[str, Any]] = defaultdict(
+        lambda: dict(
+            isoform_ids=[],
+            peptide_tpm=0.0,
+            tpm=0.0,
+            estimated_fragments=0.0,
+            observed_coding_tpm=0.0,
+            uncovered_reference_coding_tpm=0.0,
+        )
+    )
+    ambiguous_coding = []
+    for row in rows:
+        products = {c["amino_acids"] for c in row["coding"] if c["status"] == "complete_CDS"}
+        if len(products) != 1 or any(c["status"] != "complete_CDS" for c in row["coding"]):
+            ambiguous_coding.append(row["id"])
+            continue
+        group = proteins[next(iter(products))]
+        group["isoform_ids"].append(row["id"])
+        t_tpm = estimates[row["id"]]["transcript_tpm"]
+        group["peptide_tpm"] += t_tpm
+        group["tpm"] += t_tpm
+        group["estimated_fragments"] += estimates[row["id"]]["estimated_fragments"]
+        observed = all(_coding_all_bases_observed(row, c) for c in row["coding"])
+        group["observed_coding_tpm" if observed else "uncovered_reference_coding_tpm"] += t_tpm
+
+    result["quantification"] = dict(
+        method="long_read_em",
+        provenance=provenance or {},
+        normalization_scope=normalization_scope,
+        denominator_fragments=denom,
+        denominator_source=denom_source,
+        assigned_full_transcript_fragments=assigned_total,
+        fragments_without_full_transcript_assignment=result["support"].get(
+            "fragments_without_full_transcript_assignment", 0
+        ),
+        unassigned_target_fragments=result["support"].get("unassigned_target_fragments", 0),
+        em_converged=em_converged,
+        em_iterations=em_iterations,
+        estimates=estimates,
+        indistinguishable_groups=groups,
+        genes=genes,
+        proteins=[dict(amino_acids=protein, **row) for protein, row in sorted(proteins.items())],
+        unresolved_coding_isoforms=ambiguous_coding,
+        interpretation=(
+            "Model-based long-read RNA abundance (EM over equivalence classes); "
+            "neither protein_synthesis_rate nor protein_abundance"
+        ),
+    )
+    return result
