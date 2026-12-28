@@ -210,7 +210,7 @@ def test_collector_slices_all_arrays_once_and_keeps_cigar_allele(clip, compact, 
     sequence = "T" * 18 + "ACG" + "TT" + "CG" + "GTACG" + "A" * 18
     read = make_pysam_read(sequence, "18S3M2I2M3%s5M18S" % gap)
     read.query_qualities = None
-    collector = ReadCollector(use_soft_clipped_bases=clip, trim_poly_a=True)
+    collector = ReadCollector(soft_clip_policy="all" if clip else "none", trim_poly_a=True)
     locus, = collector.collect_locus_reads_with_optional_compaction(
         MockAlignmentFile(["1"], [read]), "1", 3, 3, compact=compact)
     allele = AlleleRead.from_locus_read(locus)
@@ -227,7 +227,7 @@ def test_collector_slices_all_arrays_once_and_keeps_cigar_allele(clip, compact, 
 
 def test_terminal_insertion_does_not_become_a_tail_or_empty_allele():
     read = make_pysam_read(BODY + "A" * 26, "12M12I14S")
-    collector = ReadCollector(use_soft_clipped_bases=True, trim_poly_a=True)
+    collector = ReadCollector(soft_clip_policy="all", trim_poly_a=True)
     locus = collector.locus_read_from_pysam_aligned_segment(read, 12, 12)
     assert AlleleRead.from_locus_read(locus).allele == "A" * 12
     assert locus.sequence == BODY + "A" * 12
@@ -253,8 +253,8 @@ def test_trimmed_supplementary_paths_keep_original_query_intervals(reverse, hard
     second = record(200, cigar, 2048 | (16 if reverse else 0))
     original = link(first, second)
     before = [r.to_string() for r in original]
-    plain = results(original, use_soft_clipped_bases=True)
-    trimmed = results(original, use_soft_clipped_bases=True, trim_poly_a=True)
+    plain = results(original, soft_clip_policy="all")
+    trimmed = results(original, soft_clip_policy="all", trim_poly_a=True)
     for a, b in zip(plain, trimmed):
         assert a.alt_reads[0].source_alignment_paths == b.alt_reads[0].source_alignment_paths
         assert a.alt_reads[0].source_alignments == b.alt_reads[0].source_alignments
@@ -286,7 +286,7 @@ def test_mate_merge_retains_separate_original_views():
     first = make_pysam_read("T" * 18 + "ACCGTG", "18S6M", name="pair")
     second = make_pysam_read("CGTGCC" + "A" * 18, "6M18S", name="pair", reference_start=2)
     first.flag, second.flag = 65, 129
-    collector = ReadCollector(use_soft_clipped_bases=True, trim_poly_a=True)
+    collector = ReadCollector(soft_clip_policy="all", trim_poly_a=True)
     merged, = collector.get_locus_reads(MockAlignmentFile(["1"], [first, second]), "1", 3, 4)
     assert merged.sequence == "ACCGTGCC"
     assert len(merged.source_read_views) == 2

@@ -22,7 +22,7 @@ from .dna import reverse_complement_dna
 from .read_end_inference import ReadSequenceView, uncovered_intervals
 from .read_identity import sam_record_id, segment_identity, source_alignments_from_pysam
 from .read_lineage import ReadLineage
-from .soft_clip_screening import is_poly_at_tail
+from .soft_clip_screening import MIN_CLIP_CONSENSUS_BASES, is_poly_at_tail
 from .rna_path_geometry import (
     PathPositions,
     PlacementIndex,
@@ -188,14 +188,21 @@ def _record_placements(read, view, intern):
     return placements, kinds
 
 
-def _single_record_geometry(read, view, keep_clips, intern):
+def _single_record_geometry(read, view, clip_policy, intern):
     """Construct single-record geometry by CIGAR runs without per-base dictionaries."""
     blocks = list(_aligned_blocks(read))
     visible = [(max(q, view.start), min(q + n, view.end), r - q)
                for q, r, n, _, _ in blocks if max(q, view.start) < min(q + n, view.end)]
     if not visible:
         return None
-    first, last = (view.start, view.end) if keep_clips else (visible[0][0], visible[-1][1])
+    aligned_start, aligned_end = visible[0][0], visible[-1][1]
+    if clip_policy == "all":
+        first, last = view.start, view.end
+    elif clip_policy == "rescue":
+        first = view.start if (aligned_start - view.start) >= MIN_CLIP_CONSENSUS_BASES else aligned_start
+        last = view.end if (view.end - aligned_end) >= MIN_CLIP_CONSENSUS_BASES else aligned_end
+    else:
+        first, last = aligned_start, aligned_end
     lo, hi = view.sequenced_interval(first - view.start, last - view.start)
     contig, strand = read.reference_name, '-' if read.is_reverse else '+'
     positions, runs = [None] * (last - first), []
@@ -281,15 +288,12 @@ class _SegmentPath(NamedTuple):
     qualities: tuple[int | None, ...]
 
 
-def admits_soft_clips(collector, include_screened_soft_clips: bool = False) -> bool:
-    """Whether ``collector`` admits soft-clipped bases under the requested observation mode."""
-    return bool(
-        collector.use_soft_clipped_bases
-        or (include_screened_soft_clips and collector.soft_clip_policy == "screened")
-    )
+def admits_soft_clips(collector) -> bool:
+    """Whether ``collector`` admits terminal soft-clipped bases (``"rescue"`` or ``"all"``)."""
+    return collector.soft_clip_policy != "none"
 
 
-def _segment_path(records, collector, intern, cache=None, views=None, *, keep_clips=None):
+def _segment_path(records, collector, intern, cache=None, views=None):
     """Join one segment's linked records by original query offset.
 
     Returns (sequence, positions, breaks, query interval, qualities), where each
@@ -297,9 +301,8 @@ def _segment_path(records, collector, intern, cache=None, views=None, *, keep_cl
     """
     if views is None:
         views = [collector.read_sequence_view(read) for read in records]
-    if keep_clips is None:
-        keep_clips = collector.use_soft_clipped_bases
-    key = (keep_clips, tuple(
+    clip_policy = collector.soft_clip_policy
+    key = (clip_policy, tuple(
         (read.reference_name, read.reference_start, read.is_reverse, read.cigarstring,
          view.sequence if len(records) > 1 else None,
          view.sequenced_interval(0, len(view.sequence))) for read, view in zip(records, views)))
@@ -308,7 +311,7 @@ def _segment_path(records, collector, intern, cache=None, views=None, *, keep_cl
         start, end = view.sequenced_interval(0, len(view.sequence))
         geometry = cache.get(key) if cache is not None else None
         if geometry is None:
-            built = _single_record_geometry(read, view, keep_clips, intern)
+            built = _single_record_geometry(read, view, clip_policy, intern)
             if built is None:
                 return 'no_unique_placement'
             geometry = (None, *built)
@@ -362,7 +365,15 @@ def _segment_path(records, collector, intern, cache=None, views=None, *, keep_cl
     unique = {q: next(iter(p)) for q, p in placements.items() if len(p) == 1}
     if not unique:
         return "no_unique_placement"
-    lo, hi = (min(bases), max(bases) + 1) if keep_clips else (min(unique), max(unique) + 1)
+    placed_lo, placed_hi = min(unique), max(unique) + 1
+    if clip_policy == "all":
+        lo, hi = min(bases), max(bases) + 1
+    elif clip_policy == "rescue":
+        raw_lo, raw_hi = min(bases), max(bases) + 1
+        lo = raw_lo if (placed_lo - raw_lo) >= MIN_CLIP_CONSENSUS_BASES else placed_lo
+        hi = raw_hi if (raw_hi - placed_hi) >= MIN_CLIP_CONSENSUS_BASES else placed_hi
+    else:
+        lo, hi = placed_lo, placed_hi
     if any(q not in bases for q in range(lo, hi)):
         return "unavailable_query_bases"
     sequence = "".join(bases[q] for q in range(lo, hi))
@@ -456,8 +467,6 @@ def build_segment_observations(
     reasons,
     intern,
     cache=None,
-    *,
-    include_screened_soft_clips: bool = False,
 ):
     """Build original-segment observation alternatives in both orientations.
 
@@ -469,18 +478,16 @@ def build_segment_observations(
         Actual alignment records for that one segment; SA declarations alone
         do not supply sequence. Conflicting placements remain alternatives.
     collector : ReadCollector
-        Explicit read/end policy, applied to original alignments.
+        Explicit read/end policy, applied to original alignments. Under
+        ``soft_clip_policy == "rescue"``, terminal soft clips are retained
+        after stripping technical adapters, poly(A/T) tails, and low-quality
+        overhangs; ``"all"`` keeps raw clips verbatim; ``"none"`` excludes them.
     reasons : mutable counter
         Receives explicit rejection/limitation counts; not RNA-support counts.
     intern : mutable mapping
         Batch-local placement tuple interner; may be cleared between batches.
     cache : ObservationGeometryCache, optional
         Batch-local geometry reuse. Does not cache read metadata or count reads.
-    include_screened_soft_clips : bool, optional
-        When True and ``collector.soft_clip_policy == "screened"``, retain
-        terminal soft clips after removing technical adapters, poly(A/T) tails
-        and low-quality overhangs. Explicit ``"drop"`` and ``"keep"`` policies
-        are unaffected.
 
     Returns
     -------
@@ -489,8 +496,7 @@ def build_segment_observations(
         Both views have the same original segment identity; technical barriers
         produce separate eligible intervals, never synthetic spanning reads.
     """
-    screen_clips = bool(include_screened_soft_clips and collector.soft_clip_policy == "screened")
-    keep_clips = bool(collector.use_soft_clipped_bases or screen_clips)
+    screen_clips = collector.soft_clip_policy == "rescue"
     observations = []
     for members in _segment_groupings(sorted(records, key=sam_record_id), reasons):
         if len(records) > 1 and len(members) == 1 and members[0].has_tag("SA"):
@@ -509,7 +515,7 @@ def build_segment_observations(
                     # Exclude only this placement's overhang. A reciprocal
                     # record can still supply aligned bases at those offsets.
                     views[i] = view._replace(start=max(lo, view.start), end=min(hi, view.end))
-        built = _segment_path(members, collector, intern, cache, views, keep_clips=keep_clips)
+        built = _segment_path(members, collector, intern, cache, views)
         if isinstance(built, str):
             reasons[built] += 1
             continue
@@ -762,13 +768,11 @@ class RnaObservationStore:
         *,
         geometry_cache=None,
         prebuilt=None,
-        include_screened_soft_clips: bool = False,
         sequence_overlaps: bool = False,
         lineage=None,
         cell_umi=None,
     ):
         self.collector, self.cap, self.limited = collector, cap, False
-        self.include_screened_soft_clips = bool(include_screened_soft_clips)
         self.sequence_overlaps = bool(sequence_overlaps)
         self.groups, self.excluded, self.reasons = defaultdict(list), Counter(), Counter()
         self.extent, self.bins = defaultdict(dict), defaultdict(list)
@@ -802,7 +806,7 @@ class RnaObservationStore:
     @property
     def admits_soft_clips(self) -> bool:
         """Whether soft-clipped bases are retained in observations built by this store."""
-        return admits_soft_clips(self.collector, self.include_screened_soft_clips)
+        return admits_soft_clips(self.collector)
 
     def _register(self, identity, observations):
         self.built[identity] = observations
@@ -822,7 +826,6 @@ class RnaObservationStore:
                     self.reasons,
                     self.intern,
                     self.geometry_cache,
-                    include_screened_soft_clips=self.include_screened_soft_clips,
                 ),
             )
         return self.built[identity]

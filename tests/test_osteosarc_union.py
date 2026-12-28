@@ -87,7 +87,7 @@ def test_direct_alleles_match_independent_cigar_evidence(name, case, panel):
     observations = {o["record"]: o for o in expected["observations"]}
     pos, ref, _ = minimal_edit(record)
     start, end = pos - 1, pos - 1 + len(ref)
-    collector = ReadCollector(use_secondary_alignments=False, use_soft_clipped_bases=True,
+    collector = ReadCollector(use_secondary_alignments=False, soft_clip_policy="all",
                               merge_overlapping_fragments=False)
     for read in reads:
         observation = observations.get(record_digest(read))

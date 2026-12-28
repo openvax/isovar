@@ -323,8 +323,8 @@ def test_worker_budget_uses_available_memory_and_nested_cgroup_limits(tmp_path):
     assert budget() == 1
 
 
-def test_default_screened_policy_enables_inpool_and_windowed_germline_collection(tmp_path, monkeypatch):
-    """#1025: Default soft_clip_policy='screened' uses windowed QNAME-filtered and in-pool germline paths."""
+def test_default_rescue_policy_enables_inpool_and_windowed_germline_collection(tmp_path, monkeypatch):
+    """#1025: Default soft_clip_policy='rescue' uses windowed QNAME-filtered and in-pool germline paths."""
     from isovar import germline_evidence as ge_mod
     from isovar import main as main_mod
 
@@ -359,7 +359,7 @@ def test_default_screened_policy_enables_inpool_and_windowed_germline_collection
 
     bam = _write_indexed_bam(tmp_path / "screened_germ.bam", header, specs)
     rc = ReadCollector()
-    assert rc.soft_clip_policy == "screened"
+    assert rc.soft_clip_policy == "rescue"
 
     # 1. Serial germline_read_evidence uses windowed read_evidence_generator with include_consensus_clips=False.
     gen_calls = []

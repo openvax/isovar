@@ -587,7 +587,7 @@ class SvObservationStore(RnaObservationStore):
     def grouped_overlapping(self, positions, lo, hi, *, sequence=None):
         """Defer impossible extenders without admitting lower-ranked replacements."""
         if (sequence is None or self.budget is None or not self.admits_soft_clips
-                or (self.include_screened_soft_clips and self.collector.soft_clip_policy == "screened")
+                or self.collector.soft_clip_policy == "rescue"
                 or self.collector.sequence_views_enabled or self.sequence_overlaps
                 or self.track_insertions or self.retained_introns):
             return super().grouped_overlapping(positions, lo, hi)
@@ -620,8 +620,8 @@ class SvObservationStore(RnaObservationStore):
         records = self.groups[identity]
         cached = self.budget.observation_cache.get(identity)
         if cached is not None:
-            collector, screened, record_ids, observations, reasons = cached
-            if (collector is self.collector and screened == self.include_screened_soft_clips
+            collector, clip_policy, record_ids, observations, reasons = cached
+            if (collector is self.collector and clip_policy == self.collector.soft_clip_policy
                     and len(records) == len(record_ids)
                     and all(sam_record_id(r) == key for r, key in zip(records, record_ids))):
                 self.reasons.update(reasons)
@@ -637,11 +637,10 @@ class SvObservationStore(RnaObservationStore):
             reasons,
             self.intern,
             self.geometry_cache,
-            include_screened_soft_clips=self.include_screened_soft_clips,
         )
         self.budget.observation_cache[identity] = (
             self.collector,
-            self.include_screened_soft_clips,
+            self.collector.soft_clip_policy,
             tuple(map(sam_record_id, records)),
             observations,
             reasons,

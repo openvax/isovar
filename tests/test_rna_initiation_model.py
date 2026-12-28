@@ -26,7 +26,7 @@ def test_kinnex_splice_path_keeps_global_leader_separate_from_sv3_products(tmp_p
     result = kinnex_sv3(tmp_path, False, name, 19034)
     subset = Path(__file__).parent / "data" / "colo829_whole_run" / name
     with pysam.AlignmentFile(str(subset), index_filename=str(tmp_path / "subset.bai")) as bam:
-        assessment = assess_sv_rna_paths(result, bam, [], read_collector=ReadCollector(use_soft_clipped_bases=True))
+        assessment = assess_sv_rna_paths(result, bam, [], read_collector=ReadCollector(soft_clip_policy="all"))
 
     window = "TTTGCCCTGTTGTCAGGCCTATAGTAGAACTTCTTTTGGAGTTGCTTCTTATGGA"
     for path in assessment["paths"]:

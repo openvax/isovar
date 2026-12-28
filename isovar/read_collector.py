@@ -515,7 +515,6 @@ class ReadCollector:
         use_secondary_alignments=USE_SECONDARY_ALIGNMENTS,
         use_duplicate_reads=USE_DUPLICATE_READS,
         min_mapping_quality=MIN_READ_MAPPING_QUALITY,
-        use_soft_clipped_bases=None,
         merge_overlapping_fragments=MERGE_OVERLAPPING_FRAGMENTS,
         use_reads_without_base_qualities=USE_READS_WITHOUT_BASE_QUALITIES,
         infer_read_ends=INFER_READ_ENDS,
@@ -525,7 +524,7 @@ class ReadCollector:
         read_filter=None,
         match_mitochondrion_by_length=MATCH_MITOCHONDRION_BY_LENGTH,
         rescue_annotated_splice_clips=RESCUE_ANNOTATED_SPLICE_CLIPS,
-        soft_clip_policy=None,
+        soft_clip_policy=SOFT_CLIP_POLICY,
         clip_reference=None,
     ):
         """
@@ -540,8 +539,14 @@ class ReadCollector:
         min_mapping_quality : int
             Minimum MAPQ (mapping quality) to use a read
 
-        use_soft_clipped_bases : bool
-            Include soft-clipped positions on a read which were ignored by the aligner
+        soft_clip_policy : {"rescue", "all", "none"}, optional
+            How to handle terminal soft-clipped bases: ``"rescue"`` (default)
+            keeps biological/mutational soft clips (large indels/complex
+            variants, annotated splice junctions, SV breakpoints, and
+            >=2-fragment consensus flanks) while stripping technical read-end
+            artifacts (adapters/primers, poly-A/T tails, low-Q decay, singleton
+            junk); ``"all"`` retains all raw terminal soft-clipped bases
+            verbatim; ``"none"`` discards terminal soft-clipped bases.
 
         merge_overlapping_fragments : bool
             Merge overlapping paired-end reads from the same fragment into one
@@ -584,9 +589,8 @@ class ReadCollector:
         self.use_secondary_alignments = use_secondary_alignments
         self.use_duplicate_reads = use_duplicate_reads
         self.min_mapping_quality = min_mapping_quality
-        self.soft_clip_policy, self.use_soft_clipped_bases = resolve_soft_clip_policy(
+        self.soft_clip_policy = resolve_soft_clip_policy(
             soft_clip_policy=soft_clip_policy,
-            use_soft_clipped_bases=use_soft_clipped_bases,
             default=SOFT_CLIP_POLICY,
         )
         self.rescue_annotated_splice_clips = bool(rescue_annotated_splice_clips)
@@ -744,7 +748,7 @@ class ReadCollector:
             min_mapping_quality=self.min_mapping_quality,
             use_duplicate_reads=self.use_duplicate_reads,
             use_secondary_alignments=self.use_secondary_alignments,
-            use_soft_clipped_bases=self.use_soft_clipped_bases,
+            soft_clip_policy=self.soft_clip_policy,
             use_reads_without_base_qualities=self.use_reads_without_base_qualities,
             merge_overlapping_fragments=self.merge_overlapping_fragments,
             infer_read_ends=self.infer_read_ends,
@@ -759,8 +763,6 @@ class ReadCollector:
             parameters["match_mitochondrion_by_length"] = True
         if not self.rescue_annotated_splice_clips:
             parameters["rescue_annotated_splice_clips"] = False
-        if self.soft_clip_policy != "drop":
-            parameters["soft_clip_policy"] = self.soft_clip_policy
         return parameters
 
     def _extra_adapter_sequences(self, pysam_aligned_segment) -> tuple[str, ...]:
@@ -798,7 +800,7 @@ class ReadCollector:
         variant_clip_target,
     ):
         if (
-            self.soft_clip_policy == "drop"
+            self.soft_clip_policy == "none"
             or variant_clip_target is None
             or not reference_blocks
         ):
@@ -847,7 +849,7 @@ class ReadCollector:
     ):
         if (
             pending_clips is None
-            or self.soft_clip_policy != "screened"
+            or self.soft_clip_policy != "rescue"
             or not reference_blocks
             or not source_alignments
         ):
@@ -1323,7 +1325,7 @@ class ReadCollector:
                     return None
                 view_start, view_end = candidates[0]
         retained_start, retained_end = view_start, view_end
-        if not self.use_soft_clipped_bases:
+        if self.soft_clip_policy != "all":
             retained_start = max(retained_start, pysam_aligned_segment.query_alignment_start)
             retained_end = min(retained_end, pysam_aligned_segment.query_alignment_end)
         if view is not None:
@@ -1378,7 +1380,7 @@ class ReadCollector:
         blocks = None
         if (
             splice_clip_targets is not None
-            and not self.use_soft_clipped_bases
+            and self.soft_clip_policy != "all"
             and self.rescue_annotated_splice_clips
             and (
                 (retained_start > view_start and retained_start == pysam_aligned_segment.query_alignment_start)
@@ -1420,7 +1422,7 @@ class ReadCollector:
                         right_rescued = True
                     if view is not None:
                         view = view._replace(start=retained_start, end=retained_end)
-        if pending_clips is not None and self.soft_clip_policy == "screened":
+        if pending_clips is not None and self.soft_clip_policy == "rescue":
             if blocks is None:
                 blocks = AlleleRead._reference_blocks(base0_reference_positions)
             self._record_pending_soft_clips(
@@ -1792,7 +1794,7 @@ class ReadCollector:
                 view = view._replace(start=retained_start, end=retained_end)
         if (
             splice_clip_targets is not None
-            and not self.use_soft_clipped_bases
+            and self.soft_clip_policy != "all"
             and self.rescue_annotated_splice_clips
             and (
                 (retained_start > view_start and retained_start == pysam_aligned_segment.query_alignment_start)
@@ -1827,7 +1829,7 @@ class ReadCollector:
                     right_rescued = True
                 if (left_rescue is not None or right_rescue is not None) and view is not None:
                     view = view._replace(start=retained_start, end=retained_end)
-        if pending_clips is not None and self.soft_clip_policy == "screened":
+        if pending_clips is not None and self.soft_clip_policy == "rescue":
             self._record_pending_soft_clips(
                 pending_clips,
                 pysam_aligned_segment,
@@ -1990,7 +1992,7 @@ class ReadCollector:
             base0_end_exclusive,
         )
         reads = []
-        pending_clips = [] if self.soft_clip_policy == "screened" else None
+        pending_clips = [] if self.soft_clip_policy == "rescue" else None
         total_count = 0
         # Deep reads repeat the same coordinates millions of times. Share only
         # immutable integers, never lists or read evidence, through a cache
@@ -2176,11 +2178,11 @@ class ReadCollector:
             and "get_locus_reads" not in self.__dict__
         )
         if compact or has_stock_get_locus_reads:
-            if self.rescue_annotated_splice_clips and not self.use_soft_clipped_bases:
+            if self.rescue_annotated_splice_clips and self.soft_clip_policy != "all":
                 kwargs["splice_clip_targets"] = _LazyClipTarget(
                     _annotated_splice_clip_targets_for_variant, variant
                 )
-            if self.soft_clip_policy != "drop":
+            if self.soft_clip_policy != "none":
                 kwargs["variant_clip_target"] = _LazyClipTarget(
                     variant_clip_target_for_variant, variant
                 )
@@ -2461,7 +2463,7 @@ class ReadCollector:
         out_junctions = splice_junctions
         if (
             splice_clip_targets is not None
-            and not self.use_soft_clipped_bases
+            and self.soft_clip_policy != "all"
             and self.rescue_annotated_splice_clips
             and (
                 (retained_start > view_start and retained_start == pysam_aligned_segment.query_alignment_start)
@@ -2496,7 +2498,7 @@ class ReadCollector:
                     right_rescued = True
                 if (left_rescue is not None or right_rescue is not None) and view is not None:
                     view = view._replace(start=retained_start, end=retained_end)
-        if pending_clips is not None and self.soft_clip_policy == "screened":
+        if pending_clips is not None and self.soft_clip_policy == "rescue":
             self._record_pending_soft_clips(
                 pending_clips,
                 pysam_aligned_segment,
@@ -2560,19 +2562,19 @@ class ReadCollector:
         in ``batch`` (#89, #922).
         """
         per_variant_reads = [[] for _ in batch]
-        collect_consensus_clips = include_consensus_clips and self.soft_clip_policy == "screened"
+        collect_consensus_clips = include_consensus_clips and self.soft_clip_policy == "rescue"
         per_variant_pending_clips = (
             [[] for _ in batch] if collect_consensus_clips else [None] * len(batch)
         )
         per_variant_splice_targets = [
             _LazyClipTarget(_annotated_splice_clip_targets_for_variant, variant)
-            if (self.rescue_annotated_splice_clips and not self.use_soft_clipped_bases)
+            if (self.rescue_annotated_splice_clips and self.soft_clip_policy != "all")
             else None
             for variant, _v_before, _v_after, _args in batch
         ]
         per_variant_clip_targets = [
             _LazyClipTarget(variant_clip_target_for_variant, variant)
-            if self.soft_clip_policy != "drop"
+            if self.soft_clip_policy != "none"
             else None
             for variant, _v_before, _v_after, _args in batch
         ]
@@ -2726,7 +2728,7 @@ class ReadCollector:
         allowed_query_names_by_variant : mapping or None
             Optional per-variant set of SAM ``QNAME`` values to retain during
             windowed collection (requires ``include_consensus_clips=False``
-            when ``soft_clip_policy == "screened"`` so consensus flank rescue
+            when ``soft_clip_policy == "rescue"`` so consensus flank rescue
             never loses peer fragments).
 
         include_consensus_clips : bool, optional
@@ -2776,7 +2778,7 @@ class ReadCollector:
             allowed_query_names_by_variant
             if (
                 allowed_query_names_by_variant is not None
-                and (not include_consensus_clips or self.soft_clip_policy != "screened")
+                and (not include_consensus_clips or self.soft_clip_policy != "rescue")
             )
             else None
         )

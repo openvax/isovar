@@ -123,7 +123,7 @@ def test_checksum_pinned_real_alignment_preservation():
     with (root / "read_ends/regression.tsv").open() as stream:
         panel = list(csv.DictReader(stream, delimiter="\t"))
     collector = ReadCollector(read_end_profile=ReadEndProfile("challenge", adapters=BUILTIN_ADAPTER_CATALOGUE),
-                              trim_adapters=True, trim_poly_a=True, soft_clip_policy="screened")
+                              trim_adapters=True, trim_poly_a=True, soft_clip_policy="rescue")
     for case in panel:
         path = root / case["file"]
         assert file_sha256(path) == case["sha256"]

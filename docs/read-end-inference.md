@@ -35,7 +35,7 @@ results or quantify existing transcripts do not recollect reads. For example:
 ```sh
 isovar run --vcf variants.vcf --bam rna.bam --output results.csv \
     --read-end-profile library.json --trim-adapters --trim-poly-a \
-    --use-soft-clipped-bases
+    --soft-clip-policy all
 ```
 
 | Option | Effect |
@@ -45,10 +45,11 @@ isovar run --vcf variants.vcf --bam rna.bam --output results.csv \
 | `--trim-adapters` | Trim eligible terminal adapters and apply internal-motif barriers; needs an explicit profile |
 | `--trim-poly-a` | Trim candidate poly-A/T tails from terminal soft clips; turns on annotation |
 
-For variant reconstruction, keep the default `--soft-clip-policy screened`
-to exclude candidate tails from clip rescue and SV assembly.
-`--use-soft-clipped-bases` selects `keep`, which admits clips remaining
-after any explicit trimming. Use `--soft-clip-policy drop` to exclude clips.
+For variant reconstruction, keep the default `--soft-clip-policy rescue`
+to rescue biological soft clips while stripping candidate technical tails from
+clip rescue and SV assembly. `--soft-clip-policy all` admits all clips
+remaining after any explicit trimming. Use `--soft-clip-policy none` to
+exclude clips.
 
 ## The profile
 
@@ -116,7 +117,7 @@ profile = ReadEndProfile(
     name="explicit-library", version="1",
     adapters=(Adapter("R2", "AGATCGGAAGAGCGTCGTGTAGGGAAAGAGTGT", mate=2),))
 collector = ReadCollector(
-    use_soft_clipped_bases=True, read_end_profile=profile,
+    soft_clip_policy="all", read_end_profile=profile,
     trim_adapters=True, trim_poly_a=True)
 view = collector.read_sequence_view(pysam_read)
 print(view.annotations, view.sequence)
@@ -173,7 +174,7 @@ profile = ReadEndProfile(
     adapters=(Adapter("linker-A", sequence=actual_linker_sequence,
                       role="linker", placement="internal", source=sequence_source),))
 collector = ReadCollector(read_end_profile=profile, trim_adapters=True,
-                          use_soft_clipped_bases=True)
+                          soft_clip_policy="all")
 view = collector.read_sequence_view(original_read)
 pieces = [view.original_sequence[start:end] for start, end in view.usable_intervals]
 # Keep pieces separate. Joining this list would fabricate a biological junction.

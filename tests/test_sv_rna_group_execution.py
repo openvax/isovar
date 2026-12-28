@@ -87,7 +87,7 @@ def test_capped_extension_reconsiders_same_window_on_a_different_branch(strand):
     reads = [record("first", "1", 100, "40M", "A" * 40, flag=16),
              record("second", "1", 100, "40M", competitor)]
     budget = SVSearchBudget(flank=1000, max_query_bases=40)
-    store = SvObservationStore(reads, ReadCollector(use_soft_clipped_bases=True), 1,
+    store = SvObservationStore(reads, ReadCollector(soft_clip_policy="all"), 1,
                                HEADER.to_dict(), "sample", "source", budget=budget)
     order = range(110, 130) if strand == "+" else range(129, 109, -1)
     positions = tuple(("1", q, strand) for q in order)
@@ -108,7 +108,7 @@ def test_deferred_noisy_read_still_witnesses_retained_join_under_budget():
     positions = tuple(("1", q, "+") for q in [*range(100, 110), *range(140, 145)])
     for limit in (20, 19):
         budget = SVSearchBudget(flank=1000, max_query_bases=limit)
-        store = SvObservationStore([read], ReadCollector(use_soft_clipped_bases=True), 1,
+        store = SvObservationStore([read], ReadCollector(soft_clip_policy="all"), 1,
                                    HEADER.to_dict(), "sample", "source", budget=budget)
         store.classify(event, set(), lambda _: False)
         assert not store.grouped_overlapping(positions, 10, 15, sequence="A" * 15)
@@ -193,7 +193,7 @@ def test_run_geometry_preserves_hard_clips_insertions_gap_kinds_and_qualities(re
     read = record('complex', '1', 100, '5H3S6M2I5M4D4M30N5M2S7H', 'A' * 27, flag=16 if reverse else 0)
     read.query_qualities = list(range(27))
     sequence, positions, breaks, interval, qualities = _segment_path(
-        [read], ReadCollector(use_soft_clipped_bases=keep_clips), {}, ObservationGeometryCache())
+        [read], ReadCollector(soft_clip_policy="all" if keep_clips else "none"), {}, ObservationGeometryCache())
     bases = list(range(100, 106)) + [None] * 2 + list(range(106, 111)) + list(range(115, 119)) + list(range(149, 154))
     if keep_clips:
         bases = [None] * 3 + bases + [None] * 2
@@ -242,7 +242,7 @@ def test_sv_reuse_requires_complete_unchanged_group_and_policy(change):
     elif change == "extra_placement":
         reads.append(record("segment", "2", 1500, "20M", "G" * 20, flag=2048))
     else:
-        policy = ReadCollector(soft_clip_policy="drop")
+        policy = ReadCollector(soft_clip_policy="none")
     other = SvObservationStore(reads, policy, 5, HEADER.to_dict(), "sample", "rna", budget=budget)
     with pytest.raises(SVBudgetExceeded, match="query_base_limit"):
         other.build(identity)
@@ -271,16 +271,36 @@ def test_reused_build_keeps_view_local_joins_and_rejection_counts():
         expired.build(identity)
 
 
-def test_sv_reuse_separates_include_screened_soft_clips_modes():
+def test_sv_reuse_separates_soft_clip_policy_modes():
     read = record("clipped", "1", 100, "20M12S", "G" * 20 + "ACGTTGCATGCA")
     identity = segment_identity(read)
-    policy = ReadCollector()
     budget = SVSearchBudget(flank=1000, max_read_groups=2, max_query_bases=100)
-    plain = SvObservationStore([read], policy, 5, HEADER.to_dict(), "sample", "rna", budget=budget)
-    screened = SvObservationStore(
-        [read], policy, 5, HEADER.to_dict(), "sample", "rna",
-        budget=budget, include_screened_soft_clips=True,
+    none_store = SvObservationStore(
+        [read], ReadCollector(soft_clip_policy="none"), 5, HEADER.to_dict(), "sample", "rna", budget=budget,
     )
-    assert {len(o.sequence) for o in plain.build(identity)} == {20}
-    assert {len(o.sequence) for o in screened.build(identity)} == {32}
+    rescue_store = SvObservationStore(
+        [read], ReadCollector(soft_clip_policy="rescue"), 5, HEADER.to_dict(), "sample", "rna", budget=budget,
+    )
+    assert {len(o.sequence) for o in none_store.build(identity)} == {20}
+    assert {len(o.sequence) for o in rescue_store.build(identity)} == {32}
     assert budget.read_groups == 2
+
+
+def test_rescue_policy_trims_short_terminal_overhangs_on_single_and_linked_segments():
+    # Single record with 2-bp 5' cap and 1-bp 3' mismatch stub: trimmed under "rescue", kept under "all".
+    stub_read = record("stub", "1", 100, "2S20M1S", "GG" + "ACGT" * 5 + "T")
+    assert len(_segment_path([stub_read], ReadCollector(soft_clip_policy="rescue"), {})[0]) == 20
+    assert len(_segment_path([stub_read], ReadCollector(soft_clip_policy="all"), {})[0]) == 23
+
+    # Linked split read with internal 4-bp unplaced junction homology and a 1-bp terminal overhang:
+    # "rescue" preserves internal unplaced bases while trimming the 1-bp terminal stub.
+    seq = "ACGT" * 5 + "TGCA" + "CGTA" * 5 + "G"
+    primary = record("linked", "1", 100, "20M25S", seq)
+    primary.set_tag("SA", "2,201,+,24H20M1H,60,0;")
+    supp = record("linked", "2", 200, "24H20M1H", seq[24:44], flag=2048)
+    supp.set_tag("SA", "1,101,+,20M25S,60,0;")
+    rescued_seq, rescued_pos, _, _, _ = _segment_path([primary, supp], ReadCollector(soft_clip_policy="rescue"), {})
+    assert rescued_seq == seq[:-1]
+    assert sum(p is None for p in rescued_pos) == 4  # Internal junction bases kept; 1-bp tail trimmed.
+    all_seq, _, _, _, _ = _segment_path([primary, supp], ReadCollector(soft_clip_policy="all"), {})
+    assert all_seq == seq

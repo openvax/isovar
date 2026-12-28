@@ -345,7 +345,7 @@ Use an `sv_rna` task for one nominated adjacency in one library. The
     "source_id": "star",
     "input": "sv3",
     "alignment_index": "star-index",
-    "read_collection": {"use_soft_clipped_bases": true},
+    "read_collection": {"soft_clip_policy": "all"},
     "parameters": {"include_regional_candidates": false},
     "budget": {"flank": 1000, "timeout_seconds": 180}
   }]

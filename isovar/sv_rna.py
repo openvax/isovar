@@ -117,7 +117,6 @@ class _SvConfig:
     max_evidence_groups: Any
     library_index: Any
     read_filter_identity: Any
-    include_screened_soft_clips: bool = False
     budget: SVSearchBudget | None = None
 
     def check_budget(self):
@@ -126,7 +125,7 @@ class _SvConfig:
 
     @property
     def admits_soft_clips(self) -> bool:
-        return admits_soft_clips(self.read_collector, self.include_screened_soft_clips)
+        return admits_soft_clips(self.read_collector)
 
     @property
     def thresholds(self) -> tuple[int, float, float]:
@@ -172,7 +171,6 @@ class _SvConfig:
             max_orf_candidates=self.max_orf_candidates,
             inclusion=dict(self.inclusion_thresholds),
             read_collection=self.read_collector.collection_parameters(),
-            **(dict(include_screened_soft_clips=True) if self.include_screened_soft_clips else {}),
         )
 
 
@@ -278,8 +276,6 @@ def _validate_sv_rna_inputs(config: _SvConfig) -> _SvConfig:
         raise ValueError("include_retained_introns must be a boolean")
     if type(config.exon_anchored_clips) is not bool:
         raise ValueError("exon_anchored_clips must be a boolean")
-    if type(config.include_screened_soft_clips) is not bool:
-        raise ValueError("include_screened_soft_clips must be a boolean")
     references = tuple(config.references)
     if any(not isinstance(r, FusionReference) or r.reference_name != config.reference_name
            for r in references):
@@ -288,8 +284,8 @@ def _validate_sv_rna_inputs(config: _SvConfig) -> _SvConfig:
         raise ValueError("Duplicate reference transcript identity")
     collector = ReadCollector() if config.read_collector is None else config.read_collector
     if config.exon_anchored_clips and (
-            not references or not admits_soft_clips(collector, config.include_screened_soft_clips)):
-        raise ValueError("Exon-anchored clips require reference models and soft-clipped bases")
+            not references or not admits_soft_clips(collector)):
+        raise ValueError("Exon-anchored clips require reference models and soft_clip_policy 'rescue' or 'all'")
     return replace(
         config,
         peptide_lengths=lengths,
@@ -440,7 +436,6 @@ def _collect_sv_observations(bam, config: _SvConfig) -> _SvCollected:
         config.sample_id,
         config.source,
         budget=config.budget,
-        include_screened_soft_clips=config.include_screened_soft_clips,
         sequence_overlaps=config.exon_anchored_clips,
         track_insertions=event.is_insertion,
     )
@@ -470,7 +465,6 @@ def _collect_sv_observations(bam, config: _SvConfig) -> _SvCollected:
                 config.sample_id,
                 config.source,
                 budget=config.budget,
-                include_screened_soft_clips=config.include_screened_soft_clips,
                 sequence_overlaps=config.exon_anchored_clips,
                 track_insertions=event.is_insertion,
             )
@@ -860,7 +854,6 @@ def reconstruct_sv_rna(bam, *, event_id, reference_name, donor, acceptor, region
                        inclusion_mapq_255_is_unique=SV_INCLUSION_MAPQ_255_IS_UNIQUE,
                        dense_support=False, scratch_dir=None, max_evidence_groups=None,
                        library_index: "RnaLibraryIndex | None" = None, read_filter_identity: str | None = None,
-                       include_screened_soft_clips: bool = False,
                        budget: SVSearchBudget | None = None):
     """Reconstruct RNA paths for one nominated, oriented DNA adjacency.
 
@@ -930,7 +923,7 @@ def reconstruct_sv_rna(bam, *, event_id, reference_name, donor, acceptor, region
     exon_anchored_clips : bool
         Also seed paths from terminal soft clips on versioned reference exons
         and extend them through exact sequence-only overlaps. Requires supplied
-        reference models and ``use_soft_clipped_bases``. This exploratory mode
+        reference models and ``soft_clip_policy`` of ``"rescue"`` or ``"all"``. This exploratory mode
         can find mature junctions away from DNA breakpoints; a bridge alone
         does not establish event causation or a resolved isoform.
     breakpoint_window : int
@@ -1021,7 +1014,7 @@ def reconstruct_sv_rna(bam, *, event_id, reference_name, donor, acceptor, region
         dense_support=dense_support, scratch_dir=scratch_dir,
         max_evidence_groups=max_evidence_groups,
         library_index=library_index, read_filter_identity=read_filter_identity,
-        include_screened_soft_clips=include_screened_soft_clips, budget=budget,
+        budget=budget,
     ))
     if config.dense_support:
         from .sv_rna_dense import reconstruct_dense_sv_rna

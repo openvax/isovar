@@ -425,7 +425,7 @@ def test_unknown_reconstruction_settings_fail_before_any_work(tmp_path, scope):
 
 @pytest.mark.parametrize("reverse", [False, True])
 def test_frozen_junction_witnesses_are_local_and_require_one_placement(tmp_path, reverse):
-    from isovar import SVBudgetExceeded, SVSearchBudget, assess_sv_rna_junction
+    from isovar import ReadCollector, SVBudgetExceeded, SVSearchBudget, assess_sv_rna_junction
     from isovar.dna import reverse_complement_dna
 
     scenario = Scenario()
@@ -450,17 +450,28 @@ def test_frozen_junction_witnesses_are_local_and_require_one_placement(tmp_path,
                record("fail", "1", 1080, "20M900N20M", seq, flag=512),
                record("decoy", "1", 1080, "20M900N20M", seq[:-1] + "N")]
     with pysam.AlignmentFile(write_bam(tmp_path / "target.bam", records)) as bam:
-        def check(**limits):
+        def check(*, read_collector=None, **limits):
             return assess_sv_rna_junction(
                 result, bam, [ref], source="second", path_id="p", junction_index=0,
-                budget=SVSearchBudget(flank=1000, **limits), junction_flank=20, anchor_bases=10)
-        value = check()
-        assert value["sequence_fragments"] == value["exon_linked_fragments"] == 3
-        assert value["both_anchor_fragments"] == value["exact_placement_fragments"] == 2
-        assert value["annotated_skip_fragments"] == 1  # D is not an observed splice.
-        assert value["regional_annotated_splice_fragments"] == 2
-        assert len(value["witnesses"]) == 4
-        assert all(w["reverse_complement"] == reverse for w in value["witnesses"])
+                budget=SVSearchBudget(flank=1000, **limits), junction_flank=20, anchor_bases=10,
+                read_collector=read_collector)
+        # Under soft_clip_policy="none", the 20S clip witness is excluded.
+        value_none = check(read_collector=ReadCollector(soft_clip_policy="none"))
+        assert value_none["sequence_fragments"] == value_none["exon_linked_fragments"] == 3
+        assert value_none["clipped_fragments"] == 0
+        assert value_none["both_anchor_fragments"] == value_none["exact_placement_fragments"] == 2
+        assert value_none["annotated_skip_fragments"] == 1  # D is not an observed splice.
+        assert value_none["regional_annotated_splice_fragments"] == 2
+        assert len(value_none["witnesses"]) == 4
+        assert all(w["reverse_complement"] == reverse for w in value_none["witnesses"])
+        # Default soft_clip_policy="rescue" admits the clean 20-bp biological clip witness
+        # without turning it into a placed anchor.
+        value_rescue = check()
+        assert value_rescue["sequence_fragments"] == value_rescue["exon_linked_fragments"] == 4
+        assert value_rescue["clipped_fragments"] == 1
+        assert value_rescue["both_anchor_fragments"] == value_rescue["exact_placement_fragments"] == 2
+        assert len(value_rescue["witnesses"]) == 5
+        assert all(w["reverse_complement"] == reverse for w in value_rescue["witnesses"])
         with pytest.raises(SVBudgetExceeded, match="scanned_record_limit"):
             check(max_scanned_records=3)
         with pytest.raises(SVBudgetExceeded, match="query_base_limit"):
@@ -515,7 +526,7 @@ def test_adaptive_junction_clips_require_one_screened_anchored_segment(tmp_path,
             return assess_sv_rna_junction(
                 result, bam, models, source="other", path_id="p", junction_index=0,
                 budget=SVSearchBudget(flank=10), anchor_bases=10, query_interval=interval,
-                read_collector=ReadCollector(use_soft_clipped_bases=True,
+                read_collector=ReadCollector(soft_clip_policy="all",
                                              use_reads_without_base_qualities=True, **kwargs))
 
         value = check()

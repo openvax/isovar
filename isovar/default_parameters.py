@@ -141,19 +141,18 @@ PROTEIN_SEQUENCE_DEFAULTS = MappingProxyType(dict(
     min_flank_base_quality=MIN_FLANK_BASE_QUALITY,
 ))
 
-# include raw unscreened sequences from reads if they were clipped by the aligner
-USE_SOFT_CLIPPED_BASES = False
+# Default soft-clip policy for ReadCollector:
+# - "rescue": keep biological/mutational soft clips (large indels/complex
+#   variants, annotated splice junctions, SV breakpoints, and >=2-fragment
+#   anchor-locked consensus flanks) while stripping technical read-end
+#   artifacts (adapters/primers, poly-A/T tails, low-Q decay, singleton junk)
+# - "all": keep all raw terminal soft-clipped bases verbatim
+# - "none": discard terminal soft-clipped bases (retaining annotated splice
+#   rescue when rescue_annotated_splice_clips=True)
+SOFT_CLIP_POLICIES = ("rescue", "all", "none")
+SOFT_CLIP_POLICY = "rescue"
 
-# default soft-clip policy for ReadCollector:
-# - "screened": strip technical clips (adapters/primers, poly-A/T, low-Q decay,
-#   singletons) while rescuing biological clips (complex variants, annotated
-#   splices, and anchor-locked multi-fragment consensus)
-# - "drop": drop all unscreened clips (retaining annotated splice rescue when enabled)
-# - "keep": retain all terminal soft-clipped bases (equivalent to use_soft_clipped_bases=True)
-SOFT_CLIP_POLICIES = ("screened", "drop", "keep")
-SOFT_CLIP_POLICY = "screened"
-
-# when USE_SOFT_CLIPPED_BASES is False, rescue terminal soft-clipped bases
+# When soft_clip_policy != "all", rescue terminal soft-clipped bases
 # whose alignment terminates at an annotated exon splice boundary and whose
 # sequence matches the adjacent annotated exon across the splice junction
 RESCUE_ANNOTATED_SPLICE_CLIPS = True
@@ -321,7 +320,7 @@ SV_INCLUSION_MAPQ_255_IS_UNIQUE = True
 RNA_PATH_READ_COLLECTOR_DEFAULTS = dict(
     use_secondary_alignments=True,
     min_mapping_quality=0,
-    use_soft_clipped_bases=False,
+    soft_clip_policy="none",
     use_reads_without_base_qualities=True,
 )
 

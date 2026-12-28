@@ -10,7 +10,8 @@ read_collector = ReadCollector(
     min_mapping_quality=1,
     use_duplicate_reads=False,
     use_secondary_alignments=True,
-    use_soft_clipped_bases=False,
+    # Rescue biological/mutational soft clips while stripping technical artifacts.
+    soft_clip_policy="rescue",
     # Merge overlapping mates of one fragment into a single observation.
     merge_overlapping_fragments=True,
     # Keep reads without QUAL; their base qualities stay unknown.
@@ -125,7 +126,12 @@ missing qualities.
 A read that ends at an insertion supports the reference allele only if both
 flanking reference bases are aligned.
 
-`use_soft_clipped_bases` keeps unaligned read ends; it does not realign them.
+`soft_clip_policy` controls terminal soft-clipped bases: `"rescue"` (default)
+keeps biological soft clips (large indels and complex variants, annotated
+splices, SV and exon-anchored clips, and anchor-locked multi-fragment consensus
+flanks) while stripping adapters, poly-A/T tails, low-quality decay, and
+singleton junk; `"all"` keeps all raw terminal soft-clipped bases verbatim;
+`"none"` discards terminal soft clips. Keeping soft clips does not realign them.
 
 ## Optional read annotations
 

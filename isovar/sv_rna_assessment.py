@@ -563,7 +563,7 @@ def assess_sv_rna_junction(result, bam, references, *, source, path_id, junction
     min_exon_overlap : int
         Minimum aligned block overlap for a same-record exon link.
     read_collector : ReadCollector, optional
-        Set use_soft_clipped_bases=True to include clips. Record filters and
+        Use ``soft_clip_policy="rescue"`` (default) or ``"all"`` to include clips. Record filters and
         sequence-view barriers apply before matching.
 
     Returns
@@ -643,8 +643,18 @@ def assess_sv_rna_junction(result, bam, references, *, source, path_id, junction
             for offset, stop, reverse, eligible in window_occurrences(record, strands):
                 budget.check()
                 clipped = len(window) - max(0, min(stop, aligned_end) - max(offset, aligned_start))
-                if not eligible or (clipped and not collector.use_soft_clipped_bases):
+                if not eligible:
                     continue
+                if clipped:
+                    if collector.soft_clip_policy == "none":
+                        continue
+                    if screened is None:
+                        screened = collector.screened_query_bounds(read, min_base_quality)
+                    clip_pass = screened[0] <= offset and stop <= screened[1]
+                    if collector.soft_clip_policy == "rescue" and not clip_pass:
+                        continue
+                else:
+                    clip_pass = None
                 hits[fragment, mate] += 1
                 if hits[fragment, mate] > SV_MAX_SEGMENT_PLACEMENTS:
                     raise SVBudgetExceeded("segment_placement_limit")
@@ -654,11 +664,6 @@ def assess_sv_rna_junction(result, bam, references, *, source, path_id, junction
                 bases = {p[1] for p in observed if p is not None}
                 local = [(a, b) for a, b in skips if a[1] in bases and b[1] in bases]
                 quality = min(qualities[offset:stop]) if qualities is not None else None
-                clip_pass = None
-                if clipped:
-                    if screened is None:
-                        screened = collector.screened_query_bounds(read, min_base_quality)
-                    clip_pass = screened[0] <= offset and stop <= screened[1]
                 witnesses.append(dict(
                     source=source, path_source=result["source"], event_id=result["event_id"],
                     path_id=path_id, junction_index=junction_index, read_group=fragment[0],
@@ -691,7 +696,7 @@ def assess_sv_rna_junction(result, bam, references, *, source, path_id, junction
     return dict(event_id=result["event_id"], path_source=result["source"], source=source, path_id=path_id,
                 reference_name=result["reference_name"], junction_index=junction_index,
                 query_interval=[start, end], window_sequence=window, anchor_bases=anchor_bases,
-                use_soft_clipped_bases=collector.use_soft_clipped_bases,
+                soft_clip_policy=collector.soft_clip_policy,
                 min_base_quality=min_base_quality, reference_match_ids=competitors,
                 path_search_status=result.get("search_status"), remote_placements_assessed=False,
                 regions=regions, budget=budget.summary(), scanned_query_bases=scanned_bases,
