@@ -2,8 +2,9 @@ datacache>=1.38.0,<3
 # Single-pass chunked GTF metadata scan and FASTA cold-start speedup (openvax/pyensembl#593).
 pyensembl>=2.48.0,<3
 # Ordered retained exon boundaries, coordinate-aware product comparisons, complete DNA archives,
-# and strict symbolic END <= POS validation (openvax/varcode#989).
-varcode>=15.21.1,<16
+# strict symbolic END <= POS validation (openvax/varcode#989), and deterministic transcript
+# ordering across cold/warm variants (openvax/varcode#1011).
+varcode>=15.21.9,<16
 pandas>=3,<4
 pysam>=0.15.2
 edlib>=1.3.9.post1,<2

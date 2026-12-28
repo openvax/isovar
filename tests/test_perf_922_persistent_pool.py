@@ -419,13 +419,19 @@ def test_persistent_pool_inpool_germline_and_phasing_refinement_equivalence(tmp_
 
 
 def test_reference_context_transcript_order_invariant_across_cold_and_warm_variant():
-    """ReferenceContext.transcripts stays deterministically ordered before and after touching variant.transcripts."""
+    """ReferenceContext.transcripts and predicted effects stay deterministically ordered before and after touching variant.transcripts."""
+    from isovar.effect_prediction import predicted_effects_for_variant
     from isovar.reference_context_helpers import reference_contexts_for_variant
 
     v = Variant("12", 25380183, "T", "C", ensembl_grch37)
+    cold_effects = predicted_effects_for_variant(v)
     cold = reference_contexts_for_variant(v)
-    _ = v.transcripts
+    warm_transcripts = v.transcripts
+    warm_effects = predicted_effects_for_variant(v)
     warm = reference_contexts_for_variant(v)
+    assert [t.id for t in warm_transcripts] == sorted(t.id for t in warm_transcripts)
+    assert list(cold_effects) == list(warm_effects)
+    assert [e.transcript.id for e in cold_effects] == [e.transcript.id for e in warm_effects]
     assert cold == warm
     assert len(cold) == 1
     assert [t.id for t in cold[0].transcripts] == sorted(t.id for t in cold[0].transcripts)

@@ -15,6 +15,7 @@
 from collections import defaultdict
 
 from varcode import DEFAULT_RAISE_ON_ERROR
+from varcode.circular_origin import transcript_locus_sort_key
 
 from .default_parameters import REFERENCE_CONTEXT_SIZE
 
@@ -98,7 +99,7 @@ def reference_contexts_and_exclusions_for_variant(
             variant,
             sorted(
                 matching_transcripts,
-                key=lambda t: (getattr(t, "id", "") or "", getattr(t, "name", "") or ""),
+                key=lambda t: (transcript_locus_sort_key(t), getattr(t, "name", "") or ""),
             ),
         )
         for (key, matching_transcripts) in sequence_groups.items()
