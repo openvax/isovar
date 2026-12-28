@@ -93,6 +93,8 @@ def validate_translation(
     require_atg: bool = False,
     allow_trailing_partial_codon: bool = False,
     allow_truncated: bool = False,
+    start_codon: str | None = None,
+    recoded: Mapping[int, str] | None = None,
 ) -> None:
     """Verify that observed nucleotides translate to ``protein`` and ``stop``.
 
@@ -116,6 +118,11 @@ def validate_translation(
     allow_truncated : bool, optional
         Permit ``protein`` to be a prefix of the translated sequence (for example,
         when capped by ``protein_sequence_length``).
+    start_codon : str or None, optional
+        Optional source-declared non-standard initiating start codon (e.g. ``"GTG"``).
+    recoded : mapping of int to str or None, optional
+        Optional mapping from 0-based codon index to amino acid for decoded
+        internal stop codons (e.g. viral stop readthrough or selenocysteine).
     """
     if (
         not isinstance(sequence, str)
@@ -127,6 +134,29 @@ def validate_translation(
         raise ValueError("A protein candidate needs nucleotide/protein sequences and stop status")
     if require_atg and not sequence.startswith("ATG"):
         raise ValueError("Exploratory SV ORFs must retain their ATG start")
+    if recoded or (start and start_codon and start_codon not in ("ATG", "TTG", "CTG")):
+        from orfdata import ReferenceContext, TranscriptORF
+        from orfdata.rna import SourceRNA
+
+        ctx = ReferenceContext(10239, "viruses", "observed", "isovar", "1")
+        rna = SourceRNA("validate-coding", sequence, ctx, "validation")
+        checked = TranscriptORF.at(
+            rna,
+            0,
+            orf_id="validate-coding",
+            source="validation",
+            start_codon=start_codon if start else None,
+            recoded=dict(recoded) if recoded else None,
+            translation_table=table,
+            start_complete=start,
+        )
+        if checked.protein_sequence != protein or checked.stop_complete != stop:
+            raise ValueError("RNA coding sequence and protein translation disagree")
+        if not allow_trailing_partial_codon and len(checked.coding_sequence) != 3 * (
+            len(protein) + int(stop)
+        ):
+            raise ValueError("RNA coding interval and protein length disagree")
+        return
     if allow_truncated:
         amino, observed_stop = translate_cdna_with_initiator(
             sequence,

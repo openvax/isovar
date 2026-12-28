@@ -256,3 +256,243 @@ def test_viral_coding_skips_zero_length_protein_when_first_codon_is_stop(stop_co
     assert len(candidate_set) == 0
     assert len(candidate_set.unresolved) == 1
     assert candidate_set.unresolved[0]["sequence_id"] == "codon0-stop"
+
+
+def test_viral_programmed_frameshifts_minus1_plus1_and_disrupted_slippage():
+    """#1050: -1/+1 programmed frameshifts translate cleanly before/after shift and fail closed if disrupted."""
+    from isovar import candidates_from_result, from_rna_result
+
+    # -1 frameshift at coding_offset=9: ATG AAA CCC (MKP) + re-read C -> CAG GTT TAA (QV*)
+    seq_m1 = "ATGAAACCCAGGTTTAA"
+    ctx_m1 = ReferenceContext(999999, "synthetic_retrovirus", "fixture", "fixture", "1",
+                              sequence_sha256=sha256(seq_m1.encode()).hexdigest())
+    rna_m1 = SourceRNA("gag-pol-rna", seq_m1, ctx_m1, "retrovirus fixture",
+                       contig="v1", strand="+", exons=((1, len(seq_m1)),))
+    model_m1 = TranscriptORF.at(rna_m1, 0, orf_id="gag-pol", source=rna_m1.source, frameshifts=[(9, -1)])
+    assert model_m1.protein_sequence == "MKPQV"
+
+    pos_m1 = [("v1", p, "+") for p in range(len(seq_m1))]
+    row_m1, = viral_coding_predictions("fs-m1", seq_m1, pos_m1, [model_m1])
+    assert row_m1["amino_acids"] == "MKPQV"
+    assert row_m1["status"] == "complete_CDS"
+    assert row_m1["applied_frameshifts"] == [[9, -1]]
+    assert row_m1["coding_sequence"] == "ATGAAACCCCAGGTTTAA"
+    assert row_m1["reference_orfs"][0]["protein_matches_reference"] is True
+    assert any(
+        e["kind"] == "programmed_frameshift" and e["status"] == "applied" and e["shift"] == -1
+        for e in row_m1["coding_exceptions"]
+    )
+
+    # Round-trip through RNACandidateSet and ORFdata Proteome validates frameshifted coding_sequence
+    viral_payload = {
+        "schema": "isovar.viral_sequences.v1",
+        "sample_id": "S1",
+        "source": "rna.bam",
+        "reference": {"assembly": "GRCh38"},
+        "support": {"target_fragments": 3},
+        "sequences": [
+            {
+                "id": "fs-m1",
+                "sequence": seq_m1,
+                "viral_contigs": ["v1"],
+                "coding": [row_m1],
+                "coding_status": "annotated",
+                "sequence_status": "observed",
+                "rna_support": {"reads": 3, "fragments": 3},
+            }
+        ],
+    }
+    cset = candidates_from_result(viral_payload)
+    assert len(cset) == 1
+    assert cset[0].amino_acids == "MKPQV"
+    assert cset[0].origin["applied_frameshifts"] == [[9, -1]]
+    host_ref = ReferenceContext(9606, "human", "GRCh38", "Ensembl", "110")
+    proteome = from_rna_result(viral_payload, reference=host_ref)
+    assert any(p.sequence == "MKPQV" for p in proteome.proteins)
+
+    # Partial RNA starting AFTER the -1 frameshift anchors directly in the post-shift reading frame!
+    post_seq = seq_m1[8:]  # CAGGTTTAA -> Q V *
+    post_pos = pos_m1[8:]
+    row_post, = viral_coding_predictions("fs-m1-post", post_seq, post_pos, [model_m1])
+    assert row_post["amino_acids"] == "QV"
+    assert row_post["status"] == "partial_CDS"
+    assert row_post["observed_stop"] is True
+    assert row_post["applied_frameshifts"] == []
+    assert any(e["status"] == "upstream_of_observed_anchor" for e in row_post["coding_exceptions"])
+
+    # Upstream in-frame 3-bp insertion preserves the slippage site at observed coding offset 12
+    ins3_seq = seq_m1[:3] + "GGG" + seq_m1[3:]
+    ins3_pos = pos_m1[:3] + [None, None, None] + pos_m1[3:]
+    row_ins3, = viral_coding_predictions("fs-m1-ins3", ins3_seq, ins3_pos, [model_m1])
+    assert row_ins3["amino_acids"] == "MGKPQV"
+    assert row_ins3["applied_frameshifts"] == [[12, -1]]
+
+    # Upstream out-of-frame 1-bp insertion breaks slippage frame -> never fabricates a shift
+    ins1_seq = seq_m1[:3] + "G" + seq_m1[3:]
+    ins1_pos = pos_m1[:3] + [None] + pos_m1[3:]
+    row_ins1, = viral_coding_predictions("fs-m1-ins1", ins1_seq, ins1_pos, [model_m1])
+    assert row_ins1["applied_frameshifts"] == []
+    assert any(e["status"] == "altered_at_slippage_site" for e in row_ins1["coding_exceptions"])
+
+    # +1 frameshift at coding_offset=9 (skips base 9 'T'): ATG AAA CCC [T] GGT TAA -> MKPG*
+    seq_p1 = "ATGAAACCCTGGTTAA"
+    ctx_p1 = ReferenceContext(999999, "synthetic_plus1", "fixture", "fixture", "1",
+                              sequence_sha256=sha256(seq_p1.encode()).hexdigest())
+    rna_p1 = SourceRNA("plus1-rna", seq_p1, ctx_p1, "plus1 fixture",
+                       contig="v2", strand="+", exons=((1, len(seq_p1)),))
+    model_p1 = TranscriptORF.at(rna_p1, 0, orf_id="orf-p1", source=rna_p1.source, frameshifts=[(9, 1)])
+    pos_p1 = [("v2", p, "+") for p in range(len(seq_p1))]
+    row_p1, = viral_coding_predictions("fs-p1", seq_p1, pos_p1, [model_p1])
+    assert row_p1["amino_acids"] == "MKPG"
+    assert row_p1["applied_frameshifts"] == [[9, 1]]
+    assert row_p1["reference_orfs"][0]["protein_matches_reference"] is True
+
+
+def test_viral_readthrough_non_atg_start_polyprotein_and_unmodeled_exception(tmp_path):
+    """#1050: stop readthrough, non-ATG start, mature polyprotein products, and unmodeled RecodingEvents."""
+    from orfdata.rna import ProteinProduct, RecodingEvent
+    from isovar import candidates_from_result
+
+    # Non-ATG start (GTG -> M), internal readthrough stop at codon 2 (TGA -> Q), 2 mature peptides,
+    # plus an explicit ribosome_skipping RecodingEvent (unmodeled in translation -> explicitly flagged).
+    seq = "GTGAAATGACCCGGGTTTTAA"  # GTG(M) AAA(K) TGA(Q) CCC(P) GGG(G) TTT(F) TAA(*)
+    ctx = ReferenceContext(999999, "synthetic_poly", "fixture", "fixture", "1",
+                           sequence_sha256=sha256(seq.encode()).hexdigest())
+    rna = SourceRNA("poly-rna", seq, ctx, "polyprotein fixture",
+                    contig="vp", strand="+", exons=((1, len(seq)),))
+    p1 = ProteinProduct("mat_core", "core", "mature_peptide", 0, 3, "fixture")
+    p2 = ProteinProduct("mat_env", "env", "mature_peptide", 3, 6, "fixture")
+    skip_event = RecodingEvent("ribosome_skipping", 9, 0, source="fixture", cis_element="2A")
+    model = TranscriptORF.at(
+        rna, 0, orf_id="polyprotein", source=rna.source,
+        start_codon="GTG", recoded={2: "Q"}, products=(p1, p2), recoding_events=(skip_event,),
+    )
+    assert model.protein_sequence == "MKQPGF"
+    pos = [("vp", p, "+") for p in range(len(seq))]
+
+    row, = viral_coding_predictions("poly-full", seq, pos, [model])
+    assert row["amino_acids"] == "MKQPGF"
+    assert row["status"] == "complete_CDS"
+    assert row["start_codon"] == "GTG"
+    assert row["applied_recoded"] == {"2": "Q"}
+    assert row["reference_orfs"][0]["protein_matches_reference"] is True
+    assert any(e["kind"] == "decoded_stop_codon" and e["status"] == "applied" for e in row["coding_exceptions"])
+    assert any(e["kind"] == "ribosome_skipping" and e["status"] == "unmodeled_exception" for e in row["coding_exceptions"])
+    by_prod = {p["product_id"]: p for p in row["mature_products"]}
+    assert by_prod["mat_core"]["amino_acids"] == "MKQ" and by_prod["mat_core"]["status"] == "complete_product"
+    assert by_prod["mat_env"]["amino_acids"] == "PGF" and by_prod["mat_env"]["matches_reference"] is True
+
+    # Validated cleanly by RNACandidateSet
+    cset = candidates_from_result({
+        "schema": "isovar.viral_sequences.v1",
+        "sample_id": "S1",
+        "source": "rna.bam",
+        "reference": {"assembly": "GRCh38"},
+        "support": {"target_fragments": 2},
+        "sequences": [{
+            "id": "poly-full",
+            "sequence": seq,
+            "viral_contigs": ["vp"],
+            "coding": [row],
+            "coding_status": "annotated",
+            "sequence_status": "observed",
+            "rna_support": {"reads": 2, "fragments": 2},
+        }],
+    })
+    assert cset[0].amino_acids == "MKQPGF"
+    assert len(cset[0].origin["mature_products"]) == 2
+
+    # write_viral_proteins optionally exports mature cleavage products
+    fasta_out = tmp_path / "poly_mature.fa"
+    write_viral_proteins(
+        dict(sequences=[dict(id="poly-full", supporting_fragments=2, coding=[row])]),
+        fasta_out,
+        min_amino_acids=3,
+        include_mature_products=True,
+    )
+    fasta_text = fasta_out.read_text()
+    assert ":mat_core" in fasta_text and ":mat_env" in fasta_text
+
+    # Sample missense in mat_env (TTT -> TAT, F -> Y) + sense mutation at readthrough stop (TGA -> TGG, W)
+    mut_seq = "GTGAAATGGCCTGGG" + "TAT" + "TAA"
+    row_mut, = viral_coding_predictions("poly-mut", mut_seq, pos, [model])
+    assert row_mut["amino_acids"] == "MKWPGY"
+    assert row_mut["applied_recoded"] == {}
+    assert any(e["status"] == "sense_codon_in_observed_rna" for e in row_mut["coding_exceptions"])
+    mut_env = next(p for p in row_mut["mature_products"] if p["product_id"] == "mat_env")
+    assert mut_env["amino_acids"] == "PGY" and mut_env["matches_reference"] is False
+
+    # Premature stop inside mat_env marks it truncated_by_early_stop
+    early_seq = "GTGAAATGACCC" + "TAA" + "TTTTAA"
+    row_early, = viral_coding_predictions("poly-early", early_seq, pos, [model])
+    early_env = next(p for p in row_early["mature_products"] if p["product_id"] == "mat_env")
+    assert early_env["amino_acids"] == "P" and early_env["status"] == "truncated_by_early_stop"
+
+
+def test_viral_overlapping_cds_polycistronic_and_real_hdv_editing(hpv_inputs):
+    """#1050: overlapping frames, polycistronic transcripts (HPV16 E6+E7), and real ORFdata HDV S/L-HDAg."""
+    # 1. Overlapping out-of-frame CDSs on one viral transcript
+    # Frame 0: ATG AAA CCC GGG TAA (MKPG*, 0..15)
+    # Frame +1: start at offset 4: ATG -> let's build explicit overlapping ORFs:
+    # Pos 0..20: ATG ACC ATG GGA TCC TGA A...
+    # Frame 0 (0..18): ATG ACC ATG GGA TCC TGA -> M T M G S *
+    # Frame +1 (7..19): TGG GAT CCT GAA -> let's start Frame +1 at pos 4: CCA TGG GAT CCT GAT TAA (not ATG)
+    # Use pos 0..21: ATG ACA TGG GAT CCT GTA TAA ->
+    #   Frame 0 (0..21): ATG(0) ACA(3) TGG(6) GAT(9) CCT(12) GTA(15) TAA(18) -> MTWDPV*
+    #   Frame +1 (5..20): ATG(5) GGA(8) TCC(11) TGT(14) ATA(17) -> wait need stop at 20:
+    #   Pos 0..23: ATG ACA TGG GAT CCT GTA TAA A ->
+    #   Frame +1 (5..23): ATG(5) GGA(8) TCC(11) TGT(14) ATA(17) TAA -> pos 20..23='TAA' -> len 23!
+    #   Let's check: seq = "ATGACATGGGATCCTGTATAA" (len 21) -> 5..8='ATG', 8..11='GGA', 11..14='TCC', 14..17='TGT', 17..20='ATA' -> add 'ATAA' ->
+    seq_ov = "ATGACATGGGATCCTGTATAATAA"
+    # Frame 0 (0..21): ATG ACA TGG GAT CCT GTA TAA -> MTWDPV*
+    # Frame +1 (5..23): ATG GGA TCC TGT ATA ATA -> wait 17..20='ATA', 20..23='ATA', let's make 17..20='TAA' ->
+    # pos 15..18='GTA', 18..21='TAA' -> 17='A', 18='T', 19='A', 20='A' -> 17..20='ATA'. Change pos 17 to 'T': pos 15..18='GTT'(V), 18..21='TAA'(*):
+    # Frame +1 at 17..20 is 'TTA'(L), 20..23='TAA'(*):
+    seq_ov = "ATGACATGGGATCCTGTTTAATAA"
+    # Check:
+    # Frame 0: 0..3=ATG(M), 3..6=ACA(T), 6..9=TGG(W), 9..12=GAT(D), 12..15=CCT(P), 15..18=GTT(V), 18..21=TAA(*) -> MTWDPV
+    # Frame +1: 5..8=ATG(M), 8..11=GGA(G), 11..14=TCC(S), 14..17=TGT(C), 17..20=TTA(L), 20..23=ATA? Wait: 17='T',18='T',19='A',20='A',21='T',22='A',23='A' -> 17..20='TTA'(L), 20..23='ATA'! Make 20..23='TAA': pos 20='T',21='A',22='A' -> 18..21='TAA' means pos 20='A'!
+    # Easy: put Frame 0 stop at 18..21='TAG' (pos 20='G'), wait still pos 20='G'. Put Frame 0 stop at 18..21='TGA' (pos 20='A'), then 20..23='ATA'? No, 19..22='GAA', 20..23='AAT'. Just extend Frame +1 one more codon past Frame 0 stop:
+    seq_ov = "ATGACATGGGATCCTGTTTGATAA"
+    # Frame 0: 0..3=ATG, 3..6=ACA, 6..9=TGG, 9..12=GAT, 12..15=CCT, 15..18=GTT, 18..21=TGA(*) -> MTWDPV (0..21)
+    # Frame +1: 5..8=ATG, 8..11=GGA, 11..14=TCC, 14..17=TGT, 17..20=TTG(L), 20..23=ATA -> add 'TAA' after 23 ->
+    seq_ov = "ATGACATGGGATCCTGTTTGATATAA"
+    # Frame +1: 20..23=ATA(I), 23..26=TAA(*) -> MGSCLI (5..26)
+    ctx_ov = ReferenceContext(999999, "synthetic_ov", "fixture", "fixture", "1",
+                              sequence_sha256=sha256(seq_ov.encode()).hexdigest())
+    rna_ov1 = SourceRNA("ov1", seq_ov[:21], ctx_ov, "ov fixture", contig="vov", strand="+", exons=((1, 21),))
+    rna_ov2 = SourceRNA("ov2", seq_ov[5:], ctx_ov, "ov fixture", contig="vov", strand="+", exons=((6, 26),))
+    m_ov1 = TranscriptORF.at(rna_ov1, 0, orf_id="orfA", source="ov fixture")
+    m_ov2 = TranscriptORF.at(rna_ov2, 0, orf_id="orfB", source="ov fixture")
+    pos_ov = [("vov", p, "+") for p in range(len(seq_ov))]
+    ov_rows = viral_coding_predictions("overlapping", seq_ov, pos_ov, [m_ov1, m_ov2])
+    assert {r["amino_acids"] for r in ov_rows} == {"MTWDPV", "MGSCLI"}
+    assert ov_rows[0]["overlapping_coding_ids"] == [ov_rows[1]["id"]]
+    assert ov_rows[1]["overlapping_coding_ids"] == [ov_rows[0]["id"]]
+    assert ov_rows[0]["polycistronic_coding_ids"] == []
+
+    # 2. Polycistronic transcript: real HPV16 bicistronic E6 + E7 mRNA region
+    dna_hpv = hpv_inputs[0]["HPV16"]
+    hpv_models = viral_orfs(dna_hpv, contig="HPV16")
+    # GDC HPV16 E6 + E7 span bases 80..900 (0-based)
+    bicistronic = dna_hpv[75:900]
+    bicistronic_pos = [("HPV16", p, "+") for p in range(75, 900)]
+    hpv_rows = viral_coding_predictions("hpv-e6-e7", bicistronic, bicistronic_pos, hpv_models)
+    e6_row = next(r for r in hpv_rows if any(o["protein_id"] == "NP_041325.1" for o in r["reference_orfs"]))
+    e7_row = next(r for r in hpv_rows if any(o["protein_id"] == "NP_041326.1" for o in r["reference_orfs"]))
+    assert e6_row["status"] == "complete_CDS" and e7_row["status"] == "complete_CDS"
+    assert e7_row["id"] in e6_row["polycistronic_coding_ids"]
+    assert e6_row["id"] in e7_row["polycistronic_coding_ids"]
+
+    # 3. Real bundled ORFdata HDV (NC_001653.2): overlapping S-HDAg (195 aa) & ADAR1-edited L-HDAg (214 aa)
+    hdv_models = viral_orfs(reference_id="NC_001653.2", contig="HDV")
+    l_hdag_model = next(m for m in hdv_models if m.gene_name == "L-HDAg")
+    s_hdag_model = next(m for m in hdv_models if m.gene_name == "S-HDAg")
+    hdv_pos = [("HDV", p - 1, "-") for p in l_hdag_model.genomic_positions]
+    # Edited RNA (TGG at codon 195 -> translates full 214-aa L-HDAg)
+    hdv_edited_rows = viral_coding_predictions("hdv-edited", l_hdag_model.coding_sequence, hdv_pos, hdv_models)
+    assert any(r["amino_acids"] == l_hdag_model.protein_sequence and r["status"] == "complete_CDS" for r in hdv_edited_rows)
+    # Unedited RNA (TAG at codon 195 -> terminates at 195-aa S-HDAg)
+    unedited_seq = s_hdag_model.coding_sequence + l_hdag_model.coding_sequence[len(s_hdag_model.coding_sequence):]
+    hdv_unedited_rows = viral_coding_predictions("hdv-unedited", unedited_seq, hdv_pos, hdv_models)
+    assert any(r["amino_acids"] == s_hdag_model.protein_sequence and r["status"] == "complete_CDS" for r in hdv_unedited_rows)
