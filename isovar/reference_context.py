@@ -55,7 +55,12 @@ class ReferenceContext(ReferenceCodingSequenceKey):
         from types import SimpleNamespace
         from varcode.effects.codon_tables import codon_table_for_transcript
 
-        transcripts = tuple(transcripts)
+        transcripts = tuple(
+            sorted(
+                transcripts,
+                key=lambda t: (getattr(t, "id", "") or "", getattr(t, "name", "") or ""),
+            )
+        )
         if translation_table is None:
             models = transcripts or (SimpleNamespace(
                 contig=getattr(variant, "contig", None),
