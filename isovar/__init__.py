@@ -14,7 +14,7 @@
 
 from importlib import import_module
 
-__version__ = "2.38.0"
+__version__ = "2.39.0"
 
 # Lazily resolved top-level public API so importing ``isovar`` (or its CLI)
 # stays fast and avoids loading heavy runtime dependencies until needed.
@@ -290,6 +290,19 @@ _LAZY_EXPORTS = {
     "variant_window_rescue_target": (".unmapped_rescue", "variant_window_rescue_target"),
     "write_viral_proteins": (".viral_coding", "write_viral_proteins"),
     "quantify_antigen_isoforms": (".isoform_quantification", "quantify_antigen_isoforms"),
+    "quantify_long_read_isoforms": (".isoform_quantification", "quantify_long_read_isoforms"),
+    "assemble_error_tolerant_isoforms": (
+        ".long_read_isoforms",
+        "assemble_error_tolerant_isoforms",
+    ),
+    "error_tolerant_path_match": (
+        ".long_read_isoforms",
+        "error_tolerant_path_match",
+    ),
+    "error_tolerant_observation_match": (
+        ".long_read_isoforms",
+        "error_tolerant_observation_match",
+    ),
     "add_isoform_abundances": (".isoform_quantification", "add_isoform_abundances"),
     "write_isoform_fastas": (".isoform_quantification", "write_isoform_fastas"),
     "annotate_sv_uorf_evidence": (".uorf_annotation", "annotate_sv_uorf_evidence"),

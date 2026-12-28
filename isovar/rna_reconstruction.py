@@ -211,7 +211,12 @@ def assemble_rna_paths(chosen, max_paths, min_overlap, *, seed_observations: tup
 
 
 def discover_rna_paths(groups, regions, collector, max_discovery_reads, max_paths, min_overlap, *,
-              seed_observations: tuple[RnaObservation, ...] | None = None):
+              seed_observations: tuple[RnaObservation, ...] | None = None,
+              error_tolerant: bool = False,
+              min_allele_support: int = 2,
+              min_allele_fraction: float = 0.20,
+              reference_paths=(),
+              max_error_rate: float = 0.05):
     """Discover bounded observed RNA paths from an original-library index.
 
     Parameters
@@ -231,6 +236,16 @@ def discover_rna_paths(groups, regions, collector, max_discovery_reads, max_path
         Minimum exact overlap used by assemble_rna_paths.
     seed_observations : tuple of RnaObservation, optional
         Adapter-selected original seeds, retaining their placement constraints.
+    error_tolerant : bool, optional
+        When True, cluster long-read observations by splice chain, separate
+        well-supported phased alleles, and polish single-read sequencing errors
+        by majority vote strictly over observed coordinates (default False).
+    min_allele_support : int, optional
+        Minimum distinct fragments required to phase a segregating allele in
+        ``error_tolerant=True`` mode (default 2).
+    min_allele_fraction : float, optional
+        Minimum covering-fragment fraction required to phase a segregating
+        allele in ``error_tolerant=True`` mode (default 0.20).
 
     Returns
     -------
@@ -259,20 +274,37 @@ def discover_rna_paths(groups, regions, collector, max_discovery_reads, max_path
                 # Geometry can share matching work, but it cannot substitute
                 # for the original parent when enforcing placement choices.
                 chosen.setdefault(o.key, o)
-    maximal, notes = assemble_rna_paths(chosen, max_paths, min_overlap, seed_observations=seed_observations)
-    return maximal, dict(template_order="read_group_query_name", target_segments=considered,
-                         eligible_observed_segments=eligible, selected_segments=selected,
-                         distinct_observations=len({o.comparison_key for o in chosen.values()}),
-                         max_discovery_reads=max_discovery_reads,
-                         max_paths=max_paths, min_overlap=min_overlap,
-                         # Truncation means a budget was reached; other notes
-                         # (e.g. retained alternative placements) are limitations only.
-                         truncated=eligible > selected or "path_limit" in notes, limitations=sorted(notes),
-                         observation_rejections=dict(reasons))
+    if error_tolerant:
+        from .long_read_isoforms import assemble_error_tolerant_isoforms
+
+        maximal, notes = assemble_error_tolerant_isoforms(
+            list(chosen.values()),
+            max_paths=max_paths,
+            min_allele_support=min_allele_support,
+            min_allele_fraction=min_allele_fraction,
+            reference_paths=reference_paths,
+            max_error_rate=max_error_rate,
+        )
+    else:
+        maximal, notes = assemble_rna_paths(chosen, max_paths, min_overlap, seed_observations=seed_observations)
+    summary = dict(template_order="read_group_query_name", target_segments=considered,
+                   eligible_observed_segments=eligible, selected_segments=selected,
+                   distinct_observations=len({o.comparison_key for o in chosen.values()}),
+                   max_discovery_reads=max_discovery_reads,
+                   max_paths=max_paths, min_overlap=min_overlap,
+                   # Truncation means a budget was reached; other notes
+                   # (e.g. retained alternative placements) are limitations only.
+                   truncated=eligible > selected or "path_limit" in notes, limitations=sorted(notes),
+                   observation_rejections=dict(reasons))
+    if error_tolerant:
+        summary["consensus_mode"] = "error_tolerant"
+        summary["min_allele_support"] = min_allele_support
+        summary["min_allele_fraction"] = min_allele_fraction
+    return maximal, summary
 
 
 def support_rna_paths(groups, candidates, regions, collector, header, sample_id, source, *, label="isoform",
-                      max_path_matches=0):
+                      max_path_matches=0, max_error_rate: float = 0.0):
     """Measure fixed candidate paths against the complete declared original input.
 
     Parameters
@@ -298,6 +330,11 @@ def support_rna_paths(groups, candidates, regions, collector, header, sample_id,
     max_path_matches : int
         Opt-in total limit for saving exact intervals on paths with features.
         Discard the entire optional set on overflow to avoid biased counts.
+    max_error_rate : float, optional
+        When ``> 0.0`` (error-tolerant long-read mode), segments without an exact
+        match are compared against splice-compatible candidates up to this
+        edit rate, assigning to the minimum-edit candidate(s) while preserving
+        ties across competing paralogs and shared exons.
 
     Returns
     -------
@@ -317,6 +354,9 @@ def support_rna_paths(groups, candidates, regions, collector, header, sample_id,
     """
     if type(max_path_matches) is not int or max_path_matches < 0:
         raise ValueError("max_path_matches must be a nonnegative integer")
+    if isinstance(max_error_rate, bool) or not isinstance(max_error_rate, (int, float)) or not 0.0 <= float(max_error_rate) < 0.5:
+        raise ValueError("max_error_rate must be in [0.0, 0.5)")
+    err_rate = float(max_error_rate)
     compatible_key, overlapping_key = "compatible_" + label + "s", "overlapping_" + label + "s"
     ids_key = label + "_ids"
     coverage = {c["id"]: [0] * len(c["sequence"]) for c in candidates}
@@ -325,7 +365,23 @@ def support_rna_paths(groups, candidates, regions, collector, header, sample_id,
     # original-input recount. Raw output placements remain unchanged.
     placements = {c["id"]: PathPositions(c["placements"]) for c in candidates}
     candidate_index = PlacementIndex({i: c['placements'] for i, c in enumerate(candidates)})
+    if err_rate > 0.0:
+        from .long_read_isoforms import error_tolerant_observation_match, observation_splice_chain
+
+        cand_pos_maps = {
+            c["id"]: {p: idx for idx, p in enumerate(c["placements"]) if p is not None}
+            for c in candidates
+        }
+        cand_introns = {
+            c["id"]: set(observation_splice_chain(c["placements"]))
+            for c in candidates
+        }
+    else:
+        error_tolerant_observation_match = None
+        cand_pos_maps = {}
+        cand_introns = {}
     supporters, whole, assignments = defaultdict(set), defaultdict(set), Counter()
+    exact_assignments, tolerant_assignments = Counter(), Counter()
     whole_cds = defaultdict(set)
     linkage = {c["id"]: [] for c in candidates if "features" in c}
     retained = {cid: [] for cid in linkage} if max_path_matches else {}
@@ -341,12 +397,14 @@ def support_rna_paths(groups, candidates, regions, collector, header, sample_id,
             continue
         target_fragments += 1
         fragment_matches, segment_rows = None, []
+        fragment_used_error_tolerant = False
         template_matches = defaultdict(list)
         outside = any(not _relevant(read, regions) for read in template)
         uncertainty = placement_uncertainty(template)
         outside |= bool(uncertainty)
         for identity, observed in observations:
             compatible, supporting = set(), set()
+            exact_covered_by_cid: dict[str, set[int]] = {}
             # An exact overlap needs a shared placed base. Use the same run
             # index as assembly, then retain the original exact checks below.
             relevant = sorted({i for o in observed for i, _ in
@@ -361,21 +419,86 @@ def support_rna_paths(groups, candidates, regions, collector, header, sample_id,
                             template_matches[cid].append(OriginalPathMatch(identity, o.key, lo, hi))
                         covered.update(range(lo, hi))
                         full |= lo == 0 and hi == len(candidate["sequence"])
-                        for i, coding in enumerate(candidate["coding"]):
+                        for coding_idx, coding in enumerate(candidate["coding"]):
                             if coding["status"] == "complete_CDS" and lo <= coding["query_start"] and hi >= coding["query_end"]:
-                                whole_cds[cid, i].add(identity)
+                                whole_cds[cid, coding_idx].add(identity)
                     if any(matching_observation_intervals(candidate["sequence"], placements[cid], o, contained=True)):
                         compatible.add(cid)
                 if covered:
+                    exact_covered_by_cid[cid] = covered
                     supporting.add(cid)
                     supporters[cid].add(identity)
                     for offset in covered:
                         coverage[cid][offset] += 1
                 if full:
                     whole[cid].add(identity)
+
+            # Error-tolerant fallback for noisy long reads lacking an exact contained match.
+            seg_match_mode = "exact"
+            if err_rate > 0.0 and not compatible and error_tolerant_observation_match is not None:
+                best_edits: int | None = None
+                tolerant_hits: list[tuple[str, int, int, int, bool]] = []
+                for i in relevant:
+                    candidate = candidates[i]
+                    cid = candidate["id"]
+                    best_for_cand: tuple[int, int, int, bool] | None = None
+                    for o in observed:
+                        match = error_tolerant_observation_match(
+                            candidate["sequence"],
+                            placements[cid],
+                            o,
+                            max_error_rate=err_rate,
+                            candidate_index=cand_pos_maps[cid],
+                            candidate_introns=cand_introns[cid],
+                        )
+                        if match is None:
+                            continue
+                        lo, hi, edits, _aligned, contained = match
+                        if best_for_cand is None or (not contained, edits, -(hi - lo)) < (
+                            not best_for_cand[3],
+                            best_for_cand[2],
+                            -(best_for_cand[1] - best_for_cand[0]),
+                        ):
+                            best_for_cand = (lo, hi, edits, contained)
+                    if best_for_cand is not None:
+                        lo, hi, edits, contained = best_for_cand
+                        tolerant_hits.append((cid, lo, hi, edits, contained))
+                        if contained and (best_edits is None or edits < best_edits):
+                            best_edits = edits
+                if tolerant_hits:
+                    seg_match_mode = "error_tolerant"
+                    fragment_used_error_tolerant = True
+                    for cid, lo, hi, edits, contained in tolerant_hits:
+                        if contained and best_edits is not None and edits == best_edits:
+                            compatible.add(cid)
+                        if not contained or best_edits is None or edits == best_edits:
+                            supporting.add(cid)
+                            supporters[cid].add(identity)
+                            prev_covered = exact_covered_by_cid.get(cid, ())
+                            for offset in range(lo, hi):
+                                if offset not in prev_covered:
+                                    coverage[cid][offset] += 1
+                            candidate = by_id[cid]
+                            if lo == 0 and hi == len(candidate["sequence"]):
+                                whole[cid].add(identity)
+                            for coding_idx, coding in enumerate(candidate["coding"]):
+                                if (
+                                    coding["status"] == "complete_CDS"
+                                    and lo <= coding["query_start"]
+                                    and hi >= coding["query_end"]
+                                ):
+                                    whole_cds[cid, coding_idx].add(identity)
+
             fragment_matches = compatible if fragment_matches is None else fragment_matches & compatible
-            segment_rows.append(dict(identity=list(identity), **{compatible_key: sorted(compatible), overlapping_key: sorted(supporting)},
-                                     lineage=lineage.segment(identity), cell_umi=labels.segment(identity)))
+            seg_row = dict(
+                identity=list(identity),
+                **{compatible_key: sorted(compatible), overlapping_key: sorted(supporting)},
+                lineage=lineage.segment(identity),
+                cell_umi=labels.segment(identity),
+            )
+            if err_rate > 0.0:
+                seg_row["match_mode"] = seg_match_mode
+            segment_rows.append(seg_row)
         ids = tuple(sorted(fragment_matches or ()))
         for cid, matches in template_matches.items():
             if matches:
@@ -392,15 +515,35 @@ def support_rna_paths(groups, candidates, regions, collector, header, sample_id,
                 linkage[cid].append(dict(fragment=list(observations[0][0][:2]),
                     **template_path_linkage(matches, len(candidate["sequence"]), candidate["features"])))
         assignments[ids, outside] += 1
+        if err_rate > 0.0:
+            if fragment_used_error_tolerant:
+                tolerant_assignments[ids, outside] += 1
+            else:
+                exact_assignments[ids, outside] += 1
         unassigned += not ids
-        witnesses.append(dict(fragment=list(observations[0][0][:2]), **{compatible_key: list(ids)},
-                              competing_placement_outside_targets=outside, placement_uncertainty=uncertainty, segments=segment_rows,
-                              records=[dict(id=sam_record_id(read), contig=read.reference_name,
-                                            start=read.reference_start, cigar=read.cigarstring,
-                                            supplementary_alignments=read.get_tag("SA") if read.has_tag("SA") else None,
-                                            mate_contig=read.next_reference_name if read.is_paired and read.next_reference_id >= 0 else None,
-                                            mate_start=read.next_reference_start if read.is_paired else None,
-                                            **record_evidence(read)) for read in template]))
+        witness_row = dict(
+            fragment=list(observations[0][0][:2]),
+            **{compatible_key: list(ids)},
+            competing_placement_outside_targets=outside,
+            placement_uncertainty=uncertainty,
+            segments=segment_rows,
+            records=[
+                dict(
+                    id=sam_record_id(read),
+                    contig=read.reference_name,
+                    start=read.reference_start,
+                    cigar=read.cigarstring,
+                    supplementary_alignments=read.get_tag("SA") if read.has_tag("SA") else None,
+                    mate_contig=read.next_reference_name if read.is_paired and read.next_reference_id >= 0 else None,
+                    mate_start=read.next_reference_start if read.is_paired else None,
+                    **record_evidence(read),
+                )
+                for read in template
+            ],
+        )
+        if err_rate > 0.0:
+            witness_row["match_mode"] = "error_tolerant" if fragment_used_error_tolerant else "exact"
+        witnesses.append(witness_row)
         # Witnesses hold the consulted metadata. Caches need not grow with the
         # total file; ancestry can still consult the disk-backed source index.
         lineage.cache.clear()
@@ -412,6 +555,13 @@ def support_rna_paths(groups, candidates, regions, collector, header, sample_id,
                          whole_path_segments=[list(key) for key in sorted(whole[cid])],
                          unique_fragments=assignments[((cid,), False)],
                          compatible_fragments=sum(n for (ids, _), n in assignments.items() if cid in ids))
+        if err_rate > 0.0:
+            candidate["exact_compatible_fragments"] = sum(
+                n for (ids, _), n in exact_assignments.items() if cid in ids
+            )
+            candidate["error_tolerant_compatible_fragments"] = sum(
+                n for (ids, _), n in tolerant_assignments.items() if cid in ids
+            )
         candidate["sequence_status"] = (
             "whole_path_observed" if whole[cid] else "fully_covered_hypothesis" if all(coverage[cid])
             else "partially_covered_reference" if any(coverage[cid]) else "not_observed")
