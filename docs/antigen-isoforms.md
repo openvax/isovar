@@ -183,17 +183,17 @@ The reconstruction and quantification input identities are recorded separately.
 
 Salmon output provides stage 2 linear mRNA abundance (`transcript_tpm` and
 `peptide_tpm`, alongside `tpm` / `gene_tpm` / `alt_tpm` in downstream tables).
-It is neither nascent protein synthesis nor steady-state protein abundance.
+It is neither nascent protein synthesis rate nor steady-state protein abundance.
 When reconstructed spliced transcripts are passed downstream,
-[ORFdata](https://github.com/openvax/orfdata) computes per-transcript
-translation models (`translation_efficiency_residual` or
-`log2_translation_efficiency`, converted to linear
-`relative_translation_weight` or `translation_rate`), and
-[Topiary](https://github.com/openvax/topiary) or
+[ORFdata](https://github.com/openvax/orfdata) computes scale-prefixed
+per-transcript translation models (`ln_translation_efficiency_residual`,
+`ln_translation_efficiency`, `log2_translation_efficiency`, or
+`linear_translation_rate`, converted to linear `relative_translation_weight`
+or `translation_rate`), and [Topiary](https://github.com/openvax/topiary) or
 [Vaxrank](https://github.com/openvax/vaxrank) combine those with mRNA
-abundance into `relative_protein_synthesis` or `protein_synthesis`, separate
-from mass-spectrometry `protein_abundance` (where missing `NaN` is not `0.0`).
-See the
+abundance into `relative_protein_synthesis_rate` or `protein_synthesis_rate`,
+strictly separate from mass-spectrometry `protein_abundance` (where missing
+`NaN` is not `0.0`). See the
 [cross-library abundance and translation handoff](library-responsibilities.md#cross-library-abundance-and-translation-handoff)
 for the complete six-stage vocabulary.
 
