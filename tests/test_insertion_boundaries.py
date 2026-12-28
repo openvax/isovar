@@ -28,7 +28,7 @@ def test_one_sided_insertion_locus_is_not_reference(tmp_path, left, reverse, cli
     with pysam.AlignmentFile(path, "wb", header={"SQ": [{"SN": "1", "LN": 1000}]}) as bam:
         bam.write(read)
     pysam.index(str(path))
-    collector = ReadCollector(use_soft_clipped_bases=use_clips)
+    collector = ReadCollector(soft_clip_policy="all" if use_clips else "none")
     with pysam.AlignmentFile(path) as bam:
         locus, = collector.collect_locus_reads_with_optional_compaction(bam, "1", 104, 104, compact=compact)
         assert locus.sequence == sequence if use_clips else locus.sequence == ("ACCA" if left else "CGGT")
@@ -46,7 +46,7 @@ def test_terminal_cigar_insertion_remains_an_observed_allele(left, use_clips, co
     seq = "TT" + ("ACCA"+insert if left else insert+"CGGT") + "AA"
     cigar = "2S" + ("4M128I" if left else "128I4M") + "2S"
     read = make_pysam_read(seq, cigar, reference_start=100 if left else 104, mapq=60)
-    collector = ReadCollector(use_soft_clipped_bases=use_clips)
+    collector = ReadCollector(soft_clip_policy="all" if use_clips else "none")
     locus, = collector.collect_locus_reads_with_optional_compaction(
         MockAlignmentFile(["1"], [read]), "1", 104, 104, compact=compact)
     assert AlleleRead.from_locus_read(locus).allele == insert
@@ -65,7 +65,7 @@ def test_terminal_cigar_insertion_remains_an_observed_allele(left, use_clips, co
 def test_deletion_at_an_anchor_never_turns_aligned_bases_into_an_insertion(cigar, seq, start, expected, use_clips, reverse):
     read = make_pysam_read(seq, cigar, reference_start=start, mapq=60)
     read.flag = 16 if reverse else 0
-    locus = ReadCollector(use_soft_clipped_bases=use_clips).locus_read_from_pysam_aligned_segment(read, 104, 104)
+    locus = ReadCollector(soft_clip_policy="all" if use_clips else "none").locus_read_from_pysam_aligned_segment(read, 104, 104)
     assert locus is not None  # Keep unassigned locus evidence, not a false allele.
     allele = AlleleRead.from_locus_read(locus)
     assert (allele.allele if allele else None) == expected
@@ -78,7 +78,7 @@ def test_unassigned_end_does_not_cancel_a_spanning_mate_or_placement(merge, alte
     first = make_pysam_read("ACCA", "4M", reference_start=100, mapq=60)
     second = make_pysam_read("ACCATGCA", "8M", reference_start=100, mapq=60)
     first.flag, second.flag = (0, 256) if alternative else (65, 129)
-    collector = ReadCollector(use_soft_clipped_bases=use_clips, merge_overlapping_fragments=merge)
+    collector = ReadCollector(soft_clip_policy="all" if use_clips else "none", merge_overlapping_fragments=merge)
     variant = Variant("1", 104, "A", "AGT", genome=grch38)
     evidence = collector.read_evidence_for_variant(variant, MockAlignmentFile(["1"], [first, second]))
     assert len(evidence.ref_reads) == 1

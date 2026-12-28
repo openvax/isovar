@@ -107,7 +107,7 @@ def run(args=None, *, prog=None):
         min_mapping_quality=collector.min_mapping_quality,
         use_duplicate_reads=collector.use_duplicate_reads,
         use_secondary_alignments=collector.use_secondary_alignments,
-        use_soft_clipped_bases=collector.use_soft_clipped_bases,
+        soft_clip_policy=collector.soft_clip_policy,
         use_reads_without_base_qualities=collector.use_reads_without_base_qualities,
         merge_overlapping_fragments=collector.merge_overlapping_fragments,
         infer_read_ends=collector.infer_read_ends,

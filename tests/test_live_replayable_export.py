@@ -216,7 +216,7 @@ def test_sv_and_no_support_locus_live_export_replay(tmp_path, monkeypatch):
     sv_json = tmp_path / "sv_live.json.gz"
     sv_table = tmp_path / "sv_live.csv"
     cfg = IsovarRunConfig(
-        read_collector=ReadCollector(use_soft_clipped_bases=True),
+        read_collector=ReadCollector(soft_clip_policy="all"),
         nc_orf_catalog=None,
     )
     live_sv = run_isovar_with_exports(

@@ -21,7 +21,7 @@ def test_candidate_mapping_is_reused_without_changing_support(tmp_path, monkeypa
     reads = [read for index in range(20) for read in
              aligned('original-%d' % index, targets[0].reference.sequence, paths[0])]
     bam = write_bam(tmp_path / 'original.bam', reads)
-    collector = ReadCollector(use_secondary_alignments=True, min_mapping_quality=0, use_soft_clipped_bases=False)
+    collector = ReadCollector(use_secondary_alignments=True, min_mapping_quality=0, soft_clip_policy="none")
     prepared = prepare_rna_library(bam, tmp_path / 'index', read_collector=collector, reference_name='test')
     candidates = [dict(id=str(index), sequence=target.reference.sequence, placements=tuple(mapping), coding=[])
                   for index, (target, mapping) in enumerate(zip(targets, paths))]

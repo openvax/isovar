@@ -364,13 +364,13 @@ def test_path_only_read_policy_differences_reuse_single_index(tmp_path):
     manifest_path, _ = _cohort_manifest(
         tmp_path, bam, fasta, targets_path,
         source_extra={"reference_name": "GRCh38"},
-        isoform_policy={"use_soft_clipped_bases": True},
-        viral_policy={"use_soft_clipped_bases": False},
+        isoform_policy={"soft_clip_policy": "all"},
+        viral_policy={"soft_clip_policy": "none"},
     )
     cache_dir = tmp_path / "softclip-cache"
     out = tmp_path / "softclip-out"
     run_cohort(manifest_path, out, render=False, library_cache_dir=cache_dir)
     assert len(list(cache_dir.rglob("records.sqlite"))) == 1
-    assert read_json(out / "isoforms/cta_panel/result.json.gz")["collection"]["use_soft_clipped_bases"] is True
-    assert read_json(out / "viral/viral_panel/result.json.gz")["collection"]["use_soft_clipped_bases"] is False
+    assert read_json(out / "isoforms/cta_panel/result.json.gz")["collection"]["soft_clip_policy"] == "all"
+    assert read_json(out / "viral/viral_panel/result.json.gz")["collection"]["soft_clip_policy"] == "none"
 

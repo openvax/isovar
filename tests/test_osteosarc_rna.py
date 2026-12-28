@@ -80,7 +80,7 @@ def test_osteosarc_direct_cigar_alleles_and_original_quality_indices(name, recor
     start, end = base0_interval_for_variant(variant_object(record))
     expected = {o["record"]: o for o in record["observations"]}
     collector = ReadCollector(min_mapping_quality=0, use_secondary_alignments=secondary,
-                              use_soft_clipped_bases=True)
+                              soft_clip_policy="all")
     tested = 0
     with pysam.AlignmentFile(alignments[name]) as bam:
         for read in bam:

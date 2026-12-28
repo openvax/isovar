@@ -21,7 +21,6 @@ from ..default_parameters import (
     MIN_READ_MAPPING_QUALITY,
     USE_DUPLICATE_READS,
     USE_SECONDARY_ALIGNMENTS,
-    USE_SOFT_CLIPPED_BASES,
     SOFT_CLIP_POLICIES,
     SOFT_CLIP_POLICY,
     USE_READS_WITHOUT_BASE_QUALITIES,
@@ -226,7 +225,7 @@ def add_rna_args(
         --min-mapping-quality
         --use-duplicate-reads
         --drop-secondary-alignments
-        --use-soft-clipped-bases
+        --soft-clip-policy
         --require-base-qualities
         --infer-read-ends
         --read-end-profile
@@ -278,24 +277,15 @@ def add_rna_args(
     rna_group.add_argument(
         "--soft-clip-policy",
         choices=SOFT_CLIP_POLICIES,
-        default=None,
+        default=default_soft_clip_policy,
         help=(
-            "How to handle terminal soft-clipped bases: 'screened' strips adapters, poly-A/T, "
-            "low-Q decay and singletons while rescuing complex variants, annotated splices, "
-            "SA split reads and anchor-locked multi-fragment consensus; 'drop' discards all "
-            "unscreened soft clips; 'keep' retains all terminal soft clips "
-            "(default: %s)." % default_soft_clip_policy
+            "How to handle terminal soft-clipped bases: 'rescue' keeps biological soft clips "
+            "(large indels/complex variants, annotated splices, SV/exon-anchored clips, and "
+            "anchor-locked multi-fragment consensus flanks) while stripping adapters, poly-A/T, "
+            "low-Q decay, and singleton junk; 'all' keeps all raw terminal soft clips verbatim; "
+            "'none' discards terminal soft clips (default: %(default)s)."
         ),
     )
-    parser.set_defaults(default_soft_clip_policy=default_soft_clip_policy)
-
-    rna_group.add_argument(
-        "--use-soft-clipped-bases",
-        default=USE_SOFT_CLIPPED_BASES,
-        action="store_true",
-        help=(
-            "Include all raw soft-clipped bases at the ends of reads, shorthand for "
-            "--soft-clip-policy keep (default %(default)s)."))
 
     rna_group.add_argument(
         "--require-base-qualities",
@@ -346,15 +336,14 @@ def add_rna_args(
 
 def add_rna_path_args(parser):
     """Common antigen/viral path controls, preserving original mate identities."""
+    defaults = RNA_PATH_READ_COLLECTOR_DEFAULTS
     group = add_rna_args(
         parser,
         include_fragment_merging=False,
-        default_soft_clip_policy="drop",
+        default_soft_clip_policy=defaults["soft_clip_policy"],
     )
-    defaults = RNA_PATH_READ_COLLECTOR_DEFAULTS
     parser.set_defaults(min_mapping_quality=defaults["min_mapping_quality"],
                         drop_secondary_alignments=not defaults["use_secondary_alignments"],
-                        use_soft_clipped_bases=defaults["use_soft_clipped_bases"],
                         use_reads_without_base_qualities=defaults["use_reads_without_base_qualities"])
     add_library_cache_arg(parser, group=group)
     return group
@@ -498,16 +487,14 @@ def _read_collector_from_args(args):
 
     from ..soft_clip_screening import resolve_soft_clip_policy
 
-    soft_clip_policy, use_soft_clipped_bases = resolve_soft_clip_policy(
+    soft_clip_policy = resolve_soft_clip_policy(
         soft_clip_policy=getattr(args, "soft_clip_policy", None),
-        use_soft_clipped_bases=True if getattr(args, "use_soft_clipped_bases", False) else None,
-        default=getattr(args, "default_soft_clip_policy", SOFT_CLIP_POLICY),
+        default=SOFT_CLIP_POLICY,
     )
     return ReadCollector(
         min_mapping_quality=args.min_mapping_quality,
         use_duplicate_reads=args.use_duplicate_reads,
         use_secondary_alignments=not args.drop_secondary_alignments,
-        use_soft_clipped_bases=use_soft_clipped_bases,
         soft_clip_policy=soft_clip_policy,
         infer_read_ends=getattr(args, "infer_read_ends", INFER_READ_ENDS) or infer_profile,
         read_end_profile=read_end_profile,

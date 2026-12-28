@@ -27,18 +27,19 @@ def test_extend_parser():
     assert args.bam == "xyz.bam"
 
 
-def test_use_soft_clipped_bases_default_off():
+def test_soft_clip_policy_default_rescue():
     parser = make_rna_reads_arg_parser()
     args = parser.parse_args(["--vcf", "x.vcf", "--bam", "x.bam"])
     rc = read_collector_from_args(args)
-    assert not rc.use_soft_clipped_bases
+    assert rc.soft_clip_policy == "rescue"
 
 
-def test_use_soft_clipped_bases_flag_on():
+def test_soft_clip_policy_cli_overrides():
     parser = make_rna_reads_arg_parser()
-    args = parser.parse_args([
-        "--vcf", "x.vcf",
-        "--bam", "x.bam",
-        "--use-soft-clipped-bases"])
-    rc = read_collector_from_args(args)
-    assert rc.use_soft_clipped_bases
+    for policy in ("all", "none", "rescue"):
+        args = parser.parse_args([
+            "--vcf", "x.vcf",
+            "--bam", "x.bam",
+            "--soft-clip-policy", policy])
+        rc = read_collector_from_args(args)
+        assert rc.soft_clip_policy == policy

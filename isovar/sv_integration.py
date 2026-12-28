@@ -636,16 +636,9 @@ def reconstruct_nomination(
 
     bam_resolver = build_bam_contig_resolver(alignment_file, genome)
     refs = adapt_prepared_references(prepared.references, bam_resolver, transcript_id_whitelist)
-    include_screened_soft_clips = (
-        isinstance(read_collector, ReadCollector)
-        and read_collector.soft_clip_policy == "screened"
-    )
     use_exon_clips = bool(
         exon_anchored_clips
-        and (
-            getattr(read_collector, "use_soft_clipped_bases", False)
-            or include_screened_soft_clips
-        )
+        and getattr(read_collector, "soft_clip_policy", "none") != "none"
     )
 
     results_by_view = {}
@@ -717,7 +710,6 @@ def reconstruct_nomination(
                     "sv_type": variant.sv_type,
                 },
                 read_collector=read_collector,
-                include_screened_soft_clips=include_screened_soft_clips,
                 max_records=max_records,
                 max_queries=max_queries,
                 max_paths=max_paths,

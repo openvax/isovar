@@ -179,16 +179,16 @@ def test_one_sided_soft_clip_rescues_large_insertion_and_complex_delins(tmp_path
     )
 
     with pysam.AlignmentFile(bam_path, "rb") as bam:
-        # Default screened policy rescues BOTH one-sided clipped alt reads and rejects the adapter clip
-        ev_screened = ReadCollector().read_evidence_for_variant(variant, bam)
-        assert {r.name for r in ev_screened.alt_reads} == {"r_right_clip", "r_left_clip"}
-        assert {r.name for r in ev_screened.ref_reads} == {"r_ref"}
-        assert all(r.allele == large_ins for r in ev_screened.alt_reads)
+        # Default rescue policy rescues BOTH one-sided clipped alt reads and rejects the adapter clip
+        ev_rescue = ReadCollector().read_evidence_for_variant(variant, bam)
+        assert {r.name for r in ev_rescue.alt_reads} == {"r_right_clip", "r_left_clip"}
+        assert {r.name for r in ev_rescue.ref_reads} == {"r_ref"}
+        assert all(r.allele == large_ins for r in ev_rescue.alt_reads)
 
-        # Strict drop policy misses both one-sided clipped alt reads
-        ev_drop = ReadCollector(soft_clip_policy="drop").read_evidence_for_variant(variant, bam)
-        assert ev_drop.alt_reads == []
-        assert {r.name for r in ev_drop.ref_reads} == {"r_ref"}
+        # Strict none policy misses both one-sided clipped alt reads
+        ev_none = ReadCollector(soft_clip_policy="none").read_evidence_for_variant(variant, bam)
+        assert ev_none.alt_reads == []
+        assert {r.name for r in ev_none.ref_reads} == {"r_ref"}
 
 
 def test_one_sided_soft_clip_rescues_large_deletion_only_when_downstream_ref_matches(tmp_path):
@@ -296,40 +296,40 @@ def test_anchor_locked_consensus_and_sa_split_clips_vs_singletons_and_adapters(t
 
 
 def test_soft_clip_policy_api_and_cli_options():
-    assert SOFT_CLIP_POLICIES == ("screened", "drop", "keep")
+    assert SOFT_CLIP_POLICIES == ("rescue", "all", "none")
     rc_default = ReadCollector()
-    assert rc_default.soft_clip_policy == "screened"
-    assert rc_default.use_soft_clipped_bases is False
-    assert rc_default.collection_parameters()["soft_clip_policy"] == "screened"
+    assert rc_default.soft_clip_policy == "rescue"
+    assert not hasattr(rc_default, "use_soft_clipped_bases")
+    assert rc_default.collection_parameters()["soft_clip_policy"] == "rescue"
+    assert "use_soft_clipped_bases" not in rc_default.collection_parameters()
 
-    rc_drop = ReadCollector(use_soft_clipped_bases=False)
-    assert rc_drop.soft_clip_policy == "drop"
-    assert rc_drop.use_soft_clipped_bases is False
-    assert "soft_clip_policy" not in rc_drop.collection_parameters()
+    rc_none = ReadCollector(soft_clip_policy="none")
+    assert rc_none.soft_clip_policy == "none"
+    assert rc_none.collection_parameters()["soft_clip_policy"] == "none"
 
-    rc_keep = ReadCollector(use_soft_clipped_bases=True)
-    assert rc_keep.soft_clip_policy == "keep"
-    assert rc_keep.use_soft_clipped_bases is True
-    assert rc_keep.collection_parameters()["soft_clip_policy"] == "keep"
+    rc_all = ReadCollector(soft_clip_policy="all")
+    assert rc_all.soft_clip_policy == "all"
+    assert rc_all.collection_parameters()["soft_clip_policy"] == "all"
 
-    with pytest.raises(ValueError, match="Cannot combine"):
-        ReadCollector(use_soft_clipped_bases=True, soft_clip_policy="drop")
-    with pytest.raises(ValueError, match="Cannot combine"):
-        ReadCollector(use_soft_clipped_bases=False, soft_clip_policy="keep")
+    with pytest.raises(TypeError):
+        ReadCollector(use_soft_clipped_bases=True)
     with pytest.raises(ValueError, match="Unsupported soft_clip_policy"):
         ReadCollector(soft_clip_policy="invalid")
+    with pytest.raises(ValueError, match="Unsupported soft_clip_policy"):
+        ReadCollector(soft_clip_policy="screened")
 
     parser = make_parser()
     rc_cli_default = read_collector_from_args(parser.parse_args(["--bam", "x.bam"]))
-    assert rc_cli_default.soft_clip_policy == "screened"
-    assert rc_cli_default.use_soft_clipped_bases is False
+    assert rc_cli_default.soft_clip_policy == "rescue"
 
-    rc_cli_drop = read_collector_from_args(parser.parse_args(["--bam", "x.bam", "--soft-clip-policy", "drop"]))
-    assert rc_cli_drop.soft_clip_policy == "drop"
+    rc_cli_none = read_collector_from_args(parser.parse_args(["--bam", "x.bam", "--soft-clip-policy", "none"]))
+    assert rc_cli_none.soft_clip_policy == "none"
 
-    rc_cli_keep = read_collector_from_args(parser.parse_args(["--bam", "x.bam", "--use-soft-clipped-bases"]))
-    assert rc_cli_keep.soft_clip_policy == "keep"
-    assert rc_cli_keep.use_soft_clipped_bases is True
+    rc_cli_all = read_collector_from_args(parser.parse_args(["--bam", "x.bam", "--soft-clip-policy", "all"]))
+    assert rc_cli_all.soft_clip_policy == "all"
+
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--bam", "x.bam", "--use-soft-clipped-bases"])
 
 
 def test_resolve_soft_clipped_variant_interval_handles_micro_overalignment():
@@ -480,7 +480,7 @@ def test_lazy_clip_targets_skip_transcript_loading_until_soft_clip_occurs(tmp_pa
             return getattr(self._inner, name)
 
     counting_v = _CountingVariant(base_variant)
-    rc = ReadCollector()  # default soft_clip_policy="screened", rescue_annotated_splice_clips=True
+    rc = ReadCollector()  # default soft_clip_policy="rescue", rescue_annotated_splice_clips=True
 
     # 1. Zero-read locus: both single-variant and windowed batch paths avoid .transcripts.
     empty_bam = _write_indexed_bam(tmp_path / "empty.bam", [])
@@ -515,34 +515,31 @@ def test_lazy_clip_targets_skip_transcript_loading_until_soft_clip_occurs(tmp_pa
 
 
 def test_resolve_soft_clip_policy_and_cli_default_help_consistency():
-    """Public resolve_soft_clip_policy handles all combinations and CLI parsers declare explicit defaults."""
+    """Public resolve_soft_clip_policy validates policies and CLI parsers declare explicit defaults."""
     from isovar import resolve_soft_clip_policy
     from isovar.cli import isovar_isoforms, isovar_variant_rna_paths, isovar_viral
 
-    assert resolve_soft_clip_policy() == ("screened", False)
-    assert resolve_soft_clip_policy(default="drop") == ("drop", False)
-    assert resolve_soft_clip_policy(soft_clip_policy="drop") == ("drop", False)
-    assert resolve_soft_clip_policy(soft_clip_policy="keep") == ("keep", True)
-    assert resolve_soft_clip_policy(use_soft_clipped_bases=True) == ("keep", True)
-    assert resolve_soft_clip_policy(use_soft_clipped_bases=False) == ("drop", False)
-    assert resolve_soft_clip_policy(soft_clip_policy="keep", use_soft_clipped_bases=True) == ("keep", True)
-    assert resolve_soft_clip_policy(soft_clip_policy="drop", use_soft_clipped_bases=False) == ("drop", False)
+    assert resolve_soft_clip_policy() == "rescue"
+    assert resolve_soft_clip_policy(default="none") == "none"
+    assert resolve_soft_clip_policy(soft_clip_policy="none") == "none"
+    assert resolve_soft_clip_policy(soft_clip_policy="all") == "all"
+    assert resolve_soft_clip_policy(soft_clip_policy="rescue") == "rescue"
 
-    with pytest.raises(ValueError, match="Cannot combine"):
-        resolve_soft_clip_policy(soft_clip_policy="drop", use_soft_clipped_bases=True)
-    with pytest.raises(ValueError, match="Cannot combine"):
-        resolve_soft_clip_policy(soft_clip_policy="screened", use_soft_clipped_bases=True)
     with pytest.raises(ValueError, match="soft_clip_policy"):
         resolve_soft_clip_policy(soft_clip_policy="bogus")
+    with pytest.raises(ValueError, match="soft_clip_policy"):
+        resolve_soft_clip_policy(default="bogus")
 
-    # Subcommands defaulting to drop must show (default: drop) in --help and not attach hidden namespace attrs.
+    # Subcommands defaulting to none must show (default: none) in --help and attach no shadow attrs.
     viral_parser = isovar_viral.make_parser()
-    assert "(default: drop)" in viral_parser.format_help()
+    assert "(default: none)" in viral_parser.format_help()
     viral_args = viral_parser.parse_args(
         ["--bam", "x.bam", "--genome-fasta", "g.fa", "--sample-id", "S1", "--output-dir", "out"]
     )
     assert not hasattr(viral_args, "_default_soft_clip_policy")
-    assert read_collector_from_args(viral_args).soft_clip_policy == "drop"
+    assert not hasattr(viral_args, "default_soft_clip_policy")
+    assert not hasattr(viral_args, "use_soft_clipped_bases")
+    assert read_collector_from_args(viral_args).soft_clip_policy == "none"
 
     isoform_parser = isovar_isoforms.make_parser()
     reconstruct_sub = next(
@@ -550,7 +547,7 @@ def test_resolve_soft_clip_policy_and_cli_default_help_consistency():
         for a in isoform_parser._actions
         if getattr(a, "choices", None) and "reconstruct" in a.choices
     )
-    assert "(default: drop)" in reconstruct_sub.format_help()
+    assert "(default: none)" in reconstruct_sub.format_help()
     iso_args = isoform_parser.parse_args(
         [
             "reconstruct",
@@ -564,17 +561,20 @@ def test_resolve_soft_clip_policy_and_cli_default_help_consistency():
         ]
     )
     assert not hasattr(iso_args, "_default_soft_clip_policy")
-    assert read_collector_from_args(iso_args).soft_clip_policy == "drop"
+    assert not hasattr(iso_args, "default_soft_clip_policy")
+    assert read_collector_from_args(iso_args).soft_clip_policy == "none"
 
     vrp_parser = isovar_variant_rna_paths.make_parser()
-    assert "(default: drop)" in vrp_parser.format_help()
+    assert "(default: none)" in vrp_parser.format_help()
     vrp_args = vrp_parser.parse_args(
         ["--bam", "x.bam", "--input", "in.json", "--source", "lib1", "--output", "out.json"]
     )
     assert not hasattr(vrp_args, "_default_soft_clip_policy")
-    assert read_collector_from_args(vrp_args).soft_clip_policy == "drop"
+    assert not hasattr(vrp_args, "default_soft_clip_policy")
+    assert read_collector_from_args(vrp_args).soft_clip_policy == "none"
 
-    # Default main parser continues to default to screened.
+    # Default main parser defaults to rescue.
     main_args = make_parser().parse_args(["--vcf", "v.vcf", "--bam", "x.bam"])
     assert not hasattr(main_args, "_default_soft_clip_policy")
-    assert read_collector_from_args(main_args).soft_clip_policy == "screened"
+    assert not hasattr(main_args, "default_soft_clip_policy")
+    assert read_collector_from_args(main_args).soft_clip_policy == "rescue"

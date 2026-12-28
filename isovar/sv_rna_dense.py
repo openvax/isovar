@@ -71,10 +71,10 @@ def _exonic(references):
     return lambda position: interval_contains(spans.get((position[0], position[2]), ()), position[1])
 
 
-def _priority(records, collector, event, annotated, exonic=None, *, include_screened_soft_clips=False):
+def _priority(records, collector, event, annotated, exonic=None):
     """Placed joins, breakpoint/exon clips, other joins, then context."""
     clip = exon_clip = False
-    possible_clip = admits_soft_clips(collector, include_screened_soft_clips) and any(
+    possible_clip = admits_soft_clips(collector) and any(
         has_breakpoint_clip(read, [(b.contig, b.position) for b in (event.donor, event.acceptor) if b is not None])
         for read in records)
     possible_exon_clip = exonic is not None and any(
@@ -89,7 +89,6 @@ def _priority(records, collector, event, annotated, exonic=None, *, include_scre
             {},
             '',
             '',
-            include_screened_soft_clips=include_screened_soft_clips,
         )
         for identity in store.groups:
             for o in store.build(identity):
@@ -152,11 +151,7 @@ def _select(groups, db, options, collector, spans, event, annotated, exonic):
             cacheable = len(records) <= 6
             cached = priorities.get(signature) if cacheable else None
             if cached is None:
-                priority = (
-                    _priority(records, collector, event, annotated, exonic, include_screened_soft_clips=True)
-                    if options['include_screened_soft_clips']
-                    else _priority(records, collector, event, annotated, exonic)
-                )
+                priority = _priority(records, collector, event, annotated, exonic)
                 cursor = db.execute('INSERT OR IGNORE INTO alleles (priority, signature, structure) VALUES (?, ?, ?)',
                                     (priority, signature, structure))
                 group_id = (cursor.lastrowid if cursor.rowcount else db.execute(
@@ -227,7 +222,7 @@ def _select_group_representatives(groups, db, options):
         initial_representatives_per_group=options['min_alternative_fragments'])
 
 
-def _may_support(template, joins, collector, event, exonic=None, *, include_screened_soft_clips=False):
+def _may_support(template, joins, collector, event, exonic=None):
     """Conservative CIGAR screen: false positives are built and checked normally.
 
     Mates never form a split read. More than one actual record of a segment
@@ -239,7 +234,7 @@ def _may_support(template, joins, collector, event, exonic=None, *, include_scre
         if identity in identities:
             return True
         identities.add(identity)
-        if admits_soft_clips(collector, include_screened_soft_clips) and has_breakpoint_clip(
+        if admits_soft_clips(collector) and has_breakpoint_clip(
                 read, [(b.contig, b.position) for b in (event.donor, event.acceptor) if b is not None]):
             return True
         if exonic is not None and has_exon_clip(read, exonic, SEQUENCE_BRIDGE_BASES):
@@ -309,11 +304,7 @@ def _support(groups, result, collector, event, annotated, options, exonic=None):
             continue
         if not (
             (retained_spans and _overlaps_retained_spans(template, retained_spans))
-            or (
-                _may_support(template, joins, collector, event, clip_exonic, include_screened_soft_clips=True)
-                if options['include_screened_soft_clips']
-                else _may_support(template, joins, collector, event, clip_exonic)
-            )
+            or _may_support(template, joins, collector, event, clip_exonic)
         ):
             continue
         members = defaultdict(list)
@@ -326,15 +317,8 @@ def _support(groups, result, collector, event, annotated, options, exonic=None):
         observations = [
             o
             for identity, records in members.items()
-            for o in (
-                build_segment_observations(
-                    identity, records, collector, reasons, intern, geometry_cache,
-                    include_screened_soft_clips=True,
-                )
-                if options['include_screened_soft_clips']
-                else build_segment_observations(
-                    identity, records, collector, reasons, intern, geometry_cache
-                )
+            for o in build_segment_observations(
+                identity, records, collector, reasons, intern, geometry_cache
             )
         ]
         matched = set()
@@ -384,7 +368,6 @@ def _support(groups, result, collector, event, annotated, options, exonic=None):
         header,
         options['sample_id'],
         options['source'],
-        include_screened_soft_clips=options['include_screened_soft_clips'],
         lineage=ReadLineage(groups, header),
         cell_umi=CellUmiEvidence(
             groups,

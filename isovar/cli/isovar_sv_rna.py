@@ -85,7 +85,8 @@ def make_parser(prog="isovar sv-rna"):
                             "splice-ambiguous paths, regional assembly context and excluded-seed accounting")
     group.add_argument("--exon-anchored-clips", action="store_true",
                        help="Seed terminal soft clips on supplied reference exons and assemble exact RNA "
-                            "sequence overlaps beyond the placed anchor (requires --use-soft-clipped-bases)")
+                            "sequence overlaps beyond the placed anchor "
+                            "(requires --soft-clip-policy rescue or all)")
     group.add_argument("--peptide-lengths", type=int, nargs="+", default=FUSION_PEPTIDE_LENGTHS,
                        help="Candidate peptide lengths (default: %(default)s)")
     group.add_argument("--min-orf-amino-acids", type=int, default=SV_MIN_ORF_AMINO_ACIDS,

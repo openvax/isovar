@@ -70,52 +70,36 @@ def _builtin_adapter_sequences() -> tuple[str, ...]:
 
 def resolve_soft_clip_policy(
     soft_clip_policy: str | None = None,
-    use_soft_clipped_bases: bool | None = None,
     *,
     default: str = SOFT_CLIP_POLICY,
-) -> tuple[str, bool]:
-    """Resolve ``(soft_clip_policy, use_soft_clipped_bases)`` from explicit options.
+) -> str:
+    """Validate and resolve a ``soft_clip_policy`` string.
 
     Parameters
     ----------
     soft_clip_policy : str or None, optional
-        Explicit policy (``"screened"``, ``"drop"``, or ``"keep"``).
-    use_soft_clipped_bases : bool or None, optional
-        Legacy boolean shorthand (``True`` -> ``"keep"``, ``False`` -> ``"drop"``).
+        Explicit policy: ``"rescue"`` (keep biological/mutational soft clips
+        while stripping technical artifacts), ``"all"`` (keep all raw terminal
+        soft clips verbatim), or ``"none"`` (discard terminal soft clips).
     default : str, optional
-        Policy used when both arguments are ``None``.
+        Policy used when ``soft_clip_policy`` is ``None``.
 
     Returns
     -------
-    tuple[str, bool]
-        Resolved ``(policy, retain_raw_soft_clips)``.
+    str
+        Validated policy name from :data:`SOFT_CLIP_POLICIES`.
     """
     if default not in SOFT_CLIP_POLICIES:
         raise ValueError(
             f"Unsupported default soft_clip_policy {default!r}; expected one of {SOFT_CLIP_POLICIES}"
         )
     if soft_clip_policy is None:
-        if use_soft_clipped_bases is None:
-            policy = default
-        elif use_soft_clipped_bases:
-            policy = "keep"
-        else:
-            policy = "drop"
-    else:
-        if soft_clip_policy not in SOFT_CLIP_POLICIES:
-            raise ValueError(
-                f"Unsupported soft_clip_policy {soft_clip_policy!r}; expected one of {SOFT_CLIP_POLICIES}"
-            )
-        policy = soft_clip_policy
-        if policy == "keep" and use_soft_clipped_bases is False:
-            raise ValueError(
-                "Cannot combine use_soft_clipped_bases=False with soft_clip_policy='keep'"
-            )
-        if policy != "keep" and use_soft_clipped_bases is True:
-            raise ValueError(
-                f"Cannot combine use_soft_clipped_bases=True with soft_clip_policy={policy!r}"
-            )
-    return policy, (policy == "keep")
+        return default
+    if soft_clip_policy not in SOFT_CLIP_POLICIES:
+        raise ValueError(
+            f"Unsupported soft_clip_policy {soft_clip_policy!r}; expected one of {SOFT_CLIP_POLICIES}"
+        )
+    return soft_clip_policy
 
 
 def normalize_adapter_sequences(extra_adapters: Sequence[str] = ()) -> tuple[str, ...]:

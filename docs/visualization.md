@@ -152,12 +152,14 @@ path but does not choose one of the five isoforms.
   (`ReadCollector(use_reads_without_base_qualities=False)` in Python). Measured
   scores are never replaced; MAPQ and consensus read accuracy are not per-base
   Phred substitutes.
-- **Soft clips.** `--use-soft-clipped-bases` keeps unaligned read ends. It does
-  not realign an SV partner or recover an allele seen only in clips; CIGAR
-  insertions are used either way. In a
+- **Soft clips.** `--soft-clip-policy rescue` (default) keeps biological soft
+  clips while stripping adapters, poly-A/T tails, low-quality decay, and
+  singleton junk; `--soft-clip-policy all` keeps all raw unaligned read ends,
+  and `--soft-clip-policy none` discards them. Keeping raw clips does not
+  realign an SV partner; CIGAR insertions are used either way. In a
   [matched osteosarc audit](https://github.com/openvax/isovar/blob/master/tests/data/osteosarc/figure_comparisons/SOFT_CLIPS.md),
-  turning it on shortened some top protein contexts, because clipped sequence
-  conflicted with aligned reads, so it stays off by default.
+  keeping all raw clips shortened some top protein contexts when unscreened
+  clipped sequence conflicted with aligned reads.
 - **Reads ending at an insertion.** A read that ends at an insertion supports
   the reference allele only if both flanking reference bases are aligned. The
   absence of aligned inserted bases is not enough. Terminal insertions in the

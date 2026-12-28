@@ -277,7 +277,7 @@ monitoring as chemistries evolve:
   are pooled into a single locus via `SampleGroup`, the 50% oscillation gate
   evaluates the pooled read set together; evaluating oscillation per read group
   or library would keep each chemistry's trimming behavior independent.
-- **Soft-clip rescued complex-variant flanks:** under `soft_clip_policy="screened"`,
+- **Soft-clip rescued complex-variant flanks:** under `soft_clip_policy="rescue"`,
   rescued soft-clipped indel tails retain their reported base qualities, so
   terminal low-Q bases inside rescued clips still interact with
   `min_flank_base_quality` if a caller lowers clip-end quality around long

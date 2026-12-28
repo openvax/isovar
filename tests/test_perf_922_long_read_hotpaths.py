@@ -260,19 +260,19 @@ def test_germline_windowed_qname_filter_matches_unfiltered(tmp_path):
         + [{"qname": f"som_ref_{i}", "seq": "".join(ref_bases), "start": 1000} for i in range(20)]
     )
     bam = _write_bam(tmp_path / "germ.bam", header, specs)
-    rc_drop = ReadCollector(soft_clip_policy="drop")
-    rc_screened = ReadCollector(soft_clip_policy="screened")
+    rc_none = ReadCollector(soft_clip_policy="none")
+    rc_rescue = ReadCollector(soft_clip_policy="rescue")
     with pysam.AlignmentFile(str(bam)) as aln:
-        res = [IsovarResult(variant=somatic, read_evidence=rc_drop.read_evidence_for_variant(somatic, aln), predicted_effect=None)]
-        covered, _frags, qnames = discover_covered_germline_variants(res, [germ1, germ2], aln, rc_drop)
+        res = [IsovarResult(variant=somatic, read_evidence=rc_none.read_evidence_for_variant(somatic, aln), predicted_effect=None)]
+        covered, _frags, qnames = discover_covered_germline_variants(res, [germ1, germ2], aln, rc_none)
         assert covered == [[germ1, germ2]]
         assert qnames[germ1] == frozenset(f"som_alt_{i}" for i in range(4))
 
-        ge_drop = germline_read_evidence(res, [germ1, germ2], aln, rc_drop)
-        ge_screened = germline_read_evidence(res, [germ1, germ2], aln, rc_screened)
-        assert ge_drop == ge_screened
-        assert ge_drop[0][germ1].alt_read_names == {f"som_alt_{i}" for i in range(4)}
-        assert ge_drop[0][germ2].alt_read_names == {f"som_alt_{i}" for i in range(4)}
+        ge_none = germline_read_evidence(res, [germ1, germ2], aln, rc_none)
+        ge_rescue = germline_read_evidence(res, [germ1, germ2], aln, rc_rescue)
+        assert ge_none == ge_rescue
+        assert ge_none[0][germ1].alt_read_names == {f"som_alt_{i}" for i in range(4)}
+        assert ge_none[0][germ2].alt_read_names == {f"som_alt_{i}" for i in range(4)}
 
 
 def test_query_pos_from_blocks_binary_search_matches_linear_scan():

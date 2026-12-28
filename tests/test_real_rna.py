@@ -67,7 +67,7 @@ def test_public_rna_integrity_and_frozen_cigar_ledger(name, alignments):
 def test_public_rna_direct_observation_preserves_allele_and_quality(name, record, secondary, alignments):
     variant = variant_from_record(record)
     collector = ReadCollector(min_mapping_quality=0, use_secondary_alignments=secondary,
-                              use_soft_clipped_bases=True)
+                              soft_clip_policy="all")
     start, end = base0_interval_for_variant(variant)
     trimmed_start, ref, alt = trim_variant(variant)
     expected = {obs["record"]: obs for obs in record["observations"]}
@@ -176,7 +176,7 @@ def test_real_star_repeat_shifted_insertion_keeps_canonical_sequence_and_origina
     # The original inserted C is q52 at reference boundary 337905. Since
     # the preceding reference base is also C, the equivalent left shift is
     # q51 at boundary 337904. These TWO quality scores must not be confused.
-    locus = ReadCollector(use_soft_clipped_bases=True).locus_read_from_pysam_aligned_segment(
+    locus = ReadCollector(soft_clip_policy="all").locus_read_from_pysam_aligned_segment(
         read, 337904, 337904, trimmed_base1_start=337904, trimmed_ref="", trimmed_alt="C")
     assert locus is not None
     assert locus.read_base0_start_inclusive == 51
