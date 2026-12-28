@@ -321,3 +321,147 @@ def test_worker_budget_uses_available_memory_and_nested_cgroup_limits(tmp_path):
     assert budget() == 2
     (group / "memory.max").write_text(str(6 * gib))
     assert budget() == 1
+
+
+def test_default_screened_policy_enables_inpool_and_windowed_germline_collection(tmp_path, monkeypatch):
+    """#1025: Default soft_clip_policy='screened' uses windowed QNAME-filtered and in-pool germline paths."""
+    from isovar import germline_evidence as ge_mod
+    from isovar import main as main_mod
+
+    alt_map = {"A": "G", "G": "A", "C": "T", "T": "C"}
+    tx1, ex1, gs1 = _exon_window("ENST00000269305")  # chr 17 TP53
+    tx2, ex2, gs2 = _exon_window("ENST00000288602")  # chr 7 BRAF
+
+    v17 = Variant(tx1.contig, ex1.start + 15, gs1[15], alt_map[gs1[15]], ensembl_grch37)
+    v7 = Variant(tx2.contig, ex2.start + 15, gs2[15], alt_map[gs2[15]], ensembl_grch37)
+    v17_germ = Variant(tx1.contig, ex1.start + 45, gs1[45], alt_map[gs1[45]], ensembl_grch37)
+
+    header = {
+        "HD": {"VN": "1.6", "SO": "coordinate"},
+        "SQ": [
+            {"SN": str(tx1.contig), "LN": 81195210},
+            {"SN": str(tx2.contig), "LN": 159138663},
+        ],
+    }
+    s17 = list(gs1)
+    s17[15] = v17.alt
+    s17[45] = v17_germ.alt
+    s7 = list(gs2)
+    s7[15] = v7.alt
+
+    specs = []
+    for i in range(4):
+        specs.append({"qname": f"cis17_{i}", "seq": "".join(s17), "start": ex1.start - 1, "reference_id": 0})
+        specs.append({"qname": f"cis7_{i}", "seq": "".join(s7), "start": ex2.start - 1, "reference_id": 1})
+    # Unrelated reads at the germline locus that do not cover the somatic site should be skipped by QNAME filter.
+    for i in range(4):
+        specs.append({"qname": f"unrel_{i}", "seq": gs1[35:], "start": ex1.start - 1 + 35, "reference_id": 0})
+
+    bam = _write_indexed_bam(tmp_path / "screened_germ.bam", header, specs)
+    rc = ReadCollector()
+    assert rc.soft_clip_policy == "screened"
+
+    # 1. Serial germline_read_evidence uses windowed read_evidence_generator with include_consensus_clips=False.
+    gen_calls = []
+    orig_gen = ReadCollector.read_evidence_generator
+
+    def spy_gen(self, variants, alignment_file, **kwargs):
+        gen_calls.append(dict(kwargs))
+        return orig_gen(self, variants, alignment_file, **kwargs)
+
+    monkeypatch.setattr(ReadCollector, "read_evidence_generator", spy_gen)
+    res1 = run_isovar(
+        [v17, v7],
+        str(bam),
+        read_collector=rc,
+        germline_variants=[v17_germ],
+        nc_orf_catalog=False,
+        num_workers=1,
+    )
+    assert any(
+        call.get("include_consensus_clips") is False and call.get("allowed_query_names_by_variant")
+        for call in gen_calls
+    )
+    assert v17_germ in res1[0].germline_read_evidence
+    assert res1[0].germline_read_evidence[v17_germ].alt_read_names == {f"cis17_{i}" for i in range(4)}
+
+    # 2. num_workers=2 uses the in-pool parallel germline path (discover_covered_germline_variants) under screened.
+    monkeypatch.setattr(ReadCollector, "read_evidence_generator", orig_gen)
+    discover_calls = []
+    orig_discover = main_mod.discover_covered_germline_variants
+
+    def spy_discover(*args, **kwargs):
+        discover_calls.append(True)
+        return orig_discover(*args, **kwargs)
+
+    monkeypatch.setattr(main_mod, "discover_covered_germline_variants", spy_discover)
+    res2 = run_isovar(
+        [v17, v7],
+        str(bam),
+        read_collector=rc,
+        germline_variants=[v17_germ],
+        nc_orf_catalog=False,
+        num_workers=2,
+    )
+    assert len(discover_calls) == 1
+    assert res1 == res2
+
+    # 3. _mate_reference_blocks skips contigs without germline variants and batches nearby un-MC'd mates.
+    unsorted = tmp_path / "mates.unsorted.bam"
+    with pysam.AlignmentFile(str(unsorted), "wb", header=header) as out:
+        for i in range(3):
+            r1 = pysam.AlignedSegment(out.header)
+            r1.query_name = f"pair_{i}"
+            r1.flag = 0x41
+            r1.reference_id = 0
+            r1.reference_start = ex1.start - 1
+            r1.mapping_quality = 60
+            r1.cigartuples = [(0, 25)]
+            r1.query_sequence = "".join(s17[:25])
+            r1.query_qualities = pysam.qualitystring_to_array("I" * 25)
+            r1.next_reference_id = 0
+            r1.next_reference_start = ex1.start - 1 + 40 + i * 20
+            out.write(r1)
+
+            r2 = pysam.AlignedSegment(out.header)
+            r2.query_name = f"pair_{i}"
+            r2.flag = 0x81
+            r2.reference_id = 0
+            r2.reference_start = ex1.start - 1 + 40 + i * 20
+            r2.mapping_quality = 60
+            r2.cigartuples = [(0, 25)]
+            r2.query_sequence = "".join(s17[40 : 65])
+            r2.query_qualities = pysam.qualitystring_to_array("I" * 25)
+            r2.next_reference_id = 0
+            r2.next_reference_start = ex1.start - 1
+            out.write(r2)
+    mate_bam = tmp_path / "mates.bam"
+    pysam.sort("-o", str(mate_bam), str(unsorted))
+    pysam.index(str(mate_bam))
+    unsorted.unlink()
+
+    fetch_windows = []
+
+    class _CountingBam:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def fetch(self, contig, start, end, *args, **kwargs):
+            fetch_windows.append((contig, start, end))
+            return self._inner.fetch(contig, start, end, *args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    with pysam.AlignmentFile(str(mate_bam)) as raw_bam:
+        ev = rc.read_evidence_for_variant(v17, raw_bam)
+        res_stub = type("Stub", (), {"variant": v17, "read_evidence": ev})()
+        wrapped = _CountingBam(raw_bam)
+        # Contig absent from by_reference -> only the single somatic locus fetch, 0 mate fetches.
+        assert list(ge_mod._mate_reference_blocks(res_stub, wrapped, by_reference={str(tx2.contig): []})) == []
+        assert len(fetch_windows) == 1
+        # All 3 nearby un-MC'd mates on contig 0 share ONE batched mate fetch window (1 somatic + 1 mate = 2).
+        fetch_windows.clear()
+        blocks = list(ge_mod._mate_reference_blocks(res_stub, wrapped, by_reference={str(tx1.contig): []}))
+        assert len(blocks) == 3
+        assert len(fetch_windows) == 2

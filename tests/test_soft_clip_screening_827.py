@@ -454,3 +454,127 @@ def test_mixed_clip_preserves_sequence_next_to_a_tail(side, length):
     clip = "CGTAGG" + "A" * length if side == "right" else "T" * length + "CCTACG"
     lo, hi = screen_terminal_soft_clip(clip, None, 0, len(clip), side=side)
     assert (lo, hi) == ((0, 6) if side == "right" else (length, length+6))
+
+
+def test_lazy_clip_targets_skip_transcript_loading_until_soft_clip_occurs(tmp_path):
+    """#1024: Default screened ReadCollector never touches variant.transcripts on zero-read or unclipped loci."""
+    left_ref = "GCTAGCATGCTAGCATGCTAGCATGCTAGC"  # 0-based [970, 1000)
+    deleted_ref = "ATGCATGCATGCATGCATGC"        # 20 bp deleted [1000, 1020)
+    right_ref = "TGACTGACTGACTGACTGACTGACTGACTG"  # 0-based [1020, 1050)
+    base_variant = _fake_variant(
+        "chr1", 1001, deleted_ref, "", upstream=left_ref, downstream=right_ref, strand="+"
+    )
+    access_count = 0
+
+    class _CountingVariant:
+        def __init__(self, inner):
+            self._inner = inner
+
+        @property
+        def transcripts(self):
+            nonlocal access_count
+            access_count += 1
+            return self._inner.transcripts
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    counting_v = _CountingVariant(base_variant)
+    rc = ReadCollector()  # default soft_clip_policy="screened", rescue_annotated_splice_clips=True
+
+    # 1. Zero-read locus: both single-variant and windowed batch paths avoid .transcripts.
+    empty_bam = _write_indexed_bam(tmp_path / "empty.bam", [])
+    with pysam.AlignmentFile(empty_bam, "rb") as bam:
+        ev = rc.read_evidence_for_variant(counting_v, bam)
+        assert len(ev.alt_reads) == 0 and len(ev.ref_reads) == 0
+        windowed = list(rc.read_evidence_generator([counting_v, counting_v], bam))
+        assert len(windowed) == 2
+    assert access_count == 0
+
+    # 2. Unclipped reads only: still never loads .transcripts or cDNA sequences.
+    unclipped_bam = _write_indexed_bam(
+        tmp_path / "unclipped.bam",
+        [{"name": "ref1", "ref_start": 970, "cigar": "80M", "seq": left_ref + deleted_ref + right_ref}],
+    )
+    with pysam.AlignmentFile(unclipped_bam, "rb") as bam:
+        ev = rc.read_evidence_for_variant(counting_v, bam)
+        assert {r.name for r in ev.ref_reads} == {"ref1"}
+        windowed = list(rc.read_evidence_generator([counting_v, counting_v], bam))
+        assert len(windowed[0][1].ref_reads) == 1
+    assert access_count == 0
+
+    # 3. Once a terminal soft-clipped read arrives, .transcripts IS lazily loaded and rescues the deletion.
+    clipped_bam = _write_indexed_bam(
+        tmp_path / "clipped.bam",
+        [{"name": "clip1", "ref_start": 970, "cigar": "30M15S", "seq": left_ref + right_ref[:15]}],
+    )
+    with pysam.AlignmentFile(clipped_bam, "rb") as bam:
+        ev = rc.read_evidence_for_variant(counting_v, bam)
+        assert {r.name for r in ev.alt_reads} == {"clip1"}
+    assert access_count > 0
+
+
+def test_resolve_soft_clip_policy_and_cli_default_help_consistency():
+    """Public resolve_soft_clip_policy handles all combinations and CLI parsers declare explicit defaults."""
+    from isovar import resolve_soft_clip_policy
+    from isovar.cli import isovar_isoforms, isovar_variant_rna_paths, isovar_viral
+
+    assert resolve_soft_clip_policy() == ("screened", False)
+    assert resolve_soft_clip_policy(default="drop") == ("drop", False)
+    assert resolve_soft_clip_policy(soft_clip_policy="drop") == ("drop", False)
+    assert resolve_soft_clip_policy(soft_clip_policy="keep") == ("keep", True)
+    assert resolve_soft_clip_policy(use_soft_clipped_bases=True) == ("keep", True)
+    assert resolve_soft_clip_policy(use_soft_clipped_bases=False) == ("drop", False)
+    assert resolve_soft_clip_policy(soft_clip_policy="keep", use_soft_clipped_bases=True) == ("keep", True)
+    assert resolve_soft_clip_policy(soft_clip_policy="drop", use_soft_clipped_bases=False) == ("drop", False)
+
+    with pytest.raises(ValueError, match="Cannot combine"):
+        resolve_soft_clip_policy(soft_clip_policy="drop", use_soft_clipped_bases=True)
+    with pytest.raises(ValueError, match="Cannot combine"):
+        resolve_soft_clip_policy(soft_clip_policy="screened", use_soft_clipped_bases=True)
+    with pytest.raises(ValueError, match="soft_clip_policy"):
+        resolve_soft_clip_policy(soft_clip_policy="bogus")
+
+    # Subcommands defaulting to drop must show (default: drop) in --help and not attach hidden namespace attrs.
+    viral_parser = isovar_viral.make_parser()
+    assert "(default: drop)" in viral_parser.format_help()
+    viral_args = viral_parser.parse_args(
+        ["--bam", "x.bam", "--genome-fasta", "g.fa", "--sample-id", "S1", "--output-dir", "out"]
+    )
+    assert not hasattr(viral_args, "_default_soft_clip_policy")
+    assert read_collector_from_args(viral_args).soft_clip_policy == "drop"
+
+    isoform_parser = isovar_isoforms.make_parser()
+    reconstruct_sub = next(
+        a.choices["reconstruct"]
+        for a in isoform_parser._actions
+        if getattr(a, "choices", None) and "reconstruct" in a.choices
+    )
+    assert "(default: drop)" in reconstruct_sub.format_help()
+    iso_args = isoform_parser.parse_args(
+        [
+            "reconstruct",
+            "--bam", "x.bam",
+            "--gene", "PRAME",
+            "--sample-id", "S1",
+            "--genome-fasta", "g.fa",
+            "--gtf", "g.gtf",
+            "--annotation-version", "1",
+            "--output-dir", "out",
+        ]
+    )
+    assert not hasattr(iso_args, "_default_soft_clip_policy")
+    assert read_collector_from_args(iso_args).soft_clip_policy == "drop"
+
+    vrp_parser = isovar_variant_rna_paths.make_parser()
+    assert "(default: drop)" in vrp_parser.format_help()
+    vrp_args = vrp_parser.parse_args(
+        ["--bam", "x.bam", "--input", "in.json", "--source", "lib1", "--output", "out.json"]
+    )
+    assert not hasattr(vrp_args, "_default_soft_clip_policy")
+    assert read_collector_from_args(vrp_args).soft_clip_policy == "drop"
+
+    # Default main parser continues to default to screened.
+    main_args = make_parser().parse_args(["--vcf", "v.vcf", "--bam", "x.bam"])
+    assert not hasattr(main_args, "_default_soft_clip_policy")
+    assert read_collector_from_args(main_args).soft_clip_policy == "screened"

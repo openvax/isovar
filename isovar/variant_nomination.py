@@ -430,14 +430,19 @@ def nominate_sv_inputs(
     if record_info:
         merged_info.update({k: dict(v) for k, v in record_info.items()})
 
-    if isinstance(sv_variants, (str, os.PathLike, SVSourceRecord, Variant)):
+    if isinstance(sv_variants, (str, os.PathLike, SVSourceRecord, Variant, VariantNomination)):
         items = [sv_variants]
     else:
         items = list(sv_variants)
 
     nominations: list[VariantNomination] = []
     for idx, item in enumerate(items, 1):
-        if isinstance(item, (str, os.PathLike)):
+        if isinstance(item, VariantNomination):
+            if not item.supports_junction_reconstruction:
+                continue
+            resolved_genome, ref_name = infer_variant_genome(item.variant, resolved_genome, ref_name)
+            nominations.append(item)
+        elif isinstance(item, (str, os.PathLike)):
             path = Path(item)
             if ref_name is None:
                 raise ValueError(

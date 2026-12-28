@@ -184,3 +184,54 @@ def test_normal_deletion_distinguishes_ref_unknown_filter_and_budget(tmp_path, m
         assert normal(symbolic, vcf_info={"INSSEQ": "GC"}).status == "unsupported_variant"
         uncertain = StructuralVariant("1", 1024, "DEL", end=2025, ci_start=(-2, 3), genome=literal.genome)
         assert normal(uncertain).status == "unsupported_variant"
+
+
+def test_normal_rna_collect_batch_windows_small_variants_and_matches_collect(tmp_path):
+    """#1027: NormalRNAEvidence.collect_batch shares windowed BAM fetches and matches collect() exactly."""
+    from types import SimpleNamespace
+
+    literal, _symbolic, seq = deletion_pair(120)
+    v_alt = Variant("1", 1010, seq[9], "G" if seq[9] != "G" else "A", genome=literal.genome)
+    v_ref = Variant("1", 1015, seq[14], "C" if seq[14] != "C" else "T", genome=literal.genome)
+    v_miss = Variant("missing_chr", 1010, "A", "G", genome=literal.genome)
+
+    read_seq = list(seq[:24] + literal.ref + seq[24:])
+    read_seq[9] = v_alt.alt
+    read_str = "".join(read_seq)
+
+    path = tmp_path / "normal_batch.bam"
+    with pysam.AlignmentFile(path, "wb", header=dict(SQ=[dict(SN="1", LN=10000)])) as out:
+        seg = pysam.AlignedSegment(out.header)
+        seg.query_name = "norm1"
+        seg.reference_id = 0
+        seg.reference_start = 1000
+        seg.query_sequence = read_str
+        seg.cigarstring = f"{len(read_str)}M"
+        seg.query_qualities = pysam.qualitystring_to_array("I" * len(read_str))
+        seg.mapping_quality = 60
+        out.write(seg)
+    pysam.index(str(path))
+
+    rc = ReadCollector()
+    stubs = [SimpleNamespace(variant=v) for v in (v_alt, v_ref, v_miss)]
+    fetches = []
+
+    class _CountingBam:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def fetch(self, contig, start=None, end=None, *args, **kwargs):
+            fetches.append((contig, start, end))
+            return self._inner.fetch(contig, start, end, *args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    with pysam.AlignmentFile(path) as raw:
+        expected = [NormalRNAEvidence.collect(s, raw, rc) for s in stubs]
+        batched = NormalRNAEvidence.collect_batch(stubs, _CountingBam(raw), rc)
+
+    assert batched == expected
+    assert [b.status for b in batched] == ["alt_observed", "ref_observed", "unresolved_contig"]
+    # Both nearby SNVs on contig 1 were fetched in one shared BAM window instead of two.
+    assert len(fetches) == 1

@@ -32,6 +32,7 @@ Fragment = tuple[str, str]
 Segment = tuple[str, str, int]
 Region = tuple[str, int, int]
 _SCHEMA = "isovar.rna_library.v1"
+_TEMPLATE_CHUNK_SIZE = 4096
 
 
 def _file_state(path: Path) -> tuple[int, int, int, int, int]:
@@ -419,13 +420,87 @@ class RnaLibraryIndex(Mapping[Segment, list[pysam.AlignedSegment]]):
                     (reference, reference, end, start))
             yield db
 
+    def segments(
+        self,
+        identities: Iterable[Segment],
+        *,
+        eligible_only: bool = True,
+    ) -> dict[Segment, list[pysam.AlignedSegment]]:
+        """Retrieve multiple distinct segments in one offset-ordered sequential BAM pass (#1027)."""
+        requested = list(dict.fromkeys(identities))
+        if not requested:
+            return {}
+        self.validate()
+        restriction = "AND r.excluded=0" if eligible_only else ""
+        grouped: dict[Segment, list[tuple[bool, bytes, int, pysam.AlignedSegment]]] = defaultdict(list)
+        with closing(_connect(self.database, readonly=True)) as db:
+            db.execute(
+                "CREATE TEMP TABLE wanted_segments (rg TEXT, name TEXT, segment INTEGER, "
+                "PRIMARY KEY (rg, name, segment)) WITHOUT ROWID"
+            )
+            db.executemany("INSERT OR IGNORE INTO wanted_segments VALUES (?, ?, ?)", requested)
+            for rg, name, segment, rid, offset in db.execute(
+                "SELECT r.rg, r.name, r.segment, r.rid, r.offset "
+                "FROM records r JOIN wanted_segments USING (rg, name, segment) "
+                "WHERE r.duplicate_of IS NULL " + restriction + " "
+                "ORDER BY r.offset"
+            ):
+                grouped[(rg, name, segment)].append(
+                    (rid is not None, rid or b"", offset, _read_at(self.reader, offset))
+                )
+        self.validate()
+        result: dict[Segment, list[pysam.AlignedSegment]] = {}
+        for identity in requested:
+            items = grouped.get(identity)
+            if items:
+                if len(items) > 1:
+                    items.sort(key=lambda item: item[:3])
+                result[identity] = [item[3] for item in items]
+        return result
+
     def templates(self, regions: Sequence[Region] | None = None, *, eligible_only: bool = True
                   ) -> Iterator[list[pysam.AlignedSegment]]:
-        """Yield complete selected templates in stable (read-group, query-name) order."""
+        """Yield complete selected templates in stable (read-group, query-name) order.
+
+        Reads each bounded chunk in ascending BAM virtual-offset order so BGZF
+        decompression streams sequentially instead of seeking randomly per template (#1027).
+        """
         self.validate()
+        restriction = "AND r.excluded=0" if eligible_only else ""
         with self._template_selection(regions, eligible_only) as selected:
-            for fragment in selected.execute("SELECT rg, name FROM selected ORDER BY rg, name"):
-                yield [read for records in self.template(fragment, eligible_only=eligible_only).values() for read in records]
+            selected.execute(
+                "CREATE TEMP TABLE chunk (rg TEXT, name TEXT, "
+                "PRIMARY KEY (rg, name)) WITHOUT ROWID"
+            )
+            frag_cursor = selected.execute("SELECT rg, name FROM selected ORDER BY rg, name")
+            while True:
+                batch = frag_cursor.fetchmany(_TEMPLATE_CHUNK_SIZE)
+                if not batch:
+                    break
+                self.validate()
+                selected.execute("DELETE FROM chunk")
+                selected.executemany("INSERT INTO chunk VALUES (?, ?)", batch)
+                by_fragment: dict[
+                    Fragment, list[tuple[int, bool, bytes, int, pysam.AlignedSegment]]
+                ] = defaultdict(list)
+                for rg, name, segment, rid, offset in selected.execute(
+                    "SELECT r.rg, r.name, r.segment, r.rid, r.offset "
+                    "FROM records r JOIN chunk USING (rg, name) "
+                    "WHERE r.duplicate_of IS NULL " + restriction + " "
+                    "ORDER BY r.offset"
+                ):
+                    by_fragment[(rg, name)].append(
+                        (segment, rid is not None, rid or b"", offset, _read_at(self.reader, offset))
+                    )
+                self.validate()
+                for fragment in batch:
+                    items = by_fragment.pop(fragment, None)
+                    if not items:
+                        yield []
+                    else:
+                        if len(items) > 1:
+                            items.sort(key=lambda item: item[:4])
+                        yield [item[4] for item in items]
 
     def records_for_templates(self, fragments: Iterable[Fragment] = (), regions: Sequence[Region] = ()
                               ) -> Iterator[pysam.AlignedSegment]:

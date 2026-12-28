@@ -676,9 +676,17 @@ def rescue_oea_at_loci(
     flank: int = 500,
     on_scan=None,
     reference_filename: str | os.PathLike | None = None,
+    preloaded_reads: Sequence[pysam.AlignedSegment] | None = None,
+    covered_windows: Mapping[str, Sequence[tuple[int, int]]] | None = None,
     **kwargs: Any,
 ) -> UnmappedRescueReport:
-    """Tier 1 convenience helper: fetch local windows around anchored ``targets`` and rescue OEA mates."""
+    """Tier 1 convenience helper: fetch local windows around anchored ``targets`` and rescue OEA mates.
+
+    When ``preloaded_reads`` and ``covered_windows`` are supplied from an
+    already-completed unfiltered breakpoint search, windows completely covered
+    by ``covered_windows`` reuse ``preloaded_reads`` directly without duplicate
+    BAM fetches or double scan accounting (#1027).
+    """
     target_tuple = tuple(targets)
     anchored = [t for t in target_tuple if t.contig is not None and t.breakpoint is not None]
     if not anchored:
@@ -718,6 +726,19 @@ def rescue_oea_at_loci(
             if win in seen_windows or lo >= hi:
                 continue
             seen_windows.add(win)
+            contig_covered = covered_windows.get(contig, ()) if covered_windows else ()
+            if preloaded_reads is not None and any(
+                c_start <= lo and hi <= c_end for c_start, c_end in contig_covered
+            ):
+                for read in preloaded_reads:
+                    if (
+                        read.reference_name == contig
+                        and lo <= read.reference_start < hi
+                        and read.is_unmapped
+                        and not read.is_qcfail
+                    ):
+                        local_reads.append(read)
+                continue
             for read in bam.fetch(contig, lo, hi):
                 if on_scan is not None:
                     on_scan()
@@ -906,6 +927,212 @@ def rescue_unmapped_tail(
             competitive_host_verification_performed=has_competitors,
             library_counts=library_counts,
         )
+    finally:
+        if opened_locally:
+            bam.close()
+
+
+def rescue_unmapped_tail_by_group(
+    alignment_file,
+    target_groups: Mapping[Any, Sequence[RescueTarget]],
+    *,
+    k: int = DEFAULT_BAIT_K,
+    max_error_rate: float = DEFAULT_MAX_ERROR_RATE,
+    min_aligned_bases: int = DEFAULT_MIN_ALIGNED_BASES,
+    min_base_quality: int = DEFAULT_MIN_BASE_QUALITY,
+    min_competitive_margin: int = DEFAULT_MIN_COMPETITIVE_MARGIN,
+    competitor_sequences: Sequence[str] = (),
+    extra_adapters: Sequence[str] = (),
+    library_counts: VariantLibraryCounts | None = None,
+    reference_filename: str | os.PathLike | None = None,
+    max_unmapped_records: int | None = None,
+    on_scan=None,
+) -> tuple[dict[Any, UnmappedRescueReport], int]:
+    """Stream ``bam.fetch('*')`` once across multiple independent target groups (#1027).
+
+    Builds one unified :class:`RescueBaitIndex` across all groups so unplaced
+    reads are scanned once, while running competitive target verification
+    independently per group so distinct SV nominations never steal reads from
+    each other.
+
+    Returns
+    -------
+    tuple[dict[Any, UnmappedRescueReport], int]
+        Per-group :class:`UnmappedRescueReport` mapping and total raw records
+        iterated from the unmapped tail (for exact per-event scan-budget
+        accounting).
+    """
+    groups = {key: tuple(t_list) for key, t_list in target_groups.items() if t_list}
+    if not groups:
+        return {}, 0
+
+    has_competitors_by_group = {
+        key: bool(competitor_sequences) or any(t.competitor_sequences for t in targets)
+        for key, targets in groups.items()
+    }
+    opened_locally = isinstance(alignment_file, (str, os.PathLike))
+    bam = (
+        open_alignment_file(os.fspath(alignment_file), reference_filename=reference_filename)
+        if opened_locally
+        else alignment_file
+    )
+    try:
+        available, unavail_reason = _check_unmapped_tail_availability(bam, library_counts)
+        if not available:
+            return (
+                {
+                    key: UnmappedRescueReport(
+                        status="unassessed",
+                        reason=unavail_reason,
+                        unmapped_records_unavailable=True,
+                        tier="unmapped_tail",
+                        targets_indexed=len(targets),
+                        unmapped_records_scanned=0,
+                        prefilter_hits=0,
+                        rescued_reads=(),
+                        rejected_counts={},
+                        competitive_host_verification_performed=has_competitors_by_group[key],
+                        library_counts=library_counts,
+                    )
+                    for key, targets in groups.items()
+                },
+                0,
+            )
+
+        flat_targets: list[RescueTarget] = []
+        group_for_idx: list[Any] = []
+        for key, targets in groups.items():
+            for target in targets:
+                flat_targets.append(target)
+                group_for_idx.append(key)
+
+        index = RescueBaitIndex(flat_targets, k=k)
+        rejected_by_group: dict[Any, Counter[str]] = {key: Counter() for key in groups}
+        rescued_by_group: dict[Any, list[RescuedRead]] = {key: [] for key in groups}
+        seen_by_group: dict[Any, set[tuple[str, str, int]]] = {key: set() for key in groups}
+        hits_by_group: dict[Any, int] = {key: 0 for key in groups}
+
+        total_iterated = 0
+        scanned = 0
+
+        if bam.has_index():
+            iterator = bam.fetch("*")
+        else:
+            iterator = (
+                r
+                for r in bam.fetch(until_eof=True)
+                if r.is_unmapped and r.reference_id < 0
+            )
+
+        for read in iterator:
+            total_iterated += 1
+            if on_scan is not None:
+                on_scan()
+            if not read.is_unmapped or read.is_qcfail:
+                continue
+            scanned += 1
+            if max_unmapped_records is not None and scanned > max_unmapped_records:
+                for key in groups:
+                    rejected_by_group[key]["scan_limit_reached"] += 1
+                break
+            seq, quals = _read_sequence_and_qualities(read)
+            if seq is None:
+                for key in groups:
+                    rejected_by_group[key]["missing_sequence"] += 1
+                continue
+            cand_idxs = index.candidate_target_indices(seq)
+            if not cand_idxs:
+                continue
+            hit_groups: dict[Any, list[RescueTarget]] = {}
+            for idx in cand_idxs:
+                gkey = group_for_idx[idx]
+                hit_groups.setdefault(gkey, []).append(flat_targets[idx])
+            seg_id = segment_identity(read)
+            active_groups: list[Any] = []
+            for gkey in hit_groups:
+                hits_by_group[gkey] += 1
+                if seg_id not in seen_by_group[gkey]:
+                    active_groups.append(gkey)
+            if not active_groups:
+                continue
+            screened, trim_l, trim_r, screen_reason = screen_unmapped_read(
+                seq,
+                quals,
+                min_base_quality=min_base_quality,
+                min_length=min_aligned_bases,
+                extra_adapters=extra_adapters,
+            )
+            if screened is None:
+                for gkey in active_groups:
+                    rejected_by_group[gkey][screen_reason or "screened_out"] += 1
+                continue
+            for gkey in active_groups:
+                verified, reject_reason = _verify_and_pick_target(
+                    screened,
+                    hit_groups[gkey],
+                    max_error_rate=max_error_rate,
+                    min_aligned_bases=min_aligned_bases,
+                    global_competitors=competitor_sequences,
+                    min_competitive_margin=min_competitive_margin,
+                )
+                if verified is None:
+                    rejected_by_group[gkey][reject_reason or "rejected"] += 1
+                    continue
+                target, strand, t_start, t_end, dist, comp_dist, span_mode = verified
+                seen_by_group[gkey].add(seg_id)
+                rescued_by_group[gkey].append(
+                    RescuedRead(
+                        segment_identity=seg_id,
+                        fragment_id=seg_id[:2],
+                        origin="unmapped_tail_rescue",
+                        target_id=target.target_id,
+                        target_kind=target.kind,
+                        target_start=t_start,
+                        target_end=t_end,
+                        strand=strand,
+                        edit_distance=dist,
+                        aligned_bases=t_end - t_start,
+                        competitor_best_distance=comp_dist,
+                        span_mode=span_mode,
+                        screened_sequence=screened,
+                        original_length=len(seq),
+                        trimmed_left=trim_l,
+                        trimmed_right=trim_r,
+                        sam_flag=int(read.flag),
+                    )
+                )
+
+        reports: dict[Any, UnmappedRescueReport] = {}
+        for key, targets in groups.items():
+            if scanned == 0:
+                reports[key] = UnmappedRescueReport(
+                    status="unassessed",
+                    reason="unmapped_records_unavailable",
+                    unmapped_records_unavailable=True,
+                    tier="unmapped_tail",
+                    targets_indexed=len(targets),
+                    unmapped_records_scanned=0,
+                    prefilter_hits=0,
+                    rescued_reads=(),
+                    rejected_counts=dict(rejected_by_group[key]),
+                    competitive_host_verification_performed=has_competitors_by_group[key],
+                    library_counts=library_counts,
+                )
+            else:
+                reports[key] = UnmappedRescueReport(
+                    status="assessed",
+                    reason=None,
+                    unmapped_records_unavailable=False,
+                    tier="unmapped_tail",
+                    targets_indexed=len(targets),
+                    unmapped_records_scanned=scanned,
+                    prefilter_hits=hits_by_group[key],
+                    rescued_reads=tuple(rescued_by_group[key]),
+                    rejected_counts=dict(rejected_by_group[key]),
+                    competitive_host_verification_performed=has_competitors_by_group[key],
+                    library_counts=library_counts,
+                )
+        return reports, total_iterated
     finally:
         if opened_locally:
             bam.close()

@@ -62,12 +62,13 @@ from .rescue_paths import (
 )
 from .sv_rna import reconstruct_sv_rna
 from .sv_rna_collection import PooledIndexedAlignments, SVBudgetExceeded, SVSearchBudget
+from .rna_path_geometry import merge_intervals
 from .sv_rna_orf_export import export_sv_rna_orfs
 from .sv_rna_relations import EVENT_LINKED_RELATIONS, RETAINED_INTRON_RELATIONS
 from .sv_source_preparation import prepare_sv_source_record
 from .sv_sources import SVSourceRecord
 from .translation import SVReferenceContext, SVTranslation
-from .unmapped_rescue import RescueTarget
+from .unmapped_rescue import RescueTarget, UnmappedRescueReport, rescue_unmapped_tail_by_group
 from .variant_nomination import (
     VariantNomination,
     extract_vcf_record_ids as extract_vcf_record_ids,
@@ -391,6 +392,7 @@ def reconstruct_literal_sv_allele(
     rescue_unmapped_oea: bool = True,
     rescue_unmapped_tail: bool = False,
     local_evidence=None,
+    precomputed_tail_report: tuple[UnmappedRescueReport, int] | None = None,
 ):
     """Attempt local allele assembly (plus optional unmapped insertion rescue) for a bounded indel."""
     geometry = nomination.geometry
@@ -423,6 +425,7 @@ def reconstruct_literal_sv_allele(
                 ins_targets,
                 rescue_unmapped_oea=rescue_unmapped_oea,
                 rescue_unmapped_tail=rescue_unmapped_tail,
+                precomputed_tail_report=precomputed_tail_report,
             )
             if rescued_ins:
                 targets_by_id = {t.target_id: t for t in ins_targets}
@@ -563,6 +566,9 @@ def reconstruct_nomination(
     rescue_unmapped_oea=True,
     rescue_unmapped_tail=False,
     local_evidence=None,
+    prepared=None,
+    precomputed_literal_tail: tuple[UnmappedRescueReport, int] | None = None,
+    precomputed_junction_tail: tuple[UnmappedRescueReport, int] | None = None,
 ):
     """Run bounded local/breakpoint RNA reconstruction for one :class:`VariantNomination`.
 
@@ -601,6 +607,7 @@ def reconstruct_nomination(
             rescue_unmapped_oea=rescue_unmapped_oea,
             rescue_unmapped_tail=rescue_unmapped_tail,
             local_evidence=local_evidence,
+            precomputed_tail_report=precomputed_literal_tail,
         )
         if assembled is not None:
             return assembled
@@ -614,16 +621,17 @@ def reconstruct_nomination(
         max_query_bases=max_query_bases,
         timeout_seconds=timeout_seconds,
     )
-    prepared = prepare_sv_source_record(
-        record,
-        genome,
-        resolver,
-        annotation=annotation,
-        annotation_flank=annotation_flank,
-        region_flank=region_flank,
-        geometry=geometry,
-        include_hypotheses=False,
-    )
+    if prepared is None:
+        prepared = prepare_sv_source_record(
+            record,
+            genome,
+            resolver,
+            annotation=annotation,
+            annotation_flank=annotation_flank,
+            region_flank=region_flank,
+            geometry=geometry,
+            include_hypotheses=False,
+        )
 
     bam_resolver = build_bam_contig_resolver(alignment_file, genome)
     refs = adapt_prepared_references(prepared.references, bam_resolver, transcript_id_whitelist)
@@ -644,6 +652,8 @@ def reconstruct_nomination(
     sv_translations: list[SVTranslation] = []
     all_event_reads: OrderedDict[tuple, AlleleRead] = OrderedDict()
     sv_rescue_targets: list[RescueTarget] = []
+    covered_oea_windows: dict[str, list[tuple[int, int]]] = {}
+    cached_oea_reads: dict[Any, Any] = {}
 
     def unassessed(reason):
         logger.warning(
@@ -718,6 +728,27 @@ def reconstruct_nomination(
         except SVBudgetExceeded as error:
             return unassessed(error)
         results_by_view[view.view_id] = res
+        if rescue_unmapped_oea:
+            cs = budget.completed_search
+            if (
+                cs is not None
+                and cs.bam is alignment_file
+                and "record_limit" not in cs.audit.get("limitations", ())
+            ):
+                for row in cs.audit.get("region_queries", ()):
+                    if row.get("complete"):
+                        c_name = row["contig"]
+                        covered_oea_windows[c_name] = merge_intervals(
+                            covered_oea_windows.get(c_name, [])
+                            + [(int(row["start"]), int(row["end"]))]
+                        )
+                for r_key, r_obj in cs.records.items():
+                    if (
+                        r_obj.is_unmapped
+                        and not r_obj.is_qcfail
+                        and not (r_obj.is_paired and r_obj.mate_is_unmapped)
+                    ):
+                        cached_oea_reads.setdefault(r_key, r_obj)
         if rescue_unmapped_oea or rescue_unmapped_tail:
             sv_rescue_targets.extend(
                 sv_junction_rescue_targets(
@@ -773,6 +804,9 @@ def reconstruct_nomination(
                 rescue_unmapped_oea=rescue_unmapped_oea,
                 rescue_unmapped_tail=rescue_unmapped_tail,
                 budget=budget,
+                preloaded_oea_reads=list(cached_oea_reads.values()) if covered_oea_windows else None,
+                covered_oea_windows=covered_oea_windows if covered_oea_windows else None,
+                precomputed_tail_report=precomputed_junction_tail,
             )
         except SVBudgetExceeded as error:
             return unassessed(error)
@@ -942,7 +976,7 @@ def init_sv_nomination_worker(config) -> None:
 
 def reconstruct_sv_nomination_in_worker(task):
     """Run ``reconstruct_nomination`` for one nomination inside a persistent SV worker (#972)."""
-    orig_idx, nomination, local_ev = task
+    orig_idx, nomination, local_ev, precomputed_literal_tail, precomputed_junction_tail = task
     state = _SV_WORKER_STATE
     variant, read_evidence, protein_sequences, sv_rna_summary = reconstruct_nomination(
         nomination,
@@ -955,6 +989,8 @@ def reconstruct_sv_nomination_in_worker(task):
         sample_id=state["sample_id"],
         source=state["source"],
         local_evidence=local_ev,
+        precomputed_literal_tail=precomputed_literal_tail,
+        precomputed_junction_tail=precomputed_junction_tail,
         **state["sv_options"],
     )
     reused_local = local_ev is not None and read_evidence is local_ev
@@ -965,6 +1001,112 @@ def reconstruct_sv_nomination_in_worker(task):
         protein_sequences,
         sv_rna_summary,
         reused_local,
+    )
+
+
+def precompute_shared_unmapped_tail_rescue(
+    nominations: Sequence[VariantNomination],
+    alignment_file,
+    *,
+    genome,
+    resolver: ContigResolver,
+    transcript_id_whitelist=None,
+    sv_options: dict[str, Any],
+) -> tuple[dict[tuple[int, str], tuple[UnmappedRescueReport, int]], dict[int, Any]]:
+    """Scan ``bam.fetch('*')`` once across all nominations before per-event SV reconstruction (#1027)."""
+    from .sample_manifest import PooledAlignmentFiles
+
+    if len(nominations) <= 1 or isinstance(alignment_file, PooledAlignmentFiles):
+        return {}, {}
+
+    bam_resolver = build_bam_contig_resolver(alignment_file, genome)
+    annotation = annotation_label(genome)
+    annotation_flank = sv_options.get("annotation_flank", SV_ANNOTATION_FLANK)
+    region_flank = sv_options.get("region_flank", SV_BREAKPOINT_WINDOW)
+    target_groups: dict[tuple[int, str], list[RescueTarget]] = {}
+    prepared_by_idx: dict[int, Any] = {}
+
+    for idx, nomination in enumerate(nominations):
+        record = nomination.structural_record
+        geometry = nomination.geometry
+        if record is None or geometry is None:
+            continue
+        literal_variant = nomination.resolve_local_variant(genome, resolver)
+        if (
+            literal_variant is not None
+            and geometry.literal_insertion_sequence
+            and bam_resolver is not None
+        ):
+            bam_c = resolve_bam_contig(literal_variant.contig, bam_resolver) or literal_variant.contig
+            ins_targets = insertion_rescue_targets(
+                literal_variant,
+                geometry.literal_insertion_sequence,
+                record_id=nomination.record_id,
+                bam_contig=bam_c,
+                transcript_id_whitelist=transcript_id_whitelist,
+            )
+            if ins_targets:
+                target_groups[(idx, "literal")] = ins_targets
+
+        prepared = prepare_sv_source_record(
+            record,
+            genome,
+            resolver,
+            annotation=annotation,
+            annotation_flank=annotation_flank,
+            region_flank=region_flank,
+            geometry=geometry,
+            include_hypotheses=False,
+        )
+        prepared_by_idx[idx] = prepared
+        refs = adapt_prepared_references(prepared.references, bam_resolver, transcript_id_whitelist)
+        junc_targets: list[RescueTarget] = []
+        for view in prepared.views:
+            if view.donor is not None:
+                donor_c = resolve_bam_contig(view.donor.contig, bam_resolver)
+                if donor_c is None:
+                    continue
+                donor = FusionBreakpoint(donor_c, view.donor.position, view.donor.strand)
+            else:
+                donor = None
+            if view.acceptor is not None:
+                acc_c = resolve_bam_contig(view.acceptor.contig, bam_resolver)
+                if acc_c is None:
+                    continue
+                acceptor = FusionBreakpoint(acc_c, view.acceptor.position, view.acceptor.strand)
+            else:
+                acceptor = None
+            if donor is None and acceptor is None:
+                continue
+            junc_targets.extend(
+                sv_junction_rescue_targets(
+                    record_id=record.record_id,
+                    view_id=view.view_id,
+                    donor=donor,
+                    acceptor=acceptor,
+                    refs=refs,
+                )
+            )
+        if junc_targets:
+            target_groups[(idx, "junction")] = junc_targets
+
+    if not target_groups:
+        return {}, prepared_by_idx
+
+    has_literal_targets = any(kind == "literal" for _idx, kind in target_groups)
+    max_scan = None if has_literal_targets else sv_options.get("max_scanned_records", SV_MAX_SCANNED_RECORDS)
+    try:
+        reports_by_group, total_iterated = rescue_unmapped_tail_by_group(
+            alignment_file,
+            target_groups,
+            max_unmapped_records=max_scan,
+        )
+    except Exception as error:
+        logger.debug("Shared Tier 2 unmapped-tail rescue pre-pass skipped: %s", error)
+        return {}, prepared_by_idx
+    return (
+        {key: (report, total_iterated) for key, report in reports_by_group.items()},
+        prepared_by_idx,
     )
 
 
@@ -1002,6 +1144,18 @@ def iter_nomination_reconstructions(
     )
     opts = dict(sv_options or {})
     local_map = local_evidence or {}
+    resolver = ContigResolver(genome.contigs(), reference_name=genome.reference_name)
+    precomputed_tail: dict[tuple[int, str], tuple[UnmappedRescueReport, int]] = {}
+    prepared_by_idx: dict[int, Any] = {}
+    if opts.get("rescue_unmapped_tail", False) and len(nominations) > 1:
+        precomputed_tail, prepared_by_idx = precompute_shared_unmapped_tail_rescue(
+            nominations,
+            alignment_file,
+            genome=genome,
+            resolver=resolver,
+            transcript_id_whitelist=transcript_id_whitelist,
+            sv_options=opts,
+        )
 
     worker_spec = (
         alignment_spec
@@ -1046,7 +1200,13 @@ def iter_nomination_reconstructions(
                 opts,
             )
             tasks = [
-                (idx, nomination, local_map.get(nomination.local_variant))
+                (
+                    idx,
+                    nomination,
+                    local_map.get(nomination.local_variant),
+                    precomputed_tail.get((idx, "literal")),
+                    precomputed_tail.get((idx, "junction")),
+                )
                 for idx, nomination in enumerate(nominations)
             ]
             try:
@@ -1089,8 +1249,7 @@ def iter_nomination_reconstructions(
                     yield nomination, variant, read_evidence, protein_sequences, sv_rna_summary, creator
                 return
 
-    resolver = ContigResolver(genome.contigs(), reference_name=genome.reference_name)
-    for nomination in nominations:
+    for idx, nomination in enumerate(nominations):
         variant, read_evidence, protein_sequences, sv_rna_summary = reconstruct_nomination(
             nomination,
             alignment_file,
@@ -1102,6 +1261,9 @@ def iter_nomination_reconstructions(
             sample_id=sample_id,
             source=source,
             local_evidence=local_map.get(nomination.local_variant),
+            prepared=prepared_by_idx.get(idx),
+            precomputed_literal_tail=precomputed_tail.get((idx, "literal")),
+            precomputed_junction_tail=precomputed_tail.get((idx, "junction")),
             **opts,
         )
         yield nomination, variant, read_evidence, protein_sequences, sv_rna_summary, creator

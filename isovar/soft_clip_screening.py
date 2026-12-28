@@ -32,7 +32,10 @@ from functools import lru_cache
 from typing import Any, Sequence
 
 from .adapter_profile_inference import BUILTIN_ADAPTER_CATALOGUE
-from .default_parameters import SOFT_CLIP_POLICIES as SOFT_CLIP_POLICIES
+from .default_parameters import (
+    SOFT_CLIP_POLICIES as SOFT_CLIP_POLICIES,
+    SOFT_CLIP_POLICY,
+)
 from .dna import reverse_complement_dna
 from .variant_helpers import (
     NoExonicReferenceBases,
@@ -65,6 +68,56 @@ def _builtin_adapter_sequences() -> tuple[str, ...]:
     return tuple(seen)
 
 
+def resolve_soft_clip_policy(
+    soft_clip_policy: str | None = None,
+    use_soft_clipped_bases: bool | None = None,
+    *,
+    default: str = SOFT_CLIP_POLICY,
+) -> tuple[str, bool]:
+    """Resolve ``(soft_clip_policy, use_soft_clipped_bases)`` from explicit options.
+
+    Parameters
+    ----------
+    soft_clip_policy : str or None, optional
+        Explicit policy (``"screened"``, ``"drop"``, or ``"keep"``).
+    use_soft_clipped_bases : bool or None, optional
+        Legacy boolean shorthand (``True`` -> ``"keep"``, ``False`` -> ``"drop"``).
+    default : str, optional
+        Policy used when both arguments are ``None``.
+
+    Returns
+    -------
+    tuple[str, bool]
+        Resolved ``(policy, retain_raw_soft_clips)``.
+    """
+    if default not in SOFT_CLIP_POLICIES:
+        raise ValueError(
+            f"Unsupported default soft_clip_policy {default!r}; expected one of {SOFT_CLIP_POLICIES}"
+        )
+    if soft_clip_policy is None:
+        if use_soft_clipped_bases is None:
+            policy = default
+        elif use_soft_clipped_bases:
+            policy = "keep"
+        else:
+            policy = "drop"
+    else:
+        if soft_clip_policy not in SOFT_CLIP_POLICIES:
+            raise ValueError(
+                f"Unsupported soft_clip_policy {soft_clip_policy!r}; expected one of {SOFT_CLIP_POLICIES}"
+            )
+        policy = soft_clip_policy
+        if policy == "keep" and use_soft_clipped_bases is False:
+            raise ValueError(
+                "Cannot combine use_soft_clipped_bases=False with soft_clip_policy='keep'"
+            )
+        if policy != "keep" and use_soft_clipped_bases is True:
+            raise ValueError(
+                f"Cannot combine use_soft_clipped_bases=True with soft_clip_policy={policy!r}"
+            )
+    return policy, (policy == "keep")
+
+
 def normalize_adapter_sequences(extra_adapters: Sequence[str] = ()) -> tuple[str, ...]:
     """Return deduplicated uppercase forward + RC adapter sequences including built-in catalogue."""
     base = _builtin_adapter_sequences()
@@ -79,9 +132,6 @@ def normalize_adapter_sequences(extra_adapters: Sequence[str] = ()) -> tuple[str
     return tuple(seen)
 
 
-_normalize_adapter_sequences = normalize_adapter_sequences
-
-
 def is_low_complexity_homopolymer(seq: str) -> bool:
     """Return True if ``seq`` is empty or >= 85% a single homopolymer nucleotide."""
     if not seq:
@@ -91,9 +141,6 @@ def is_low_complexity_homopolymer(seq: str) -> bool:
         if max_count / len(seq) >= MAX_HOMOPOLYMER_FRACTION:
             return True
     return False
-
-
-_is_low_complexity_homopolymer = is_low_complexity_homopolymer
 
 
 def poly_a_tail_length(edge: str, base: str = "A") -> int:
@@ -136,9 +183,6 @@ def trim_poly_at_tail(clip: str, *, side: str) -> tuple[int, int]:
     edge = clip if side == "left" else clip[::-1]
     best = max(poly_a_tail_length(edge), poly_a_tail_length(edge, "T"))
     return (best, n) if side == "left" else (0, n - best)
-
-
-_trim_poly_at_tail = trim_poly_at_tail
 
 
 def trim_adapter_from_clip(
@@ -257,9 +301,6 @@ def trim_adapter_from_clip(
     return cut, n
 
 
-_trim_adapter_from_clip = trim_adapter_from_clip
-
-
 def screen_terminal_soft_clip(
     sequence: str,
     base_qualities: Sequence[int | None] | None,
@@ -318,16 +359,16 @@ def screen_terminal_soft_clip(
 
     # 2. Strip outer poly-A / poly-T tail.
     clip_seq = sequence[lo:hi].upper()
-    p_lo, p_hi = _trim_poly_at_tail(clip_seq, side=side)
+    p_lo, p_hi = trim_poly_at_tail(clip_seq, side=side)
     lo += p_lo
     hi = lo + (p_hi - p_lo)
     if hi <= lo:
         return anchor, anchor
 
     # 3. Strip known library adapters/primers from the outer edge.
-    adapters = _normalize_adapter_sequences(extra_adapters)
+    adapters = normalize_adapter_sequences(extra_adapters)
     clip_seq = sequence[lo:hi].upper()
-    a_lo, a_hi = _trim_adapter_from_clip(clip_seq, side=side, adapters=adapters)
+    a_lo, a_hi = trim_adapter_from_clip(clip_seq, side=side, adapters=adapters)
     lo += a_lo
     hi = lo + (a_hi - a_lo)
     if hi <= lo:
@@ -335,7 +376,7 @@ def screen_terminal_soft_clip(
 
     # 4. Re-check poly-A/T (e.g., poly-A sitting right before a 3' adapter!).
     clip_seq = sequence[lo:hi].upper()
-    p_lo, p_hi = _trim_poly_at_tail(clip_seq, side=side)
+    p_lo, p_hi = trim_poly_at_tail(clip_seq, side=side)
     lo += p_lo
     hi = lo + (p_hi - p_lo)
     if hi <= lo:
@@ -343,7 +384,7 @@ def screen_terminal_soft_clip(
 
     # 5. Reject if any remaining N sits adjacent to the anchor or remaining clip is homopolymer.
     clip_seq = sequence[lo:hi].upper()
-    if "N" in clip_seq or _is_low_complexity_homopolymer(clip_seq):
+    if "N" in clip_seq or is_low_complexity_homopolymer(clip_seq):
         return anchor, anchor
 
     return lo, hi

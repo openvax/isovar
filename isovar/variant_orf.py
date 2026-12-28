@@ -111,7 +111,10 @@ class VariantORF(ValueObject):
             reference_suffix,
             n_trimmed_from_reference)
 
-        has_alignment = any(read.reference_blocks for read in variant_sequence.reads)
+        read_iter = getattr(variant_sequence, "_read_support", None)
+        if read_iter is None:
+            read_iter = variant_sequence.reads
+        has_alignment = any(read.reference_blocks for read in read_iter)
         if has_alignment:
             aligned = aligned_reference_prefix(variant_sequence, reference_context)
             if aligned is None:

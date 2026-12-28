@@ -735,3 +735,66 @@ def test_unmapped_junction_support_does_not_imply_a_coding_anchor(tmp_path, monk
     assert result.num_alt_reads == 1
     assert result.top_protein_sequence is None
     assert not result.passes_all_filters
+
+
+def test_shared_unmapped_tail_rescue_scans_star_once_across_multiple_svs(tmp_path, monkeypatch):
+    """#1027: rescue_unmapped_tail=True scans bam.fetch('*') once across M SVs with independent per-SV rescue."""
+    from tests.test_sv_integration import (
+        DONOR_DNA, ACCEPTOR_DNA, EXPECTED_CHIMERIC_AA, _make_fake_genome,
+    )
+
+    genome = _make_fake_genome()
+    monkeypatch.setattr(StructuralVariant, "effects", lambda self: [])
+
+    # Two distinct SV nominations sharing the same BAM (a BND fusion + a second BND on the same loci
+    # with distinct record IDs so both build junction rescue targets and must NOT steal reads from each other).
+    sv_vcf = tmp_path / "two_svs.vcf"
+    sv_vcf.write_text(
+        "##fileformat=VCFv4.2\n"
+        "##reference=GRCh38\n"
+        '##INFO=<ID=SVTYPE,Number=1,Type=String,Description="SV type">\n'
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        "1\t1030\tBND_A\tT\tT[2:2001[\t.\tPASS\tSVTYPE=BND\n"
+        "1\t1030\tBND_B\tT\tT[2:2001[\t.\tPASS\tSVTYPE=BND\n",
+        encoding="utf-8",
+    )
+    seq = DONOR_DNA + ACCEPTOR_DNA
+
+    def records(header):
+        return [
+            _tail_unmapped(header, "tail_1", seq, flag=4),
+            _tail_unmapped(header, "tail_2", reverse_complement_dna(seq), flag=4),
+        ]
+
+    bam_path = _write_bam_from_segments(tmp_path, "two_sv_tail", ["1", "2"], records)
+    star_fetches = 0
+
+    class _CountingBam:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def fetch(self, contig=None, *args, **kwargs):
+            nonlocal star_fetches
+            if contig == "*":
+                star_fetches += 1
+            return self._inner.fetch(contig, *args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    with pysam.AlignmentFile(str(bam_path), "rb") as raw:
+        counting = _CountingBam(raw)
+        results = run_isovar(
+            variants=(),
+            alignment_file=counting,
+            sv_variants=str(sv_vcf),
+            sv_genome=genome,
+            nc_orf_catalog=None,
+            sv_options={"rescue_unmapped_oea": False, "rescue_unmapped_tail": True},
+        )
+    assert len(results) == 2
+    assert star_fetches == 1
+    for res in results:
+        assert res.num_alt_fragments == 2
+        assert res.top_protein_sequence is not None
+        assert res.top_protein_sequence.amino_acids == EXPECTED_CHIMERIC_AA

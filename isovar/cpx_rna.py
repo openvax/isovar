@@ -1,8 +1,10 @@
 """Observed RNA paths anchored by retained exons or oriented DNA ends."""
 
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict
 from functools import partial
 from hashlib import sha256
+import json
+import os
 
 import pysam
 from pyensembl import EnsemblRelease, Transcript
@@ -29,24 +31,42 @@ from .sv_rna_event import OrientedAdjacency
 
 
 # Reuse completed local lookups without retaining a transcriptome or writing
-# another index. Entries contain raw records, so each model still gets its
-# own version preference.
-recent_fasta = deque(maxlen=2)
+# another index. Key by (path, fingerprint) tuple so cDNA and protein FASTAs
+# occupy separate LRU slots instead of evicting one another (#1027). Entries
+# contain raw records, so each model still gets its own version preference.
+recent_fasta: OrderedDict = OrderedDict()
 MAX_PREFETCH_IDS = 2048
+_MAX_FASTA_CACHE_GROUPS = 8
+_MAX_FASTA_CACHE_BYTES = 8_000_000
 
 
 def selected_fasta_records(paths, transcript_ids, budget, prefetch_transcript_ids=()):
     """Stream installed FASTAs once for a group of Ensembl IDs."""
     wanted = {split_versioned_id(tid)[0] for tid in transcript_ids}
-    sources = [(path, file_fingerprint(path)) for path in paths]
-    for files, covered, records, latest in tuple(recent_fasta):
-        if files == sources and wanted <= covered:
-            return records, latest
+    sources = tuple(
+        (os.fspath(path), json.dumps(file_fingerprint(path), sort_keys=True))
+        for path in paths
+    )
+    cached = recent_fasta.get(sources)
+    if cached is not None:
+        cached_covered, cached_records, cached_latest, cached_bytes = cached
+        if wanted <= cached_covered:
+            recent_fasta.move_to_end(sources)
+            return cached_records, cached_latest
+        to_scan = set(wanted) - cached_covered
+    else:
+        cached_covered = set()
+        cached_records = {}
+        cached_latest = {}
+        cached_bytes = 0
+        to_scan = set(wanted)
     for tid in prefetch_transcript_ids:
         budget.check()
-        wanted.add(split_versioned_id(tid)[0])
-        if len(wanted) >= MAX_PREFETCH_IDS:
-            break
+        bare = split_versioned_id(tid)[0]
+        if bare not in cached_covered:
+            to_scan.add(bare)
+            if len(to_scan) >= MAX_PREFETCH_IDS:
+                break
     records, latest = {}, {}
     conflicts = set()
     for path in paths:
@@ -61,7 +81,7 @@ def selected_fasta_records(paths, transcript_ids, budget, prefetch_transcript_id
                 if "|" in name and parse_gencode_fasta_id(name) is not None:
                     name = name.partition("|")[0]
                 bare, version = split_versioned_id(name)
-                if bare not in wanted:
+                if bare not in to_scan:
                     continue
                 sequence = record.sequence
                 if not sequence:
@@ -71,7 +91,10 @@ def selected_fasta_records(paths, transcript_ids, budget, prefetch_transcript_id
                 if version is not None and (bare not in latest or version > latest[bare][0]):
                     latest[bare] = (version, name)
     budget.check()
-    if sources != [(path, file_fingerprint(path)) for path in paths]:
+    if sources != tuple(
+        (os.fspath(path), json.dumps(file_fingerprint(path), sort_keys=True))
+        for path in paths
+    ):
         raise ValueError("Reference FASTA changed during comparison")
     # Never resolve a conflicting ID by file order or let a prefetched
     # conflict prevent comparison of unrelated models.
@@ -79,8 +102,21 @@ def selected_fasta_records(paths, transcript_ids, budget, prefetch_transcript_id
         records = {k: v for k, v in records.items() if split_versioned_id(k)[0] not in conflicts}
         for bare in conflicts:
             latest.pop(bare, None)
-    if len(wanted) <= MAX_PREFETCH_IDS and sum(map(len, records.values())) <= 8_000_000:
-        recent_fasta.append((sources, wanted, records, latest))
+    new_bytes = sum(map(len, records.values()))
+    if cached is not None:
+        merged_covered = cached_covered | to_scan
+        merged_records = {**cached_records, **records}
+        merged_latest = {**cached_latest, **latest}
+        merged_bytes = cached_bytes + new_bytes
+        if len(merged_covered) <= MAX_PREFETCH_IDS and merged_bytes <= _MAX_FASTA_CACHE_BYTES:
+            recent_fasta[sources] = (merged_covered, merged_records, merged_latest, merged_bytes)
+            recent_fasta.move_to_end(sources)
+        return merged_records, merged_latest
+    if len(to_scan) <= MAX_PREFETCH_IDS and new_bytes <= _MAX_FASTA_CACHE_BYTES:
+        recent_fasta[sources] = (to_scan, records, latest, new_bytes)
+        recent_fasta.move_to_end(sources)
+        while len(recent_fasta) > _MAX_FASTA_CACHE_GROUPS:
+            recent_fasta.popitem(last=False)
     return records, latest
 
 
