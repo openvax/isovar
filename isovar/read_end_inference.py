@@ -13,6 +13,7 @@ from typing import Callable, Literal, NamedTuple, Sequence
 
 import pysam
 
+from .default_parameters import MAX_POLY_A_ERROR_RATE, MIN_POLY_A_LENGTH
 from .dna import reverse_complement_dna
 from .read_end_profiles import (  # Compatibility imports for existing callers.
     UNKNOWN_PROFILE,
@@ -27,7 +28,7 @@ from .read_sequence_origin import (
     OriginState,
     genomic_query_evidence_from_alignment,
 )
-from .soft_clip_screening import homopolymer_tail_match
+from .soft_clip_screening import FULL_READ_POLY_A_MIN_LLR_BITS, homopolymer_tail_match
 
 
 class ReadEndAnnotation(NamedTuple):
@@ -236,9 +237,15 @@ def adapter_matches(sequence: str, adapter: Adapter, window: int) -> tuple[ReadE
 
 def poly_a_matches(sequence: str, profile: ReadEndProfile, start: int = 0,
                    end: int | None = None) -> tuple[ReadEndAnnotation, ...]:
-    """Infer locally supported A/T runs using the shared homopolymer tail scanner."""
+    """Infer locally supported A/T runs using the shared LLR + X-drop scanner."""
     end = len(sequence) if end is None else end
     matches = []
+    cal = profile.calibration
+    use_calibrated_llr = (
+        cal is not None
+        and profile.min_poly_a_length == MIN_POLY_A_LENGTH
+        and profile.max_poly_a_error_rate == MAX_POLY_A_ERROR_RATE
+    )
     for side in ("left", "right"):
         part = (
             sequence[start:min(end, start + profile.end_window)]
@@ -246,13 +253,26 @@ def poly_a_matches(sequence: str, profile: ReadEndProfile, start: int = 0,
             else sequence[max(start, end - profile.end_window):end][::-1]
         )
         for base in "AT":
-            length, errors = homopolymer_tail_match(
-                part,
-                base,
-                min_length=profile.min_poly_a_length,
-                max_error_rate=profile.max_poly_a_error_rate,
-                mismatch_penalty=4,
-            )
+            if use_calibrated_llr and cal is not None:
+                length, errors = homopolymer_tail_match(
+                    part,
+                    base,
+                    error_rate=cal.empirical_error_rate,
+                    background_freq=cal.background_freq(base),
+                    min_llr_bits=FULL_READ_POLY_A_MIN_LLR_BITS,
+                )
+            else:
+                bg = 0.25 if cal is None else cal.background_freq(base)
+                err = min(0.25, max(0.02, profile.max_poly_a_error_rate))
+                length, errors = homopolymer_tail_match(
+                    part,
+                    base,
+                    error_rate=err,
+                    background_freq=bg,
+                    min_llr_bits=0.0,
+                    min_length=profile.min_poly_a_length,
+                    max_error_rate=profile.max_poly_a_error_rate,
+                )
             if length > 0:
                 left, right = (start, start + length) if side == "left" else (end - length, end)
                 # Window saturation is a lower bound, not a resolved boundary.

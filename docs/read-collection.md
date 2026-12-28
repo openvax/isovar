@@ -138,15 +138,17 @@ Technical end trimming is controlled separately via `trim_adapters` (default
 `True`) and `trim_poly_a` (default `True`), both of which apply to soft-clipped
 ends without modifying aligned bases. Keeping soft clips does not realign them.
 
-Terminal homopolymer tail detection uses the shared `homopolymer_tail_match`
-scanner across both soft-clip screening and `ReadEndProfile` annotation. On
-terminal soft clips, `trim_poly_a=True` strips whole-clip pure A/T runs of
-5-7 bp and mixed A/T tails of at least 8 bp at up to 15% error; under
-`soft_clips="auto"`, Illumina 2-color dark-cycle poly-G / reverse-complement
-poly-C tails of at least 10 bp at up to 15% error are also stripped with
-low-quality tails. Full-read `ReadEndProfile` annotation keeps stricter
-defaults (`min_poly_a_length=12`, `max_poly_a_error_rate=0.10`) to avoid false
-hits on aligned AT-rich exons; see
+Terminal homopolymer tail detection uses the shared LLR + X-drop
+`homopolymer_tail_match` scanner across both soft-clip screening and
+`ReadEndProfile` annotation. On terminal soft clips, `trim_poly_a=True` strips
+whole-clip pure A/T runs (`>= 5 bp`) and mixed A/T tails meeting the `15.0`-bit
+LLR threshold; under `soft_clips="auto"`, Illumina 2-color dark-cycle poly-G
+tails (`>= 19.0` bits, restricted to the 3′ sequencing end: right `G` on
+forward reads, left `C` on reverse reads) are also stripped on short-read
+libraries. When `read_end_profile="auto"` is enabled, `LibraryCalibration`
+adapts error tolerance, base composition, low-quality clip floor, and 2-color
+poly-G gating directly from the sampled alignments without guessing from
+`@RG PL`; see
 [homopolymer tail thresholds](read-end-inference.md#homopolymer-tail-thresholds).
 
 ## Optional read annotations

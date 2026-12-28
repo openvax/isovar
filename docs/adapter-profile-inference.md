@@ -28,6 +28,16 @@ existing CIGAR-safe read-end matcher (`read-end-inference.md`).
   (`no_adapter_detected`) are reported explicitly—never forced to a nearest
   kit, and absence of detected adapters is never claimed as proof of prior
   trimming.
+- **Empirical library calibration (`LibraryCalibration`).** From the same
+  bounded read sample, `calibrate_library_from_reads` measures aligned error
+  rate (from `NM`, STAR `nM`, CIGAR `=`/`X`/`I`/`D`, or aligned-core `QUAL`),
+  AT/GC base composition, aligned-core median base quality, read-length regime,
+  and 3′-end soft-clipped G asymmetry without consulting `@RG PL` or instrument
+  metadata. The resulting `LibraryCalibration` is attached to both
+  `AdapterInferenceReport.calibration` and the resolved `ReadEndProfile`
+  (participating in `ReadEndProfile.fingerprint`), adapting LLR homopolymer
+  tail scoring, adapter error tolerance, low-quality clip floor, and 2-color
+  poly-G gating automatically per library.
 - **Novel terminal motifs stay labelled candidates.** Enriched soft-clipped
   motifs absent from the versioned catalogue are emitted in
   `novel_candidates` (`NovelMotifCandidate`) without being automatically added

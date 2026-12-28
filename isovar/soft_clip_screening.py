@@ -38,6 +38,7 @@ from .default_parameters import (
     SOFT_CLIPS,
 )
 from .dna import reverse_complement_dna
+from .read_end_profiles import LibraryCalibration
 from .variant_helpers import (
     NoExonicReferenceBases,
     interbase_range_affected_by_variant_on_transcript,
@@ -54,6 +55,10 @@ MIN_POLY_A_CLIP_LENGTH = 8
 MIN_POLY_GC_DARK_CYCLE_LENGTH = 10
 MAX_HOMOPOLYMER_ERROR_RATE = 0.15
 MAX_HOMOPOLYMER_FRACTION = 0.85
+DEFAULT_TAIL_ERROR_RATE = 0.05
+SOFT_CLIP_POLY_A_MIN_LLR_BITS = 15.0
+DARK_CYCLE_GC_MIN_LLR_BITS = 19.0
+FULL_READ_POLY_A_MIN_LLR_BITS = 21.5
 MIN_ADAPTER_EXACT_EDGE = 8
 MIN_ADAPTER_FUZZY_OVERLAP = 10
 MAX_ADAPTER_ERROR_RATE = 0.15
@@ -134,38 +139,58 @@ def homopolymer_tail_match(
     edge: str,
     base: str,
     *,
-    min_length: int,
-    max_error_rate: float,
+    error_rate: float = DEFAULT_TAIL_ERROR_RATE,
+    background_freq: float = 0.25,
+    min_llr_bits: float = SOFT_CLIP_POLY_A_MIN_LLR_BITS,
+    xdrop_bits: float | None = None,
     min_whole_clip_exact_length: int | None = None,
-    mismatch_penalty: int = 4,
+    min_length: int | None = None,
+    max_error_rate: float | None = None,
 ) -> tuple[int, int]:
     """Measure a terminal homopolymer run from outer edge toward the anchor.
 
-    Shared core scanner used by both soft-clip screening
-    (:func:`poly_a_tail_length`, :func:`dark_cycle_gc_tail_length`) and
-    read-end inference (:func:`isovar.read_end_inference.poly_a_matches`) so
-    all homopolymer tail checks follow identical sliding-window semantics.
+    Shared log-likelihood ratio (LLR) + X-drop scanner used by soft-clip
+    screening (:func:`poly_a_tail_length`, :func:`dark_cycle_gc_tail_length`)
+    and read-end inference (:func:`isovar.read_end_inference.poly_a_matches`).
+
+    Under a homopolymer tail model with per-base error rate ``error_rate`` vs
+    a biological sequence null with base frequency ``background_freq``:
+
+    - Matching base scores ``s_match = log2((1 - error_rate) / background_freq) > 0``
+    - Mismatching base scores ``s_mismatch = log2(error_rate / (1 - background_freq)) < 0``
+
+    Extension stops once the cumulative score drops more than ``xdrop_bits``
+    below its running peak so a distant tail cannot bridge through biological
+    sequence, and the cut always terminates on a matching ``base``.
 
     Parameters
     ----------
     edge : str
-        Uppercase sequence oriented from the outermost read/clip base inward
-        toward the alignment anchor.
+        Sequence oriented from the outermost read/clip base inward toward the
+        alignment anchor.
     base : str
         Single homopolymer nucleotide (``"A"``, ``"T"``, ``"G"``, or ``"C"``).
-    min_length : int
-        Minimum tail length and local sliding-window width for mixed or
-        error-tolerant tails.
-    max_error_rate : float
-        Maximum allowed fraction of non-``base`` positions both globally and
-        within every sliding window of ``min_length`` bases.
+    error_rate : float, optional
+        Expected sequencing error rate inside the tail (in ``(0, 0.5)``,
+        default ``0.05``). Lower values penalize mismatches more heavily;
+        higher values (e.g. ONT R9) tolerate noisier tails while requiring
+        more matching bases to reach ``min_llr_bits``.
+    background_freq : float, optional
+        Background probability of ``base`` in biological sequence (default ``0.25``).
+    min_llr_bits : float, optional
+        Minimum cumulative log-odds score in bits required to call a tail.
+    xdrop_bits : float or None, optional
+        Maximum drop in bits below the running peak before halting extension.
+        Defaults to ``max(8.0, 2.2 * abs(s_mismatch))``.
     min_whole_clip_exact_length : int or None, optional
         When set, an exact pure-``base`` run covering all of ``edge`` with
-        length in ``[min_whole_clip_exact_length, min_length)`` also matches.
-    mismatch_penalty : int, optional
-        Score penalty per non-``base`` position (matching bases score ``+1``).
-        Stopping at the highest-scoring valid cut prevents bridging across a
-        mismatch into adjacent biological bases.
+        length ``>= min_whole_clip_exact_length`` also matches.
+    min_length : int or None, optional
+        Optional explicit minimum tail length floor (used by explicit
+        ``ReadEndProfile(min_poly_a_length=...)`` overrides).
+    max_error_rate : float or None, optional
+        Optional explicit maximum fraction of non-``base`` positions across
+        the returned tail (used by explicit ``ReadEndProfile`` overrides).
 
     Returns
     -------
@@ -175,105 +200,216 @@ def homopolymer_tail_match(
     n = len(edge)
     if len(base) != 1:
         raise ValueError(f"Expected a single homopolymer base, got {base!r}")
-    if min_length < 1:
-        raise ValueError(f"min_length must be >= 1, got {min_length!r}")
-    if not 0.0 <= max_error_rate < 1.0:
-        raise ValueError(f"max_error_rate must be in [0, 1), got {max_error_rate!r}")
-    if min_whole_clip_exact_length is not None and min_whole_clip_exact_length < 1:
+    if (
+        isinstance(error_rate, bool)
+        or not isinstance(error_rate, (int, float))
+        or not 0.0 < float(error_rate) < 0.5
+    ):
+        raise ValueError(f"error_rate must be in (0, 0.5), got {error_rate!r}")
+    if (
+        isinstance(background_freq, bool)
+        or not isinstance(background_freq, (int, float))
+        or not 0.0 < float(background_freq) < 1.0
+    ):
+        raise ValueError(f"background_freq must be in (0, 1), got {background_freq!r}")
+    eff_err = float(error_rate)
+    bg = float(background_freq)
+    if 1.0 - eff_err <= bg:
+        raise ValueError(
+            f"error_rate ({eff_err}) and background_freq ({bg}) must satisfy 1 - error_rate > background_freq"
+        )
+    if (
+        isinstance(min_llr_bits, bool)
+        or not isinstance(min_llr_bits, (int, float))
+        or float(min_llr_bits) < 0.0
+    ):
+        raise ValueError(f"min_llr_bits must be >= 0, got {min_llr_bits!r}")
+    if xdrop_bits is not None and (
+        isinstance(xdrop_bits, bool)
+        or not isinstance(xdrop_bits, (int, float))
+        or float(xdrop_bits) <= 0.0
+    ):
+        raise ValueError(f"xdrop_bits must be > 0, got {xdrop_bits!r}")
+    if min_whole_clip_exact_length is not None and (
+        type(min_whole_clip_exact_length) is not int or min_whole_clip_exact_length < 1
+    ):
         raise ValueError(
             f"min_whole_clip_exact_length must be >= 1, got {min_whole_clip_exact_length!r}"
         )
-    if mismatch_penalty < 0:
-        raise ValueError(f"mismatch_penalty must be >= 0, got {mismatch_penalty!r}")
-    edge = edge.upper()
-    base = base.upper()
+    if min_length is not None and (type(min_length) is not int or min_length < 1):
+        raise ValueError(f"min_length must be >= 1, got {min_length!r}")
+    if max_error_rate is not None and (
+        isinstance(max_error_rate, bool)
+        or not isinstance(max_error_rate, (int, float))
+        or not 0.0 <= float(max_error_rate) < 1.0
+    ):
+        raise ValueError(f"max_error_rate must be in [0, 1), got {max_error_rate!r}")
+
+    if n == 0:
+        return 0, 0
+    edge_u = edge.upper()
+    base_u = base.upper()
     if (
         min_whole_clip_exact_length is not None
-        and min_whole_clip_exact_length <= n < min_length
-        and edge.count(base) == n
+        and n >= min_whole_clip_exact_length
+        and edge_u.count(base_u) == n
     ):
         return n, 0
-    if n < min_length:
+
+    s_match = math.log2((1.0 - eff_err) / bg)
+    s_mismatch = math.log2(eff_err / (1.0 - bg))
+    if max_error_rate is not None and float(max_error_rate) == 0.0:
+        run = 0
+        while run < n and edge_u[run] == base_u:
+            run += 1
+        if (
+            run > 0
+            and (min_length is None or run >= min_length)
+            and run * s_match >= float(min_llr_bits) - 1e-12
+        ):
+            return run, 0
         return 0, 0
-    local_budget = math.floor(min_length * max_error_rate + 1e-12)
-    errors = score = local_errors = 0
-    best: tuple[int, int, int] | None = None
-    for length, observed in enumerate(edge, 1):
-        is_match = observed == base
-        if not is_match:
+
+    xdrop = max(8.0, 2.2 * abs(s_mismatch)) if xdrop_bits is None else float(xdrop_bits)
+    min_bits = float(min_llr_bits)
+    max_err = None if max_error_rate is None else float(max_error_rate)
+
+    score = 0.0
+    peak = 0.0
+    errors = 0
+    best_len = 0
+    best_err = 0
+    best_score = -math.inf
+
+    for length, observed in enumerate(edge_u, 1):
+        is_match = observed == base_u
+        if is_match:
+            score += s_match
+            if score > peak:
+                peak = score
+        else:
+            score += s_mismatch
             errors += 1
-            local_errors += 1
-        if length > min_length and edge[length - min_length - 1] != base:
-            local_errors -= 1
-        # Require an end seed and continuous local support so a distant run
-        # cannot bridge across real biological sequence.
-        if length >= min_length and local_errors > local_budget:
-            break
-        score += 1 if is_match else -mismatch_penalty
+            if peak - score > xdrop:
+                break
         if (
             is_match
-            and length >= min_length
-            and errors <= length * max_error_rate + 1e-12
-            and (best is None or score > best[0])
+            and score >= min_bits - 1e-12
+            and (min_length is None or length >= min_length)
+            and (max_err is None or errors <= length * max_err + 1e-12)
+            and score > best_score
         ):
-            best = (score, length, errors)
-    if best is None:
-        return 0, 0
-    return best[1], best[2]
+            best_score = score
+            best_len = length
+            best_err = errors
+
+    return best_len, best_err
 
 
-def poly_a_tail_length(edge: str, base: str = "A") -> int:
+def poly_a_tail_length(
+    edge: str,
+    base: str = "A",
+    *,
+    calibration: LibraryCalibration | None = None,
+) -> int:
     """Measure an A or T tail on a soft clip from outer edge toward the anchor.
 
-    Exact 5-7 bp runs match only when covering the entire clip (for example
-    short reads running into a poly-A site); mixed clips require at least
-    ``MIN_POLY_A_CLIP_LENGTH`` (8) bases at <= 15% error globally and locally.
+    Uses LLR + X-drop scoring calibrated by ``calibration`` when provided
+    (otherwise defaulting to ``error_rate=0.05`` and ``background_freq=0.25``).
+    Exact 5+ bp whole-clip pure A/T runs also match for short reads running
+    off into a poly-A site.
     """
+    err = DEFAULT_TAIL_ERROR_RATE if calibration is None else calibration.empirical_error_rate
+    bg = 0.25 if calibration is None else calibration.background_freq(base)
     length, _errors = homopolymer_tail_match(
         edge,
         base,
-        min_length=MIN_POLY_A_CLIP_LENGTH,
-        max_error_rate=MAX_HOMOPOLYMER_ERROR_RATE,
+        error_rate=err,
+        background_freq=bg,
+        min_llr_bits=SOFT_CLIP_POLY_A_MIN_LLR_BITS,
         min_whole_clip_exact_length=MIN_EXACT_TAIL_BASES,
-        mismatch_penalty=2,
     )
     return length
 
 
-def dark_cycle_gc_tail_length(edge: str, base: str = "G") -> int:
-    """Measure an outer 2-color dark-cycle poly-G (or RC poly-C) tail (>= 10 bp)."""
+def dark_cycle_gc_tail_length(
+    edge: str,
+    base: str = "G",
+    *,
+    calibration: LibraryCalibration | None = None,
+) -> int:
+    """Measure an outer 2-color dark-cycle poly-G (or RC poly-C) tail."""
+    err = DEFAULT_TAIL_ERROR_RATE if calibration is None else calibration.empirical_error_rate
+    bg = 0.25 if calibration is None else calibration.background_freq(base)
     length, _errors = homopolymer_tail_match(
         edge,
         base,
-        min_length=MIN_POLY_GC_DARK_CYCLE_LENGTH,
-        max_error_rate=MAX_HOMOPOLYMER_ERROR_RATE,
-        mismatch_penalty=2,
+        error_rate=err,
+        background_freq=bg,
+        min_llr_bits=DARK_CYCLE_GC_MIN_LLR_BITS,
     )
     return length
 
 
-def trim_dark_cycle_gc_tail(clip: str, *, side: str) -> tuple[int, int]:
-    """Return retained bounds after stripping outer 2-color poly-G/C dark-cycle tails."""
+def trim_dark_cycle_gc_tail(
+    clip: str,
+    *,
+    side: str,
+    is_reverse: bool | None = None,
+    calibration: LibraryCalibration | None = None,
+) -> tuple[int, int]:
+    """Return retained bounds after stripping outer 3'-end 2-color poly-G dark-cycle tails.
+
+    In BAM orientation, 2-color SBS dark-cycle poly-G occurs at the 3' end in
+    sequencing orientation: trailing ``G`` on the right clip of forward reads
+    (``is_reverse=False``) and leading ``C`` on the left clip of reverse reads
+    (``is_reverse=True``). Opposite ends and bases are preserved.
+    """
     n = len(clip)
     if n < MIN_POLY_GC_DARK_CYCLE_LENGTH:
         return 0, n
+    if calibration is not None and not calibration.trim_dark_cycle_poly_g:
+        return 0, n
+    if is_reverse is False:
+        if side != "right":
+            return 0, n
+        target_base = "G"
+    elif is_reverse is True:
+        if side != "left":
+            return 0, n
+        target_base = "C"
+    else:
+        # Without explicit strand, BAM right clips carry forward 3' G tails and
+        # BAM left clips carry reverse-complemented 3' C tails.
+        target_base = "G" if side == "right" else "C"
     edge = clip if side == "left" else clip[::-1]
-    best = max(dark_cycle_gc_tail_length(edge, "G"), dark_cycle_gc_tail_length(edge, "C"))
+    best = dark_cycle_gc_tail_length(edge, target_base, calibration=calibration)
     return (best, n) if side == "left" else (0, n - best)
 
 
-def is_poly_at_tail(edge: str) -> bool:
+def is_poly_at_tail(edge: str, *, calibration: LibraryCalibration | None = None) -> bool:
     """Return True if an outer-to-anchor clip segment is a poly(A) or poly(T) tail."""
     if not edge:
         return False
-    return bool(poly_a_tail_length(edge, "A") or poly_a_tail_length(edge, "T"))
+    return bool(
+        poly_a_tail_length(edge, "A", calibration=calibration)
+        or poly_a_tail_length(edge, "T", calibration=calibration)
+    )
 
 
-def trim_poly_at_tail(clip: str, *, side: str) -> tuple[int, int]:
+def trim_poly_at_tail(
+    clip: str,
+    *,
+    side: str,
+    calibration: LibraryCalibration | None = None,
+) -> tuple[int, int]:
     """Return retained bounds after screening the outer A or T tail."""
     n = len(clip)
     edge = clip if side == "left" else clip[::-1]
-    best = max(poly_a_tail_length(edge), poly_a_tail_length(edge, "T"))
+    best = max(
+        poly_a_tail_length(edge, "A", calibration=calibration),
+        poly_a_tail_length(edge, "T", calibration=calibration),
+    )
     return (best, n) if side == "left" else (0, n - best)
 
 
@@ -282,6 +418,7 @@ def trim_adapter_from_clip(
     *,
     side: str,
     adapters: tuple[str, ...],
+    max_error_rate: float = MAX_ADAPTER_ERROR_RATE,
 ) -> tuple[int, int]:
     """Strip any known adapter/primer match reaching the outer edge of ``clip``.
 
@@ -300,6 +437,7 @@ def trim_adapter_from_clip(
             clip[::-1],
             side="right",
             adapters=tuple(adapter[::-1] for adapter in adapters),
+            max_error_rate=max_error_rate,
         )
         return n - rev_hi, n - rev_lo
 
@@ -326,7 +464,7 @@ def trim_adapter_from_clip(
                     1 for a, b in zip(sub[pos : pos + cmp_len], adapter[:cmp_len]) if a != b
                 )
                 max_err = (
-                    0 if cmp_len < MIN_ADAPTER_FUZZY_OVERLAP else int(cmp_len * MAX_ADAPTER_ERROR_RATE)
+                    0 if cmp_len < MIN_ADAPTER_FUZZY_OVERLAP else int(cmp_len * max_error_rate)
                 )
                 if mismatches <= max_err:
                     cut = pos
@@ -340,7 +478,7 @@ def trim_adapter_from_clip(
         if edlib is not None and cut >= MIN_ADAPTER_FUZZY_OVERLAP:
             for adapter in adapters:
                 if len(sub) >= len(adapter):
-                    budget = int(len(adapter) * MAX_ADAPTER_ERROR_RATE)
+                    budget = int(len(adapter) * max_error_rate)
                     res = edlib.align(adapter, sub, mode="HW", task="locations", k=budget)
                     dist = res["editDistance"]
                     if dist >= 0 and res["locations"]:
@@ -373,7 +511,7 @@ def trim_adapter_from_clip(
                 best_score: tuple[int, int, int] | None = None
                 best_ov = 0
                 for ov in range(MIN_ADAPTER_FUZZY_OVERLAP, max_ov + 1):
-                    budget = int(ov * MAX_ADAPTER_ERROR_RATE)
+                    budget = int(ov * max_error_rate)
                     res = edlib.align(
                         adapter[:ov], sub[len(sub) - ov :], mode="NW", task="distance", k=budget
                     )
@@ -401,19 +539,23 @@ def screen_terminal_soft_clip(
     *,
     side: str,
     extra_adapters: Sequence[str] = (),
-    min_base_quality: int = MIN_CLIP_BASE_QUALITY,
+    min_base_quality: int | None = None,
     clip_reference=None,
     trim_adapters: bool = True,
     trim_poly_a: bool = True,
     trim_low_quality: bool = True,
+    is_reverse: bool | None = None,
+    calibration: LibraryCalibration | None = None,
 ) -> tuple[int, int]:
     """Screen a single terminal soft clip, stripping enabled technical artifacts.
 
     Removes outer low-quality decay (``Q < min_base_quality``) and ``N`` bases
     when ``trim_low_quality`` is True, terminal poly-A/T tails and low-complexity
     homopolymer clips when ``trim_poly_a`` is True, and known library
-    adapters/primers when ``trim_adapters`` is True. Preserves biological
-    sequence adjacent to the genomic alignment anchor.
+    adapters/primers when ``trim_adapters`` is True. When ``calibration`` is
+    supplied, low-quality floor, tail LLR error rate/background frequency,
+    adapter error tolerance, and 2-color poly-G gating adapt to the library.
+    Preserves biological sequence adjacent to the genomic alignment anchor.
 
     Returns ``(screened_start, screened_end)`` in original query coordinates.
     An empty interval ``(anchor, anchor)`` means the entire clip was technical.
@@ -424,6 +566,17 @@ def screen_terminal_soft_clip(
     if clip_end <= clip_start:
         return anchor, anchor
 
+    effective_min_q = (
+        (calibration.min_clip_base_quality if calibration is not None else MIN_CLIP_BASE_QUALITY)
+        if min_base_quality is None
+        else min_base_quality
+    )
+    adapter_err_rate = (
+        calibration.adapter_max_error_rate
+        if calibration is not None
+        else MAX_ADAPTER_ERROR_RATE
+    )
+
     lo, hi = clip_start, clip_end
     # 1. Strip outer low-Q decay and N bases inward from the read end.
     if trim_low_quality:
@@ -431,7 +584,7 @@ def screen_terminal_soft_clip(
             while hi > lo:
                 base = sequence[hi - 1]
                 q = None if base_qualities is None else base_qualities[hi - 1]
-                if base == "N" or base == "n" or (q is not None and q < min_base_quality):
+                if base == "N" or base == "n" or (q is not None and q < effective_min_q):
                     hi -= 1
                 else:
                     break
@@ -439,7 +592,7 @@ def screen_terminal_soft_clip(
             while lo < hi:
                 base = sequence[lo]
                 q = None if base_qualities is None else base_qualities[lo]
-                if base == "N" or base == "n" or (q is not None and q < min_base_quality):
+                if base == "N" or base == "n" or (q is not None and q < effective_min_q):
                     lo += 1
                 else:
                     break
@@ -454,10 +607,15 @@ def screen_terminal_soft_clip(
         if sequence[lo:hi].upper() in clip_reference.matches:
             return lo, hi
 
-    # 1b. Strip outer Illumina 2-color dark-cycle poly-G (or RC poly-C) tails (>= 10 bp).
+    # 1b. Strip outer Illumina 2-color dark-cycle poly-G (3' sequencing end only).
     if trim_low_quality:
         clip_seq = sequence[lo:hi].upper()
-        g_lo, g_hi = trim_dark_cycle_gc_tail(clip_seq, side=side)
+        g_lo, g_hi = trim_dark_cycle_gc_tail(
+            clip_seq,
+            side=side,
+            is_reverse=is_reverse,
+            calibration=calibration,
+        )
         lo += g_lo
         hi = lo + (g_hi - g_lo)
         if hi <= lo:
@@ -466,7 +624,7 @@ def screen_terminal_soft_clip(
     # 2. Strip outer poly-A / poly-T tail.
     if trim_poly_a:
         clip_seq = sequence[lo:hi].upper()
-        p_lo, p_hi = trim_poly_at_tail(clip_seq, side=side)
+        p_lo, p_hi = trim_poly_at_tail(clip_seq, side=side, calibration=calibration)
         lo += p_lo
         hi = lo + (p_hi - p_lo)
         if hi <= lo:
@@ -476,7 +634,12 @@ def screen_terminal_soft_clip(
     if trim_adapters:
         adapters = normalize_adapter_sequences(extra_adapters)
         clip_seq = sequence[lo:hi].upper()
-        a_lo, a_hi = trim_adapter_from_clip(clip_seq, side=side, adapters=adapters)
+        a_lo, a_hi = trim_adapter_from_clip(
+            clip_seq,
+            side=side,
+            adapters=adapters,
+            max_error_rate=adapter_err_rate,
+        )
         lo += a_lo
         hi = lo + (a_hi - a_lo)
         if hi <= lo:
@@ -485,7 +648,7 @@ def screen_terminal_soft_clip(
     # 4. Re-check poly-A/T (e.g., poly-A sitting right before a 3' adapter!).
     if trim_poly_a and trim_adapters:
         clip_seq = sequence[lo:hi].upper()
-        p_lo, p_hi = trim_poly_at_tail(clip_seq, side=side)
+        p_lo, p_hi = trim_poly_at_tail(clip_seq, side=side, calibration=calibration)
         lo += p_lo
         hi = lo + (p_hi - p_lo)
         if hi <= lo:
@@ -620,10 +783,12 @@ def resolve_soft_clipped_variant_interval(
     view_end: int,
     target: VariantClipTarget,
     extra_adapters: Sequence[str] = (),
-    min_base_quality: int = MIN_CLIP_BASE_QUALITY,
+    min_base_quality: int | None = None,
     clip_reference=None,
     trim_adapters: bool = True,
     trim_poly_a: bool = True,
+    is_reverse: bool | None = None,
+    calibration: LibraryCalibration | None = None,
 ) -> SoftClipVariantRescue | None:
     """Rescue a one-sided soft-clipped read whose screened clip matches ``target.trimmed_alt``.
 
@@ -664,6 +829,8 @@ def resolve_soft_clipped_variant_interval(
                 clip_reference=clip_reference,
                 trim_adapters=trim_adapters,
                 trim_poly_a=trim_poly_a,
+                is_reverse=is_reverse,
+                calibration=calibration,
             )
             if s_hi > s_lo:
                 q_var_start = q_left + 1
@@ -730,6 +897,8 @@ def resolve_soft_clipped_variant_interval(
                 clip_reference=clip_reference,
                 trim_adapters=trim_adapters,
                 trim_poly_a=trim_poly_a,
+                is_reverse=is_reverse,
+                calibration=calibration,
             )
             if s_hi > s_lo:
                 q_var_end = q_right

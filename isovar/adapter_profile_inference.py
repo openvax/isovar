@@ -46,15 +46,19 @@ import pysam
 from .default_parameters import READ_END_WINDOW
 from .dna import reverse_complement_dna
 from .read_end_profiles import (
+    DEFAULT_CALIBRATED_ERROR_RATE,
+    DEFAULT_MIN_CLIP_BASE_QUALITY,
     UNKNOWN_PROFILE,
     Adapter,
+    CalibrationErrorRateSource,
+    LibraryCalibration,
     ReadEndProfile,
     ReadLibraryProvenance,
 )
 from .read_identity import read_group as pysam_read_group, segment_identity
 
 ADAPTER_CATALOGUE_VERSION = "1.1"
-ADAPTER_INFERENCE_METHOD_VERSION = "1.1"
+ADAPTER_INFERENCE_METHOD_VERSION = "1.2"
 
 _ILLUMINA_DOC = "Illumina Adapter Sequences Document #1000000002694"
 _TENX_DOC = "10x Genomics Chromium & Clontech SMARTer technical documentation"
@@ -196,6 +200,12 @@ class SampledRead:
     is_mapped: bool = False
     locus_key: str = ""
     has_qualities: bool = True
+    aligned_bases: int = 0
+    aligned_edits: int | None = None
+    edit_source: CalibrationErrorRateSource | None = None
+    aligned_core_median_quality: int | None = None
+    aligned_at_bases: int = 0
+    aligned_gc_bases: int = 0
 
 
 @dataclass(frozen=True)
@@ -327,6 +337,7 @@ class AdapterInferenceReport:
     distinct_contigs_sampled: int
     groups: tuple[ReadGroupInferenceResult, ...]
     profile_by_read_group: dict[str, ReadEndProfile]
+    calibration: LibraryCalibration = LibraryCalibration()
 
     @property
     def read_end_profile(self) -> ReadEndProfile | dict[str, ReadEndProfile]:
@@ -345,8 +356,115 @@ class AdapterInferenceReport:
             "inspected_records": self.inspected_records,
             "sampled_reads": self.sampled_reads,
             "distinct_contigs_sampled": self.distinct_contigs_sampled,
+            "calibration": self.calibration.to_dict(),
             "groups": [g.to_dict() for g in self.groups],
         }
+
+
+def _has_pure_or_near_homopolymer_edge(edge: str, base: str, min_len: int = 10) -> bool:
+    """Fast check for >= min_len terminal homopolymer runs (>= 85% base, no trailing mismatch)."""
+    if len(edge) < min_len:
+        return False
+    prefix = edge[:min_len]
+    return prefix.count(base) >= math.ceil(min_len * 0.85)
+
+
+def calibrate_library_from_reads(
+    reads: Sequence[SampledRead],
+    *,
+    min_reads: int = 10,
+) -> LibraryCalibration:
+    """Infer empirical error rate, quality floor, and 2-color poly-G gating from sampled reads.
+
+    Uses only sequence, CIGAR, alignment edit tags (``NM`` / STAR ``nM``),
+    and aligned-core base qualities — never BAM ``@RG PL`` or instrument strings.
+    Falls back to conservative defaults when fewer than ``min_reads`` are available.
+    """
+    n_reads = len(reads)
+    if n_reads < min_reads:
+        return LibraryCalibration(sampled_reads=n_reads, error_rate_source="default")
+
+    lengths = sorted(len(r.sequence) for r in reads if r.sequence)
+    median_len = lengths[len(lengths) // 2] if lengths else 0
+
+    at_total = sum(r.aligned_at_bases for r in reads)
+    gc_total = sum(r.aligned_gc_bases for r in reads)
+    if at_total + gc_total < 200:
+        for r in reads:
+            seq = r.sequence
+            step = max(1, len(seq) // 200)
+            sample = seq[::step]
+            at_total += sample.count("A") + sample.count("T")
+            gc_total += sample.count("G") + sample.count("C")
+    bg_at = (
+        round(min(0.75, max(0.25, at_total / (at_total + gc_total))), 4)
+        if at_total + gc_total >= 200
+        else 0.50
+    )
+
+    core_medians = sorted(
+        r.aligned_core_median_quality
+        for r in reads
+        if r.has_qualities and r.aligned_core_median_quality is not None
+    )
+    if core_medians:
+        aligned_q50: int | None = core_medians[len(core_medians) // 2]
+        min_clip_q = min(DEFAULT_MIN_CLIP_BASE_QUALITY, max(3, aligned_q50 // 2))
+    else:
+        aligned_q50 = None
+        min_clip_q = DEFAULT_MIN_CLIP_BASE_QUALITY
+
+    edit_rates: list[float] = []
+    source_counts: Counter[CalibrationErrorRateSource] = Counter()
+    for r in reads:
+        if r.aligned_bases >= 20 and r.aligned_edits is not None and r.edit_source is not None:
+            edit_rates.append(min(0.35, max(0.0, r.aligned_edits / r.aligned_bases)))
+            source_counts[r.edit_source] += 1
+
+    if len(edit_rates) >= max(3, min_reads // 2):
+        edit_rates.sort()
+        p75_idx = min(len(edit_rates) - 1, int(len(edit_rates) * 0.75))
+        empirical_err = round(min(0.18, max(0.02, edit_rates[p75_idx])), 4)
+        err_source: CalibrationErrorRateSource = source_counts.most_common(1)[0][0]
+    elif aligned_q50 is not None:
+        phred_err = (10.0 ** (-aligned_q50 / 10.0)) * 2.0
+        empirical_err = round(min(0.18, max(0.02, phred_err)), 4)
+        err_source = "base_quality"
+    else:
+        empirical_err = DEFAULT_CALIBRATED_ERROR_RATE
+        err_source = "default"
+
+    adapter_max_err = round(min(0.22, max(0.12, 0.10 + empirical_err)), 4)
+
+    # Check 3'-end sequencing-orientation soft-clipped poly-G asymmetry (2-color SBS signature).
+    clip_3g = clip_3c = clip_5g = clip_5c = 0
+    for r in reads:
+        if r.right_soft_clip >= 10:
+            rc_edge = r.sequence[-r.right_soft_clip :][::-1]
+            if _has_pure_or_near_homopolymer_edge(rc_edge, "G"):
+                clip_3g += 1
+            if _has_pure_or_near_homopolymer_edge(rc_edge, "C"):
+                clip_3c += 1
+        if r.left_soft_clip >= 10:
+            lc_edge = r.sequence[: r.left_soft_clip]
+            if _has_pure_or_near_homopolymer_edge(lc_edge, "G"):
+                clip_5g += 1
+            if _has_pure_or_near_homopolymer_edge(lc_edge, "C"):
+                clip_5c += 1
+    has_3p_g_enrichment = clip_3g >= 3 and clip_3g > 2 * (clip_3c + clip_5g + clip_5c)
+    trim_dark_cycle_poly_g = has_3p_g_enrichment or (median_len < 300)
+
+    return LibraryCalibration(
+        empirical_error_rate=empirical_err,
+        background_at_fraction=bg_at,
+        median_read_length=median_len,
+        aligned_core_median_quality=aligned_q50,
+        min_clip_base_quality=min_clip_q,
+        adapter_max_error_rate=adapter_max_err,
+        trim_dark_cycle_poly_g=trim_dark_cycle_poly_g,
+        sampled_reads=n_reads,
+        error_rate_source=err_source,
+    )
 
 
 def _sampled_read_from_pysam(record: pysam.AlignedSegment) -> SampledRead | None:
@@ -355,14 +473,15 @@ def _sampled_read_from_pysam(record: pysam.AlignedSegment) -> SampledRead | None
     seq = record.query_sequence
     if not seq:
         return None
-    seq = seq.upper()
+    seq_bam = seq.upper()
     cigartuples = record.cigartuples or ()
     bam_left_clip = cigartuples[0][1] if cigartuples and cigartuples[0][0] == 4 else 0
     bam_right_clip = cigartuples[-1][1] if cigartuples and cigartuples[-1][0] == 4 else 0
     if record.is_reverse:
-        seq = reverse_complement_dna(seq)
+        seq = reverse_complement_dna(seq_bam)
         left_clip, right_clip = bam_right_clip, bam_left_clip
     else:
+        seq = seq_bam
         left_clip, right_clip = bam_left_clip, bam_right_clip
 
     if record.is_paired:
@@ -376,13 +495,58 @@ def _sampled_read_from_pysam(record: pysam.AlignedSegment) -> SampledRead | None
         mate = 0
 
     is_mapped = not record.is_unmapped and record.reference_id >= 0 and record.reference_start >= 0
+    aligned_bases = 0
+    aligned_edits: int | None = None
+    edit_source: CalibrationErrorRateSource | None = None
+    aligned_at_bases = 0
+    aligned_gc_bases = 0
+    aligned_core_median_q: int | None = None
+
     if is_mapped:
         # Group reads within 500 bp on the same contig as one locus for diversity checking.
         locus_key = f"loc:{record.reference_id}:{record.reference_start // 500}"
+        aligned_m = sum(length for op, length in cigartuples if op in (0, 7, 8))
+        indels = sum(length for op, length in cigartuples if op in (1, 2))
+        aligned_bases = aligned_m + indels
+        if aligned_bases > 0:
+            if record.has_tag("NM"):
+                try:
+                    aligned_edits = int(record.get_tag("NM"))
+                    edit_source = "nm_tag"
+                except (TypeError, ValueError):
+                    aligned_edits = None
+            elif record.has_tag("nM"):
+                try:
+                    aligned_edits = int(record.get_tag("nM")) + indels
+                    edit_source = "star_nm_tag"
+                except (TypeError, ValueError):
+                    aligned_edits = None
+            elif any(op in (7, 8) for op, _ in cigartuples):
+                aligned_edits = (
+                    sum(length for op, length in cigartuples if op == 8) + indels
+                )
+                edit_source = "cigar_ops"
+        core_lo = bam_left_clip
+        core_hi = len(seq_bam) - bam_right_clip
+        if core_hi > core_lo:
+            core = seq_bam[core_lo:core_hi]
+            step = max(1, len(core) // 200)
+            sampled_core = core[::step]
+            aligned_at_bases = sampled_core.count("A") + sampled_core.count("T")
+            aligned_gc_bases = sampled_core.count("G") + sampled_core.count("C")
     else:
         mid = len(seq) // 2
         core = seq[max(0, mid - 10) : min(len(seq), mid + 10)]
         locus_key = f"insert:{core}"
+        core_lo, core_hi = 0, len(seq_bam)
+
+    quals = record.query_qualities
+    if quals is not None:
+        qslice = quals[core_lo:core_hi] if core_hi > core_lo else quals
+        if qslice:
+            qstep = max(1, len(qslice) // 200)
+            sampled_q = sorted(qslice[::qstep])
+            aligned_core_median_q = int(sampled_q[len(sampled_q) // 2])
 
     return SampledRead(
         qname=record.query_name or "",
@@ -393,7 +557,13 @@ def _sampled_read_from_pysam(record: pysam.AlignedSegment) -> SampledRead | None
         right_soft_clip=right_clip,
         is_mapped=is_mapped,
         locus_key=locus_key,
-        has_qualities=record.query_qualities is not None,
+        has_qualities=quals is not None,
+        aligned_bases=aligned_bases,
+        aligned_edits=aligned_edits,
+        edit_source=edit_source,
+        aligned_core_median_quality=aligned_core_median_q,
+        aligned_at_bases=aligned_at_bases,
+        aligned_gc_bases=aligned_gc_bases,
     )
 
 
@@ -804,8 +974,11 @@ def infer_adapter_profiles_from_reads(
         ``(end, mate)`` are flagged as ``ambiguous_tie`` instead of guessing.
     """
     all_reads = list(reads)
+    library_calibration = calibrate_library_from_reads(all_reads)
+    reads_by_rg: dict[str, list[SampledRead]] = defaultdict(list)
     grouped: dict[tuple[str, int], list[SampledRead]] = defaultdict(list)
     for read in all_reads:
+        reads_by_rg[read.read_group].append(read)
         grouped[(read.read_group, read.mate)].append(read)
 
     group_results: list[ReadGroupInferenceResult] = []
@@ -1031,6 +1204,13 @@ def infer_adapter_profiles_from_reads(
 
     profile_by_rg: dict[str, ReadEndProfile] = {}
     for rg in all_rgs:
+        rg_reads = reads_by_rg.get(rg, ())
+        rg_cal = calibrate_library_from_reads(rg_reads) if rg_reads else library_calibration
+        if rg_cal.sampled_reads < 10 and library_calibration.sampled_reads >= 10:
+            rg_cal = library_calibration
+        effective_cal: LibraryCalibration | None = (
+            rg_cal if rg_cal.sampled_reads >= 10 else None
+        )
         rg_adapters = tuple(adapters_by_rg.get(rg, ()))
         if rg_adapters:
             profile_by_rg[rg] = ReadEndProfile(
@@ -1046,6 +1226,21 @@ def infer_adapter_profiles_from_reads(
                         f"scope:{scope}",
                     ),
                 ),
+                calibration=effective_cal,
+            )
+        elif effective_cal is not None:
+            profile_by_rg[rg] = ReadEndProfile(
+                name="unknown",
+                version=ADAPTER_INFERENCE_METHOD_VERSION,
+                adapters=(),
+                end_window=end_window,
+                provenance=ReadLibraryProvenance(
+                    sources=(
+                        f"isovar.adapter_profile_inference:{ADAPTER_INFERENCE_METHOD_VERSION}",
+                        f"scope:{scope}",
+                    ),
+                ),
+                calibration=effective_cal,
             )
         else:
             profile_by_rg[rg] = UNKNOWN_PROFILE
@@ -1059,6 +1254,7 @@ def infer_adapter_profiles_from_reads(
         distinct_contigs_sampled=distinct_contigs_sampled,
         groups=tuple(group_results),
         profile_by_read_group=profile_by_rg,
+        calibration=library_calibration,
     )
 
 

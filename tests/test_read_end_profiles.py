@@ -184,3 +184,51 @@ def test_cohort_profile_file_is_part_of_acquisition_and_scientific_identity(tmp_
     receipt = run_small_variant_source(task, source, files, tmp_path / 'cohort')
     assert receipt['status'] == 'completed'
     assert receipt['identity']['inputs']['profile'] == file_sha256(profile)
+
+
+def test_library_calibration_validation_and_fingerprint_round_trip():
+    """#1051: LibraryCalibration validates fields, round-trips JSON, and enters profile fingerprint."""
+    from dataclasses import asdict
+    from isovar import LibraryCalibration, ReadEndProfile
+
+    cal = LibraryCalibration(
+        empirical_error_rate=0.09,
+        background_at_fraction=0.58,
+        median_read_length=1400,
+        aligned_core_median_quality=18,
+        min_clip_base_quality=9,
+        adapter_max_error_rate=0.19,
+        trim_dark_cycle_poly_g=False,
+        sampled_reads=200,
+        error_rate_source='nm_tag',
+    )
+    assert cal.is_long_read is True
+    assert abs(cal.background_freq('A') - 0.29) < 1e-9
+    assert abs(cal.background_freq('G') - 0.21) < 1e-9
+    with pytest.raises(ValueError, match='Expected A, C, G, or T'):
+        cal.background_freq('N')
+
+    profile = ReadEndProfile('calibrated', calibration=cal)
+    round_tripped = ReadEndProfile.from_dict(json.loads(json.dumps(asdict(profile))))
+    assert round_tripped == profile
+    assert round_tripped.fingerprint == profile.fingerprint
+    assert profile.fingerprint != ReadEndProfile('calibrated').fingerprint
+    assert profile.fingerprint != ReadEndProfile(
+        'calibrated',
+        calibration=LibraryCalibration.from_dict(dict(cal.to_dict(), empirical_error_rate=0.03)),
+    ).fingerprint
+
+    for bad in (
+        dict(empirical_error_rate=0.0),
+        dict(empirical_error_rate=0.5),
+        dict(background_at_fraction=0.01),
+        dict(median_read_length=-1),
+        dict(aligned_core_median_quality=94),
+        dict(min_clip_base_quality=-1),
+        dict(adapter_max_error_rate=0.5),
+        dict(trim_dark_cycle_poly_g='yes'),
+        dict(sampled_reads=-1),
+        dict(error_rate_source='rg_pl'),
+    ):
+        with pytest.raises(ValueError):
+            LibraryCalibration(**bad)

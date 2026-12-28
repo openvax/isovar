@@ -14,7 +14,7 @@
 
 from importlib import import_module
 
-__version__ = "2.36.3"
+__version__ = "2.37.0"
 
 # Lazily resolved top-level public API so importing ``isovar`` (or its CLI)
 # stays fast and avoids loading heavy runtime dependencies until needed.
@@ -173,6 +173,7 @@ _LAZY_EXPORTS = {
     "read_sequence_view_from_alignment": (".read_end_inference", "read_sequence_view_from_alignment"),
     "ReadLibraryProvenance": (".read_end_profiles", "ReadLibraryProvenance"),
     "ReadProcessingStep": (".read_end_profiles", "ReadProcessingStep"),
+    "LibraryCalibration": (".read_end_profiles", "LibraryCalibration"),
     "read_end_profile_from_fasta": (".read_end_profiles", "read_end_profile_from_fasta"),
     "ADAPTER_CATALOGUE_VERSION": (".adapter_profile_inference", "ADAPTER_CATALOGUE_VERSION"),
     "BUILTIN_ADAPTER_CATALOGUE": (".adapter_profile_inference", "BUILTIN_ADAPTER_CATALOGUE"),
@@ -181,6 +182,7 @@ _LAZY_EXPORTS = {
     "NovelMotifCandidate": (".adapter_profile_inference", "NovelMotifCandidate"),
     "ReadGroupInferenceResult": (".adapter_profile_inference", "ReadGroupInferenceResult"),
     "AdapterInferenceReport": (".adapter_profile_inference", "AdapterInferenceReport"),
+    "calibrate_library_from_reads": (".adapter_profile_inference", "calibrate_library_from_reads"),
     "sample_reads_for_adapter_inference": (".adapter_profile_inference", "sample_reads_for_adapter_inference"),
     "infer_adapter_profiles_from_reads": (".adapter_profile_inference", "infer_adapter_profiles_from_reads"),
     "infer_adapter_profiles_from_alignment": (".adapter_profile_inference", "infer_adapter_profiles_from_alignment"),
