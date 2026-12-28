@@ -523,11 +523,7 @@ def build_segment_observations(
     clip_mode = collector.soft_clips
     screen_clips = (
         clip_mode == "auto"
-        or (
-            clip_mode == "raw"
-            and collector.read_end_profile is None
-            and (collector.trim_adapters or collector.trim_poly_a)
-        )
+        or (clip_mode == "raw" and collector.uses_builtin_raw_clip_screening())
     )
     observations = []
     for members in _segment_groupings(sorted(records, key=sam_record_id), reasons):
@@ -536,6 +532,8 @@ def build_segment_observations(
         views = [_alignment_view(read, collector) for read in members]
         if screen_clips:
             for i, (read, view) in enumerate(zip(members, views)):
+                if clip_mode == "raw" and not collector.uses_builtin_raw_clip_screening(read):
+                    continue
                 lo, hi = collector.screened_query_bounds(read)
                 if lo > view.start or hi < view.end:
                     removed = (

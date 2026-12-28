@@ -210,112 +210,112 @@ def trim_adapter_from_clip(
 ) -> tuple[int, int]:
     """Strip any known adapter/primer match reaching the outer edge of ``clip``.
 
-    Biological sequence between the genomic alignment anchor and the adapter is
-    preserved; only the adapter and anything beyond it toward the read end are
-    removed.
+    Iterates until convergence (bounded) so stacked outer + inner adapters
+    (e.g. ONT ligation adapter + cDNA primer) are stripped regardless of
+    catalogue order. Biological sequence between the genomic alignment anchor
+    and the adapter is preserved; only adapters and sequence beyond them toward
+    the read end are removed.
     """
     n = len(clip)
     if n < MIN_ADAPTER_EXACT_EDGE:
         return 0, n
 
-    if side == "right":
-        cut = n
+    if side == "left":
+        rev_lo, rev_hi = trim_adapter_from_clip(
+            clip[::-1],
+            side="right",
+            adapters=tuple(adapter[::-1] for adapter in adapters),
+        )
+        return n - rev_hi, n - rev_lo
+
+    try:
+        import edlib  # ty: ignore[import-not-found]
+    except ImportError:
+        edlib = None
+
+    cut = n
+    for _ in range(4):
+        if cut < MIN_ADAPTER_EXACT_EDGE:
+            break
+        start_cut = cut
+        sub = clip[:cut]
         # 1. Exact prefix of an adapter at/before the right edge (>= 8 bp)
         #    covering from match_pos to the right end (or full adapter inside clip).
         for adapter in adapters:
             seed = adapter[:MIN_ADAPTER_EXACT_EDGE]
-            pos = clip.find(seed)
+            pos = sub.find(seed)
             while pos != -1 and pos < cut:
-                rem = n - pos
-                # Either full adapter matches at pos, or clip[pos:] matches adapter[:rem]
-                # with <= 15% mismatch (or exact if < MIN_ADAPTER_FUZZY_OVERLAP).
+                rem = len(sub) - pos
                 cmp_len = min(rem, len(adapter))
                 mismatches = sum(
-                    1 for a, b in zip(clip[pos : pos + cmp_len], adapter[:cmp_len]) if a != b
+                    1 for a, b in zip(sub[pos : pos + cmp_len], adapter[:cmp_len]) if a != b
                 )
-                max_err = 0 if cmp_len < MIN_ADAPTER_FUZZY_OVERLAP else int(cmp_len * MAX_ADAPTER_ERROR_RATE)
+                max_err = (
+                    0 if cmp_len < MIN_ADAPTER_FUZZY_OVERLAP else int(cmp_len * MAX_ADAPTER_ERROR_RATE)
+                )
                 if mismatches <= max_err:
                     cut = pos
-                    break
-                pos = clip.find(seed, pos + 1)
-        if cut < MIN_ADAPTER_FUZZY_OVERLAP:
-            return 0, cut
-        # 2. Error-tolerant partial/full adapter match on the surviving clip using edlib
-        sub = clip[:cut]
-        try:
-            import edlib  # ty: ignore[import-not-found]
-        except ImportError:
-            return 0, cut
-        for adapter in adapters:
-            # Check full adapter infix inside sub
-            if len(sub) >= len(adapter):
-                budget = int(len(adapter) * MAX_ADAPTER_ERROR_RATE)
-                res = edlib.align(adapter, sub, mode="HW", task="locations", k=budget)
-                if res["editDistance"] >= 0 and res["locations"]:
-                    start_pos = min(loc[0] for loc in res["locations"])
-                    if start_pos < cut:
-                        cut = start_pos
-                        sub = clip[:cut]
-                        if cut < MIN_ADAPTER_FUZZY_OVERLAP:
-                            return 0, cut
-            # Check partial adapter prefix anchored at the right edge of sub
-            max_ov = min(len(sub), len(adapter))
-            for ov in range(max_ov, MIN_ADAPTER_FUZZY_OVERLAP - 1, -1):
-                budget = int(ov * MAX_ADAPTER_ERROR_RATE)
-                res = edlib.align(adapter[:ov], sub[len(sub) - ov :], mode="NW", task="distance", k=budget)
-                if res["editDistance"] >= 0:
-                    cut = len(sub) - ov
                     sub = clip[:cut]
                     break
-            if cut < MIN_ADAPTER_FUZZY_OVERLAP:
+                pos = sub.find(seed, pos + 1)
+            if cut < MIN_ADAPTER_EXACT_EDGE:
                 return 0, cut
-        return 0, cut
 
-    # side == "left": symmetric
-    cut = 0
-    for adapter in adapters:
-        seed = adapter[-MIN_ADAPTER_EXACT_EDGE:]
-        pos = clip.rfind(seed)
-        while pos != -1 and pos + MIN_ADAPTER_EXACT_EDGE > cut:
-            end_pos = pos + MIN_ADAPTER_EXACT_EDGE
-            cmp_len = min(end_pos, len(adapter))
-            start_pos = end_pos - cmp_len
-            mismatches = sum(
-                1 for a, b in zip(clip[start_pos:end_pos], adapter[len(adapter) - cmp_len :]) if a != b
-            )
-            max_err = 0 if cmp_len < MIN_ADAPTER_FUZZY_OVERLAP else int(cmp_len * MAX_ADAPTER_ERROR_RATE)
-            if mismatches <= max_err:
-                cut = end_pos
-                break
-            pos = clip.rfind(seed, 0, pos)
-    if n - cut < MIN_ADAPTER_FUZZY_OVERLAP:
-        return cut, n
-    sub = clip[cut:]
-    try:
-        import edlib  # ty: ignore[import-not-found]
-    except ImportError:
-        return cut, n
-    for adapter in adapters:
-        if len(sub) >= len(adapter):
-            budget = int(len(adapter) * MAX_ADAPTER_ERROR_RATE)
-            res = edlib.align(adapter, sub, mode="HW", task="locations", k=budget)
-            if res["editDistance"] >= 0 and res["locations"]:
-                end_pos = max(loc[1] + 1 for loc in res["locations"])
-                cut += end_pos
-                sub = clip[cut:]
-                if len(sub) < MIN_ADAPTER_FUZZY_OVERLAP:
-                    return cut, n
-        max_ov = min(len(sub), len(adapter))
-        for ov in range(max_ov, MIN_ADAPTER_FUZZY_OVERLAP - 1, -1):
-            budget = int(ov * MAX_ADAPTER_ERROR_RATE)
-            res = edlib.align(adapter[len(adapter) - ov :], sub[:ov], mode="NW", task="distance", k=budget)
-            if res["editDistance"] >= 0:
-                cut += ov
-                sub = clip[cut:]
-                break
-        if len(sub) < MIN_ADAPTER_FUZZY_OVERLAP:
-            return cut, n
-    return cut, n
+        # 2. Error-tolerant partial/full adapter match on the surviving clip using edlib.
+        if edlib is not None and cut >= MIN_ADAPTER_FUZZY_OVERLAP:
+            for adapter in adapters:
+                if len(sub) >= len(adapter):
+                    budget = int(len(adapter) * MAX_ADAPTER_ERROR_RATE)
+                    res = edlib.align(adapter, sub, mode="HW", task="locations", k=budget)
+                    dist = res["editDistance"]
+                    if dist >= 0 and res["locations"]:
+                        min_end = min(loc[1] for loc in res["locations"])
+                        if dist > 0:
+                            first = max(0, min_end + 1 - len(adapter) - dist)
+                            anchored = edlib.align(
+                                adapter[::-1],
+                                sub[first : min_end + 1][::-1],
+                                mode="SHW",
+                                task="locations",
+                                k=dist,
+                            )
+                            starts = [min_end - rev_end for _, rev_end in anchored["locations"]]
+                            start_pos = (
+                                max(starts) if starts else min(loc[0] for loc in res["locations"])
+                            )
+                        else:
+                            start_pos = min(
+                                loc[0] for loc in res["locations"] if loc[1] == min_end
+                            )
+                        if start_pos < cut:
+                            cut = start_pos
+                            sub = clip[:cut]
+                            if cut < MIN_ADAPTER_FUZZY_OVERLAP:
+                                break
+                # Partial adapter prefix anchored at the right edge of sub: maximize (ov - 3*errors)
+                # so extending into a mismatching biological base never beats an exact shorter match.
+                max_ov = min(len(sub), len(adapter))
+                best_score: tuple[int, int, int] | None = None
+                best_ov = 0
+                for ov in range(MIN_ADAPTER_FUZZY_OVERLAP, max_ov + 1):
+                    budget = int(ov * MAX_ADAPTER_ERROR_RATE)
+                    res = edlib.align(
+                        adapter[:ov], sub[len(sub) - ov :], mode="NW", task="distance", k=budget
+                    )
+                    dist = res["editDistance"]
+                    if 0 <= dist <= budget:
+                        score = (ov - 3 * dist, -dist, ov)
+                        if best_score is None or score > best_score:
+                            best_score = score
+                            best_ov = ov
+                if best_ov:
+                    cut = len(sub) - best_ov
+                    sub = clip[:cut]
+                    if cut < MIN_ADAPTER_FUZZY_OVERLAP:
+                        break
+        if cut >= start_cut:
+            break
+    return 0, cut
 
 
 def screen_terminal_soft_clip(
