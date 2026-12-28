@@ -43,24 +43,61 @@ jobs:
       - name: Resolve PyEnsembl cache key
         id: pyensembl
         run: |
-          echo "version=$(python -c 'import pyensembl; print(pyensembl.__version__)')" >> "$GITHUB_OUTPUT"
-      - name: Cache Ensembl source archives and built indexes
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          from importlib.metadata import version
+          print(f"versions=pe{version('pyensembl')}-gtf{version('gtfparse')}-dc{version('datacache')}")
+          PY
+      - name: Restore Ensembl source archives and built indexes
         id: ensembl-cache
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: ~/.cache/pyensembl
-          key: ${{ runner.os }}-pyensembl-indexed-grch38-87-95-grch37-75-grcm38-102-pe${{ steps.pyensembl.outputs.version }}-${{ hashFiles('.github/scripts/install_ensembl_data.sh') }}-v1
+          # Share verified SQLite and FASTA indexes across Python versions;
+          # the verification query below exercises cross-version portability.
+          key: ${{ runner.os }}-${{ runner.arch }}-pyensembl-indexed-grch38-87-95-grch37-75-grcm38-102-${{ steps.pyensembl.outputs.versions }}-${{ hashFiles('.github/scripts/install_ensembl_data.sh') }}-v2
           restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-pyensembl-indexed-grch38-87-95-grch37-75-grcm38-102-
+            ${{ runner.os }}-pyensembl-indexed-grch38-87-95-grch37-75-grcm38-102-
             ${{ runner.os }}-pyensembl-source-grch38-87-95-grch37-75-grcm38-102-v3
-      - name: Install Ensembl data
+      - name: Install and verify Ensembl data
         run: |
+          echo "Ensembl cache hit: ${{ steps.ensembl-cache.outputs.cache-hit }}"
           echo "Before installing Ensembl releases" && df -h
-          if [[ "${{ steps.ensembl-cache.outputs.cache-hit }}" == "true" ]] && python -c "import sys; from pyensembl import EnsemblRelease; sys.exit(0 if all(EnsemblRelease(r, s).installed() for r, s in ((87, 'homo_sapiens'), (95, 'human'), (75, 'human'), (102, 'mouse'))) else 1)"; then
-            echo "All Ensembl releases already downloaded and indexed (cache hit)"
+          verify_ensembl() {
+            python - <<'PY'
+          from pyensembl import EnsemblRelease
+
+          for release, species in (
+              (87, "homo_sapiens"),
+              (95, "human"),
+              (75, "human"),
+              (102, "mouse"),
+          ):
+              with EnsemblRelease(release, species=species) as genome:
+                  if not genome.installed():
+                      raise SystemExit(f"{species} release {release} is incomplete")
+                  contigs = genome.contigs()
+                  if not contigs:
+                      raise SystemExit(f"{species} release {release} has no indexed contigs")
+                  print(f"Verified {species} release {release}: {len(contigs)} contigs")
+          PY
+          }
+          if [[ "${{ steps.ensembl-cache.outputs.cache-hit }}" == "true" ]] && verify_ensembl; then
+            echo "All Ensembl releases already downloaded and indexed (verified cache hit)"
           else
             bash .github/scripts/install_ensembl_data.sh
+            verify_ensembl
           fi
+          du -sh ~/.cache/pyensembl
           echo "After installing Ensembl releases" && df -h
+      # Save only verified Ensembl data before tests can add extra files, and
+      # let one matrix leg own the upload to avoid parallel cache-reserve races.
+      - name: Save verified Ensembl data cache
+        if: matrix.python-version == '3.12' && steps.ensembl-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.cache/pyensembl
+          key: ${{ steps.ensembl-cache.outputs.cache-primary-key }}
 
       # Isovar's Sid test reads come from osteosarc's shared openvax-v1 bundle
       # (about 28 MB), cached once under OSTEOSARC_CACHE and verified against
