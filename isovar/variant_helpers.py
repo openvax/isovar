@@ -336,3 +336,111 @@ def variant_matches_reference_sequence(variant, ref_seq_on_transcript, strand):
     if strand == "-":
         ref_seq_on_transcript = reverse_complement_dna(ref_seq_on_transcript)
     return ref_seq_on_transcript == variant.ref
+
+
+def rebind_unpickled_genome(obj, target_genome):
+    """Rebind freshly unpickled ``Variant`` genome wrappers onto ``target_genome``.
+
+    Across ``ProcessPoolExecutor`` (``spawn``) boundaries, each separate pickle
+    stream constructs a fresh ``varcode.Genome`` (or custom genome wrapper)
+    instance. When that genome wrapper compares by object identity (``is``),
+    unpickled ``Variant`` objects no longer compare equal to variants in the
+    parent process or worker state, breaking dictionary lookups and
+    ``IsovarResult`` / ``MutationEffect`` equality (#1036).
+
+    Walks small domain objects and containers reachable from ``obj`` while
+    skipping heavy leaf types (reads, ``ReadEvidence``, ``VariantSequence``,
+    PyEnsembl annotation objects, ``GermlineContext``, and genomes themselves).
+
+    Parameters
+    ----------
+    obj : object
+        Freshly unpickled object graph received over worker IPC.
+    target_genome : object or None
+        Canonical genome instance for the current process. When ``None``, this
+        function is a no-op.
+    """
+    if target_genome is None or obj is None:
+        return
+
+    from pyensembl import Exon, Gene, Genome as PyEnsemblGenome, Transcript
+    from varcode import GermlineContext
+    from varcode import Genome as VarcodeGenome
+
+    from .allele_read import AlleleRead
+    from .read_evidence import ReadEvidence
+    from .variant_sequence import VariantSequence
+
+    stop_types = (
+        str,
+        bytes,
+        bytearray,
+        int,
+        float,
+        bool,
+        type(None),
+        Transcript,
+        Gene,
+        Exon,
+        PyEnsemblGenome,
+        VarcodeGenome,
+        GermlineContext,
+        AlleleRead,
+        ReadEvidence,
+        VariantSequence,
+    )
+    target_type = type(target_genome)
+    target_ref = getattr(target_genome, "reference_name", None)
+
+    def matches_unpickled_twin(candidate) -> bool:
+        if candidate is None or candidate is target_genome:
+            return False
+        if type(candidate) is not target_type:
+            return False
+        if candidate == target_genome:
+            return False
+        return getattr(candidate, "reference_name", None) == target_ref
+
+    seen: set[int] = set()
+    stack = [obj]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, stop_types):
+            continue
+        obj_id = id(current)
+        if obj_id in seen:
+            continue
+        seen.add(obj_id)
+
+        if isinstance(current, Variant):
+            v_genome = getattr(current, "genome", None)
+            if matches_unpickled_twin(v_genome):
+                current.genome = target_genome
+                orig = getattr(current, "original_genome", None)
+                if orig is v_genome or matches_unpickled_twin(orig):
+                    current.original_genome = target_genome
+            continue
+
+        if isinstance(current, dict):
+            stack.extend(current.keys())
+            stack.extend(current.values())
+            continue
+
+        if isinstance(current, (list, tuple, set, frozenset)):
+            stack.extend(current)
+            continue
+
+        obj_dict = getattr(current, "__dict__", None)
+        if isinstance(obj_dict, dict):
+            stack.extend(obj_dict.values())
+
+        for cls in type(current).__mro__:
+            slots = getattr(cls, "__slots__", ())
+            if isinstance(slots, str):
+                slots = (slots,)
+            for slot in slots:
+                if slot in ("__dict__", "__weakref__"):
+                    continue
+                val = getattr(current, slot, None)
+                if val is not None:
+                    stack.append(val)

@@ -63,6 +63,7 @@ from .rescue_paths import (
 from .sv_rna import reconstruct_sv_rna
 from .sv_rna_collection import PooledIndexedAlignments, SVBudgetExceeded, SVSearchBudget
 from .rna_path_geometry import merge_intervals
+from .variant_helpers import rebind_unpickled_genome
 from .sv_rna_orf_export import export_sv_rna_orfs
 from .sv_rna_relations import EVENT_LINKED_RELATIONS, RETAINED_INTRON_RELATIONS
 from .sv_source_preparation import prepare_sv_source_record
@@ -975,9 +976,10 @@ def init_sv_nomination_worker(config) -> None:
 
 
 def reconstruct_sv_nomination_in_worker(task):
-    """Run ``reconstruct_nomination`` for one nomination inside a persistent SV worker (#972)."""
+    """Run ``reconstruct_nomination`` for one nomination inside a persistent SV worker (#972, #1036)."""
     orig_idx, nomination, local_ev, precomputed_literal_tail, precomputed_junction_tail = task
     state = _SV_WORKER_STATE
+    rebind_unpickled_genome(nomination, state["genome"])
     variant, read_evidence, protein_sequences, sv_rna_summary = reconstruct_nomination(
         nomination,
         state["alignment"],
@@ -1244,6 +1246,13 @@ def iter_nomination_reconstructions(
                     reused_local,
                 ) in completed:
                     nomination = nominations[orig_idx]
+                    rebind_unpickled_genome(
+                        (variant, protein_sequences, sv_rna_summary), genome
+                    )
+                    if variant == nomination.variant:
+                        variant = nomination.variant
+                    elif nomination.local_variant is not None and variant == nomination.local_variant:
+                        variant = nomination.local_variant
                     if reused_local:
                         read_evidence = local_map.get(nomination.local_variant)
                     yield nomination, variant, read_evidence, protein_sequences, sv_rna_summary, creator

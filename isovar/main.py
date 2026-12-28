@@ -81,7 +81,7 @@ from .read_collector import (
     WINDOWED_FETCH_MAX_BATCH,
     WINDOWED_FETCH_MAX_GAP_BP,
 )
-from .variant_helpers import require_literal_variant
+from .variant_helpers import rebind_unpickled_genome, require_literal_variant
 from .variant_nomination import nominate_sv_inputs, nominate_variants
 
 logger = get_logger(__name__)
@@ -432,9 +432,8 @@ def _run_phase1_for_variants(
     chunk_results = []
     for (orig_idx, _), (variant, read_evidence) in zip(indexed_variants, read_evidence_gen):
         variant_coding_transcript_ids = (
-            precomputed_coding_transcript_ids[variant]
+            precomputed_coding_transcript_ids.get(orig_idx)
             if precomputed_coding_transcript_ids is not None
-            and variant in precomputed_coding_transcript_ids
             else None
         )
         assessment, protein_sequences = _assess_and_select(
@@ -594,6 +593,7 @@ def _init_isovar_worker(config):
     _WORKER_STATE.update(
         stack=stack,
         alignment=aln,
+        genome=genome,
         transcript_id_whitelist=transcript_id_whitelist,
         read_collector=read_collector,
         protein_sequence_creator=protein_sequence_creator,
@@ -616,8 +616,9 @@ def _init_isovar_worker(config):
 
 
 def _worker_run_phase1_batch(indexed_variants):
-    """Run one dynamic Phase-1 batch on the worker's persistent handles (#922)."""
+    """Run one dynamic Phase-1 batch on the worker's persistent handles (#922, #1036)."""
     state = _WORKER_STATE
+    rebind_unpickled_genome(indexed_variants, state["genome"])
     return _run_phase1_for_variants(
         indexed_variants,
         state["alignment"],
@@ -641,12 +642,13 @@ def _worker_run_phase1_batch(indexed_variants):
     )
 
 
-def _worker_collect_germline_batch(variant_qname_pairs):
-    """Collect filtered germline read evidence on the worker's open BAM handle (#922, #1025)."""
+def _worker_collect_germline_batch(indexed_qname_triples):
+    """Collect filtered germline read evidence on the worker's open BAM handle (#922, #1025, #1036)."""
     state = _WORKER_STATE
-    variants = [variant for variant, _ in variant_qname_pairs]
-    qnames_map = {variant: qnames for variant, qnames in variant_qname_pairs}
-    return list(
+    rebind_unpickled_genome(indexed_qname_triples, state["genome"])
+    variants = [variant for _, variant, _ in indexed_qname_triples]
+    qnames_map = {variant: qnames for _, variant, qnames in indexed_qname_triples}
+    collected = list(
         state["read_collector"].read_evidence_generator(
             variants,
             state["alignment"],
@@ -654,36 +656,55 @@ def _worker_collect_germline_batch(variant_qname_pairs):
             include_consensus_clips=False,
         )
     )
+    return [
+        (g_idx, ev)
+        for (g_idx, _, _), (_, ev) in zip(indexed_qname_triples, collected)
+    ]
 
 
 def _worker_refine_phasing_task(task):
-    """Refine one independent phased cluster or germline singleton batch on a warm worker (#922, #1023)."""
+    """Refine one independent phased cluster or germline singleton batch on a warm worker (#922, #1023, #1036)."""
     state = _WORKER_STATE
-    kind, payload, context_results = task
+    kind, indexed_payload, context_results = task
+    rebind_unpickled_genome(indexed_payload, state["genome"])
+    rebind_unpickled_genome(context_results, state["genome"])
     if kind == "cluster":
-        return refine_somatic_cluster_effects(
-            payload,
+        stubs = [stub for _, stub in indexed_payload]
+        refined = refine_somatic_cluster_effects(
+            stubs,
             transcript_id_whitelist=state["transcript_id_whitelist"],
             germline=state["germline_context"],
             raise_on_error=state["raise_on_error"],
             context_results=context_results,
         )
+        return [
+            (result_idx, refined[stub.variant])
+            for result_idx, stub in indexed_payload
+            if stub.variant in refined
+        ]
     if kind == "singleton_batch":
-        return refine_germline_singleton_batch(
-            payload,
+        stubs = [stub for _, stub in indexed_payload]
+        refined = refine_germline_singleton_batch(
+            stubs,
             transcript_id_whitelist=state["transcript_id_whitelist"],
             germline=state["germline_context"],
             raise_on_error=state["raise_on_error"],
             context_results=context_results,
         )
+        return [
+            (result_idx, refined[stub.variant])
+            for result_idx, stub in indexed_payload
+            if stub.variant in refined
+        ]
+    result_idx, stub = indexed_payload
     top = refine_germline_singleton_effect(
-        payload,
+        stub,
         transcript_id_whitelist=state["transcript_id_whitelist"],
         germline=state["germline_context"],
         raise_on_error=state["raise_on_error"],
         context_results=context_results,
     )
-    return {} if top is None else {payload.variant: top}
+    return [] if top is None else [(result_idx, top)]
 
 
 def matched_germline_context(normal, variants, genome, *, window_bp, overlap_policy):
@@ -1333,7 +1354,7 @@ def execute_isovar_run(
                     )
                 precomputed_coding_transcript_ids = (
                     {
-                        v: tuple(
+                        i: tuple(
                             dict.fromkeys(
                                 t.id
                                 for t in reference_coding_transcripts_for_variant(
@@ -1345,7 +1366,7 @@ def execute_isovar_run(
                                 )
                             )
                         )
-                        for v in small_variants
+                        for i, v in enumerate(small_variants)
                     }
                     if (worker_precomputed_dna_effects is not None or dna_opts.annotator is not None)
                     else None
@@ -1393,7 +1414,16 @@ def execute_isovar_run(
                         for fut in futures:
                             ordered_pairs.extend(fut.result())
                         ordered_pairs.sort(key=lambda item: item[0])
-                        results = [res for _, res in ordered_pairs]
+                        results = []
+                        for orig_idx, res in ordered_pairs:
+                            parent_variant = small_variants[orig_idx]
+                            rebind_unpickled_genome(res, genome)
+                            res.variant = parent_variant
+                            loader = getattr(res, "_predicted_effect_loader", None)
+                            if loader is not None:
+                                loader.variant = parent_variant
+                                loader.germline = germline_context
+                            results.append(res)
                         if defer_in_workers:
                             completed_results = []
                             for res in results:
@@ -1465,14 +1495,14 @@ def execute_isovar_run(
                                         g_futures = [
                                             pool.submit(
                                                 _worker_collect_germline_batch,
-                                                [(v, needed_qnames[v]) for _, v in g_batch],
+                                                [(g_idx, v, needed_qnames[v]) for g_idx, v in g_batch],
                                             )
                                             for g_batch in g_batches
                                         ]
                                         collected_germline = {}
                                         for fut in g_futures:
-                                            for variant, ev in fut.result():
-                                                collected_germline[variant] = ev
+                                            for g_idx, ev in fut.result():
+                                                collected_germline[unique_germline[g_idx]] = ev
                                         results = [
                                             result.clone_with_updates(
                                                 germline_read_evidence={
@@ -1508,6 +1538,10 @@ def execute_isovar_run(
                                 results, germline=germline_context
                             )
                             total_refine_tasks = len(cluster_tasks) + len(singleton_tasks)
+                            result_idx_by_variant = {
+                                result.variant: idx for idx, result in enumerate(results)
+                            }
+                            refined_by_idx = {}
                             if (
                                 total_refine_tasks > 1
                                 and dna_opts.extra_orfs is None
@@ -1527,7 +1561,10 @@ def execute_isovar_run(
                                         _worker_refine_phasing_task,
                                         (
                                             "cluster",
-                                            [_slim(r) for r in task],
+                                            [
+                                                (result_idx_by_variant[r.variant], _slim(r))
+                                                for r in task
+                                            ],
                                             tuple(_slim(r) for r in context),
                                         ),
                                     )
@@ -1537,8 +1574,11 @@ def execute_isovar_run(
                                     n_chunks = min(pool_workers, len(singleton_tasks))
                                     chunks = [singleton_tasks[i::n_chunks] for i in range(n_chunks)]
                                     for chunk in chunks:
-                                        chunk_stubs = [_slim(res) for res, _ in chunk]
-                                        chunk_variants = {stub.variant for stub in chunk_stubs}
+                                        chunk_indexed = [
+                                            (result_idx_by_variant[res.variant], _slim(res))
+                                            for res, _ in chunk
+                                        ]
+                                        chunk_variants = {stub.variant for _, stub in chunk_indexed}
                                         chunk_context_by_var = {}
                                         for _, ctx_items in chunk:
                                             for ctx_res in ctx_items:
@@ -1551,33 +1591,42 @@ def execute_isovar_run(
                                                 _worker_refine_phasing_task,
                                                 (
                                                     "singleton_batch",
-                                                    chunk_stubs,
+                                                    chunk_indexed,
                                                     tuple(chunk_context_by_var.values()),
                                                 ),
                                             )
                                         )
                                 for fut in r_futures:
-                                    refined_effects.update(fut.result())
+                                    for result_idx, effect in fut.result():
+                                        rebind_unpickled_genome(effect, genome)
+                                        refined_by_idx[result_idx] = effect
                             elif total_refine_tasks > 0:
-                                refined_effects = refine_predicted_effects_with_phasing(
+                                serial_refined = refine_predicted_effects_with_phasing(
                                     results,
                                     transcript_id_whitelist=transcript_id_whitelist,
                                     germline=germline_context,
                                     extra_orfs=dna_opts.extra_orfs,
                                     annotator=dna_opts.annotator,
                                     raise_on_error=dna_opts.raise_on_error)
-                            if refined_effects:
+                                for variant, effect in serial_refined.items():
+                                    if variant in result_idx_by_variant:
+                                        refined_by_idx[result_idx_by_variant[variant]] = effect
+                            if refined_by_idx:
                                 results = [
                                     apply_filters(
                                         result.clone_with_updates(
-                                            predicted_effect=refined_effects[result.variant],
+                                            predicted_effect=refined_by_idx[idx],
                                             dna_predicted_effect=result.original_dna_predicted_effect,
                                         ),
                                         filter_thresholds=filter_thresholds,
                                         filter_flags=filter_flags)
-                                    if result.variant in refined_effects else result
-                                    for result in results
+                                    if idx in refined_by_idx else result
+                                    for idx, result in enumerate(results)
                                 ]
+                                refined_effects = {
+                                    results[idx].variant: effect
+                                    for idx, effect in refined_by_idx.items()
+                                }
                             post_pool_done = True
 
         if results is None:
