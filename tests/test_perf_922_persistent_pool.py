@@ -435,3 +435,123 @@ def test_reference_context_transcript_order_invariant_across_cold_and_warm_varia
     assert cold == warm
     assert len(cold) == 1
     assert [t.id for t in cold[0].transcripts] == sorted(t.id for t in cold[0].transcripts)
+
+
+def test_persistent_pool_with_varcode_genome_fasta_preserves_variant_identity_and_refinements(tmp_path):
+    """#1036: num_workers>1 with varcode.Genome(fasta=...) must not KeyError, drop refined effects, or drift variant identity."""
+    from varcode import Genome
+
+    ref_fa = tmp_path / "ref.fa"
+    ref_fa.write_text(">17\n" + ("A" * 120) + "\n>7\n" + ("A" * 120) + "\n>12\n" + ("A" * 120) + "\n")
+    wrapped_genome = Genome(ensembl_grch37, fasta=str(ref_fa))
+
+    alt_map = {"A": "G", "G": "A", "C": "T", "T": "C"}
+    tx_tp53, ex_tp53, gs_tp53 = _exon_window("ENST00000269305")
+    tx_braf, ex_braf, gs_braf = _exon_window("ENST00000288602")
+    tx_kras, ex_kras, gs_kras = _exon_window("ENST00000256078", min_len=90)
+
+    v_tp53_a = Variant(tx_tp53.contig, ex_tp53.start + 15, gs_tp53[15], alt_map[gs_tp53[15]], wrapped_genome)
+    v_tp53_b = Variant(tx_tp53.contig, ex_tp53.start + 16, gs_tp53[16], alt_map[gs_tp53[16]], wrapped_genome)
+    g_tp53 = Variant(tx_tp53.contig, ex_tp53.start + 40, gs_tp53[40], alt_map[gs_tp53[40]], wrapped_genome)
+
+    v_braf_a = Variant(tx_braf.contig, ex_braf.start + 15, gs_braf[15], alt_map[gs_braf[15]], wrapped_genome)
+    v_braf_b = Variant(tx_braf.contig, ex_braf.start + 18, gs_braf[18], alt_map[gs_braf[18]], wrapped_genome)
+    g_braf = Variant(tx_braf.contig, ex_braf.start + 45, gs_braf[45], alt_map[gs_braf[45]], wrapped_genome)
+
+    v_kras = Variant(tx_kras.contig, ex_kras.start + 15, gs_kras[15], alt_map[gs_kras[15]], wrapped_genome)
+    g_kras = Variant(tx_kras.contig, ex_kras.start + 35, gs_kras[35], alt_map[gs_kras[35]], wrapped_genome)
+
+    v_braf_s = Variant(tx_braf.contig, ex_braf.start + 80, gs_braf[80], alt_map[gs_braf[80]], wrapped_genome)
+    g_braf_s = Variant(tx_braf.contig, ex_braf.start + 95, gs_braf[95], alt_map[gs_braf[95]], wrapped_genome)
+
+    variants = [v_tp53_a, v_braf_a, v_kras, v_tp53_b, v_braf_b, v_braf_s]
+    germline_variants = [g_tp53, g_braf, g_kras, g_braf_s]
+
+    header = {
+        "HD": {"VN": "1.6", "SO": "coordinate"},
+        "SQ": [
+            {"SN": str(tx_tp53.contig), "LN": 81195210},
+            {"SN": str(tx_braf.contig), "LN": 159138663},
+            {"SN": str(tx_kras.contig), "LN": 133851895},
+        ],
+    }
+
+    s_tp53 = list(gs_tp53)
+    s_tp53[15] = v_tp53_a.alt
+    s_tp53[16] = v_tp53_b.alt
+    s_tp53[40] = g_tp53.alt
+
+    s_braf_cluster = list(gs_braf[:65])
+    s_braf_cluster[15] = v_braf_a.alt
+    s_braf_cluster[18] = v_braf_b.alt
+    s_braf_germ = list(gs_braf[:65])
+    s_braf_germ[45] = g_braf.alt
+
+    s_braf_singleton = list(gs_braf[68:])
+    s_braf_singleton[80 - 68] = v_braf_s.alt
+    s_braf_singleton[95 - 68] = g_braf_s.alt
+
+    s_kras = list(gs_kras)
+    s_kras[15] = v_kras.alt
+    s_kras[35] = g_kras.alt
+
+    specs = []
+    for i in range(6):
+        specs.append({"qname": f"tp53_{i}", "seq": "".join(s_tp53), "start": ex_tp53.start - 1, "reference_id": 0})
+        specs.append({"qname": f"braf_c_{i}", "seq": "".join(s_braf_cluster), "start": ex_braf.start - 1, "reference_id": 1})
+        specs.append({"qname": f"braf_g_{i}", "seq": "".join(s_braf_germ), "start": ex_braf.start - 1, "reference_id": 1})
+        specs.append({"qname": f"braf_s_{i}", "seq": "".join(s_braf_singleton), "start": ex_braf.start - 1 + 68, "reference_id": 1})
+        specs.append({"qname": f"kras_{i}", "seq": "".join(s_kras), "start": ex_kras.start - 1, "reference_id": 2})
+
+    bam = _write_indexed_bam(tmp_path / "phased_wrapped_genome.bam", header, specs)
+
+    res1 = run_isovar(
+        variants,
+        str(bam),
+        germline_variants=germline_variants,
+        nc_orf_catalog=False,
+        min_shared_fragments_for_phasing=2,
+        num_workers=1,
+    )
+    res2 = run_isovar(
+        variants,
+        str(bam),
+        germline_variants=germline_variants,
+        nc_orf_catalog=False,
+        min_shared_fragments_for_phasing=2,
+        num_workers=2,
+    )
+
+    assert res1 == res2
+    assert all(r.variant is v for r, v in zip(res2, variants))
+    assert [r.predicted_effect for r in res1] == [r.predicted_effect for r in res2]
+    assert [r.original_dna_predicted_effect for r in res1] == [r.original_dna_predicted_effect for r in res2]
+    assert any(r.predicted_effect_stage == "rna_phase_refined" for r in res2)
+    assert [r.germline_read_evidence for r in res1] == [r.germline_read_evidence for r in res2]
+    germline_set = set(germline_variants)
+    assert any(r.germline_read_evidence for r in res2)
+    for r in res2:
+        assert set(r.germline_read_evidence).issubset(germline_set)
+
+    # Also verify defer_in_workers + precomputed_coding_transcript_ids + retain_varcode_effects.
+    res_ret1 = run_isovar(
+        variants,
+        str(bam),
+        germline_variants=germline_variants,
+        retain_varcode_effects=True,
+        nc_orf_catalog=False,
+        min_shared_fragments_for_phasing=2,
+        num_workers=1,
+    )
+    res_ret2 = run_isovar(
+        variants,
+        str(bam),
+        germline_variants=germline_variants,
+        retain_varcode_effects=True,
+        nc_orf_catalog=False,
+        min_shared_fragments_for_phasing=2,
+        num_workers=2,
+    )
+    assert res_ret1 == res_ret2
+    assert all(r.variant is v for r, v in zip(res_ret2, variants))
+    assert [r.varcode_effects for r in res_ret1] == [r.varcode_effects for r in res_ret2]
