@@ -14,7 +14,7 @@
 
 from importlib import import_module
 
-__version__ = "2.34.15"
+__version__ = "2.34.16"
 
 # Lazily resolved top-level public API so importing ``isovar`` (or its CLI)
 # stays fast and avoids loading heavy runtime dependencies until needed.
@@ -160,6 +160,7 @@ _LAZY_EXPORTS = {
     "ProteinSequenceCreator": (".protein_sequence_creator", "ProteinSequenceCreator"),
     "ReadCollector": (".read_collector", "ReadCollector"),
     "SOFT_CLIP_POLICIES": (".default_parameters", "SOFT_CLIP_POLICIES"),
+    "resolve_soft_clip_policy": (".soft_clip_screening", "resolve_soft_clip_policy"),
     "screen_terminal_soft_clip": (".soft_clip_screening", "screen_terminal_soft_clip"),
     "Adapter": (".read_end_inference", "Adapter"),
     "ReadEndProfile": (".read_end_inference", "ReadEndProfile"),
@@ -279,6 +280,7 @@ _LAZY_EXPORTS = {
     "rescue_oea_unmapped_mates": (".unmapped_rescue", "rescue_oea_unmapped_mates"),
     "rescue_oea_at_loci": (".unmapped_rescue", "rescue_oea_at_loci"),
     "rescue_unmapped_tail": (".unmapped_rescue", "rescue_unmapped_tail"),
+    "rescue_unmapped_tail_by_group": (".unmapped_rescue", "rescue_unmapped_tail_by_group"),
     "viral_rescue_targets_from_fasta": (".unmapped_rescue", "viral_rescue_targets_from_fasta"),
     "insertion_rescue_target": (".unmapped_rescue", "insertion_rescue_target"),
     "sv_junction_rescue_target": (".unmapped_rescue", "sv_junction_rescue_target"),

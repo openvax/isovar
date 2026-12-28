@@ -54,12 +54,24 @@ def _source_belongs_to_library(source, library_id):
     return isinstance(group, tuple) and len(group) == 2 and group[0] == library_id
 
 
-def _mate_reference_blocks(result, alignment_file, *, library_id=None):
-    """Aligned blocks of primary mates of the collected somatic-alt segments."""
+_MATE_FETCH_WINDOW_GAP = 4096
+
+
+def _mate_reference_blocks(result, alignment_file, *, library_id=None, by_reference=None):
+    """Aligned blocks of primary mates not already represented in ``result.read_evidence.alt_reads``."""
+    present_primary_segments = set()
+    paired_sources = set()
+    for read in result.read_evidence.alt_reads:
+        for source in getattr(read, "source_alignments", ()):
+            if source[0][2] in (0x40, 0x80) and _source_belongs_to_library(source, library_id):
+                paired_sources.add(source)
+                if not source[1][3]:
+                    present_primary_segments.add(source[0])
+    # Skip mates whose primary alignment is already in alt_reads (e.g. merged overlapping pairs, #1025).
     sources = {
-        source for read in result.read_evidence.alt_reads
-        for source in getattr(read, "source_alignments", ())
-        if source[0][2] in (0x40, 0x80) and _source_belongs_to_library(source, library_id)
+        source
+        for source in paired_sources
+        if (source[0][:2] + (0x80 if source[0][2] == 0x40 else 0x40,)) not in present_primary_segments
     }
     if not sources:
         return
@@ -75,10 +87,13 @@ def _mate_reference_blocks(result, alignment_file, *, library_id=None):
         and source_alignments_from_pysam(read, read.query_name, library_id=library_id)[0] in sources
     ]
     seen = set()
+    pending_by_ref = defaultdict(list)
     for read in records:
         if read.mate_is_unmapped or read.next_reference_id < 0 or read.next_reference_start < 0:
             continue
         mate_reference = alignment_file.references[read.next_reference_id]
+        if by_reference is not None and mate_reference not in by_reference:
+            continue
         mate_start = read.next_reference_start
         segment = segment_identity(read, library_id=library_id)
         mate_segment = segment[:2] + (0x80 if segment[2] == 0x40 else 0x40,)
@@ -94,11 +109,33 @@ def _mate_reference_blocks(result, alignment_file, *, library_id=None):
         if isinstance(cigar, str) and re.fullmatch(r"(?:[1-9][0-9]*[MIDNSHP=X])+", cigar):
             yield mate_reference, _reference_blocks(mate_start, cigar)
             continue
-        for mate in alignment_file.fetch(mate_reference, mate_start, mate_start + 1):
-            if (mate.reference_start == mate_start and not mate.is_secondary
-                    and not mate.is_supplementary and not mate.is_unmapped
-                    and segment_identity(mate, library_id=library_id) == mate_segment):
-                yield mate_reference, _reference_blocks(mate_start, mate.cigarstring)
+        pending_by_ref[mate_reference].append((mate_start, mate_segment))
+
+    # Batch remaining un-MC'd mate fetches by sorted coordinate window (#1025).
+    for mate_reference, items in pending_by_ref.items():
+        items.sort(key=lambda item: item[0])
+        win_start = items[0][0]
+        win_end = win_start
+        wanted = {(items[0][0], items[0][1])}
+        windows = []
+        for mate_start, mate_segment in items[1:]:
+            if mate_start - win_end <= _MATE_FETCH_WINDOW_GAP:
+                win_end = max(win_end, mate_start)
+                wanted.add((mate_start, mate_segment))
+            else:
+                windows.append((win_start, win_end, wanted))
+                win_start = win_end = mate_start
+                wanted = {(mate_start, mate_segment)}
+        windows.append((win_start, win_end, wanted))
+        for w_start, w_end, wanted_keys in windows:
+            for mate in alignment_file.fetch(mate_reference, w_start, w_end + 1):
+                if mate.is_secondary or mate.is_supplementary or mate.is_unmapped:
+                    continue
+                m_start = mate.reference_start
+                if m_start < w_start or m_start > w_end:
+                    continue
+                if (m_start, segment_identity(mate, library_id=library_id)) in wanted_keys:
+                    yield mate_reference, _reference_blocks(m_start, mate.cigarstring)
 
 
 def _covers(block_start, block_end, start, end):
@@ -227,9 +264,10 @@ def discover_covered_germline_variants(results, germline_variants, alignment_fil
                         parsed = tuple(_reference_blocks(start, cigar))
                         cigar_blocks_cache[(start, cigar)] = parsed
                     blocks[ref_name].update(parsed)
-            for reference, mate_blocks in _mate_reference_blocks(result, lib_bam, library_id=lib_id):
-                if reference in by_reference:
-                    blocks[reference].update(mate_blocks)
+            for reference, mate_blocks in _mate_reference_blocks(
+                result, lib_bam, library_id=lib_id, by_reference=by_reference
+            ):
+                blocks[reference].update(mate_blocks)
             for reference, reference_blocks in blocks.items():
                 covered |= index.covered(reference, sorted(reference_blocks))
         ordered_covered = sorted(covered, key=lambda v: (v.contig, v.start, v.ref, v.alt))
@@ -288,7 +326,6 @@ def germline_read_evidence(results, germline_variants, alignment_file, read_coll
     use_windowed = (
         hasattr(read_collector, "supports_windowed_evidence_fetch")
         and read_collector.supports_windowed_evidence_fetch()
-        and getattr(read_collector, "soft_clip_policy", "drop") != "screened"
     )
     if use_windowed:
         collected = dict(
@@ -296,6 +333,7 @@ def germline_read_evidence(results, germline_variants, alignment_file, read_coll
                 unique_variants,
                 alignment_file,
                 allowed_query_names_by_variant=needed_qnames,
+                include_consensus_clips=False,
             )
         )
         return [

@@ -209,3 +209,62 @@ def test_source_exact_viral_decoy_alt_names_and_ambiguity_use_varcode(tmp_path):
             assert template[0].reference_name == expected
         with pytest.raises(ValueError):
             list(index.templates([('chr1', 100, 101)]))
+
+
+def test_templates_and_segments_stream_in_monotonic_offset_order(tmp_path, monkeypatch):
+    """#1027: templates() and segments() read BAM offsets monotonically while preserving exact (rg, name) order."""
+    from isovar import rna_library
+
+    # Write records whose BAM coordinate/offset order is the reverse of alphabetical QNAME order.
+    recs = [
+        record('z_frag', '1', 100, '20M', 'A' * 20, flag=0x41),
+        record('m_frag', '1', 200, '20M', 'C' * 20, flag=0x41),
+        record('a_frag', '1', 300, '20M', 'G' * 20, flag=0x41),
+        record('z_frag', '1', 400, '20M', 'T' * 20, flag=0x81),
+        record('a_frag', '1', 500, '20M', 'A' * 20, flag=0x81),
+    ]
+    path = write_bam(tmp_path / 'reverse_qname.bam', recs)
+    prepared = prepare_rna_library(path, tmp_path / 'indexes')
+
+    read_offsets = []
+    orig_read_at = rna_library._read_at
+
+    def spy_read_at(reader, offset):
+        read_offsets.append(offset)
+        return orig_read_at(reader, offset)
+
+    monkeypatch.setattr(rna_library, '_read_at', spy_read_at)
+
+    with prepared.open() as index:
+        validate_calls = 0
+        orig_validate = index.validate
+
+        def spy_validate():
+            nonlocal validate_calls
+            validate_calls += 1
+            return orig_validate()
+
+        monkeypatch.setattr(index, 'validate', spy_validate)
+
+        yielded = list(index.templates())
+        # Yield order remains alphabetical (rg, name), matching per-template retrieval.
+        assert [t[0].query_name for t in yielded] == ['a_frag', 'm_frag', 'z_frag']
+        assert [[r.to_string() for r in t] for t in yielded] == [
+            [r.to_string() for recs_list in index.template(('a', name)).values() for r in recs_list]
+            for name in ('a_frag', 'm_frag', 'z_frag')
+        ]
+        # During templates() itself (first 5 reads), BAM offsets were read strictly monotonically.
+        template_offsets = read_offsets[:5]
+        assert len(template_offsets) == 5
+        assert template_offsets == sorted(template_offsets)
+        assert len(set(template_offsets)) == 5
+
+        # Batch segments() also streams strictly in BAM offset order and preserves requested segment contents.
+        read_offsets.clear()
+        seg_keys = [('a', 'z_frag', 64), ('a', 'a_frag', 128), ('a', 'm_frag', 64)]
+        by_seg = index.segments(seg_keys)
+        assert set(by_seg) == set(seg_keys)
+        assert by_seg[('a', 'z_frag', 64)][0].reference_start == 100
+        assert by_seg[('a', 'm_frag', 64)][0].reference_start == 200
+        assert by_seg[('a', 'a_frag', 128)][0].reference_start == 500
+        assert read_offsets == sorted(read_offsets)

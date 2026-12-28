@@ -416,3 +416,16 @@ def test_persistent_pool_inpool_germline_and_phasing_refinement_equivalence(tmp_
     assert [r.phased_variants_in_supporting_reads for r in reannotated] == [
         r.phased_variants_in_supporting_reads for r in res1
     ]
+
+
+def test_reference_context_transcript_order_invariant_across_cold_and_warm_variant():
+    """ReferenceContext.transcripts stays deterministically ordered before and after touching variant.transcripts."""
+    from isovar.reference_context_helpers import reference_contexts_for_variant
+
+    v = Variant("12", 25380183, "T", "C", ensembl_grch37)
+    cold = reference_contexts_for_variant(v)
+    _ = v.transcripts
+    warm = reference_contexts_for_variant(v)
+    assert cold == warm
+    assert len(cold) == 1
+    assert [t.id for t in cold[0].transcripts] == sorted(t.id for t in cold[0].transcripts)

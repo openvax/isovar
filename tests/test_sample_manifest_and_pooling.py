@@ -1368,3 +1368,132 @@ def test_manifest_rejects_repeated_physical_alignment_across_samples(tmp_path):
     manifest = SampleManifest.from_separate_samples([bam_a, bam_b])
     assert len(manifest.sample_ids) == 2
     assert len(set(manifest.sample_ids)) == 2
+
+
+def test_run_isovar_samples_shares_vcf_germline_and_dna_effects_across_samples(tmp_path, monkeypatch):
+    """#1026: run_isovar_samples parses VCFs/germline and evaluates Varcode DNA effects once across N samples."""
+    import varcode
+    from pyensembl import ensembl_grch37
+    from varcode import GermlineContext, Variant, VariantCollection
+    from isovar import dna_annotation as dna_mod
+
+    tx = ensembl_grch37.transcript_by_id("ENST00000269305")
+    cds_coords = list(tx.start_codon_positions) + list(tx.stop_codon_positions)
+    exon = [
+        e for e in tx.exons
+        if e.end - e.start >= 120
+        and e.start >= min(cds_coords)
+        and e.end <= max(cds_coords)
+    ][0]
+    offset = 0
+    exon_tx_seq = ""
+    for ex in tx.exons:
+        ex_len = ex.end - ex.start + 1
+        if ex.id == exon.id:
+            exon_tx_seq = tx.sequence[offset : offset + ex_len]
+            break
+        offset += ex_len
+    comp = str.maketrans("ACGT", "TGCA")
+    gseq = exon_tx_seq.translate(comp)[::-1] if tx.strand == "-" else exon_tx_seq
+    alt_map = {"A": "G", "G": "A", "C": "T", "T": "C"}
+
+    somatic = Variant(tx.contig, exon.start + 15, gseq[15], alt_map[gseq[15]], ensembl_grch37)
+    germline = Variant(tx.contig, exon.start + 45, gseq[45], alt_map[gseq[45]], ensembl_grch37)
+
+    somatic_vcf = tmp_path / "somatic.vcf"
+    somatic_vcf.write_text(
+        "##fileformat=VCFv4.2\n"
+        "##reference=GRCh37\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        f"{somatic.contig}\t{somatic.start}\t.\t{somatic.ref}\t{somatic.alt}\t.\tPASS\t.\n",
+        encoding="utf-8",
+    )
+    germline_vcf = tmp_path / "germline.vcf"
+    germline_vcf.write_text(
+        "##fileformat=VCFv4.2\n"
+        "##reference=GRCh37\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        f"{germline.contig}\t{germline.start}\t.\t{germline.ref}\t{germline.alt}\t.\tPASS\t.\n",
+        encoding="utf-8",
+    )
+
+    mut_seq = list(gseq)
+    mut_seq[15] = somatic.alt
+    mut_seq[45] = germline.alt
+    mut_str = "".join(mut_seq)
+
+    header = {
+        "HD": {"VN": "1.6", "SO": "coordinate"},
+        "SQ": [{"SN": str(tx.contig), "LN": 81195210}],
+    }
+    bams = []
+    for idx, sid in enumerate(("S1", "S2", "S3"), 1):
+        recs = [
+            {"qname": f"{sid}_r{j}", "seq": mut_str, "start": exon.start - 1}
+            for j in range(idx)
+        ]
+        bams.append(_write_indexed_bam(tmp_path / f"{sid}.bam", header, recs))
+    manifest = SampleManifest.from_separate_samples(bams, sample_ids=["S1", "S2", "S3"])
+
+    counts = {"load_vcf": 0, "germline_vcf": 0, "annotate_dna": 0}
+    orig_load_vcf = varcode.load_vcf
+    orig_from_germline_vcf = GermlineContext.from_germline_vcf
+    orig_annotate = dna_mod.annotate_input_dna_effects
+
+    def spy_load_vcf(*args, **kwargs):
+        counts["load_vcf"] += 1
+        return orig_load_vcf(*args, **kwargs)
+
+    def spy_germline_vcf(cls, *args, **kwargs):
+        counts["germline_vcf"] += 1
+        return orig_from_germline_vcf.__func__(cls, *args, **kwargs)
+
+    def spy_annotate(*args, **kwargs):
+        counts["annotate_dna"] += 1
+        return orig_annotate(*args, **kwargs)
+
+    monkeypatch.setattr(varcode, "load_vcf", spy_load_vcf)
+    monkeypatch.setattr("isovar.main.load_vcf", spy_load_vcf)
+    monkeypatch.setattr(GermlineContext, "from_germline_vcf", classmethod(spy_germline_vcf))
+    monkeypatch.setattr(dna_mod, "annotate_input_dna_effects", spy_annotate)
+
+    # 1. output_varcode_effects=None across 3 samples loads VCFs and annotates DNA ONCE (not 3x).
+    grouped = run_isovar_samples(
+        somatic_vcf,
+        manifest,
+        germline_variants=germline_vcf,
+        nc_orf_catalog=False,
+    )
+    assert counts["load_vcf"] == 1
+    assert counts["germline_vcf"] == 1
+    assert counts["annotate_dna"] == 1
+    assert [grouped[sid][0].num_alt_reads for sid in ("S1", "S2", "S3")] == [1, 2, 3]
+    for sid in ("S1", "S2", "S3"):
+        assert germline in grouped[sid][0].germline_read_evidence
+        assert grouped[sid][0].predicted_effect is not None
+
+    # 2. With output_varcode_effects set, shared_germline is also reused (still parsed ONCE, not 1+3 times).
+    counts["load_vcf"] = 0
+    counts["germline_vcf"] = 0
+    counts["annotate_dna"] = 0
+    out_json = tmp_path / "shared_dna.json"
+    grouped_exported = run_isovar_samples(
+        somatic_vcf,
+        manifest,
+        germline_variants=germline_vcf,
+        output_varcode_effects=out_json,
+        nc_orf_catalog=False,
+    )
+    assert out_json.is_file()
+    assert counts["load_vcf"] == 1
+    assert counts["germline_vcf"] == 1
+    assert counts["annotate_dna"] == 1
+    assert [grouped_exported[sid][0].num_alt_reads for sid in ("S1", "S2", "S3")] == [1, 2, 3]
+    # Matches direct per-sample execution.
+    direct_s2 = run_isovar(
+        VariantCollection([somatic]),
+        bams[1],
+        germline_variants=[germline],
+        nc_orf_catalog=False,
+    )
+    assert grouped["S2"][0].to_record() == direct_s2[0].to_record()

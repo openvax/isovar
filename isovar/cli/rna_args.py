@@ -213,7 +213,13 @@ def sample_manifest_from_args(args):
         raise CommandInputError(str(error)) from error
 
 
-def add_rna_args(parser, *, include_fragment_merging=True, allow_multiple_bams=False):
+def add_rna_args(
+    parser,
+    *,
+    include_fragment_merging=True,
+    allow_multiple_bams=False,
+    default_soft_clip_policy=SOFT_CLIP_POLICY,
+):
     """
     Extends an ArgumentParser instance with the following commandline arguments:
         --bam
@@ -278,9 +284,10 @@ def add_rna_args(parser, *, include_fragment_merging=True, allow_multiple_bams=F
             "low-Q decay and singletons while rescuing complex variants, annotated splices, "
             "SA split reads and anchor-locked multi-fragment consensus; 'drop' discards all "
             "unscreened soft clips; 'keep' retains all terminal soft clips "
-            "(default: %s)." % SOFT_CLIP_POLICY
+            "(default: %s)." % default_soft_clip_policy
         ),
     )
+    parser.set_defaults(default_soft_clip_policy=default_soft_clip_policy)
 
     rna_group.add_argument(
         "--use-soft-clipped-bases",
@@ -339,13 +346,16 @@ def add_rna_args(parser, *, include_fragment_merging=True, allow_multiple_bams=F
 
 def add_rna_path_args(parser):
     """Common antigen/viral path controls, preserving original mate identities."""
-    group = add_rna_args(parser, include_fragment_merging=False)
+    group = add_rna_args(
+        parser,
+        include_fragment_merging=False,
+        default_soft_clip_policy="drop",
+    )
     defaults = RNA_PATH_READ_COLLECTOR_DEFAULTS
     parser.set_defaults(min_mapping_quality=defaults["min_mapping_quality"],
                         drop_secondary_alignments=not defaults["use_secondary_alignments"],
                         use_soft_clipped_bases=defaults["use_soft_clipped_bases"],
-                        use_reads_without_base_qualities=defaults["use_reads_without_base_qualities"],
-                        _default_soft_clip_policy="drop")
+                        use_reads_without_base_qualities=defaults["use_reads_without_base_qualities"])
     add_library_cache_arg(parser, group=group)
     return group
 
@@ -486,17 +496,13 @@ def _read_collector_from_args(args):
         report = infer_adapter_profiles_from_alignment(bam_path)
         read_end_profile = report.read_end_profile
 
-    soft_clip_policy = getattr(args, "soft_clip_policy", None)
-    use_soft_clipped_bases = getattr(args, "use_soft_clipped_bases", None)
-    if soft_clip_policy is None and use_soft_clipped_bases is False:
-        # Unspecified CLI flags use the parser's default policy (screened for
-        # general variant commands, drop for original-RNA path commands) unless
-        # the user explicitly passed --use-soft-clipped-bases or --soft-clip-policy.
-        default_policy = getattr(args, "_default_soft_clip_policy", None)
-        if default_policy is not None:
-            soft_clip_policy = default_policy
-        else:
-            use_soft_clipped_bases = None
+    from ..soft_clip_screening import resolve_soft_clip_policy
+
+    soft_clip_policy, use_soft_clipped_bases = resolve_soft_clip_policy(
+        soft_clip_policy=getattr(args, "soft_clip_policy", None),
+        use_soft_clipped_bases=True if getattr(args, "use_soft_clipped_bases", False) else None,
+        default=getattr(args, "default_soft_clip_policy", SOFT_CLIP_POLICY),
+    )
     return ReadCollector(
         min_mapping_quality=args.min_mapping_quality,
         use_duplicate_reads=args.use_duplicate_reads,

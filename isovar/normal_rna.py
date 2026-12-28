@@ -118,6 +118,75 @@ class NormalRNAEvidence:
             status = "no_coverage"
         return cls(source, status, alt, ref, other)
 
+    @classmethod
+    def collect_batch(
+        cls,
+        results,
+        alignment_file,
+        read_collector,
+        *,
+        sv_options=None,
+        vcf_info_by_variant=None,
+    ):
+        """Measure matched-normal RNA across all ``results`` using windowed BAM fetches for small variants (#1027)."""
+        source = Path(os.fsdecode(alignment_file.filename)).name
+        info_map = vcf_info_by_variant or {}
+        small_indices = []
+        small_variants = []
+        resolved_indices = []
+        resolved_variants = []
+        outputs = [None] * len(results)
+
+        for idx, result in enumerate(results):
+            variant = result.variant
+            if getattr(variant, "is_structural", False) or (
+                not variant.alt and len(variant.ref) > SV_BREAKPOINT_WINDOW
+            ):
+                outputs[idx] = cls.collect(
+                    result,
+                    alignment_file,
+                    read_collector,
+                    sv_options=sv_options,
+                    vcf_info=info_map.get(variant),
+                )
+                continue
+            small_indices.append(idx)
+            small_variants.append(variant)
+
+        if small_variants:
+            for idx, variant in zip(small_indices, small_variants):
+                try:
+                    require_resolved_contig(
+                        read_collector.resolve_variant_contig(variant, alignment_file),
+                        alignment_file,
+                    )
+                except UnresolvedContigError:
+                    outputs[idx] = cls(source, "unresolved_contig")
+                else:
+                    resolved_indices.append(idx)
+                    resolved_variants.append(variant)
+
+        if resolved_variants:
+            evidence_stream = read_collector.read_evidence_generator(
+                resolved_variants,
+                alignment_file,
+                include_consensus_clips=False,
+            )
+            for idx, (_variant, reads) in zip(resolved_indices, evidence_stream):
+                alt = count_reads(reads.alt_reads)
+                ref = count_reads(reads.ref_reads)
+                other = count_reads(reads.other_reads)
+                if alt:
+                    status = "alt_observed"
+                elif ref:
+                    status = "ref_observed"
+                elif other:
+                    status = "other_only"
+                else:
+                    status = "no_coverage"
+                outputs[idx] = cls(source, status, alt, ref, other)
+        return outputs
+
 
 def normal_rna_paths(normal_bam, normal_cram_reference, *, sample_ids, tumor_paths):
     """Resolve one normal per sample and reject implicit sharing or tumor reuse.

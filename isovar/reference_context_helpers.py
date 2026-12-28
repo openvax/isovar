@@ -94,7 +94,13 @@ def reference_contexts_and_exclusions_for_variant(
 
     reference_contexts = [
         ReferenceContext.from_reference_coding_sequence_key(
-            key, variant, matching_transcripts)
+            key,
+            variant,
+            sorted(
+                matching_transcripts,
+                key=lambda t: (getattr(t, "id", "") or "", getattr(t, "name", "") or ""),
+            ),
+        )
         for (key, matching_transcripts) in sequence_groups.items()
     ]
     reference_contexts.sort(

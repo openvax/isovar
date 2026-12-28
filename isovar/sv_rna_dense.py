@@ -192,14 +192,16 @@ def _select_group_representatives(groups, db, options):
         FROM discovery JOIN alleles USING (group_id) %s)
         ORDER BY priority, (copy - 1) / ?, signature, copy''' % budgeted_join
     rows = db.execute(query, (options['min_alternative_fragments'],))
-    selected, selected_groups, count, record_limited = [], set(), 0, False
+    chosen_identities, selected_groups, count, record_limited = [], set(), 0, False
     for group_id, rg, name, segment, size in rows:
         if count + size > options['max_records']:
             record_limited = True
             continue
-        selected.extend(groups[rg, name, segment])
+        chosen_identities.append((rg, name, segment))
         count += size
         selected_groups.add(group_id)
+    by_segment = groups.segments(chosen_identities) if chosen_identities else {}
+    selected = [read for identity in chosen_identities for read in by_segment[identity]]
     db.execute('CREATE TABLE selected_groups (group_id INTEGER PRIMARY KEY)')
     db.executemany('INSERT INTO selected_groups VALUES (?)', ((group_id,) for group_id in selected_groups))
     total_groups = db.execute('SELECT count(*) FROM alleles').fetchone()[0]

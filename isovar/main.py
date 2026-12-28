@@ -24,7 +24,7 @@ import pickle
 import sys
 
 from pysam import AlignmentFile
-from varcode import DNAAnnotation, GermlineContext, VariantCollection, load_vcf
+from varcode import DNAAnnotation, GermlineContext, StructuralVariant, Variant, VariantCollection, load_vcf
 from varcode import DEFAULT_GERMLINE_OVERLAP, DEFAULT_GERMLINE_WINDOW_BP, DEFAULT_ONLY_PASSING, DEFAULT_RAISE_ON_ERROR
 from varcode.germline import detect_germline_overlap
 
@@ -642,7 +642,7 @@ def _worker_run_phase1_batch(indexed_variants):
 
 
 def _worker_collect_germline_batch(variant_qname_pairs):
-    """Collect filtered germline read evidence on the worker's open BAM handle (#922)."""
+    """Collect filtered germline read evidence on the worker's open BAM handle (#922, #1025)."""
     state = _WORKER_STATE
     variants = [variant for variant, _ in variant_qname_pairs]
     qnames_map = {variant: qnames for variant, qnames in variant_qname_pairs}
@@ -651,6 +651,7 @@ def _worker_collect_germline_batch(variant_qname_pairs):
             variants,
             state["alignment"],
             allowed_query_names_by_variant=qnames_map,
+            include_consensus_clips=False,
         )
     )
 
@@ -1321,6 +1322,15 @@ def execute_isovar_run(
                     or dna_opts.extra_orfs is not None
                     or dna_opts.annotator is not None
                 )
+                worker_precomputed_dna_effects = precomputed_dna_effects
+                if (
+                    worker_precomputed_dna_effects is None
+                    and dna_opts.annotator is not None
+                    and all(isinstance(v, (Variant, StructuralVariant)) for v in small_variants)
+                ):
+                    worker_precomputed_dna_effects = VariantCollection(small_variants).effects(
+                        **dna_opts.to_effect_kwargs(germline=germline_context)
+                    )
                 precomputed_coding_transcript_ids = (
                     {
                         v: tuple(
@@ -1331,13 +1341,13 @@ def execute_isovar_run(
                                     transcript_id_whitelist=transcript_id_whitelist,
                                     annotator=dna_opts.annotator,
                                     raise_on_error=dna_opts.raise_on_error,
-                                    precomputed_effects=precomputed_dna_effects,
+                                    precomputed_effects=worker_precomputed_dna_effects,
                                 )
                             )
                         )
                         for v in small_variants
                     }
-                    if (precomputed_dna_effects is not None or dna_opts.annotator is not None)
+                    if (worker_precomputed_dna_effects is not None or dna_opts.annotator is not None)
                     else None
                 )
                 worker_config = (
@@ -1388,7 +1398,7 @@ def execute_isovar_run(
                             completed_results = []
                             for res in results:
                                 retained = None
-                                if precomputed_dna_effects is not None:
+                                if worker_precomputed_dna_effects is not None:
                                     effect = top_varcode_effect(
                                         variant=res.variant,
                                         transcript_id_whitelist=transcript_id_whitelist,
@@ -1396,10 +1406,10 @@ def execute_isovar_run(
                                         extra_orfs=dna_opts.extra_orfs,
                                         annotator=dna_opts.annotator,
                                         raise_on_error=dna_opts.raise_on_error,
-                                        precomputed_effects=precomputed_dna_effects,
+                                        precomputed_effects=worker_precomputed_dna_effects,
                                     )
                                     loader = None
-                                    if retain_varcode_effects:
+                                    if retain_varcode_effects and precomputed_dna_effects is not None:
                                         retained = precomputed_dna_effects.effects_for_variant(res.variant)
                                 else:
                                     loader = _LazyPredictedEffect(
@@ -1435,7 +1445,6 @@ def execute_isovar_run(
                                 use_inpool_germline = (
                                     hasattr(read_collector, "supports_windowed_evidence_fetch")
                                     and read_collector.supports_windowed_evidence_fetch()
-                                    and getattr(read_collector, "soft_clip_policy", "drop") != "screened"
                                 )
                                 if use_inpool_germline:
                                     covered_by_result, fragments_by_result, needed_qnames = (
@@ -1722,16 +1731,15 @@ def execute_isovar_run(
         if normal_alignment is not None:
             from .normal_rna import NormalRNAEvidence
 
+            normal_evidence = NormalRNAEvidence.collect_batch(
+                results,
+                normal_alignment,
+                read_collector,
+                sv_options=sv_options,
+                vcf_info_by_variant=nomination_info,
+            )
             results = [
-                result.clone_with_updates(
-                    normal_rna=NormalRNAEvidence.collect(
-                        result,
-                        normal_alignment,
-                        read_collector,
-                        sv_options=sv_options,
-                        vcf_info=nomination_info.get(result.variant),
-                    )
-                )
-                for result in results
+                result.clone_with_updates(normal_rna=normal_rna)
+                for result, normal_rna in zip(results, normal_evidence)
             ]
         return results, resolved_dna_annotation, phase_refined_annotation

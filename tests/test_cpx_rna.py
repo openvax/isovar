@@ -484,3 +484,44 @@ def test_cpx_egfr_del_inv_trans_contig_and_intragenic_dup(monkeypatch):
     assert dup_tx is not None
     assert dup_tx["reference_amino_acids"]
     assert dup_tx["amino_acids"] != dup_tx["reference_amino_acids"]
+
+
+def test_selected_fasta_records_keeps_cdna_and_protein_caches_separate(tmp_path, monkeypatch):
+    """#1027: Alternating cDNA and protein FASTA lookups never evict each other from recent_fasta."""
+    from isovar import cpx_rna
+
+    cdna_fa = tmp_path / "cdna.fa"
+    cdna_fa.write_text(">ENST1.1\nATGAAACCC\n>ENST2.1\nATGGGGTTT\n", encoding="utf-8")
+    prot_fa = tmp_path / "prot.fa"
+    prot_fa.write_text(">ENSP1.1\nMKP\n>ENSP2.1\nMGF\n", encoding="utf-8")
+
+    opens = []
+    orig_fastx = pysam.FastxFile
+
+    def counting_fastx(path, *args, **kwargs):
+        opens.append(str(path))
+        return orig_fastx(path, *args, **kwargs)
+
+    cpx_rna.recent_fasta.clear()
+    monkeypatch.setattr(pysam, "FastxFile", counting_fastx)
+    budget = SVSearchBudget(100)
+
+    # Event 1 prefetches ENST1+ENST2 from cDNA, then loads ENSP1 from protein.
+    rec_c1, _ = cpx_rna.selected_fasta_records([str(cdna_fa)], ["ENST1"], budget, prefetch_transcript_ids=["ENST2"])
+    assert rec_c1["ENST1.1"] == "ATGAAACCC"
+    rec_p1, _ = cpx_rna.selected_fasta_records([str(prot_fa)], ["ENSP1"], budget)
+    assert rec_p1["ENSP1.1"] == "MKP"
+
+    # Event 2 hits cached cDNA ENST2, then merges ENSP2 into the protein slot without evicting cDNA.
+    rec_c2, _ = cpx_rna.selected_fasta_records([str(cdna_fa)], ["ENST2"], budget)
+    assert rec_c2["ENST2.1"] == "ATGGGGTTT"
+    rec_p2, _ = cpx_rna.selected_fasta_records([str(prot_fa)], ["ENSP2"], budget)
+    assert rec_p2["ENSP2.1"] == "MGF"
+
+    # Event 3 hits BOTH cDNA (ENST1) and merged protein (ENSP1) with zero additional FASTA scans.
+    rec_c3, _ = cpx_rna.selected_fasta_records([str(cdna_fa)], ["ENST1"], budget)
+    rec_p3, _ = cpx_rna.selected_fasta_records([str(prot_fa)], ["ENSP1"], budget)
+    assert rec_c3["ENST1.1"] == "ATGAAACCC"
+    assert rec_p3["ENSP1.1"] == "MKP"
+    assert opens.count(str(cdna_fa)) == 1
+    assert opens.count(str(prot_fa)) == 2

@@ -29,6 +29,7 @@ from contextlib import ExitStack, contextmanager
 import csv
 from dataclasses import dataclass, field
 from functools import cached_property
+import inspect
 import json
 import os
 from pathlib import Path
@@ -1299,8 +1300,16 @@ def run_isovar_samples(
             sample_ids=manifest.sample_ids,
             extra_inputs=raw_manifest_path,
         )
-    if output_varcode_effects is not None and kwargs.get("dna_annotation") is None:
-        from varcode import DEFAULT_GERMLINE_OVERLAP, DEFAULT_GERMLINE_WINDOW_BP, load_vcf
+    share_inputs = len(manifest.samples) > 1 or output_varcode_effects is not None
+    if share_inputs:
+        from varcode import (
+            DEFAULT_GERMLINE_OVERLAP,
+            DEFAULT_GERMLINE_WINDOW_BP,
+            StructuralVariant,
+            Variant,
+            VariantCollection,
+            load_vcf,
+        )
 
         from .default_parameters import DEFAULT_NC_ORF_CATALOG, DEFAULT_SV_SOURCE_PROFILE
         from .dna_annotation import annotate_input_dna_effects
@@ -1334,30 +1343,54 @@ def run_isovar_samples(
             window_bp=kwargs.get("germline_window_bp", DEFAULT_GERMLINE_WINDOW_BP),
             overlap_policy=kwargs.get("germline_overlap", DEFAULT_GERMLINE_OVERLAP),
         )
-        from varcode import VariantCollection
-
-        if isinstance(loaded_variants, VariantCollection) and not extra_sv_noms:
-            shared_dna_variants = loaded_variants
-        else:
-            base = (
-                list(loaded_variants)
-                if isinstance(loaded_variants, VariantCollection)
-                else list(all_primary)
-            )
-            shared_dna_variants = VariantCollection([*base, *(n.variant for n in extra_sv_noms)])
-        kwargs["dna_annotation"] = annotate_input_dna_effects(
-            shared_dna_variants,
-            options=kwargs.get("dna_annotation_options"),
-            germline=shared_germline,
-            stage="input",
-            nc_orf_catalog=kwargs.get("nc_orf_catalog", DEFAULT_NC_ORF_CATALOG),
-            output_effects_json=output_varcode_effects,
-        )
         variants = loaded_variants
-    elif output_varcode_effects is not None:
-        from .dna_annotation import write_dna_annotation_archive
+        if kwargs.get("sv_variants") is not None:
+            kwargs["sv_variants"] = extra_sv_noms
+        if shared_germline is not None:
+            kwargs["germline_variants"] = shared_germline
+        if kwargs.get("dna_annotation") is None:
+            if isinstance(loaded_variants, VariantCollection) and not extra_sv_noms:
+                shared_dna_variants = loaded_variants
+            else:
+                base = (
+                    list(loaded_variants)
+                    if isinstance(loaded_variants, VariantCollection)
+                    else list(all_primary)
+                )
+                shared_dna_variants = VariantCollection(
+                    [*base, *(n.variant for n in extra_sv_noms)]
+                )
+            should_precompute_dna = output_varcode_effects is not None
+            if (
+                not should_precompute_dna
+                and len(shared_dna_variants) > 0
+                and all(isinstance(v, (Variant, StructuralVariant)) for v in shared_dna_variants)
+            ):
+                has_sv = any(getattr(v, "is_structural", False) for v in shared_dna_variants)
+                if not has_sv:
+                    should_precompute_dna = True
+                else:
+                    sv_effects_params = inspect.signature(StructuralVariant.effects).parameters
+                    should_precompute_dna = (
+                        "raise_on_error" in sv_effects_params
+                        or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD
+                            for p in sv_effects_params.values()
+                        )
+                    )
+            if should_precompute_dna:
+                kwargs["dna_annotation"] = annotate_input_dna_effects(
+                    shared_dna_variants,
+                    options=kwargs.get("dna_annotation_options"),
+                    germline=shared_germline,
+                    stage="input",
+                    nc_orf_catalog=kwargs.get("nc_orf_catalog", DEFAULT_NC_ORF_CATALOG),
+                    output_effects_json=output_varcode_effects,
+                )
+        elif output_varcode_effects is not None:
+            from .dna_annotation import write_dna_annotation_archive
 
-        write_dna_annotation_archive(kwargs["dna_annotation"], output_varcode_effects)
+            write_dna_annotation_archive(kwargs["dna_annotation"], output_varcode_effects)
 
     results_by_sample: OrderedDict[str, list] = OrderedDict()
     for group in manifest.samples:

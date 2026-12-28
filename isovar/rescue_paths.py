@@ -375,6 +375,9 @@ def run_unmapped_rescue_for_targets(
     rescue_unmapped_oea: bool,
     rescue_unmapped_tail: bool,
     budget: SVSearchBudget | None = None,
+    preloaded_oea_reads=None,
+    covered_oea_windows=None,
+    precomputed_tail_report: tuple[UnmappedRescueReport, int] | None = None,
 ) -> tuple[list[RescuedRead], dict[str, Any] | None]:
     """Run Tier 1 OEA and/or Tier 2 unmapped-tail rescue across ``targets`` under ``budget``."""
     if not targets or (not rescue_unmapped_oea and not rescue_unmapped_tail):
@@ -388,6 +391,8 @@ def run_unmapped_rescue_for_targets(
                 alignment_file,
                 targets,
                 on_scan=budget.scan if budget is not None else None,
+                preloaded_reads=preloaded_oea_reads,
+                covered_windows=covered_oea_windows,
             )
             if budget is not None:
                 budget.check()
@@ -402,11 +407,22 @@ def run_unmapped_rescue_for_targets(
             logger.debug("Tier 1 OEA unmapped rescue skipped: %s", error)
     if rescue_unmapped_tail:
         try:
-            tail_report: UnmappedRescueReport = _rescue_unmapped_tail(
-                alignment_file,
-                targets,
-                on_scan=budget.scan if budget is not None else None,
-            )
+            if precomputed_tail_report is not None:
+                tail_report, total_tail_scanned = precomputed_tail_report
+                if budget is not None:
+                    budget.check()
+                    if (
+                        tail_report.rejected_counts.get("scan_limit_reached")
+                        or budget.scanned_records + total_tail_scanned > budget.max_scanned_records
+                    ):
+                        raise SVBudgetExceeded("scanned_record_limit")
+                    budget.scanned_records += total_tail_scanned
+            else:
+                tail_report = _rescue_unmapped_tail(
+                    alignment_file,
+                    targets,
+                    on_scan=budget.scan if budget is not None else None,
+                )
             reports["unmapped_tail"] = tail_report.to_dict()
             for r in tail_report.rescued_reads:
                 if r.segment_identity not in seen_seg:
