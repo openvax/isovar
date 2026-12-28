@@ -115,31 +115,71 @@ def test_real_pacbio_tails_keep_original_queries_on_both_sides(tmp_path):
 
 
 def test_checksum_pinned_real_alignment_preservation():
-    # Catalogue challenge only. Known alignments are not kit truth labels.
+    # Multi-platform alignment preservation check across explicit catalogue,
+    # default soft_clips="auto", and read_end_profile="auto" (#838, #1040).
     import csv
     from isovar.adapter_profile_inference import BUILTIN_ADAPTER_CATALOGUE
 
     root = Path(__file__).parent / "data"
     with (root / "read_ends/regression.tsv").open() as stream:
         panel = list(csv.DictReader(stream, delimiter="\t"))
-    collector = ReadCollector(read_end_profile=ReadEndProfile("challenge", adapters=BUILTIN_ADAPTER_CATALOGUE),
-                              trim_adapters=True, trim_poly_a=True, soft_clips="auto")
+    challenge = ReadCollector(
+        read_end_profile=ReadEndProfile("challenge", adapters=BUILTIN_ADAPTER_CATALOGUE),
+        trim_adapters=True,
+        trim_poly_a=True,
+        soft_clips="auto",
+    )
+    default_auto = ReadCollector()
     for case in panel:
         path = root / case["file"]
         assert file_sha256(path) == case["sha256"]
+        with pysam.AlignmentFile(path) as bam:
+            resolved_auto = ReadCollector(read_end_profile="auto").resolve_for_alignment(bam)
+        report = resolved_auto.adapter_inference_report
+        assert report is not None
+        assert ",".join(sorted({g.status for g in report.groups})) == case["auto_profile_status"]
+        assert (
+            ",".join(sorted({a.name for g in report.groups for a in g.selected_adapters}))
+            == case["auto_profile_adapters"]
+        )
         assessed = trimmed = conflicts = 0
+        default_trimmed = default_conflicts = 0
+        auto_trimmed = auto_conflicts = 0
         with pysam.AlignmentFile(path) as bam:
             for read in bam:
                 if read.is_unmapped or not read.query_sequence:
                     continue
                 original = read.to_string()
-                view = collector.read_sequence_view(read)
+                view = challenge.read_sequence_view(read)
+                lo, hi = default_auto.screened_query_bounds(read)
+                auto_view = resolved_auto.read_sequence_view(read)
                 assert read.to_string() == original
                 assessed += 1
-                trimmed += int(view.start > 0 or view.end < len(read.query_sequence) or bool(view.barrier_intervals))
-                conflicts += int(not view.contains_usable_interval(read.query_alignment_start, read.query_alignment_end))
+                trimmed += int(
+                    view.start > 0 or view.end < len(read.query_sequence) or bool(view.barrier_intervals)
+                )
+                conflicts += int(
+                    not view.contains_usable_interval(read.query_alignment_start, read.query_alignment_end)
+                )
+                default_trimmed += int(lo > 0 or hi < len(read.query_sequence))
+                default_conflicts += int(
+                    not (lo <= read.query_alignment_start <= read.query_alignment_end <= hi)
+                )
+                auto_trimmed += int(
+                    auto_view.start > 0
+                    or auto_view.end < len(read.query_sequence)
+                    or bool(auto_view.barrier_intervals)
+                )
+                auto_conflicts += int(
+                    not auto_view.contains_usable_interval(
+                        read.query_alignment_start, read.query_alignment_end
+                    )
+                )
         assert (assessed, trimmed, conflicts) == tuple(
-            int(case[field]) for field in ("mapped_queries", "trimmed", "aligned_conflicts"))
+            int(case[field]) for field in ("mapped_queries", "trimmed", "aligned_conflicts")
+        )
+        assert (default_trimmed, default_conflicts) == (int(case["default_auto_trimmed"]), 0)
+        assert (auto_trimmed, auto_conflicts) == (int(case["auto_profile_trimmed"]), 0)
         assert conflicts == 0
 
 

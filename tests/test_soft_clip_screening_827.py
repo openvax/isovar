@@ -559,14 +559,209 @@ def test_dark_cycle_poly_g_and_rc_poly_c_tails_trimmed_when_low_quality_enabled(
 
 
 def test_ont_ligation_adapter_trimmed_from_soft_clip_including_behind_polya():
-    # Real ONT cDNA clip from HCC1395 SRR23456710: 15-bp poly-A + ONT ligation Y-adapter RC
+    # ONT ligation Y-adapter (and stacked VNP + ligation behind a poly-A tail)
     clip = "ACGTCGAT" + "TGTACTTCGTTCAGTTACGTATTGCT"
     lo, hi = screen_terminal_soft_clip(clip, None, 0, len(clip), side="right")
     assert clip[lo:hi] == "ACGTCGAT"
 
-    polya_plus_lsk_rc = "AAAAAAAAAAAAAAAGACGATAGAATGACCAGTAGCAATACGTAACTGAACGAAGTACA"
-    lo2, hi2 = screen_terminal_soft_clip(polya_plus_lsk_rc, None, 0, len(polya_plus_lsk_rc), side="right")
-    assert hi2 < len(polya_plus_lsk_rc)
+    stacked_polya_vnp_lsk = (
+        "AAAAAAAAAAAAAAA"
+        + "GAAGATAGAGCGACAGGCAAGT"
+        + "AGCAATACGTAACTGAACGAAGTACA"
+    )
+    lo2, hi2 = screen_terminal_soft_clip(
+        stacked_polya_vnp_lsk, None, 0, len(stacked_polya_vnp_lsk), side="right"
+    )
+    assert lo2 == hi2
+
+
+def test_fuzzy_partial_and_stacked_adapters_preserve_biological_boundaries():
+    """#1042: Pass 2 scores overlaps cleanly (no 1-2 bp biological over-trim) and loops stacked adapters."""
+    bio = "ACGTCGATGCAT"
+    cases = [
+        # Stacked full ONT ligation + ONT SSP on left
+        ("left", "TGTACTTCGTTCAGTTACGTATTGCT" + "TTTCTGTTGGTGCTGATATTGCT" + bio),
+        # Stacked full ONT VNP RC + ONT ligation RC on right
+        ("right", bio + "GAAGATAGAGCGACAGGCAAGT" + "AGCAATACGTAACTGAACGAAGTACA"),
+        # Stacked partial ONT VNP RC (14 bp) + partial ONT ligation RC (14 bp) on right
+        ("right", bio + "GAAGATAGAGCGAC" + "AGCAATACGTAACT"),
+        # Stacked partial ONT ligation (12 bp) + partial ONT SSP (15 bp) on left
+        ("left", "TTACGTATTGCT" + "GGTGCTGATATTGCT" + bio),
+        # 1-mismatch partial TruSeq (14 bp) adjacent to biological bases on right and left
+        ("right", bio + "AGATCGCAAGAGCA"),
+        ("left", "TGCTCTTGCGATCT" + bio),
+        # Full TruSeq with deleted boundary base (edit=1): must not consume adjacent bio base
+        ("right", bio + "GATCGGAAGAGCACACGTCTGAACTCCAGTCA"),
+        ("left", "TGACTGGAGTTCAGACGTGTGCTCTTCCGATC" + bio),
+    ]
+    for side, clip in cases:
+        lo, hi = screen_terminal_soft_clip(clip, None, 0, len(clip), side=side)
+        assert clip[lo:hi] == bio, f"side={side}, clip={clip!r}, got={clip[lo:hi]!r}"
+
+    # Order-independent stacked trimming with custom extra_adapters (inner listed before outer)
+    inner_custom = "CGTACGTTAGCGTA"
+    outer_custom = "GCTATGCAGTCAGT"
+    stacked_custom = bio + inner_custom + outer_custom
+    lo_c, hi_c = screen_terminal_soft_clip(
+        stacked_custom,
+        None,
+        0,
+        len(stacked_custom),
+        side="right",
+        extra_adapters=(inner_custom, outer_custom),
+    )
+    assert stacked_custom[lo_c:hi_c] == bio
+
+
+def test_soft_clips_auto_orthogonal_trim_adapters_and_trim_poly_a_on_bam(tmp_path):
+    """#1040: soft_clips='auto' honors trim_adapters and trim_poly_a orthogonally on BAM reads."""
+    exon = "ACGTACGTAC" + "G" + "TGCATGCATGCATGCATGC"  # 30 bp [1000, 1030), variant at 1011
+    bio_flank = "CGTTAACGGTTAAC"  # 14 bp multi-fragment biological flank
+    truseq = "AGATCGGAAGAGCACACGTCTGAACTCC"  # 28 bp TruSeq adapter
+    poly_a = "A" * 18
+    singleton = "TTGGCCAATTGGCC"
+    low_q_flank = "GCTAGCTAGCTAGC"
+    variant = _fake_variant("chr1", 1011, "A", "G")
+
+    # Use distinct anchor coords so each multi-fragment group forms its own consensus clip:
+    # - bio_flank anchored at 1030 (2 fragments)
+    # - truseq anchored at 1029 (2 fragments)
+    # - poly_a anchored at 1028 (2 fragments)
+    # - singleton anchored at 1027 (1 fragment -> dropped in auto regardless of trim flags)
+    # - low_q_flank anchored at 1026 (2 fragments with Q=2 -> dropped in auto regardless of trim flags)
+    bam_path = _write_indexed_bam(
+        tmp_path / "auto_orthogonal.bam",
+        [
+            {"name": "bio1", "ref_start": 1000, "cigar": f"30M{len(bio_flank)}S", "seq": exon + bio_flank},
+            {"name": "bio2", "ref_start": 1000, "cigar": f"30M{len(bio_flank)}S", "seq": exon + bio_flank},
+            {"name": "adap1", "ref_start": 1000, "cigar": f"29M{len(truseq)}S", "seq": exon[:29] + truseq},
+            {"name": "adap2", "ref_start": 1000, "cigar": f"29M{len(truseq)}S", "seq": exon[:29] + truseq},
+            {"name": "pa1", "ref_start": 1000, "cigar": f"28M{len(poly_a)}S", "seq": exon[:28] + poly_a},
+            {"name": "pa2", "ref_start": 1000, "cigar": f"28M{len(poly_a)}S", "seq": exon[:28] + poly_a},
+            {"name": "sing1", "ref_start": 1000, "cigar": f"27M{len(singleton)}S", "seq": exon[:27] + singleton},
+            {
+                "name": "lq1",
+                "ref_start": 1000,
+                "cigar": f"26M{len(low_q_flank)}S",
+                "seq": exon[:26] + low_q_flank,
+                "quals": [35] * 26 + [2] * len(low_q_flank),
+            },
+            {
+                "name": "lq2",
+                "ref_start": 1000,
+                "cigar": f"26M{len(low_q_flank)}S",
+                "seq": exon[:26] + low_q_flank,
+                "quals": [35] * 26 + [2] * len(low_q_flank),
+            },
+        ],
+    )
+    with pysam.AlignmentFile(bam_path, "rb") as bam:
+        # 1. Default auto (trim_adapters=True, trim_poly_a=True)
+        dflt = {r.name: r for r in ReadCollector(soft_clips="auto").allele_reads_overlapping_variant(variant, bam)}
+        assert dflt["bio1"].suffix.endswith(bio_flank)
+        assert not dflt["adap1"].suffix.endswith(truseq)
+        assert not dflt["pa1"].suffix.endswith(poly_a)
+        assert not dflt["sing1"].suffix.endswith(singleton)
+        assert not dflt["lq1"].suffix.endswith(low_q_flank)
+
+        # 2. auto + trim_adapters=False: adapter consensus kept, poly-A/singleton/low-Q still dropped
+        no_ad = {
+            r.name: r
+            for r in ReadCollector(
+                soft_clips="auto", trim_adapters=False, trim_poly_a=True
+            ).allele_reads_overlapping_variant(variant, bam)
+        }
+        assert no_ad["bio1"].suffix.endswith(bio_flank)
+        assert no_ad["adap1"].suffix.endswith(truseq)
+        assert not no_ad["pa1"].suffix.endswith(poly_a)
+        assert not no_ad["sing1"].suffix.endswith(singleton)
+        assert not no_ad["lq1"].suffix.endswith(low_q_flank)
+
+        # 3. auto + trim_poly_a=False: poly-A consensus kept, adapter/singleton/low-Q still dropped
+        no_pa = {
+            r.name: r
+            for r in ReadCollector(
+                soft_clips="auto", trim_adapters=True, trim_poly_a=False
+            ).allele_reads_overlapping_variant(variant, bam)
+        }
+        assert no_pa["bio1"].suffix.endswith(bio_flank)
+        assert not no_pa["adap1"].suffix.endswith(truseq)
+        assert no_pa["pa1"].suffix.endswith(poly_a)
+        assert not no_pa["sing1"].suffix.endswith(singleton)
+        assert not no_pa["lq1"].suffix.endswith(low_q_flank)
+
+        # 4. auto + both False: adapter & poly-A consensus kept, singleton & low-Q still dropped
+        neither = {
+            r.name: r
+            for r in ReadCollector(
+                soft_clips="auto", trim_adapters=False, trim_poly_a=False
+            ).allele_reads_overlapping_variant(variant, bam)
+        }
+        assert neither["bio1"].suffix.endswith(bio_flank)
+        assert neither["adap1"].suffix.endswith(truseq)
+        assert neither["pa1"].suffix.endswith(poly_a)
+        assert not neither["sing1"].suffix.endswith(singleton)
+        assert not neither["lq1"].suffix.endswith(low_q_flank)
+
+
+def test_read_end_profile_auto_unknown_profile_still_trims_builtin_in_raw_mode(tmp_path):
+    """#1041: read_end_profile='auto' resolving to UNKNOWN_PROFILE must not disable built-in raw trimming."""
+    from isovar import ReadEndProfile
+
+    exon = "ACGTACGTAC" + "G" + "TGCATGCATGCATGCATGC"  # 30 bp [1000, 1030)
+    truseq = "AGATCGGAAGAGCACACGTCTGAACTCC"
+    short_polya = "AAAAAA"  # 6 bp whole-clip pure poly-A
+    long_polya = "A" * 18
+    bio_stub = "CTAG"
+    variant = _fake_variant("chr1", 1011, "A", "G")
+
+    # Only 4 reads (<20) -> auto inference returns insufficient_sample / UNKNOWN_PROFILE.
+    bam_path = _write_indexed_bam(
+        tmp_path / "small_auto_raw.bam",
+        [
+            {"name": "r_adap", "ref_start": 1000, "cigar": f"30M{len(truseq)}S", "seq": exon + truseq},
+            {"name": "r_pa6", "ref_start": 1000, "cigar": f"30M{len(short_polya)}S", "seq": exon + short_polya},
+            {"name": "r_pa18", "ref_start": 1000, "cigar": f"30M{len(long_polya)}S", "seq": exon + long_polya},
+            {"name": "r_stub", "ref_start": 1000, "cigar": f"30M{len(bio_stub)}S", "seq": exon + bio_stub},
+        ],
+    )
+    with pysam.AlignmentFile(bam_path, "rb") as bam:
+        auto_raw = ReadCollector(soft_clips="raw", read_end_profile="auto")
+        resolved = auto_raw.resolve_for_alignment(bam)
+        assert resolved.adapter_inference_report is not None
+        assert resolved.adapter_inference_report.groups[0].status == "insufficient_sample"
+        assert resolved.read_end_profile.adapters == ()
+
+        reads = {r.name: r for r in auto_raw.allele_reads_overlapping_variant(variant, bam)}
+        assert len(reads["r_adap"].suffix) == 19
+        assert len(reads["r_pa6"].suffix) == 19
+        assert len(reads["r_pa18"].suffix) == 19
+        assert reads["r_stub"].suffix.endswith(bio_stub)
+
+        # Explicitly disabling trimming still leaves clips untouched even with read_end_profile="auto".
+        untouched = {
+            r.name: r
+            for r in ReadCollector(
+                soft_clips="raw",
+                read_end_profile="auto",
+                trim_adapters=False,
+                trim_poly_a=False,
+            ).allele_reads_overlapping_variant(variant, bam)
+        }
+        assert untouched["r_adap"].suffix.endswith(truseq)
+        assert untouched["r_pa6"].suffix.endswith(short_polya)
+        assert untouched["r_pa18"].suffix.endswith(long_polya)
+
+        # An explicit empty ReadEndProfile remains authoritative (no fallback to built-in adapters).
+        explicit_empty = ReadCollector(
+            soft_clips="raw",
+            read_end_profile=ReadEndProfile("explicit-empty", adapters=()),
+        )
+        assert explicit_empty.uses_builtin_raw_clip_screening() is False
+        exp_reads = {r.name: r for r in explicit_empty.allele_reads_overlapping_variant(variant, bam)}
+        assert exp_reads["r_adap"].suffix.endswith(truseq)
+        assert exp_reads["r_pa6"].suffix.endswith(short_polya)
+        assert len(exp_reads["r_pa18"].suffix) == 19  # 18 bp >= ReadEndProfile.min_poly_a_length=12
 
 
 def test_lazy_clip_targets_skip_transcript_loading_until_soft_clip_occurs(tmp_path):

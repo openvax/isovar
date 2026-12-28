@@ -665,9 +665,7 @@ def assess_sv_rna_junction(result, bam, references, *, source, path_id, junction
                             )
                         if not (raw_bounds[0] <= offset and stop <= raw_bounds[1]):
                             continue
-                    elif collector.read_end_profile is None and (
-                        collector.trim_adapters or collector.trim_poly_a
-                    ):
+                    elif collector.uses_builtin_raw_clip_screening(read):
                         if raw_bounds is None:
                             raw_bounds = collector.screened_query_bounds(
                                 read, min_base_quality, trim_low_quality=False

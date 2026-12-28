@@ -424,13 +424,14 @@ These selected examples do not estimate a library-wide error rate.
 ### Real-read checks
 
 The [regression panel](https://github.com/openvax/isovar/blob/master/tests/data/read_ends/regression.tsv)
-pins six existing Illumina, ONT and PacBio alignment subsets. Running
-`tests/test_clip_reference.py` challenges the original sequences with the
-built-in adapter catalogue and checks for cuts overlapping aligned bases.
-Of 5,264 mapped records with sequence, 54 had a terminal cut or internal
-barrier and none lost aligned sequence. These counts are alignment checks.
-The panel lacks independent labels for most kit revisions and technical
-junctions. Per-kit sensitivity and specificity remain open in
+pins eight Illumina, ONT and PacBio (Iso-Seq and Kinnex) alignment subsets.
+Running `tests/test_clip_reference.py` challenges all 6,356 mapped records with
+sequence across three modes (the built-in adapter catalogue profile with 130
+terminal cuts/barriers, default `ReadCollector()` with `soft_clips="auto"`, and
+`ReadCollector(read_end_profile="auto")`) and verifies that zero records lose
+aligned bases and original BAM records remain unchanged. These counts are
+alignment checks; the panel lacks independent labels for most kit revisions and
+technical junctions. Per-kit sensitivity and specificity remain open in
 [#838](https://github.com/openvax/isovar/issues/838).
 
 ### Independent terminal sequence checks

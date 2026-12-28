@@ -844,6 +844,25 @@ class ReadCollector:
             parameters["match_mitochondrion_by_length"] = True
         return parameters
 
+    def uses_builtin_raw_clip_screening(self, read=None) -> bool:
+        """Whether ``soft_clips='raw'`` should apply built-in clip screening for ``read``.
+
+        Active when trimming is enabled and either no explicit ``read_end_profile``
+        was supplied or ``read_end_profile='auto'`` resolved to an empty/unknown
+        profile for this read's read group (#1041). Explicit caller-supplied
+        profiles remain authoritative for their mate/read-group rules.
+        """
+        if not (self.trim_adapters or self.trim_poly_a):
+            return False
+        if self.read_end_profile is None:
+            return True
+        if self.adapter_inference_report is None:
+            return False
+        if read is None:
+            return True
+        profile = self.profile_for_read_group(read_group(read))
+        return profile is None or not profile.adapters
+
     def _extra_adapter_sequences(self, pysam_aligned_segment) -> tuple[str, ...]:
         if self.read_end_profile is None:
             return ()
@@ -1437,7 +1456,7 @@ class ReadCollector:
         if self.soft_clips != "raw":
             retained_start = max(retained_start, pysam_aligned_segment.query_alignment_start)
             retained_end = min(retained_end, pysam_aligned_segment.query_alignment_end)
-        elif self.read_end_profile is None and (self.trim_adapters or self.trim_poly_a):
+        elif self.uses_builtin_raw_clip_screening(pysam_aligned_segment):
             lo, hi = self.screened_query_bounds(pysam_aligned_segment, trim_low_quality=False)
             retained_start = max(retained_start, lo)
             retained_end = min(retained_end, hi)

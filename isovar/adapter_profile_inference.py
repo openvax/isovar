@@ -447,6 +447,12 @@ def sample_reads_for_adapter_inference(
         )
     else:
         bam = alignment_file
+    saved_offset: int | None = None
+    if not owns_handle:
+        try:
+            saved_offset = bam.tell()
+        except Exception:
+            saved_offset = None
     try:
         sampled: list[SampledRead] = []
         seen_segments: set[Any] = set()
@@ -494,6 +500,10 @@ def sample_reads_for_adapter_inference(
                         mapped_contigs.append((stat.contig, int(stat.mapped)))
             except Exception:
                 mapped_contigs = []
+            if not mapped_contigs and getattr(bam, "references", None):
+                # Indexed CRAM (.crai) does not expose per-contig idxstats counts;
+                # stratify across declared reference contigs directly via indexed fetch.
+                mapped_contigs = [(contig, 1) for contig in bam.references[:24]]
 
             if mapped_contigs:
                 # Sample evenly across mapped contigs (capped at 24 contigs) so
@@ -518,6 +528,11 @@ def sample_reads_for_adapter_inference(
     finally:
         if owns_handle:
             bam.close()
+        elif saved_offset is not None:
+            try:
+                bam.seek(saved_offset)
+            except Exception:
+                pass
 
 
 def _match_terminal_motif(
@@ -943,9 +958,17 @@ def infer_adapter_profiles_from_reads(
             if competitors:
                 tied_names.extend([top.adapter.name] + [c.adapter.name for c in competitors])
             else:
+                # Emit the adapter sequence in the orientation actually observed at
+                # ``top.adapter.end`` so ReadEndProfile(both_orientations=True) matches
+                # it on that end (and its reverse complement on the opposite end).
+                matched_seq = (
+                    reverse_complement_dna(top.adapter.sequence)
+                    if top.orientation == "-"
+                    else top.adapter.sequence
+                )
                 chosen_adapter = Adapter(
                     name=top.adapter.name,
-                    sequence=top.adapter.sequence,
+                    sequence=matched_seq,
                     end=top.adapter.end,
                     mate=mate,
                     min_overlap=top.adapter.min_overlap,

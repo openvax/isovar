@@ -158,6 +158,18 @@ def test_catalogue_inference_distinct_r1_r2_noisy_partial_and_ont_pacbio():
     assert illumina_prof is not None
     view = infer_read_ends(_rand_insert(999, 50) + truseq_r1[:16], profile=illumina_prof, mate=1)
     assert any(ann.kind == "adapter" for ann in view.annotations)
+    # Inferred reverse-oriented ONT primer is emitted in matched orientation so it actually trims both ends.
+    ont_prof = rc.profile_for_read_group("RG_ONT")
+    assert ont_prof is not None
+    ont_insert = _rand_insert(998, 60)
+    ont_view = infer_read_ends(ont_ssp + ont_insert + rc_vnp, profile=ont_prof, trim_adapters=True)
+    assert ont_view.sequence == ont_insert
+    ont_rc_view = infer_read_ends(
+        reverse_complement_dna(ont_ssp + ont_insert + rc_vnp),
+        profile=ont_prof,
+        trim_adapters=True,
+    )
+    assert ont_rc_view.sequence == reverse_complement_dna(ont_insert)
 
 
 def test_negative_controls_reject_biological_and_genomic_false_positives():
@@ -382,6 +394,12 @@ def test_real_ont_cdna_infers_ligation_and_primers_and_rejects_tandem_repeats():
     }
     assert grp.novel_candidates == ()
 
+    # Resolving against an already-open BAM handle must restore its cursor for sequential reads.
+    with pysam.AlignmentFile(ont_cdna_bam, "rb") as open_bam:
+        resolved = ReadCollector(read_end_profile="auto").resolve_for_alignment(open_bam)
+        assert resolved.adapter_inference_report is not None
+        assert sum(1 for r in open_bam if not r.is_unmapped and r.query_sequence) == 163
+
     # Low-complexity tandem repeats (e.g. NA12878 direct-RNA TCCTCCATCCTCCATC) and
     # 2-base-dominated runs (CATAACCCACCA) must not surface as novel adapter candidates.
     repeat_reads = [
@@ -409,3 +427,426 @@ def test_real_ont_cdna_infers_ligation_and_primers_and_rejects_tandem_repeats():
     ]
     rep_two_base = infer_adapter_profiles_from_reads(two_base_reads)
     assert rep_two_base.groups[0].novel_candidates == ()
+
+
+def test_read_end_profile_auto_cram_with_reference_filename(tmp_path):
+    """#1040: read_end_profile='auto' stratifies and decodes indexed CRAM inputs via reference_filename."""
+    nextera = "CTGTCTCTTATACACATCT"
+    contig_len = 30000
+    rng = random.Random(77)
+    ref_seq_1 = "".join(rng.choice("ACGT") for _ in range(contig_len))
+    ref_seq_2 = "".join(rng.choice("ACGT") for _ in range(contig_len))
+    fasta = tmp_path / "ref.fa"
+    fasta.write_text(f">chr1\n{ref_seq_1}\n>chr2\n{ref_seq_2}\n")
+    pysam.faidx(str(fasta))
+
+    header = {
+        "HD": {"VN": "1.6", "SO": "coordinate"},
+        "SQ": [{"SN": "chr1", "LN": contig_len}, {"SN": "chr2", "LN": contig_len}],
+    }
+    bam_path = _write_bam(
+        tmp_path / "src.bam",
+        header,
+        [
+            {
+                "qname": f"cram_c{ref_id}_{i}",
+                "seq": (ref_seq_1 if ref_id == 0 else ref_seq_2)[100 + i * 800 : 150 + i * 800] + nextera,
+                "reference_id": ref_id,
+                "start": 100 + i * 800,
+                "cigartuples": [(0, 50), (4, len(nextera))],
+            }
+            for ref_id in (0, 1)
+            for i in range(14)
+        ],
+        indexed=True,
+    )
+    cram_path = tmp_path / "src.cram"
+    with pysam.AlignmentFile(str(bam_path), "rb") as src, pysam.AlignmentFile(
+        str(cram_path), "wc", header=src.header, reference_filename=str(fasta)
+    ) as dst:
+        for rec in src:
+            dst.write(rec)
+    pysam.index(str(cram_path))
+
+    sampled, scope, _insp, n_contigs = sample_reads_for_adapter_inference(
+        cram_path, reference_filename=fasta
+    )
+    assert len(sampled) == 28
+    assert scope == "genome_stratified"
+    assert n_contigs == 2
+
+    report = infer_adapter_profiles_from_alignment(cram_path, reference_filename=fasta)
+    assert report.groups[0].status == "supported"
+    assert [a.name for a in report.groups[0].selected_adapters] == ["illumina_nextera_3p"]
+
+    resolved = ReadCollector(read_end_profile="auto").resolve_for_alignment(
+        cram_path, reference_filename=fasta
+    )
+    assert resolved.adapter_inference_report is not None
+    assert any(a.name == "illumina_nextera_3p" for a in resolved.read_end_profile.adapters)
+
+    parser = make_rna_reads_arg_parser()
+    args = parser.parse_args(
+        [
+            "--bam", str(cram_path),
+            "--cram-reference", str(fasta),
+            "--read-end-profile", "auto",
+            "--vcf", "dummy.vcf",
+        ]
+    )
+    cli_collector = read_collector_from_args(args)
+    assert cli_collector.adapter_inference_report is not None
+    assert any(a.name == "illumina_nextera_3p" for a in cli_collector.read_end_profile.adapters)
+
+
+def test_read_end_profile_auto_pooled_alignment_files(tmp_path):
+    """#1040: read_end_profile='auto' handles PooledAlignmentFiles across distinct library chemistries."""
+    from types import SimpleNamespace
+
+    from isovar import LibraryInput, SampleGroup
+
+    nextera = "CTGTCTCTTATACACATCT"
+    ont_ssp = "TTTCTGTTGGTGCTGATATTGCT"
+    ont_vnp_rc = reverse_complement_dna("ACTTGCCTGTCGCTCTATCTTC")
+    exon = "ACGTACGTAC" + "G" + "TGCATGCATGCATGCATGC"  # 30 bp [1000, 1030)
+    header_n = {
+        "HD": {"VN": "1.6", "SO": "coordinate"},
+        "SQ": [{"SN": "chr1", "LN": 50000}],
+        "RG": [{"ID": "RG_NEXTERA", "SM": "S1"}],
+    }
+    header_o = {
+        "HD": {"VN": "1.6", "SO": "coordinate"},
+        "SQ": [{"SN": "chr1", "LN": 50000}],
+        "RG": [{"ID": "RG_ONT", "SM": "S1"}],
+    }
+    specs_n = [
+        {
+            "qname": "focal_nextera",
+            "seq": exon + nextera,
+            "start": 1000,
+            "cigartuples": [(0, 30), (4, len(nextera))],
+            "rg": "RG_NEXTERA",
+        }
+    ] + [
+        {
+            "qname": f"bg_n_{i}",
+            "seq": _rand_insert(4000 + i, 50) + nextera,
+            "start": 2000 + i * 800,
+            "cigartuples": [(0, 50), (4, len(nextera))],
+            "rg": "RG_NEXTERA",
+        }
+        for i in range(25)
+    ]
+    specs_o = [
+        {
+            "qname": "focal_ont",
+            "seq": ont_ssp + exon + ont_vnp_rc,
+            "start": 1000,
+            "cigartuples": [(4, len(ont_ssp)), (0, 30), (4, len(ont_vnp_rc))],
+            "rg": "RG_ONT",
+        }
+    ] + [
+        {
+            "qname": f"bg_o_{i}",
+            "seq": ont_ssp + _rand_insert(4500 + i, 50) + ont_vnp_rc,
+            "start": 2000 + i * 800,
+            "cigartuples": [(4, len(ont_ssp)), (0, 50), (4, len(ont_vnp_rc))],
+            "rg": "RG_ONT",
+        }
+        for i in range(25)
+    ]
+    bam_n = _write_bam(tmp_path / "lib_nextera.bam", header_n, specs_n)
+    bam_o = _write_bam(tmp_path / "lib_ont.bam", header_o, specs_o)
+    group = SampleGroup(
+        sample_id="S1",
+        libraries=(
+            LibraryInput(sample_id="S1", library_id="lib_n", path=bam_n),
+            LibraryInput(sample_id="S1", library_id="lib_o", path=bam_o),
+        ),
+    )
+    variant = SimpleNamespace(
+        contig="chr1",
+        start=1011,
+        end=1011,
+        ref="A",
+        alt="G",
+        short_description="chr1 g.1011A>G",
+        transcripts=(),
+        reference_name="GRCh38",
+    )
+
+    with group.open_alignments() as pooled:
+        auto_collector = ReadCollector(soft_clips="raw", read_end_profile="auto")
+        # 1. Explicit resolve_for_alignment on PooledAlignmentFiles infers both RG profiles.
+        resolved = auto_collector.resolve_for_alignment(pooled)
+        assert resolved.adapter_inference_report is not None
+        assert resolved.adapter_inference_report.scope == "pooled_libraries"
+        assert isinstance(resolved.read_end_profile, dict)
+        assert any(a.name == "illumina_nextera_3p" for a in resolved.read_end_profile["RG_NEXTERA"].adapters)
+        ont_names = {a.name for a in resolved.read_end_profile["RG_ONT"].adapters}
+        assert {"ont_cdna_ssp_5p", "ont_cdna_vnp_3p"} <= ont_names
+
+        # 2. Lazy auto-resolution via read_evidence_for_variant & read_evidence_generator trims both libraries.
+        lazy = ReadCollector(soft_clips="raw", read_end_profile="auto")
+        ev = lazy.read_evidence_for_variant(variant, pooled)
+        by_name = {r.name: r for r in ev.alt_reads}
+        assert set(by_name) == {"focal_nextera", "focal_ont"}
+        assert len(by_name["focal_nextera"].suffix) == 19
+        assert len(by_name["focal_ont"].prefix) == 10
+        assert len(by_name["focal_ont"].suffix) == 19
+
+        gen_pairs = list(lazy.read_evidence_generator([variant], pooled))
+        assert len(gen_pairs) == 1
+        assert {r.name for r in gen_pairs[0][1].alt_reads} == {"focal_nextera", "focal_ont"}
+
+
+def test_read_end_profile_auto_run_isovar_multiprocessing_workers(tmp_path):
+    """#1040: ReadCollector(read_end_profile='auto') resolves before worker-pool pickling in run_isovar."""
+    from pyensembl import ensembl_grch37
+    from varcode import Variant
+
+    from isovar import run_isovar
+
+    tx = ensembl_grch37.transcript_by_id("ENST00000269305")
+    cds = list(tx.start_codon_positions) + list(tx.stop_codon_positions)
+    exon = [e for e in tx.exons if e.end - e.start >= 120 and e.start >= min(cds) and e.end <= max(cds)][0]
+    offset = 0
+    exon_tx_seq = ""
+    for ex in tx.exons:
+        ex_len = ex.end - ex.start + 1
+        if ex.id == exon.id:
+            exon_tx_seq = tx.sequence[offset : offset + ex_len]
+            break
+        offset += ex_len
+    comp = str.maketrans("ACGT", "TGCA")
+    gseq = exon_tx_seq.translate(comp)[::-1] if tx.strand == "-" else exon_tx_seq
+    alt_map = {"A": "G", "G": "A", "C": "T", "T": "C"}
+
+    v1 = Variant(tx.contig, exon.start + 20, gseq[20], alt_map[gseq[20]], ensembl_grch37)
+    v2 = Variant(tx.contig, exon.start + 70, gseq[70], alt_map[gseq[70]], ensembl_grch37)
+
+    nextera = "CTGTCTCTTATACACATCT"
+    contig_len = exon.end + 30000
+    header = {
+        "HD": {"VN": "1.6", "SO": "coordinate"},
+        "SQ": [{"SN": str(tx.contig), "LN": contig_len}],
+    }
+    mut1 = gseq[:20] + v1.alt + gseq[21:55]
+    mut2 = gseq[50:70] + v2.alt + gseq[71:105]
+    specs = []
+    for i in range(6):
+        specs.append(
+            {
+                "qname": f"v1_r{i}",
+                "seq": mut1 + nextera,
+                "start": exon.start - 1,
+                "cigartuples": [(0, len(mut1)), (4, len(nextera))],
+            }
+        )
+        specs.append(
+            {
+                "qname": f"v2_r{i}",
+                "seq": mut2 + nextera,
+                "start": exon.start - 1 + 50,
+                "cigartuples": [(0, len(mut2)), (4, len(nextera))],
+            }
+        )
+    for i in range(24):
+        specs.append(
+            {
+                "qname": f"bg_{i}",
+                "seq": _rand_insert(5000 + i, 50) + nextera,
+                "start": exon.end + 500 + i * 800,
+                "cigartuples": [(0, 50), (4, len(nextera))],
+            }
+        )
+    bam = _write_bam(tmp_path / "workers_auto.bam", header, specs)
+
+    res_serial = run_isovar(
+        variants=[v1, v2],
+        alignment_file=str(bam),
+        read_collector=ReadCollector(soft_clips="raw", read_end_profile="auto"),
+        num_workers=1,
+        nc_orf_catalog=None,
+    )
+    res_parallel = run_isovar(
+        variants=[v1, v2],
+        alignment_file=str(bam),
+        read_collector=ReadCollector(soft_clips="raw", read_end_profile="auto"),
+        num_workers=2,
+        nc_orf_catalog=None,
+    )
+    assert len(res_parallel) == 2
+    assert [r.num_alt_fragments for r in res_parallel] == [6, 6]
+    assert [r.top_protein_sequence.amino_acids if r.top_protein_sequence else None for r in res_parallel] == [
+        r.top_protein_sequence.amino_acids if r.top_protein_sequence else None for r in res_serial
+    ]
+    # Nextera adapter was trimmed cleanly out of alt reads in both worker and serial paths.
+    for r in res_parallel:
+        for alt_read in r.read_evidence.alt_reads:
+            assert nextera not in alt_read.suffix
+
+
+def test_read_end_profile_auto_lazy_resolution_across_rna_producers(tmp_path):
+    """#1040: All RNA reconstruction producers lazily resolve ReadCollector(read_end_profile='auto')."""
+    from varcode import Variant
+
+    from isovar import (
+        FusionBreakpoint,
+        FusionReference,
+        IsoformTarget,
+        reconstruct_antigen_isoforms,
+        reconstruct_cpx_rna,
+        reconstruct_sv_rna,
+        reconstruct_variant_rna_paths,
+        reconstruct_viral_sequences,
+    )
+
+    nextera = "CTGTCTCTTATACACATCT"
+    exon1 = "ATG" + "GCTGAC" * 10  # 63 bp [100, 163)
+    exon2 = "CGTACG" * 10 + "TAA"  # 63 bp [260, 323)
+    cdna = exon1 + exon2  # 126 bp
+    intron = "TGGCCA" * 16 + "T"  # 97 bp [163, 260)
+    contig_seq = ("C" * 100) + exon1 + intron + exon2 + ("G" * 25000)
+
+    fasta = tmp_path / "mini.fa"
+    fasta.write_text(f">1\n{contig_seq}\n")
+    pysam.faidx(str(fasta))
+
+    header = {
+        "HD": {"VN": "1.6", "SO": "coordinate"},
+        "SQ": [{"SN": "1", "LN": len(contig_seq)}],
+        "RG": [{"ID": "lib1", "SM": "sample"}],
+    }
+    specs = [
+        # Spliced reads spanning exon1+exon2 with a 3' Nextera adapter clip
+        {
+            "qname": f"sp_{i}",
+            "seq": cdna + nextera,
+            "start": 100,
+            "cigartuples": [(0, len(exon1)), (3, len(intron)), (0, len(exon2)), (4, len(nextera))],
+            "rg": "lib1",
+        }
+        for i in range(4)
+    ] + [
+        # Unspliced read carrying a 1-bp deletion at pos 125 (1-based) + Nextera clip
+        {
+            "qname": f"del_{i}",
+            "seq": exon1[:24] + exon1[25:] + intron + exon2 + nextera,
+            "start": 100,
+            "cigartuples": [(0, 24), (2, 1), (0, len(exon1) - 25 + len(intron) + len(exon2)), (4, len(nextera))],
+            "rg": "lib1",
+        }
+        for i in range(3)
+    ] + [
+        # Diverse background Nextera-clipped reads so held-out inference detects illumina_nextera_3p
+        {
+            "qname": f"bg_{i}",
+            "seq": contig_seq[1000 + i * 700 : 1050 + i * 700] + nextera,
+            "start": 1000 + i * 700,
+            "cigartuples": [(0, 50), (4, len(nextera))],
+            "rg": "lib1",
+        }
+        for i in range(26)
+    ]
+    bam_path = _write_bam(tmp_path / "producers.bam", header, specs)
+    ref_model = FusionReference(
+        "TX1",
+        "GRCh38",
+        "test.1",
+        "1",
+        "+",
+        ((100, 163), (260, 323)),
+        cdna,
+        0,
+        len(cdna),
+    )
+
+    def _assert_concrete_sha(policy_dict):
+        sha = policy_dict["read_end_profile_sha256"]
+        assert sha is not None and sha != "auto"
+        assert isinstance(sha, dict) and "lib1" in sha and len(sha["lib1"]) == 64
+
+    with pysam.AlignmentFile(bam_path, "rb") as bam:
+        # 1. reconstruct_sv_rna
+        sv_res = reconstruct_sv_rna(
+            bam,
+            event_id="ev1",
+            reference_name="GRCh38",
+            donor=FusionBreakpoint("1", 163, "+"),
+            acceptor=FusionBreakpoint("1", 261, "+"),
+            regions=[("1", 100, 350)],
+            references=[ref_model],
+            sample_id="sample",
+            source="lib1",
+            event_provenance={"caller": "test"},
+            read_collector=ReadCollector(soft_clips="raw", read_end_profile="auto"),
+        )
+        _assert_concrete_sha(sv_res["parameters"]["read_collection"])
+
+        # 2. reconstruct_cpx_rna lazily resolves ReadCollector(read_end_profile="auto")
+        variant = Variant("1", 125, exon1[24], "", genome="GRCh38")
+        cpx_collector = ReadCollector(soft_clips="raw", read_end_profile="auto")
+        assert cpx_collector._auto_profile_cache == {}
+        cpx_res = reconstruct_cpx_rna(
+            bam,
+            variant,
+            read_collector=cpx_collector,
+        )
+        assert cpx_res["sample_id"] == "sample"
+        assert len(cpx_collector._auto_profile_cache) == 1
+        resolved_cpx = next(iter(cpx_collector._auto_profile_cache.values()))
+        assert resolved_cpx.adapter_inference_report is not None
+        assert any(
+            a.name == "illumina_nextera_3p"
+            for g in resolved_cpx.adapter_inference_report.groups
+            for a in g.selected_adapters
+        )
+
+        # 3. reconstruct_antigen_isoforms
+        iso_scratch = tmp_path / "iso_scratch"
+        iso_scratch.mkdir()
+        iso_res = reconstruct_antigen_isoforms(
+            bam,
+            targets=[IsoformTarget("G1", "GENE1", ref_model)],
+            sample_id="sample",
+            source="lib1",
+            scratch_dir=iso_scratch,
+            read_collector=ReadCollector.for_rna_paths({"soft_clips": "raw", "read_end_profile": "auto"}),
+        )
+        _assert_concrete_sha(iso_res["collection"])
+        assert all(nextera not in row["sequence"] for row in iso_res["isoforms"])
+
+        # 4. reconstruct_variant_rna_paths
+        vrp_scratch = tmp_path / "vrp_scratch"
+        vrp_scratch.mkdir()
+        vrp_res = reconstruct_variant_rna_paths(
+            bam,
+            variant=variant,
+            sample_id="sample",
+            source="lib1",
+            references=[ref_model],
+            min_overlap=12,
+            min_anchor_bases=12,
+            flank=100,
+            scratch_dir=str(vrp_scratch),
+            read_collector=ReadCollector.for_rna_paths({"soft_clips": "raw", "read_end_profile": "auto"}),
+        )
+        _assert_concrete_sha(vrp_res["collection"])
+
+        # 5. reconstruct_viral_sequences
+        viral_scratch = tmp_path / "viral_scratch"
+        viral_scratch.mkdir()
+        viral_res = reconstruct_viral_sequences(
+            bam,
+            genome_fasta=fasta,
+            sample_id="sample",
+            source="lib1",
+            contigs=["1"],
+            reference_profile=None,
+            reference_cache=tmp_path / "viral_cache",
+            scratch_dir=viral_scratch,
+            read_collector=ReadCollector.for_rna_paths({"soft_clips": "raw", "read_end_profile": "auto"}),
+        )
+        _assert_concrete_sha(viral_res["collection"])
+        assert all(nextera not in row["sequence"] for row in viral_res["sequences"])
