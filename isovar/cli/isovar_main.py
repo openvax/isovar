@@ -30,11 +30,19 @@ from .main_args import (
 from .output_args import add_output_args
 from .rna_args import (
     cram_reference_from_args,
-    enable_multi_bam_args,
-    add_normal_rna_args,
     normal_rna_kwargs_from_args,
     read_collector_from_args,
     sample_manifest_from_args,
+)
+
+RUN_USAGE = "%(prog)s --vcf FILE --bam FILE [options] [-o FILE]"
+RUN_DESCRIPTION = (
+    "Run the complete pipeline: collect RNA reads overlapping each variant,\n"
+    "assemble and translate mutant protein sequences, and evaluate result filters.\n\n"
+    "Focused exports: use 'isovar protein-hypotheses' (all translations/JSON),\n"
+    "'isovar rna-candidates' (unified RNACandidateSet), 'isovar sv-audit'\n"
+    "(SV cohorts), 'isovar isoforms' (targeted isoforms), or 'isovar viral-rna'\n"
+    "(viral RNA). Run 'isovar --help' for all subcommands."
 )
 
 
@@ -265,14 +273,18 @@ def isovar_results_dataframe_from_args(args):
 
 
 def make_parser(prog=None):
-    parser = make_isovar_arg_parser(prog=prog, description=__doc__, allow_multiple_bams=True)
-    parser.add_argument(
-        "--sv-review", action="store_true",
-        help="Report SV paths with an unresolved DNA effect and a directly supported coding change. "
-        "Other SVs get a status row. Shared path counts are not additive.")
-    enable_multi_bam_args(parser)
-    add_normal_rna_args(parser)
-    add_live_export_args(parser)
+    parser = make_isovar_arg_parser(
+        prog=prog,
+        usage=RUN_USAGE,
+        description=RUN_DESCRIPTION,
+        consolidated_layout=True,
+        allow_multiple_bams=True,
+        include_multi_bam=True,
+        include_normal_rna=True,
+        include_sv_review=True,
+        include_sample_scope=True,
+        include_logging=True,
+    )
     group = parser.add_argument_group("Library CPM")
     group.add_argument(
         "--library-cpm",
@@ -300,10 +312,15 @@ def make_parser(prog=None):
         group=group,
         help="Existing directory for temporary disk partitions used by --library-cpm",
     )
-    return add_output_args(
+    outputs_group = parser.add_argument_group("Outputs")
+    add_output_args(
         parser,
         filename="isovar-results.csv",
-        description="Output table with one row per variant")
+        description="Output table with one row per variant",
+        output_group=outputs_group,
+    )
+    add_live_export_args(parser, group=outputs_group)
+    return parser
 
 
 def run(args=None, *, prog=None):

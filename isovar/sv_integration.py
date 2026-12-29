@@ -25,7 +25,6 @@ import pickle
 import sys
 from typing import Any
 
-from pysam import AlignmentFile
 from varcode import ContigResolver, StructuralVariant, Variant, VariantCollection
 
 from .alignment_open import (
@@ -934,7 +933,6 @@ def init_sv_nomination_worker(config) -> None:
         stack=stack,
         reference_filename=reference_filename,
         threads=1,
-        alignment_file_cls=AlignmentFile,
     )
     resolver = ContigResolver(genome.contigs(), reference_name=genome.reference_name)
     _SV_WORKER_STATE.update(

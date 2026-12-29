@@ -25,18 +25,41 @@ from ..default_parameters import (
     PROTEIN_SEQUENCE_DEFAULTS,
 )
 from .filter_args import add_filter_args, filter_threshold_dict_from_args
+from .help import HelpArgumentParser
+from .input_args import add_sample_id_arg, add_source_arg
+from .output_args import add_log_level_arg
 from .protein_sequence_args import (
-    make_protein_sequences_arg_parser,
+    add_protein_sequence_args,
+    add_sv_args,
     protein_sequence_creator_from_args,
     sv_kwargs_from_args,
 )
-from .rna_args import alignment_file_from_args, read_collector_from_args
+from .rna_args import (
+    add_decompression_threads_arg,
+    add_multi_bam_args,
+    add_normal_rna_args,
+    add_rna_args,
+    add_rna_input_args,
+    add_rna_read_handling_args,
+    alignment_file_from_args,
+    read_collector_from_args,
+)
+from .translation_args import add_translation_args
 from .validation import (
     CommandInputError,
     germline_variants_from_args,
     open_fraction,
     positive_int,
     variant_collection_from_args,
+)
+from .variant_sequences_args import add_variant_sequence_args
+
+RECONSTRUCTION_ARG_GROUP_TITLE = "RNA assembly (Isovar)"
+
+GERMLINE_GROUP_DESCRIPTION = (
+    "Normal DNA calls for annotation and phasing. Exact shared alleles can "
+    "annotate the nominated variant but never provide a second phasing observation. "
+    "Patient-wide self-screening requires the full normal (--germline-window-bp all)."
 )
 
 
@@ -48,28 +71,58 @@ def _defer_defaults(parser, names):
     parser.set_defaults(**dict.fromkeys(names))
 
 
-def add_reconstruction_args(parser):
-    """Add RNA protein reconstruction to a parser that also accepts DNA-only input.
+def add_reconstruction_args(parser, *, group=None, group_title=None):
+    """Add RNA protein reconstruction options to a parser that also accepts DNA-only input.
 
-    Return the destinations so consumers can reject explicit RNA flags without
-    RNA input. Omitted options remain None until reconstruction_kwargs_from_args.
+    Parameters
+    ----------
+    parser : argparse.ArgumentParser
+        Parser to extend. Omitted options remain ``None`` until
+        :func:`reconstruction_kwargs_from_args` resolves them so consumers can
+        distinguish explicit RNA flags from omitted defaults.
+    group : argparse._ArgumentGroup, optional
+        Existing argument group on ``parser`` to attach all reconstruction
+        options to (single-group layout). Mutually exclusive with
+        ``group_title``.
+    group_title : str, optional
+        Title for a single new argument group on ``parser`` (for example,
+        :data:`RECONSTRUCTION_ARG_GROUP_TITLE`, ``"RNA assembly (Isovar)"``)
+        combining all cDNA, translation, and protein-sequence options. When
+        both ``group`` and ``group_title`` are ``None``, preserves the default
+        three-group layout.
+
+    Returns
+    -------
+    tuple of str
+        Parsed ``argparse.Namespace`` destination names for every registered
+        reconstruction option.
     """
-    from .protein_sequence_args import add_protein_sequence_args
-    from .translation_args import add_translation_args
-    from .variant_sequences_args import add_variant_sequence_args
+    if group is not None and group_title is not None:
+        raise ValueError("Specify at most one of 'group' or 'group_title'")
+    if group is not None:
+        if getattr(group, "_actions", None) is not parser._actions:
+            raise ValueError("Target 'group' must belong to 'parser'")
+        target = group
+    elif group_title is not None:
+        if not isinstance(group_title, str) or not group_title.strip():
+            raise ValueError("'group_title' must be a non-empty string")
+        target = parser.add_argument_group(group_title)
+    else:
+        target = None
 
     start = len(parser._actions)
-    add_variant_sequence_args(parser)
-    add_translation_args(parser)
-    add_protein_sequence_args(parser)
+    add_variant_sequence_args(parser, group=target)
+    add_translation_args(parser, group=target)
+    add_protein_sequence_args(parser, group=target)
     names = tuple(action.dest for action in parser._actions[start:])
     _defer_defaults(parser, names)
     return names
 
 
-def add_nc_orf_catalog_arg(parser, *, default=DEFAULT_NC_ORF_CATALOG, help_text=None):
+def add_nc_orf_catalog_arg(parser, *, default=DEFAULT_NC_ORF_CATALOG, help_text=None, group=None):
     """Add the catalog flag. Mixed DNA/RNA parsers can defer the default."""
-    parser.add_argument(
+    target = group if group is not None else parser
+    target.add_argument(
         "--nc-orf-catalog", default=default, metavar="CATALOG",
         help=help_text or (
             "ORFdata ncORF/uORF catalog for RNA reconstruction (default %(default)s). "
@@ -84,7 +137,7 @@ def nc_orf_catalog_from_args(args):
     return value
 
 
-def add_live_export_args(parser):
+def add_live_export_args(parser, *, group=None):
     """Attach shared replayable live-run RNA candidate export options (#947).
 
     Registers ``--output-rna-candidates`` (plus optional ``--sample-id`` and
@@ -92,10 +145,8 @@ def add_live_export_args(parser):
     ``isovar run`` and downstream CLIs (Topiary, Vaxrank) share identical flags
     and semantics.
     """
-    from .input_args import add_sample_id_arg, add_source_arg
-
-    group = parser.add_argument_group("Replayable RNA export")
-    group.add_argument(
+    target = group if group is not None else parser.add_argument_group("Replayable RNA export")
+    target.add_argument(
         "--output-rna-candidates",
         metavar="FILE",
         default=None,
@@ -110,16 +161,16 @@ def add_live_export_args(parser):
             parser,
             required=False,
             help="Sample identifier scoping live RNA exports (default: 'sample' or --library-cpm)",
-            group=group,
+            group=target,
         )
     if "--source" not in existing:
         add_source_arg(
             parser,
             required=False,
             help="Read-set source identifier scoping live RNA exports (default: --bam)",
-            group=group,
+            group=target,
         )
-    return group
+    return target
 
 
 def run_config_from_args(args, variants=None):
@@ -129,19 +180,71 @@ def run_config_from_args(args, variants=None):
     return IsovarRunConfig.from_args(args, variants=variants)
 
 
-def add_dna_annotation_args(parser):
+def add_dna_annotation_args(parser, *, group=None):
     """Attach Varcode's shared pre-selection DNA annotation and export options.
 
     Registers ``--extra-orfs`` and ``--output-effects-json`` via
     :func:`varcode.cli.add_annotation_args` inside a dedicated ``DNA annotation``
-    argument group so Isovar and downstream callers share exact Varcode
-    annotation and archive semantics.
+    argument group (or caller-provided ``group``) so Isovar and downstream
+    callers share exact Varcode annotation and archive semantics.
     """
     from varcode.cli import add_annotation_args
 
-    group = parser.add_argument_group("DNA annotation")
-    add_annotation_args(group)
-    return group
+    target = group if group is not None else parser.add_argument_group("DNA annotation")
+    add_annotation_args(target)
+    return target
+
+
+def add_phasing_args(parser, *, group=None):
+    """Add RNA read-phasing calibration and threshold arguments."""
+    target = group if group is not None else parser.add_argument_group("Read phasing")
+    target.add_argument(
+        "--phasing-error-rate",
+        type=open_fraction,
+        default=PHASING_ERROR_RATE,
+        help="Wrong-allele probability floor; use a calibrated value for the reads "
+             "(default: %(default)s)",
+    )
+    target.add_argument(
+        "--max-p-value-for-phasing",
+        type=open_fraction,
+        default=MAX_P_VALUE_FOR_PHASING,
+        help="Maximum one-sided p-value for allele support beyond read errors "
+             "(default: %(default)s)",
+    )
+    target.add_argument(
+        "--phasing-error-rates",
+        metavar="JSON",
+        help="Per-locus calibration, as written by isovar calibrate-phasing: JSON rows "
+             "with contig, start, ref, alt, ref_to_alt and alt_to_ref, one per input "
+             "variant they apply to (VCF-style or normalized alleles).",
+    )
+    return target
+
+
+def add_execution_args(
+    parser,
+    *,
+    group=None,
+    group_title="Parallel execution",
+    include_decompression_threads=False,
+    include_logging=False,
+):
+    """Add worker-process, optional decompression-thread, and optional logging controls."""
+    target = group if group is not None else parser.add_argument_group(group_title)
+    target.add_argument(
+        "--num-workers",
+        type=positive_int,
+        default=DEFAULT_NUM_WORKERS,
+        help="Maximum worker processes for parallel per-variant read collection, "
+             "assembly, and translation (default %(default)s, serial; preserves exact "
+             "input order and cross-variant phasing). Linux may reduce the pool for available memory.",
+    )
+    if include_decompression_threads:
+        add_decompression_threads_arg(parser, group=target)
+    if include_logging:
+        add_log_level_arg(parser, group=target)
+    return target
 
 
 def dna_annotation_options_from_args(args, variants):
@@ -192,57 +295,157 @@ def dna_annotation_options_from_args(args, variants):
     return options, resolved["output_effects_json"]
 
 
-def make_isovar_arg_parser(*, defer_defaults=(), **kwargs):
-    """
-    Create argument parser with all options required to run Isovar
+def _resolve_deferred_reconstruction_dests(parser, defer_defaults):
+    action_dests = {action.dest for action in parser._actions}
+    valid_dests = {
+        "max_reference_transcript_mismatches" if name == "max_transcript_mismatches" else name
+        for name in PROTEIN_SEQUENCE_DEFAULTS
+    }.intersection(action_dests)
+    resolved = set()
+    unknown = []
+    for name in defer_defaults:
+        dest = (
+            "max_reference_transcript_mismatches"
+            if name == "max_transcript_mismatches"
+            else name
+        )
+        if dest in valid_dests:
+            resolved.add(dest)
+        else:
+            unknown.append(name)
+    if unknown:
+        raise ValueError(f"Unknown reconstruction arguments: {sorted(set(unknown))}")
+    return resolved
+
+
+def make_isovar_arg_parser(
+    *,
+    defer_defaults=(),
+    consolidated_layout=False,
+    allow_multiple_bams=False,
+    include_multi_bam=False,
+    include_normal_rna=False,
+    include_sv_review=False,
+    include_sample_scope=False,
+    include_logging=False,
+    **kwargs,
+):
+    """Create argument parser with all options required to run Isovar.
 
     Parameters
     ----------
-    defer_defaults : iterable of str
-        Reconstruction destinations resolved by a downstream configuration
-        layer. Keep their help text but use None to signal omission.
+    defer_defaults : iterable of str, optional
+        Reconstruction destinations (or :data:`PROTEIN_SEQUENCE_DEFAULTS` keys)
+        resolved by a downstream configuration layer. Keeps their help text
+        while using ``None`` to signal omission.
+    consolidated_layout : bool, optional
+        When ``False`` (default), preserves the legacy group titles required by
+        downstream callers such as ``vaxrank help isovar``. When ``True``,
+        organizes options in pipeline order (variants/germline/annotation, RNA
+        inputs, RNA read handling, single-group RNA assembly and translation,
+        structural variants, phasing, support filters, and execution).
+    allow_multiple_bams : bool, optional
+        When ``True``, register ``--bam`` as repeatable for multi-BAM workflows.
+    include_multi_bam : bool, optional
+        When ``True``, allow repeatable ``--bam`` and register manifest and
+        multi-BAM grouping flags.
+    include_normal_rna : bool, optional
+        When ``True``, register matched-normal RNA flags.
+    include_sv_review : bool, optional
+        When ``True``, register ``--sv-review`` inside the Structural variants
+        group.
+    include_sample_scope : bool, optional
+        When ``True``, register optional ``--sample-id`` and ``--source`` flags.
+    include_logging : bool, optional
+        When ``True``, register ``--log-level`` and ``-q``/``--quiet``.
     **kwargs : dict
-        Passed directly to argparse.ArgumentParser
+        Passed directly to :class:`HelpArgumentParser`.
     """
     from varcode.cli import add_germline_args
+    from varcode.cli.variant_args import add_variant_args
 
-    parser = make_protein_sequences_arg_parser(**kwargs)
-    add_filter_args(parser)
-    add_nc_orf_catalog_arg(parser)
-    add_dna_annotation_args(parser)
+    parser = HelpArgumentParser(**kwargs)
+    multi_bam = bool(allow_multiple_bams or include_multi_bam)
+    add_variant_args(parser)
+
+    if consolidated_layout:
+        germline = add_germline_args(parser)
+        germline.description = GERMLINE_GROUP_DESCRIPTION
+
+        annotation_group = parser.add_argument_group("DNA and ORF annotation")
+        add_dna_annotation_args(parser, group=annotation_group)
+        add_nc_orf_catalog_arg(parser, group=annotation_group)
+
+        rna_inputs_group = parser.add_argument_group("RNA inputs")
+        add_rna_input_args(parser, allow_multiple_bams=multi_bam, group=rna_inputs_group)
+        if include_multi_bam:
+            add_multi_bam_args(parser, group=rna_inputs_group)
+        if include_normal_rna:
+            add_normal_rna_args(parser, group=rna_inputs_group)
+        if include_sample_scope:
+            add_sample_id_arg(
+                parser,
+                required=False,
+                help="Sample identifier scoping live RNA exports and {sample_id} templates "
+                     "(default: 'sample' or --library-cpm)",
+                group=rna_inputs_group,
+            )
+            add_source_arg(
+                parser,
+                required=False,
+                help="Read-set source identifier scoping live RNA exports (default: --bam)",
+                group=rna_inputs_group,
+            )
+
+        add_rna_read_handling_args(parser, include_decompression_threads=False)
+
+        assembly_group = parser.add_argument_group("RNA assembly and translation")
+        add_variant_sequence_args(parser, group=assembly_group)
+        add_translation_args(parser, group=assembly_group)
+        add_protein_sequence_args(parser, group=assembly_group)
+
+        add_sv_args(parser, include_sv_review=include_sv_review)
+        add_phasing_args(parser)
+        add_filter_args(parser, group_title="Support filters")
+        add_execution_args(
+            parser,
+            group_title="Execution",
+            include_decompression_threads=True,
+            include_logging=include_logging,
+        )
+    else:
+        add_rna_args(parser, allow_multiple_bams=multi_bam)
+        add_variant_sequence_args(parser)
+        add_translation_args(parser)
+        add_protein_sequence_args(parser)
+        add_sv_args(parser, include_sv_review=include_sv_review)
+        add_filter_args(parser)
+        add_nc_orf_catalog_arg(parser)
+        add_dna_annotation_args(parser)
+        germline = add_germline_args(parser)
+        germline.description = GERMLINE_GROUP_DESCRIPTION
+        add_phasing_args(parser)
+        add_execution_args(parser)
+        if include_multi_bam:
+            add_multi_bam_args(parser)
+        if include_normal_rna:
+            add_normal_rna_args(parser)
+        if include_sample_scope:
+            add_sample_id_arg(
+                parser,
+                required=False,
+                help="Sample identifier scoping live RNA exports (default: 'sample' or --library-cpm)",
+            )
+            add_source_arg(
+                parser,
+                required=False,
+                help="Read-set source identifier scoping live RNA exports (default: --bam)",
+            )
+        if include_logging:
+            add_log_level_arg(parser)
+
     if defer_defaults:
-        names = set(defer_defaults)
-        unknown = names.difference(PROTEIN_SEQUENCE_DEFAULTS).union(
-            names.difference(action.dest for action in parser._actions))
-        if unknown:
-            raise ValueError(f"Unknown reconstruction arguments: {sorted(unknown)}")
-        _defer_defaults(parser, names)
-    germline = add_germline_args(parser)
-    germline.description = (
-        "Normal DNA calls for annotation and phasing. Exact shared alleles can "
-        "annotate the nominated variant but never provide a second phasing observation. "
-        "Patient-wide self-screening requires the full normal (--germline-window-bp all)."
-    )
-    group = parser.add_argument_group("Read phasing")
-    group.add_argument("--phasing-error-rate", type=open_fraction, default=PHASING_ERROR_RATE,
-                       help="Wrong-allele probability floor; use a calibrated value for the reads "
-                            "(default: %(default)s)")
-    group.add_argument("--max-p-value-for-phasing", type=open_fraction, default=MAX_P_VALUE_FOR_PHASING,
-                       help="Maximum one-sided p-value for allele support beyond read errors "
-                            "(default: %(default)s)")
-    group.add_argument("--phasing-error-rates", metavar="JSON",
-                       help="Per-locus calibration, as written by isovar calibrate-phasing: JSON rows "
-                            "with contig, start, ref, alt, ref_to_alt and alt_to_ref, one per input "
-                            "variant they apply to (VCF-style or normalized alleles).")
-    perf_group = parser.add_argument_group("Parallel execution")
-    perf_group.add_argument(
-        "--num-workers",
-        type=positive_int,
-        default=DEFAULT_NUM_WORKERS,
-        help="Maximum worker processes for parallel per-variant read collection, "
-             "assembly, and translation (default %(default)s, serial; preserves exact "
-             "input order and cross-variant phasing). Linux may reduce the pool for available memory.",
-    )
+        _defer_defaults(parser, _resolve_deferred_reconstruction_dests(parser, defer_defaults))
     return parser
 
 

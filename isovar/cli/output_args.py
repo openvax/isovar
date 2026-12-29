@@ -80,16 +80,17 @@ def table_separator_for_path(path):
     return ","
 
 
-def add_log_level_arg(parser):
+def add_log_level_arg(parser, *, group=None):
     """Add shared ``--log-level`` and ``-q``/``--quiet`` options to ``parser``."""
-    parser.add_argument(
+    target = group if group is not None else parser
+    target.add_argument(
         "--log-level",
         type=str.upper,
         choices=LOG_LEVELS,
         default="INFO",
         help="Verbosity of progress messages written to stderr (default: %(default)s)",
     )
-    parser.add_argument(
+    target.add_argument(
         "-q",
         "--quiet",
         action=_QuietAction,
@@ -199,18 +200,29 @@ def add_force_arg(
     )
 
 
-def add_output_args(parser, filename, description="Output table file"):
+def add_output_args(
+    parser,
+    filename,
+    description="Output table file",
+    *,
+    log_group=None,
+    output_group=None,
+):
     """Add shared table output options (``-o``/``--output``, ``--output-columns``, logging)."""
-    add_log_level_arg(parser)
-    output_group = parser.add_argument_group("Output")
+    existing = getattr(parser, "_option_string_actions", {})
+    if "--log-level" not in existing:
+        add_log_level_arg(parser, group=log_group)
+    target_output = (
+        output_group if output_group is not None else parser.add_argument_group("Output")
+    )
     add_output_file_arg(
         parser,
         default=filename,
         required=False,
         help=description + " (.tsv/.tab writes TSV, '-' writes stdout; default: %(default)s)",
-        group=output_group,
+        group=target_output,
     )
-    output_group.add_argument(
+    target_output.add_argument(
         "--output-columns",
         default=None,
         nargs="+",

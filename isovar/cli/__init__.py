@@ -17,6 +17,7 @@
 from importlib import import_module
 
 _LAZY_EXPORTS = {
+    "RECONSTRUCTION_ARG_GROUP_TITLE": (".main_args", "RECONSTRUCTION_ARG_GROUP_TITLE"),
     "add_reconstruction_args": (".main_args", "add_reconstruction_args"),
     "reconstruction_kwargs_from_args": (".translation_args", "reconstruction_kwargs_from_args"),
     "add_nc_orf_catalog_arg": (".main_args", "add_nc_orf_catalog_arg"),
