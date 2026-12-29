@@ -20,19 +20,11 @@ from collections import Counter, defaultdict
 
 import numpy as np
 
-from .common import groupby
 from .logging import get_logger
 from .allele_read import AlleleRead
+from .read_identity import read_fragment_key
 
 logger = get_logger(__name__)
-
-
-def group_reads_by_allele(allele_reads):
-    """
-    Returns dictionary mapping each allele's nucleotide sequence to a list of
-    supporting AlleleRead objects.
-    """
-    return groupby(allele_reads, lambda read: read.allele)
 
 
 def get_single_allele_from_reads(allele_reads):
@@ -112,14 +104,6 @@ _SYSTEMATIC_LOW_Q_MIN_BASE_FRACTION = 0.9
 _SYSTEMATIC_LOW_Q_MIN_DIP_FRACTION = 0.5
 
 
-def _read_fragment_key(read):
-    """Read-group-aware fragment key for one AlleleRead without allocating sets."""
-    alignments = getattr(read, "source_alignments", ())
-    if alignments:
-        return alignments[0][0][:2]
-    return getattr(read, "name", read)
-
-
 def _mott_usable_interval(qualities, threshold):
     """Return ``[left, right)`` after Mott/BWA inward terminal quality trimming.
 
@@ -138,9 +122,9 @@ def _mott_usable_interval(qualities, threshold):
         if q is None:
             break
         running += threshold - q
-        if running <= 0:
+        if running < 0:
             break
-        if running >= best:
+        if running > best:
             best = running
             right = i
 
@@ -152,9 +136,9 @@ def _mott_usable_interval(qualities, threshold):
         if q is None:
             break
         running += threshold - q
-        if running <= 0:
+        if running < 0:
             break
-        if running >= best:
+        if running > best:
             best = running
             left = i + 1
 
@@ -192,19 +176,6 @@ def _genomic_pos_from_blocks(blocks, idx):
             offset = idx - qs
             return rs + offset if rs + offset < re else None
     return None
-
-
-def _read_genomic_positions(read):
-    """Map query index -> 0-based genomic coordinate for aligned bases."""
-    blocks = read.reference_blocks
-    if not blocks:
-        return None
-    mapping = {}
-    for qs, qe, rs, re in blocks:
-        blen = qe - qs if (qe - qs) < (re - rs) else (re - rs)
-        for offset in range(blen):
-            mapping[qs + offset] = rs + offset
-    return mapping
 
 
 def _prune_sliced_splice_junctions(orig_blocks, splice_junctions, sliced_blocks):
@@ -275,7 +246,7 @@ def _systematic_low_quality_columns(reads, min_flank_base_quality):
     fragments = defaultdict(list)
     for read in reads:
         if read.reference_blocks and _raw_quality_scores(read) is not None:
-            fragments[_read_fragment_key(read)].append(read)
+            fragments[read_fragment_key(read)].append(read)
 
     lowq = Counter()
     for observations in fragments.values():

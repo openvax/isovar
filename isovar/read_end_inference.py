@@ -210,6 +210,7 @@ def adapter_matches(sequence: str, adapter: Adapter, window: int) -> tuple[ReadE
     offset = len(query) - len(target)
     if not target:
         return ()
+    target_rev = target[::-1]
     matches = []
     for overlap in range(adapter.min_overlap, len(pattern) + 1):
         observed = pattern[:overlap]
@@ -218,7 +219,13 @@ def adapter_matches(sequence: str, adapter: Adapter, window: int) -> tuple[ReadE
         partial = overlap < len(pattern)
         budget = math.floor(overlap * adapter.max_error_rate)
         if partial:
-            result = edlib.align(observed[::-1], target[::-1], mode='SHW', task='locations', k=budget)
+            result = edlib.align(
+                observed[::-1],
+                target_rev[:overlap + budget],
+                mode='SHW',
+                task='locations',
+                k=budget,
+            )
             errors = result['editDistance']
             if errors < 0:
                 continue
@@ -482,8 +489,9 @@ def infer_read_ends(sequence: str, qualities: Sequence[int] | None = None,
         raise ValueError('An upstream poly-A length must be an integer or None')
     if soft_clip_bounds is not None and not 0 <= soft_clip_bounds[0] <= soft_clip_bounds[1] <= len(sequence):
         raise ValueError("Invalid aligned query bounds")
-    structure = (_infer_structure(sequence.upper(), profile, reverse, mate) if cache is None else
-                 cache.structure(sequence.upper(), profile, reverse, mate))
+    seq_upper = sequence.upper()
+    structure = (_infer_structure(seq_upper, profile, reverse, mate) if cache is None else
+                 cache.structure(seq_upper, profile, reverse, mate))
     annotations, body_start, body_end = structure
     origin_evidence: GenomicQueryEvidence | None = None
     if annotations:
@@ -501,6 +509,8 @@ def infer_read_ends(sequence: str, qualities: Sequence[int] | None = None,
     insert_length = None
     if mate_sequence and trim_adapters and any(a.kind == "adapter" and a.side == "right" for a in annotations):
         insert_length = paired_insert_length(sequence, mate_sequence)
+
+    # First pass: evaluate internal barriers and terminal adapters/primers/linkers.
     for annotation in annotations:
         if annotation.side == 'internal':
             external = origin_evidence is not None and any(
@@ -523,12 +533,55 @@ def infer_read_ends(sequence: str, qualities: Sequence[int] | None = None,
                     annotation.end > soft_clip_bounds[0] if annotation.side == "left"
                     else annotation.start < soft_clip_bounds[1]):
                 continue
-        elif annotation.kind == "poly_a" and trim_poly_a:
-            # A tail behind an untrimmed adapter cannot be removed as an
-            # internal interval: that would stitch unrelated sequence together.
-            if annotation.side == "left" and start < body_start:
+            if annotation.side == "left":
+                start = max(start, cut)
+            else:
+                end = min(end, cut)
+
+    # When a terminal adapter hit was rejected (genomic/aligned conflict or trim_adapters=False),
+    # also scan the true outer end(s) for poly-A/T tails so an untrimmed adapter candidate
+    # never masks a real soft-clipped poly-A/T tail (#1061).
+    untrimmed_left = body_start > 0 and start == 0
+    untrimmed_right = body_end < len(sequence) and end == len(sequence)
+    if untrimmed_left or untrimmed_right:
+        fallback_tails = [
+            tail
+            for tail in poly_a_matches(seq_upper, profile, 0, len(sequence))
+            if (tail.side == "left" and untrimmed_left) or (tail.side == "right" and untrimmed_right)
+        ]
+        if fallback_tails:
+            if origin_evidence is None and genomic_evidence is not None:
+                origin_evidence = (
+                    genomic_evidence
+                    if isinstance(genomic_evidence, GenomicQueryEvidence)
+                    else genomic_evidence()
+                )
+                if origin_evidence is not None:
+                    origin_evidence.validate_length(len(sequence))
+            existing_keys = {(a.start, a.end, a.side, a.name, a.kind) for a in annotations}
+            extra_ann: list[ReadEndAnnotation] = []
+            for tail in fallback_tails:
+                annotated_tail = tail._replace(
+                    origin='reference_unavailable' if origin_evidence is None else origin_evidence.origin(tail.start, tail.end),
+                    origin_sources=() if origin_evidence is None else origin_evidence.sources,
+                )
+                key = (annotated_tail.start, annotated_tail.end, annotated_tail.side, annotated_tail.name, annotated_tail.kind)
+                if key not in existing_keys:
+                    existing_keys.add(key)
+                    extra_ann.append(annotated_tail)
+            if extra_ann:
+                annotations = annotations + tuple(extra_ann)
+
+    # Second pass: evaluate poly-A/T tails anchored at the effective read end (0/len or post-adapter cut).
+    if trim_poly_a:
+        for annotation in annotations:
+            if annotation.kind != "poly_a" or annotation.ambiguous:
                 continue
-            if annotation.side == "right" and end > body_end:
+            # A tail behind an untrimmed adapter cannot be removed as an internal interval:
+            # require the tail to start at the current effective outer end.
+            if annotation.side == "left" and annotation.start != start:
+                continue
+            if annotation.side == "right" and annotation.end != end:
                 continue
             cut = annotation.end if annotation.side == "left" else annotation.start
             if soft_clip_bounds is not None:
@@ -537,12 +590,10 @@ def infer_read_ends(sequence: str, qualities: Sequence[int] | None = None,
             if (origin_evidence is not None and removed[0] < removed[1]
                     and origin_evidence.origin(*removed) in ('reference_supported', 'alignment_competitor')):
                 continue
-        else:
-            continue
-        if annotation.side == "left":
-            start = max(start, cut)
-        else:
-            end = min(end, cut)
+            if annotation.side == "left":
+                start = max(start, cut)
+            else:
+                end = min(end, cut)
     # Entirely A/T sequences can have overlapping terminal candidates.
     end = max(start, end)
     tail_status: Literal['not_reported', 'estimate', 'estimation_failed', 'invalid_tag'] = (
@@ -567,20 +618,31 @@ def read_sequence_view_from_alignment(read: pysam.AlignedSegment, profile: ReadE
     if read.query_sequence is None:
         raise ValueError("Cannot annotate unavailable SEQ")
     reported_tail = read.get_tag('pt') if read.has_tag('pt') else None
-    tail_length = reported_tail if isinstance(reported_tail, int) else None
-    mate = 1 if read.is_read1 else 2 if read.is_read2 else 0
+    tail_length = reported_tail if type(reported_tail) is int else None
+    mate_bits = (read.flag & 0xC0) if read.is_paired else 0
+    mate = 1 if mate_bits == 0x40 else 2 if mate_bits == 0x80 else 0
     evidence = None
-    contexts = {}
+    contexts: dict[tuple[int, int, str, str], str] = {}
     if clip_reference is not None:
         # Only sequence-only motif matches can be shared between placements.
         if cache is None:
             cache = ReadEndInferenceCache()
-        annotations = cache.structure(read.query_sequence.upper(), profile or UNKNOWN_PROFILE, read.is_reverse, mate).annotations
-        if annotations or read.query_alignment_length < len(read.query_sequence):
+        effective_profile = profile or UNKNOWN_PROFILE
+        seq_upper = read.query_sequence.upper()
+        structure = cache.structure(seq_upper, effective_profile, read.is_reverse, mate)
+        annotations = structure.annotations
+        poly_a_candidates = [a for a in annotations if a.kind == "poly_a"]
+        if structure.body_start > 0 or structure.body_end < len(seq_upper):
+            poly_a_candidates.extend(poly_a_matches(seq_upper, effective_profile, 0, len(seq_upper)))
+        if annotations or poly_a_candidates or read.query_alignment_length < len(read.query_sequence):
             evidence = clip_reference.evidence(read, annotations, genomic_query_evidence_from_alignment(read))
-            contexts = {(a.start, a.end): clip_reference.tail_context(read, a)
-                        for a in annotations if a.kind == "poly_a"}
-            templated = tuple(interval for interval, state in contexts.items() if state == "templated")
+            for a in poly_a_candidates:
+                key = (a.start, a.end, a.side, a.name)
+                if key not in contexts:
+                    contexts[key] = clip_reference.tail_context(read, a)
+            templated = tuple(
+                (lo, hi) for (lo, hi, _side, _name), state in contexts.items() if state == "templated"
+            )
             if templated:
                 evidence = replace(evidence, exact_intervals=evidence.exact_intervals + templated)
     view = infer_read_ends(
@@ -590,10 +652,18 @@ def read_sequence_view_from_alignment(read: pysam.AlignedSegment, profile: ReadE
         trim_adapters=trim_adapters, trim_poly_a=trim_poly_a,
         upstream_poly_a_length=tail_length, cache=cache,
         genomic_evidence=evidence or (lambda: genomic_query_evidence_from_alignment(read)))
-    if evidence is not None:
+    if evidence is not None and clip_reference is not None:
         view = view._replace(genomic_evidence=evidence, annotations=tuple(
-            a._replace(tail_context=contexts[a.start, a.end]) if a.kind == "poly_a" else a
-            for a in view.annotations))
+            a._replace(
+                tail_context=contexts.get(
+                    (a.start, a.end, a.side, a.name),
+                    clip_reference.tail_context(read, a),
+                )
+            )
+            if a.kind == "poly_a"
+            else a
+            for a in view.annotations
+        ))
     if reported_tail is not None and tail_length is None:
         view = view._replace(upstream_poly_a_status='invalid_tag')
     return view

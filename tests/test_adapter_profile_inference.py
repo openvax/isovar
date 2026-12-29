@@ -342,7 +342,8 @@ def test_bounded_stratified_bam_sampling_and_cli_integration(tmp_path):
     parser = make_rna_reads_arg_parser()
     args = parser.parse_args(["--bam", str(bam), "--read-end-profile", "auto", "--vcf", "dummy.vcf"])
     collector = read_collector_from_args(args)
-    assert collector.infer_read_ends is True
+    assert collector.infer_read_ends is False
+    assert collector.sequence_views_enabled is True
     assert collector.trim_adapters is True
     assert collector.read_end_profile is not None
     assert collector.adapter_inference_report is not None
@@ -351,7 +352,8 @@ def test_bounded_stratified_bam_sampling_and_cli_integration(tmp_path):
         "--bam", str(bam), "--read-end-profile", "auto", "--no-trim-adapters", "--vcf", "dummy.vcf"
     ])
     no_trim_collector = read_collector_from_args(no_trim_args)
-    assert no_trim_collector.infer_read_ends is True
+    assert no_trim_collector.infer_read_ends is False
+    assert no_trim_collector.sequence_views_enabled is True
     assert no_trim_collector.trim_adapters is False
 
     # Python ReadCollector(read_end_profile="auto") resolves once per BAM and rejects single-read use before resolution
@@ -1037,3 +1039,118 @@ def test_calibrated_base_quality_floor_preserves_low_q_ont_and_strips_binned_nov
         assert rc_nq.adapter_inference_report.calibration.aligned_core_median_quality is None
         first = next(bam.fetch("chr1"))
         assert rc_nq.screened_query_bounds(first) == (0, 92)
+
+
+def test_adapter_inference_opposite_end_rc_hs_cigar_star_nm_sparse_contigs_and_cache_1061(tmp_path):
+    """#1061: Opposite-end RC detection, H+S clips, paired STAR nM/2, sparse-contig fallback, subclass & fingerprint cache."""
+    from isovar.adapter_profile_inference import _sampled_read_from_pysam
+
+    # 1. Opposite-end RC detection: unpaired cDNA reads carrying ONLY RC(ont_cdna_ssp_5p) on the right end.
+    ont_ssp = "TTTCTGTTGGTGCTGATATTGCT"
+    rc_ssp = reverse_complement_dna(ont_ssp)
+    rev_only_reads = [
+        SampledRead(
+            qname=f"rev_{i}",
+            sequence=_rand_insert(7000 + i, 80) + rc_ssp,
+            read_group="RG_REV",
+            mate=0,
+            right_soft_clip=len(rc_ssp),
+            is_mapped=True,
+            locus_key=f"loc:1:{i}",
+        )
+        for i in range(26)
+    ]
+    rev_report = infer_adapter_profiles_from_reads(rev_only_reads)
+    grp, = rev_report.groups
+    assert grp.status == "supported"
+    assert [a.name for a in grp.selected_adapters] == ["ont_cdna_ssp_5p"]
+    prof = rev_report.profile_by_read_group["RG_REV"]
+    assert prof.both_orientations is True
+    # Profile must trim both RC(SSP) on right AND forward SSP on left
+    assert infer_read_ends("ACGTACGTACGTTGCATGCA" + rc_ssp, profile=prof, trim_adapters=True).sequence == "ACGTACGTACGTTGCATGCA"
+    assert infer_read_ends(ont_ssp + "ACGTACGTACGTTGCATGCA", profile=prof, trim_adapters=True).sequence == "ACGTACGTACGTTGCATGCA"
+
+    # 2. H+S CIGAR soft-clip length and paired STAR nM/2 in _sampled_read_from_pysam.
+    header_hs = pysam.AlignmentHeader.from_dict({"HD": {"VN": "1.6"}, "SQ": [{"SN": "chr1", "LN": 50000}]})
+    seg = pysam.AlignedSegment(header_hs)
+    seg.query_name = "hs_star"
+    seg.flag = 0x43  # paired, proper, R1 forward, mate mapped
+    seg.reference_id = 0
+    seg.reference_start = 100
+    seg.query_sequence = "C" * 100
+    seg.cigarstring = "10H20S60M20S5H"
+    seg.set_tag("nM", 4)
+    sampled_item = _sampled_read_from_pysam(seg)
+    assert sampled_item is not None
+    assert (sampled_item.left_soft_clip, sampled_item.right_soft_clip) == (20, 20)
+    assert sampled_item.aligned_edits == 2.0  # paired STAR nM=4 -> 2.0 per mate
+
+    # 3. Single-contig reads in a 24-contig header CRAM must still fill >= 20 reads via dynamic quota + reset fallback.
+    nextera = "CTGTCTCTTATACACATCT"
+    contig_len = 30000
+    rng = random.Random(1061)
+    seqs = ["".join(rng.choice("ACGT") for _ in range(contig_len)) for _ in range(24)]
+    fasta = tmp_path / "c24.fa"
+    fasta.write_text("".join(f">chr{i+1}\n{s}\n" for i, s in enumerate(seqs)))
+    pysam.faidx(str(fasta))
+    header_24 = {
+        "HD": {"VN": "1.6", "SO": "coordinate"},
+        "SQ": [{"SN": f"chr{i+1}", "LN": contig_len} for i in range(24)],
+    }
+    bam_24 = _write_bam(
+        tmp_path / "single_contig.bam",
+        header_24,
+        [
+            {
+                "qname": f"sc_{i}",
+                "seq": seqs[0][100 + i * 800 : 150 + i * 800] + nextera,
+                "reference_id": 0,
+                "start": 100 + i * 800,
+                "cigartuples": [(0, 50), (4, len(nextera))],
+            }
+            for i in range(26)
+        ],
+        indexed=True,
+    )
+    cram_24 = tmp_path / "single_contig.cram"
+    with pysam.AlignmentFile(str(bam_24), "rb") as src, pysam.AlignmentFile(
+        str(cram_24), "wc", header=src.header, reference_filename=str(fasta)
+    ) as dst:
+        for rec in src:
+            dst.write(rec)
+    pysam.index(str(cram_24))
+    rep_cram = infer_adapter_profiles_from_alignment(cram_24, max_reads=40, reference_filename=fasta)
+    assert rep_cram.sampled_reads == 26
+    assert rep_cram.groups[0].status == "supported"
+    assert [a.name for a in rep_cram.groups[0].selected_adapters] == ["illumina_nextera_3p"]
+
+    # 4. ReadCollector.resolve_for_alignment preserves subclass (type(self)), preserves infer_read_ends,
+    #    and invalidates its path cache when a BAM at the same path is rewritten.
+    class CustomCollector(ReadCollector):
+        pass
+
+    custom = CustomCollector(read_end_profile="auto", infer_read_ends=False)
+    res1 = custom.resolve_for_alignment(bam_24)
+    assert type(res1) is CustomCollector
+    assert res1.infer_read_ends is False
+    assert any(a.name == "illumina_nextera_3p" for a in res1.read_end_profile.adapters)
+    # Rewriting bam_24 with TruSeq adapters must invalidate the fingerprint-keyed cache.
+    truseq = "AGATCGGAAGAGCACACGTCTGAACTCCAGTCA"
+    _write_bam(
+        bam_24,
+        header_24,
+        [
+            {
+                "qname": f"ts_{i}",
+                "seq": seqs[0][100 + i * 800 : 150 + i * 800] + truseq,
+                "reference_id": 0,
+                "start": 100 + i * 800,
+                "cigartuples": [(0, 50), (4, len(truseq))],
+            }
+            for i in range(26)
+        ],
+        indexed=True,
+    )
+    res2 = custom.resolve_for_alignment(bam_24)
+    assert res2 is not res1
+    assert any("truseq" in a.name for a in res2.read_end_profile.adapters)

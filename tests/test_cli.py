@@ -92,7 +92,7 @@ def test_cli_allele_counts():
 
 
 @pytest.mark.parametrize("extra_args,expected_count", [
-    ([], 273), (["--no-merge-overlapping-fragments"], 293),
+    ([], 274), (["--no-merge-overlapping-fragments"], 293),
 ])
 def test_cli_allele_reads(extra_args, expected_count):
     df = run_cli_fn(isovar_allele_reads, return_dataframe=True, extra_args=extra_args)
@@ -118,7 +118,7 @@ def test_cli_translations():
 
 
 @pytest.mark.parametrize("extra_args,expected_count", [
-    ([], 36), (["--no-merge-overlapping-fragments"], 42),
+    ([], 90), (["--no-merge-overlapping-fragments"], 98),
 ])
 def test_cli_variant_reads(extra_args, expected_count):
     df = run_cli_fn(isovar_variant_reads, return_dataframe=True, extra_args=extra_args)
@@ -139,7 +139,7 @@ def test_cli_main():
 
 
 @pytest.mark.parametrize("extra_args,expected_count", [
-    ([], 36), (["--no-merge-overlapping-fragments"], 42),
+    ([], 90), (["--no-merge-overlapping-fragments"], 98),
 ])
 def test_variant_reads_dataframe_helper(extra_args, expected_count):
     args = make_rna_reads_arg_parser().parse_args(args_with_bam + extra_args)

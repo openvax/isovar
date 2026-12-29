@@ -672,3 +672,83 @@ def test_locus_read_left_aligns_equivalent_homopolymer_deletion():
     assert len(reads) == 1
     assert reads[0].read_base0_start_inclusive == 1
     assert reads[0].read_base0_end_exclusive == 1
+
+
+def test_read_merging_disjoint_unaligned_namespaces_and_mott_threshold_1061():
+    """#1061: Separate left-clip, insertion, and right-clip key namespaces; require aligned overlap; fix Mott threshold edge."""
+    from isovar.allele_read_helpers import _mott_usable_interval
+    from isovar.locus_read import LocusRead
+    from isovar.read_merging import CompactLocusRead, merge_locus_read_pair
+
+    def _make_pair_read(seq, ref_pos, mate_flag, quals=None, compact=False):
+        q = [35] * len(seq) if quals is None else quals
+        sa = ((("", "frag1", mate_flag), (0, next(p for p in ref_pos if p is not None), "10M", False)),)
+        lr = LocusRead(
+            name="frag1",
+            sequence=seq,
+            reference_positions=ref_pos,
+            quality_scores=q,
+            reference_base0_start_inclusive=10,
+            reference_base0_end_exclusive=11,
+            read_base0_start_inclusive=2,
+            read_base0_end_exclusive=3,
+            source_alignments=sa,
+            is_primary=True,
+            is_secondary=False,
+        )
+        return CompactLocusRead.from_locus_read(lr) if compact else lr
+
+    for compact in (False, True):
+        # 1. Adjacent non-overlapping mates touching only at right-clip(9) vs left-clip(10) must NOT merge.
+        r1 = _make_pair_read("ACGTAA", [7, 8, 9, None, None, None], 64, compact=compact)
+        r2 = _make_pair_read("AAAGTC", [None, None, None, 10, 11, 12], 128, compact=compact)
+        assert merge_locus_read_pair(r1, r2) is None
+
+        # 2. Overlapping mates with different-length left soft clips before ref 10 align base-for-base at anchor 10.
+        r1_lc = _make_pair_read("TTAAACGT", [None, None, None, None, 10, 11, 12, 13], 64, compact=compact)
+        r2_lc = _make_pair_read("AAACGT", [None, None, 10, 11, 12, 13], 128, compact=compact)
+        # Re-point variant index to aligned base 10
+        r1_lc = LocusRead(
+            name="frag1", sequence="TTAAACGT", reference_positions=[None, None, None, None, 10, 11, 12, 13],
+            quality_scores=[35] * 8, reference_base0_start_inclusive=10, reference_base0_end_exclusive=11,
+            read_base0_start_inclusive=4, read_base0_end_exclusive=5,
+            source_alignments=((("", "frag1", 64), (0, 10, "4S4M", False)),), is_primary=True, is_secondary=False,
+        )
+        r2_lc = LocusRead(
+            name="frag1", sequence="AAACGT", reference_positions=[None, None, 10, 11, 12, 13],
+            quality_scores=[35] * 6, reference_base0_start_inclusive=10, reference_base0_end_exclusive=11,
+            read_base0_start_inclusive=2, read_base0_end_exclusive=3,
+            source_alignments=((("", "frag1", 128), (0, 10, "2S4M", True)),), is_primary=True, is_secondary=False,
+        )
+        if compact:
+            r1_lc = CompactLocusRead.from_locus_read(r1_lc)
+            r2_lc = CompactLocusRead.from_locus_read(r2_lc)
+        merged_lc = merge_locus_read_pair(r1_lc, r2_lc)
+        assert merged_lc is not None
+        assert merged_lc.sequence == "TTAAACGT"
+        assert (merged_lc.read_base0_start_inclusive, merged_lc.read_base0_end_exclusive) == (4, 5)
+
+        # 3. Mate 1 right soft clip after ref 11 must NOT collide with Mate 2 internal insertion between 11 and 12.
+        r1_rc = LocusRead(
+            name="frag1", sequence="ACGTT", reference_positions=[10, 11, None, None, None],
+            quality_scores=[35] * 5, reference_base0_start_inclusive=10, reference_base0_end_exclusive=11,
+            read_base0_start_inclusive=0, read_base0_end_exclusive=1,
+            source_alignments=((("", "frag1", 64), (0, 10, "2M3S", False)),), is_primary=True, is_secondary=False,
+        )
+        r2_ins = LocusRead(
+            name="frag1", sequence="ACGTTCC", reference_positions=[10, 11, None, None, None, 12, 13],
+            quality_scores=[35] * 7, reference_base0_start_inclusive=10, reference_base0_end_exclusive=11,
+            read_base0_start_inclusive=0, read_base0_end_exclusive=1,
+            source_alignments=((("", "frag1", 128), (0, 10, "2M3I2M", True)),), is_primary=True, is_secondary=False,
+        )
+        if compact:
+            r1_rc = CompactLocusRead.from_locus_read(r1_rc)
+            r2_ins = CompactLocusRead.from_locus_read(r2_ins)
+        assert merge_locus_read_pair(r1_rc, r2_ins) is None
+
+    # 4. Mott trimmer preserves q == threshold bases next to low-Q tails and trims low-Q behind q == threshold.
+    assert _mott_usable_interval([30, 30, 15, 2, 2], 15) == (0, 3)
+    assert _mott_usable_interval([30, 30, 2, 2, 15], 15) == (0, 2)
+    assert _mott_usable_interval([15, 2, 2, 30, 30], 15) == (3, 5)
+    assert _mott_usable_interval([2, 2, 15, 30, 30], 15) == (2, 5)
+    assert _mott_usable_interval([15, 15, 15, 15], 15) == (0, 4)

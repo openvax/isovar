@@ -1060,3 +1060,221 @@ def test_dark_cycle_poly_g_is_strand_aware_and_gated_by_library_calibration():
                 continue
             lo_b, hi_b = rc.screened_query_bounds(read)
             assert lo_b <= read.query_alignment_start <= read.query_alignment_end <= hi_b
+
+
+def test_soft_clip_rescue_empty_flanks_microhomology_and_indel_adapter_1061(tmp_path):
+    """#1061: Bound unverified flank tails, rescue microhomology-overaligned indels with truncated blocks, catch 1-bp indel partials."""
+    from isovar.soft_clip_screening import (
+        VariantClipTarget,
+        normalize_adapter_sequences,
+        resolve_soft_clipped_variant_interval,
+        trim_adapter_from_clip,
+    )
+
+    # 1. Empty downstream_refs/upstream_refs must bound retained_end to q_var_end (never retain junk beyond ALT)
+    #    and require >= MIN_CLIP_RESCUE_BASES of ALT inside the actual soft clip.
+    anchor = "CGTACGTACGTA"  # 12 bp aligned [100, 112)
+    alt = "GCTAGCTA"  # 8 bp
+    junk = "TTTTCCCCGGGG"
+    seq_right = anchor + alt + junk
+    target_no_flanks = VariantClipTarget(
+        base0_start_inclusive=112,
+        base0_end_exclusive=112,
+        trimmed_alt=alt,
+        upstream_refs=(),
+        downstream_refs=(),
+    )
+    rescued = resolve_soft_clipped_variant_interval(
+        sequence=seq_right,
+        base_qualities=[35] * len(seq_right),
+        reference_blocks=((0, 12, 100, 112),),
+        query_alignment_start=0,
+        query_alignment_end=12,
+        view_start=0,
+        view_end=len(seq_right),
+        target=target_no_flanks,
+    )
+    assert rescued is not None
+    assert (rescued.read_start, rescued.read_end) == (12, 20)
+    assert rescued.retained_end == 20  # unverified trailing junk dropped
+
+    # If the aligner already aligned all of alt (0 bp in clip), empty downstream_refs must NOT rescue via trailing junk.
+    not_rescued = resolve_soft_clipped_variant_interval(
+        sequence=seq_right,
+        base_qualities=[35] * len(seq_right),
+        reference_blocks=((0, 20, 100, 120),),
+        query_alignment_start=0,
+        query_alignment_end=20,
+        view_start=0,
+        view_end=len(seq_right),
+        target=target_no_flanks,
+    )
+    assert not_rescued is None
+
+    # 2. Microhomology-overaligned insertion: aligner maps 3 bp past base0=1012 (microhomology 'GCT'), then soft-clips
+    #    remaining 6 bp 'AGCTAC' of the 9 bp insertion 'GCTAGCTAC'. Both compact and LocusRead paths must rescue ALT
+    #    and truncate reference_blocks/reference_positions before the inserted bases.
+    variant = _fake_variant("chr1", 1012, "", "GCTAGCTAC")
+    # ref prefix [1000, 1012) = 12 bp, over-aligned 3 bp [1012, 1015) = 'GCT', then soft-clipped 6 bp 'AGCTAC'
+    read_seq = "ACGTACGTACGT" + "GCT" + "AGCTAC"
+    bam_path = _write_indexed_bam(
+        tmp_path / "microhom_ins.bam",
+        [
+            {
+                "name": "mh1",
+                "ref_start": 1000,
+                "cigar": "15M6S",
+                "seq": read_seq,
+                "qual": [35] * len(read_seq),
+            }
+        ],
+    )
+    collector = ReadCollector(soft_clips="auto")
+    with pysam.AlignmentFile(bam_path, "rb") as bam:
+        ev = collector.read_evidence_for_variant(variant, bam)
+        assert len(ev.alt_reads) == 1
+        assert len(ev.ref_reads) == 0
+        alt_read = ev.alt_reads[0]
+        assert alt_read.allele == "GCTAGCTAC"
+        # Over-aligned [1012, 1015) must be truncated from reference_blocks
+        assert alt_read.reference_blocks == ((0, 12, 1000, 1012),)
+        bam.reset()
+        seg = next(bam.fetch("chr1"))
+        lr = collector.locus_read_from_pysam_aligned_segment(
+            seg,
+            1012,
+            1012,
+            trimmed_base1_start=1012,
+            trimmed_ref="",
+            trimmed_alt="GCTAGCTAC",
+            variant_clip_target=VariantClipTarget(1012, 1012, "GCTAGCTAC", (), ()),
+        )
+        assert lr is not None
+        assert lr.sequence[lr.read_base0_start_inclusive : lr.read_base0_end_exclusive] == "GCTAGCTAC"
+        assert all(p is None for p in lr.reference_positions[12:])
+
+    # 3. trim_adapter_from_clip catches 1-bp deletion inside a partial right-edge adapter (SHW)
+    #    and ignores short (< 8 bp) extra_adapters.
+    truseq = "AGATCGGAAGAGCACACGTCTGAACTCC"
+    # 12-bp partial prefix of truseq with 1-bp deletion at index 5 -> 11 bp in read
+    del_partial = truseq[:5] + truseq[6:12]
+    bio_flank = "GCTAGTCATG"
+    lo, hi = trim_adapter_from_clip(bio_flank + del_partial, side="right", adapters=(truseq,))
+    assert (bio_flank + del_partial)[lo:hi] == bio_flank
+    norm_with_short = normalize_adapter_sequences(["ACGT"])
+    assert "ACGT" not in norm_with_short
+
+
+def test_resolve_soft_clipped_variant_interval_rejects_wt_homopolymer_truncation_1071():
+    """#1071: Wild-type reads truncated inside a homopolymer/repeat must never be rescued as indels."""
+    # Right-side insA at left edge of a 10-bp poly-A homopolymer followed by non-A flank.
+    target_ins_a = VariantClipTarget(
+        base0_start_inclusive=112,
+        base0_end_exclusive=112,
+        trimmed_alt="A",
+        upstream_refs=("ACGTACGTACGT",),
+        downstream_refs=("AAAAAAAAAA" + "GCGTACGTAC",),
+        trimmed_ref="",
+    )
+    # Wild-type read aligns 12 bp anchor + 4 A's, soft-clips 4 more A's (8 A's total, no flank):
+    # mut_match == wt_match == 8, so cannot distinguish mutant from wild-type.
+    wt_truncated = "ACGTACGTACGT" + "AAAA" + "AAAA"
+    assert (
+        resolve_soft_clipped_variant_interval(
+            sequence=wt_truncated,
+            base_qualities=[35] * len(wt_truncated),
+            reference_blocks=((0, 16, 100, 116),),
+            query_alignment_start=0,
+            query_alignment_end=16,
+            view_start=0,
+            view_end=len(wt_truncated),
+            target=target_ins_a,
+        )
+        is None
+    )
+
+    # Deletion delAA inside the same 10-A homopolymer: WT truncated read must also be rejected.
+    target_del_aa = VariantClipTarget(
+        base0_start_inclusive=112,
+        base0_end_exclusive=114,
+        trimmed_alt="",
+        upstream_refs=("ACGTACGTACGT",),
+        downstream_refs=("AAAAAAAA" + "GCGTACGTAC",),
+        trimmed_ref="AA",
+    )
+    assert (
+        resolve_soft_clipped_variant_interval(
+            sequence=wt_truncated,
+            base_qualities=[35] * len(wt_truncated),
+            reference_blocks=((0, 16, 100, 116),),
+            query_alignment_start=0,
+            query_alignment_end=16,
+            view_start=0,
+            view_end=len(wt_truncated),
+            target=target_del_aa,
+        )
+        is None
+    )
+
+    # Right-side insG in 6-G homopolymer (B16 Klf6 pattern):
+    # WT read (6 G's aligned + 'AGAA' clipped) is rejected; mutant (7 G's + 'AGA' clipped) is rescued.
+    target_ins_g = VariantClipTarget(
+        base0_start_inclusive=112,
+        base0_end_exclusive=112,
+        trimmed_alt="G",
+        upstream_refs=("ATTCTAGCTC",),
+        downstream_refs=("GGGGGGAGAAGAAGGAGG",),
+        trimmed_ref="",
+    )
+    wt_6g = "ATTCATTCTAGC" + "GGGGGG" + "AGAA"
+    assert (
+        resolve_soft_clipped_variant_interval(
+            sequence=wt_6g,
+            base_qualities=[35] * len(wt_6g),
+            reference_blocks=((0, 18, 100, 118),),
+            query_alignment_start=0,
+            query_alignment_end=18,
+            view_start=0,
+            view_end=len(wt_6g),
+            target=target_ins_g,
+        )
+        is None
+    )
+    mut_7g = "ATTCATTCTAGC" + "GGGGGG" + "GAGA"
+    rescued = resolve_soft_clipped_variant_interval(
+        sequence=mut_7g,
+        base_qualities=[35] * len(mut_7g),
+        reference_blocks=((0, 18, 100, 118),),
+        query_alignment_start=0,
+        query_alignment_end=18,
+        view_start=0,
+        view_end=len(mut_7g),
+        target=target_ins_g,
+    )
+    assert rescued is not None
+    assert (rescued.read_start, rescued.read_end) == (12, 13)
+    assert mut_7g[rescued.read_start : rescued.read_end] == "G"
+
+    # Symmetric left-side WT homopolymer truncation must also be rejected.
+    target_left_ins_a = VariantClipTarget(
+        base0_start_inclusive=112,
+        base0_end_exclusive=112,
+        trimmed_alt="A",
+        upstream_refs=("GCGTACGTAC" + "AAAAAAAAAA",),
+        downstream_refs=("ACGTACGTACGT",),
+        trimmed_ref="",
+    )
+    wt_left = "AAAA" + "AAAA" + "ACGTACGTACGT"
+    assert (
+        resolve_soft_clipped_variant_interval(
+            sequence=wt_left,
+            base_qualities=[35] * len(wt_left),
+            reference_blocks=((4, 20, 108, 124),),
+            query_alignment_start=4,
+            query_alignment_end=20,
+            view_start=0,
+            view_end=len(wt_left),
+            target=target_left_ins_a,
+        )
+        is None
+    )

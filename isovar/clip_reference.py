@@ -46,14 +46,18 @@ def clip_queries(reads, collector):
                 yield sequence[hit.start:hit.end]
 
 
+_ACGT = frozenset("ACGT")
+
+
 def find_clip_matches(fasta, queries):
     """Find a best witness per clip, scanning both orientations in bounded chunks.
 
     A string with one substitution must have an exact first or second half.
     Shorter clips are searched exactly. No seed is evidence on its own.
     """
+    unique_queries = list(dict.fromkeys(q.upper() for q in queries if q))
     seeds = defaultdict(list)
-    for query in queries:
+    for query in unique_queries:
         for strand, target in (("+", query), ("-", reverse_complement_dna(query))):
             cut = len(query) // 2 if len(query) >= 20 else len(query)
             seeds[target[:cut]].append((query, strand, target, 0))
@@ -66,24 +70,38 @@ def find_clip_matches(fasta, queries):
     for seed, candidates in seeds.items():
         trie.add_word(seed, (len(seed), candidates))
     trie.make_automaton()
-    overlap = max(map(len, queries)) - 1
+    overlap = max(map(len, unique_queries)) - 1
     chunk = 1 << 20
+    exact_remaining = len(unique_queries)
     for contig, size in zip(fasta.references, fasta.lengths):
+        if exact_remaining <= 0:
+            break
         for base in range(0, size, chunk):
+            if exact_remaining <= 0:
+                break
             text = fasta.fetch(contig, base, min(size, base + chunk + overlap)).upper()
             for end, (length, candidates) in trie.iter(text):
                 for query, strand, target, offset in candidates:
-                    if query in hits and hits[query][-1] == 0:
+                    prev = hits.get(query)
+                    if prev is not None and prev[-1] == 0:
                         continue
+                    qlen = len(query)
                     start = end + 1 - length - offset
-                    if start < 0 or start >= chunk or start + len(query) > len(text):
+                    if start < 0 or start >= chunk or start + qlen > len(text):
                         continue
-                    window = text[start:start+len(query)]
-                    if set(window) - set("ACGT"):
-                        continue
+                    window = text[start : start + qlen]
+                    max_err = 1 if qlen >= 20 else 0
                     errors = sum(a != b for a, b in zip(window, target))
-                    if errors <= int(len(query) >= 20) and (query not in hits or errors == 0):
+                    if errors > max_err:
+                        continue
+                    if not _ACGT.issuperset(window):
+                        continue
+                    if prev is None or errors == 0:
                         hits[query] = (contig, base + start, strand, errors)
+                        if errors == 0:
+                            exact_remaining -= 1
+                            if exact_remaining <= 0:
+                                return hits
     return hits
 
 
@@ -144,11 +162,40 @@ class ClipReference:
             digest.update((sequence + "\n").encode("ascii"))
         self.identity = dict(reference=self.source, queries_sha256=digest.hexdigest(),
                              annotation=None if genome is None else str(genome))
+        self._fasta: pysam.FastaFile | None = None
         with pysam.FastaFile(str(self.path)) as reference:
             self.contigs = (None if genome is None else
                             ContigResolver(reference.references, reference_name=genome.reference_name))
             self.matches = find_clip_matches(reference, self.queries)
         self.verify_files()
+
+    def _fasta_handle(self) -> pysam.FastaFile:
+        """Return a lazily opened reusable ``pysam.FastaFile`` handle (pickling-safe)."""
+        if self._fasta is None or self._fasta.closed:
+            self._fasta = pysam.FastaFile(str(self.path))
+        return self._fasta
+
+    def close(self) -> None:
+        """Close the cached FASTA handle if open."""
+        handle = getattr(self, "_fasta", None)
+        if handle is not None and not handle.closed:
+            handle.close()
+        self._fasta = None
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def __getstate__(self):
+        state = dict(self.__dict__)
+        state["_fasta"] = None
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._fasta = None
 
     def file_identity(self):
         """Identify FASTA and index replacements during this run."""
@@ -212,10 +259,10 @@ class ClipReference:
                 else read.query_sequence[read.query_alignment_end:]).upper()
         length = max(20, len(clip))
         start, end = (anchor - length, anchor + 40) if left else (anchor - 40, anchor + length)
-        with pysam.FastaFile(str(self.path)) as fasta:
-            if start < 0 or end > fasta.get_reference_length(contig):
-                return unavailable
-            sequence = fasta.fetch(contig, start, end).upper()
+        fasta = self._fasta_handle()
+        if start < 0 or end > fasta.get_reference_length(contig):
+            return unavailable
+        sequence = fasta.fetch(contig, start, end).upper()
         if left:
             sequence = reverse_complement_dna(sequence)
         if set(sequence) - set("ACGT"):
@@ -265,11 +312,11 @@ class ClipReference:
             if contig is None:
                 return "reference_unavailable"
             positions = read.get_reference_positions(full_length=True)[lo:hi]
-            with pysam.FastaFile(str(self.path)) as fasta:
-                if (positions and positions[0] is not None
-                        and positions == list(range(positions[0], positions[0] + hi - lo))
-                        and fasta.fetch(contig, positions[0], positions[-1]+1).upper() == read.query_sequence[lo:hi].upper()):
-                    return "templated"
+            fasta = self._fasta_handle()
+            if (positions and positions[0] is not None
+                    and positions == list(range(positions[0], positions[0] + hi - lo))
+                    and fasta.fetch(contig, positions[0], positions[-1]+1).upper() == read.query_sequence[lo:hi].upper()):
+                return "templated"
             return "unassessed"
         site = self.three_prime_end(read, strand="-" if left else "+")
         if site.matching_clip_bases is not None and site.matching_clip_bases >= (boundary - lo if left else hi - boundary):

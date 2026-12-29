@@ -232,3 +232,28 @@ def test_library_calibration_validation_and_fingerprint_round_trip():
     ):
         with pytest.raises(ValueError):
             LibraryCalibration(**bad)
+
+
+def test_read_end_profile_validation_bool_rates_typed_provenance_and_empty_map_1061():
+    """#1061: Reject bool error rates, accept typed provenance in from_dict, reject empty {} in resolve_read_end_profile."""
+    from isovar.read_end_profiles import ReadLibraryProvenance, resolve_read_end_profile
+
+    with pytest.raises(ValueError):
+        Adapter("a", "ACGTACGTACGT", max_error_rate=False)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        Adapter("a", "ACGTACGTACGT", max_error_rate=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        ReadEndProfile("p", max_poly_a_error_rate=False)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        ReadEndProfile("p", max_poly_a_error_rate=True)  # type: ignore[arg-type]
+
+    prov = ReadLibraryProvenance(platform="ONT", sources=("spec",))
+    prof = ReadEndProfile.from_dict({"name": "typed-prov", "provenance": prov})
+    assert prof.provenance == prov
+    with pytest.raises(ValueError, match="provenance"):
+        ReadEndProfile.from_dict({"name": "bad-prov", "provenance": "not-a-mapping"})
+
+    # Empty dict must not silently pass as a valid per-RG ReadEndProfile map
+    empty_resolved = resolve_read_end_profile({}, {})
+    assert isinstance(empty_resolved, ReadEndProfile)
+    assert empty_resolved.name == "unknown"

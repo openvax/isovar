@@ -229,6 +229,7 @@ class Adapter:
                 or type(self.min_overlap) is not int
                 or not 4 <= self.min_overlap <= len(self.sequence)
                 or set(self.sequence) - set('ACGT')
+                or isinstance(self.max_error_rate, bool)
                 or not isinstance(self.max_error_rate, (int, float))
                 or not 0 <= self.max_error_rate < 0.5):
             raise ValueError('Invalid adapter sequence, end, mate, role or matching threshold')
@@ -264,6 +265,7 @@ class ReadEndProfile:
         if (type(self.min_poly_a_length) is not int or type(self.end_window) is not int
                 or type(self.both_orientations) is not bool
                 or not 4 <= self.min_poly_a_length <= self.end_window
+                or isinstance(self.max_poly_a_error_rate, bool)
                 or not isinstance(self.max_poly_a_error_rate, (int, float))
                 or not 0 <= self.max_poly_a_error_rate < 0.5
                 or not isinstance(self.provenance, ReadLibraryProvenance)
@@ -281,7 +283,9 @@ class ReadEndProfile:
     def from_dict(cls, values: Mapping[str, Any]) -> 'ReadEndProfile':
         fields = dict(values)
         fields['adapters'] = tuple(Adapter(**adapter) for adapter in fields.get('adapters', ()))
-        if 'provenance' in fields:
+        if 'provenance' in fields and not isinstance(fields['provenance'], ReadLibraryProvenance):
+            if not isinstance(fields['provenance'], Mapping):
+                raise ValueError('ReadEndProfile provenance must be a mapping or ReadLibraryProvenance')
             fields['provenance'] = ReadLibraryProvenance.from_dict(fields['provenance'])
         if fields.get('calibration') is not None and not isinstance(fields['calibration'], LibraryCalibration):
             fields['calibration'] = LibraryCalibration.from_dict(fields['calibration'])
@@ -392,6 +396,6 @@ def resolve_read_end_profile(value: Any, files: Mapping[str, Path]) -> ReadEndPr
         return read_end_profiles_from_json(files[identifier])
     if not isinstance(value, Mapping):
         raise ValueError("Read-end profile must be 'auto', a typed profile, inline mapping or file_id")
-    if all(isinstance(profile, ReadEndProfile) for profile in value.values()):
+    if value and all(isinstance(profile, ReadEndProfile) for profile in value.values()):
         return dict(value)
     return read_end_profiles_from_dict(value)

@@ -59,19 +59,35 @@ _MATE_FETCH_WINDOW_GAP = 4096
 
 def _mate_reference_blocks(result, alignment_file, *, library_id=None, by_reference=None):
     """Aligned blocks of primary mates not already represented in ``result.read_evidence.alt_reads``."""
-    present_primary_segments = set()
+    present_merged_segments = set()
+    present_placements = set()
     paired_sources = set()
     for read in result.read_evidence.alt_reads:
-        for source in getattr(read, "source_alignments", ()):
-            if source[0][2] in (0x40, 0x80) and _source_belongs_to_library(source, library_id):
-                paired_sources.add(source)
-                if not source[1][3]:
-                    present_primary_segments.add(source[0])
-    # Skip mates whose primary alignment is already in alt_reads (e.g. merged overlapping pairs, #1025).
+        is_sec = bool(getattr(read, "is_secondary", False))
+        read_mate_sources = [
+            source
+            for source in getattr(read, "source_alignments", ())
+            if source[0][2] in (0x40, 0x80) and _source_belongs_to_library(source, library_id)
+        ]
+        if not read_mate_sources:
+            continue
+        mate_bits_in_read = set()
+        for source in read_mate_sources:
+            paired_sources.add(source)
+            if not is_sec:
+                # source[1] is (reference_id, reference_start, cigar, is_reverse) — not is_secondary.
+                present_placements.add((source[0], source[1][0], source[1][1]))
+                mate_bits_in_read.add(source[0][2])
+        # A merged primary pair already embeds both mates' aligned blocks (merge_locus_read_pair
+        # requires both inputs to be primary).
+        if not is_sec and mate_bits_in_read == {0x40, 0x80}:
+            for source in read_mate_sources:
+                present_merged_segments.add(source[0])
+    # Skip locus re-fetch when both primary mates were already merged in alt_reads (#1025, #1061).
     sources = {
         source
         for source in paired_sources
-        if (source[0][:2] + (0x80 if source[0][2] == 0x40 else 0x40,)) not in present_primary_segments
+        if (source[0][:2] + (0x80 if source[0][2] == 0x40 else 0x40,)) not in present_merged_segments
     }
     if not sources:
         return
@@ -98,7 +114,7 @@ def _mate_reference_blocks(result, alignment_file, *, library_id=None, by_refere
         segment = segment_identity(read, library_id=library_id)
         mate_segment = segment[:2] + (0x80 if segment[2] == 0x40 else 0x40,)
         key = (mate_segment, read.next_reference_id, mate_start)
-        if key in seen:
+        if key in seen or key in present_placements:
             continue
         seen.add(key)
         # SAM v1 RNEXT/PNEXT identify the primary mate; SAMtags defines MC.
