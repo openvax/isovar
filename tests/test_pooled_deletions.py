@@ -235,3 +235,73 @@ def test_normal_rna_collect_batch_windows_small_variants_and_matches_collect(tmp
     assert [b.status for b in batched] == ["alt_observed", "ref_observed", "unresolved_contig"]
     # Both nearby SNVs on contig 1 were fetched in one shared BAM window instead of two.
     assert len(fetches) == 1
+
+
+def test_normal_rna_insertion_representational_equivalence(tmp_path):
+    """#1092: NormalRNAEvidence treats literal and sequence-resolved SV insertions identically."""
+    from types import SimpleNamespace
+
+    literal_del, _symbolic_del, seq = deletion_pair(120)
+    ins_seq = "ACGTGCATGC" * 130  # 1300 bp insertion
+    v_lit = Variant("1", 1024, "", ins_seq, genome=literal_del.genome)
+    v_sv_asm = StructuralVariant(
+        "1", 1024, "INS", alt_assembly=ins_seq, genome=literal_del.genome, normalize_contig_names=False
+    )
+    v_sv_info = StructuralVariant(
+        "1", 1024, "INS", genome=literal_del.genome, normalize_contig_names=False
+    )
+    v_sv_imprecise = StructuralVariant(
+        "1", 1024, "INS", alt_assembly=ins_seq, info={"IMPRECISE": True},
+        genome=literal_del.genome, normalize_contig_names=False,
+    )
+
+    right_flank = seq[24:]
+    path = tmp_path / "normal_ins.bam"
+    with pysam.AlignmentFile(path, "wb", header=dict(SQ=[dict(SN="1", LN=10000)])) as out:
+        r_alt = pysam.AlignedSegment(out.header)
+        r_alt.query_name = "long_ins_alt"
+        r_alt.reference_id = 0
+        r_alt.reference_start = 1000
+        r_alt.query_sequence = seq[:24] + ins_seq + right_flank
+        r_alt.cigarstring = f"24M{len(ins_seq)}I{len(right_flank)}M"
+        r_alt.query_qualities = pysam.qualitystring_to_array("I" * len(r_alt.query_sequence))
+        r_alt.mapping_quality = 60
+        out.write(r_alt)
+
+        r_ref = pysam.AlignedSegment(out.header)
+        r_ref.query_name = "long_ins_ref"
+        r_ref.reference_id = 0
+        r_ref.reference_start = 1000
+        r_ref.query_sequence = seq[:24] + right_flank
+        r_ref.cigarstring = f"{24 + len(right_flank)}M"
+        r_ref.query_qualities = pysam.qualitystring_to_array("I" * len(r_ref.query_sequence))
+        r_ref.mapping_quality = 60
+        out.write(r_ref)
+    pysam.index(str(path))
+
+    rc = ReadCollector()
+    with pysam.AlignmentFile(path) as bam:
+        ev_lit = NormalRNAEvidence.collect(SimpleNamespace(variant=v_lit), bam, rc)
+        ev_asm = NormalRNAEvidence.collect(SimpleNamespace(variant=v_sv_asm), bam, rc)
+        ev_info = NormalRNAEvidence.collect(
+            SimpleNamespace(variant=v_sv_info), bam, rc, vcf_info={"SVINSSEQ": ins_seq}
+        )
+        ev_imp = NormalRNAEvidence.collect(SimpleNamespace(variant=v_sv_imprecise), bam, rc)
+        batched = NormalRNAEvidence.collect_batch(
+            [
+                SimpleNamespace(variant=v_lit),
+                SimpleNamespace(variant=v_sv_asm),
+                SimpleNamespace(variant=v_sv_info),
+                SimpleNamespace(variant=v_sv_imprecise),
+            ],
+            bam,
+            rc,
+            vcf_info_by_variant={v_sv_info: {"SVINSSEQ": ins_seq}},
+        )
+
+    assert ev_lit.status == "alt_observed"
+    assert ev_lit.alt == 1 and ev_lit.ref == 1 and ev_lit.other == 0
+    assert ev_asm == ev_lit
+    assert ev_info == ev_lit
+    assert ev_imp.status == "unsupported_variant"
+    assert batched == [ev_lit, ev_asm, ev_info, ev_imp]

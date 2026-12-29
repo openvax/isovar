@@ -87,15 +87,21 @@ MIN_INDEL_JUNCTION_SIZE = 50
 
 
 def literal_indel_for_junction(variant):
-    """Return a normalized pure indel with two retained bases, if eligible."""
+    """Return a normalized literal indel with two retained flanking bases, if eligible.
+
+    Covers pure deletions, pure insertions, and compound indels (both ``ref``
+    and ``alt`` non-empty) of at least :data:`MIN_INDEL_JUNCTION_SIZE` bases
+    so large literal indels share the same dual-route local and
+    breakpoint-junction reconstruction path.
+    """
     if not isinstance(variant, Variant) or getattr(variant, "is_structural", False):
         return None
-    if bool(variant.ref) == bool(variant.alt) or max(len(variant.ref), len(variant.alt)) < MIN_INDEL_JUNCTION_SIZE:
+    if variant.ref == variant.alt or max(len(variant.ref), len(variant.alt)) < MIN_INDEL_JUNCTION_SIZE:
         return None
     # Varcode already normalized this literal. Revalidating all of REF at
     # each handoff would make even a two-base query scale with deletion size.
     edit = local_edit(variant)
-    return edit if edit is not None and edit.start0 > 0 else None
+    return edit if edit is not None and edit.retained_flanks is not None else None
 
 
 def precise_deletion_interval(variant, info=None):

@@ -27,7 +27,7 @@ from .default_parameters import (
 )
 from .logging import get_logger
 from .protein_sequence import ProteinSequence
-from .translation import Translation
+from .translation_key import TranslationKey
 from .variant_initiation import initiation_rank, protein_initiation
 
 logger = get_logger(__name__)
@@ -255,21 +255,54 @@ def sort_protein_sequences(protein_sequences, preference=PROTEIN_SEQUENCE_PREFER
     return representatives + remaining
 
 
-def group_equivalent_translations(translations):
-    """
-    Convert a list of Translation objects into a (potentially smaller) list
-    of ProteinSequence objects by grouping the equivalent amino acid sequences.
+def limit_protein_sequences(protein_sequences, max_protein_sequences):
+    """Keep top-ranked proteins up to ``max_protein_sequences`` while preserving distinct reading frames.
 
     Parameters
     ----------
-    translations : list of Translation objects
+    protein_sequences : iterable of ProteinSequence
+        Ranked candidate protein sequences (local, SV, or mixed).
+    max_protein_sequences : int or None
+        Maximum candidates to retain. ``None``, ``0``, or a negative integer
+        keeps all candidates. Distinct expressed reading-frame leaders from
+        :func:`distinct_reading_frame_protein_sequences` are always reserved
+        before filling any remaining slots in rank order.
 
-    Returns list of ProteinSequence objects
+    Returns
+    -------
+    list of ProteinSequence
+        Filtered candidates in their original rank order.
+    """
+    ranked = list(protein_sequences)
+    if not max_protein_sequences or max_protein_sequences < 0 or len(ranked) <= max_protein_sequences:
+        return ranked
+    keep = {id(p) for p in distinct_reading_frame_protein_sequences(ranked)}
+    for protein in ranked:
+        if len(keep) >= max_protein_sequences:
+            break
+        keep.add(id(protein))
+    return [protein for protein in ranked if id(protein) in keep]
+
+
+def group_equivalent_translations(translations):
+    """
+    Convert a list of ``Translation`` or ``SVTranslation`` objects into a
+    (potentially smaller) list of ``ProteinSequence`` objects by grouping
+    equivalent :class:`TranslationKey` tuples.
+
+    Parameters
+    ----------
+    translations : iterable of TranslationKey
+        Local ``Translation`` and/or ``SVTranslation`` instances.
+
+    Returns
+    -------
+    list of ProteinSequence
     """
     protein_sequences = []
     translation_groups = groupby(
         translations,
-        key_fn=Translation.as_translation_key)
+        key_fn=TranslationKey.as_translation_key)
     for equivalent_translations in translation_groups.values():
         protein_sequences.append(ProteinSequence.from_translations(equivalent_translations))
     return protein_sequences

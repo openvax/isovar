@@ -31,6 +31,7 @@ from .alignment_open import (
     resolve_cram_reference,
     resolve_worker_alignment_spec,
 )
+from .dna import reverse_complement_dna
 from .dna_annotation import DNAAnnotationOptions
 
 from .allele_read import AlleleRead
@@ -53,7 +54,10 @@ from .isovar_result import IsovarResult
 from .logging import get_logger
 from .protein_sequence import ProteinSequence
 from .protein_sequence_creator import ProteinSequenceCreator
-from .protein_sequence_helpers import distinct_reading_frame_protein_sequences
+from .protein_sequence_helpers import (
+    group_equivalent_translations,
+    limit_protein_sequences,
+)
 from .read_collector import ReadCollector
 from .read_evidence import ReadEvidence
 from .rescue_paths import (
@@ -320,14 +324,7 @@ def annotated_sv_translations(
 
 def limit_sv_proteins(ranked: list[ProteinSequence], limit: int) -> list[ProteinSequence]:
     """Reserve the leader and distinct supported reading frames, then fill in rank order."""
-    if not limit or limit < 0 or len(ranked) <= limit:
-        return ranked
-    keep = {id(p) for p in distinct_reading_frame_protein_sequences(ranked)}
-    for p in ranked:
-        if len(keep) >= limit:
-            break
-        keep.add(id(p))
-    return [p for p in ranked if id(p) in keep]
+    return limit_protein_sequences(ranked, limit)
 
 
 def group_and_rank_sv_proteins(
@@ -335,21 +332,7 @@ def group_and_rank_sv_proteins(
     max_protein_sequences: int,
 ) -> list[ProteinSequence]:
     """Group equivalent SV translations into ranked, frame-diverse ``ProteinSequence`` objects."""
-    grouped: OrderedDict[tuple, list[SVTranslation]] = OrderedDict()
-    for tr in sv_translations:
-        key = (
-            tr.amino_acids,
-            tr.contains_mutation,
-            tr.mutation_start_idx,
-            tr.mutation_end_idx,
-            tr.ends_with_stop_codon,
-            tr.frameshift,
-        )
-        grouped.setdefault(key, []).append(tr)
-
-    protein_sequences = [
-        ProteinSequence.from_translations(trs) for trs in grouped.values()
-    ]
+    protein_sequences = group_equivalent_translations(sv_translations)
     protein_sequences.sort(
         key=lambda p: (
             -p.num_supporting_fragments,
@@ -358,7 +341,7 @@ def group_and_rank_sv_proteins(
             p.amino_acids,
         )
     )
-    return limit_sv_proteins(protein_sequences, max_protein_sequences)
+    return limit_protein_sequences(protein_sequences, max_protein_sequences)
 
 
 def collect_exploratory_sv_translations(
@@ -785,6 +768,7 @@ def reconstruct_nomination(
                     donor=donor,
                     acceptor=acceptor,
                     refs=refs,
+                    inserted_sequence=view.inserted_sequence,
                 )
             )
         observations = res.get("observations") or {}
@@ -1062,6 +1046,7 @@ def precompute_shared_unmapped_tail_rescue(
                     donor=donor,
                     acceptor=acceptor,
                     refs=refs,
+                    inserted_sequence=view.inserted_sequence,
                 )
             )
         if junc_targets:
@@ -1092,6 +1077,17 @@ def _canonical_breakend(end, resolver: ContigResolver) -> tuple[str, int, str | 
     return (resolved, int(end.position), end.keeps)
 
 
+def _junction_inserted_dna(variant, first, second) -> str:
+    get_ins = getattr(variant, "junction_inserted_sequence", None)
+    if not callable(get_ins):
+        return ""
+    try:
+        raw = get_ins((first, second))
+    except (TypeError, ValueError):
+        return ""
+    return raw.upper() if isinstance(raw, str) and raw else ""
+
+
 def canonical_sv_geometry_key(
     nomination: VariantNomination,
     genome,
@@ -1102,8 +1098,8 @@ def canonical_sv_geometry_key(
     Pure structural nominations (such as reciprocal ``BND`` breakend pairs
     ``MATEID``-linked across two VCF rows) evaluate both forward and reverse
     orientations in ``prepare_sv_source_record``; grouping by canonical
-    unordered breakend pairs lets us reconstruct once and project results onto
-    every reciprocal mate.
+    unordered breakend pairs (including orientation-matched inserted bases)
+    lets us reconstruct once and project results onto every reciprocal mate.
     """
     if nomination.from_literal or nomination.local_variant is not None:
         return None
@@ -1113,15 +1109,14 @@ def canonical_sv_geometry_key(
         return None
     if nomination.resolve_local_variant(genome, resolver) is not None:
         return None
-    canon_junctions = tuple(
-        sorted(
-            min(
-                (_canonical_breakend(first, resolver), _canonical_breakend(second, resolver)),
-                (_canonical_breakend(second, resolver), _canonical_breakend(first, resolver)),
-            )
-            for first, second in geometry.junctions
-        )
-    )
+    canon_junctions_list = []
+    for first, second in geometry.junctions:
+        fwd_ins = _junction_inserted_dna(record.variant, first, second)
+        rev_ins = reverse_complement_dna(fwd_ins) if fwd_ins else ""
+        a = _canonical_breakend(first, resolver)
+        b = _canonical_breakend(second, resolver)
+        canon_junctions_list.append(min((a, b, fwd_ins), (b, a, rev_ins)))
+    canon_junctions = tuple(sorted(canon_junctions_list))
     canon_singles = tuple(
         sorted(_canonical_breakend(end, resolver) for end in geometry.single_breakends)
     )
@@ -1138,6 +1133,7 @@ def _oriented_view_signatures(nomination: VariantNomination, resolver: ContigRes
     """Return ordered ``(view_id, normalized_donor_acceptor_key)`` pairs for a nomination."""
     geometry = nomination.geometry
     assert geometry is not None
+    record = nomination.structural_record
 
     def norm_bp(end, is_donor: bool):
         bp = breakend_to_fusion_breakpoint(end, is_donor)
@@ -1146,11 +1142,16 @@ def _oriented_view_signatures(nomination: VariantNomination, resolver: ContigRes
 
     sigs: list[tuple[str, tuple]] = []
     for index, (first, second) in enumerate(geometry.junctions, 1):
-        for orientation, (left, right) in (("forward", (first, second)), ("reverse", (second, first))):
-            sigs.append((f"{index}-{orientation}", (norm_bp(left, True), norm_bp(right, False))))
+        fwd_ins = _junction_inserted_dna(record.variant, first, second) if record is not None else ""
+        rev_ins = reverse_complement_dna(fwd_ins) if fwd_ins else ""
+        for orientation, (left, right), ins in (
+            ("forward", (first, second), fwd_ins),
+            ("reverse", (second, first), rev_ins),
+        ):
+            sigs.append((f"{index}-{orientation}", (norm_bp(left, True), norm_bp(right, False), ins)))
     for index, end in enumerate(geometry.single_breakends, 1):
-        sigs.append((f"single-{index}-donor", (norm_bp(end, True), None)))
-        sigs.append((f"single-{index}-acceptor", (None, norm_bp(end, False))))
+        sigs.append((f"single-{index}-donor", (norm_bp(end, True), None, "")))
+        sigs.append((f"single-{index}-acceptor", (None, norm_bp(end, False), "")))
     return sigs
 
 

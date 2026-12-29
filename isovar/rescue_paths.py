@@ -214,6 +214,7 @@ def sv_junction_rescue_targets(
     donor: FusionBreakpoint | None,
     acceptor: FusionBreakpoint | None,
     refs: list[FusionReference],
+    inserted_sequence: str = "",
 ) -> list[RescueTarget]:
     """Build donor+acceptor junction ``RescueTarget`` templates for Tier 1 OEA / Tier 2 ``*`` rescue."""
     if donor is None or acceptor is None or not refs:
@@ -224,15 +225,18 @@ def sv_junction_rescue_targets(
         return []
     donor_seq, wt_donor, left = donor_info
     acceptor_seq, wt_acceptor, right = acceptor_info
+    ins = (inserted_sequence or "").upper()
+    positions = left + (None,) * len(ins) + right
     target = sv_junction_rescue_target(
         target_id=f"{record_id}:{view_id}:junction",
         donor_sequence=donor_seq,
         acceptor_sequence=acceptor_seq,
         wild_type_donor=wt_donor,
         wild_type_acceptor=wt_acceptor,
+        inserted_sequence=ins,
         contig=donor.contig,
         breakpoint=donor.position,
-        metadata=dict(view_id=view_id, positions=left + right, donor=donor, acceptor=acceptor),
+        metadata=dict(view_id=view_id, positions=positions, donor=donor, acceptor=acceptor),
     )
     targets = [target]
     if acceptor.contig != donor.contig or abs(acceptor.position - donor.position) > 500:
@@ -268,18 +272,21 @@ def rescued_junction_paths(rescued, targets, refs, event_reads, budget, max_path
             SV_ANNOTATED_JUNCTION_TOLERANCE,
         )
         positions = info["positions"]
-        join = target.required_interval[0]
-        relation, _ = event.relation(positions[join - 1], positions[join], 0)
+        join_start, join_end = target.required_interval
+        unplaced = join_end - join_start
+        relation, _ = event.relation(positions[join_start - 1], positions[join_end], unplaced)
         if relation not in EVENT_LINKED_RELATIONS:
             continue
         relations[view_id] = relation
         # Screening picks a single target on ties. Accept the reciprocal
         # orientation only if its placements, join and bases agree exactly.
-        opposite = tuple(reverse_position(p) for p in reversed(positions))
+        opposite = tuple(
+            reverse_position(p) if p is not None else None for p in reversed(positions)
+        )
         for other, candidate in by_view.items():
             if (
                 other != view_id
-                and candidate.required_interval[0] == len(positions) - join
+                and candidate.required_interval == (len(positions) - join_end, len(positions) - join_start)
                 and candidate.metadata["positions"] == opposite
                 and candidate.sequence == reverse_complement_dna(target.sequence)
             ):
@@ -327,7 +334,9 @@ def rescued_junction_paths(rescued, targets, refs, event_reads, budget, max_path
         end = start + len(sequence)
         target = by_view[view_id]
         positions = target.metadata["positions"][start:end]
-        departure = target.required_interval[0] - start
+        join_start, join_end = target.required_interval
+        departure = join_start - start
+        unplaced = join_end - join_start
         relation = relations[view_id]
         counts[view_id] = counts.get(view_id, 0) + 1
         if counts[view_id] > max_paths:
@@ -335,7 +344,7 @@ def rescued_junction_paths(rescued, targets, refs, event_reads, budget, max_path
         evidence = sv_frame_evidence(
             sequence,
             positions,
-            {departure: relation},
+            {q: relation for q in range(departure, departure + unplaced + 1)},
             models,
             SV_MIN_ANCHOR_BASES,
             set(),
@@ -348,7 +357,7 @@ def rescued_junction_paths(rescued, targets, refs, event_reads, budget, max_path
             junctions=[
                 dict(
                     relation=relation,
-                    query_interval=[departure, departure],
+                    query_interval=[departure, departure + unplaced],
                     annotated=False,
                     direct_support=dict(
                         reads=len(reads),

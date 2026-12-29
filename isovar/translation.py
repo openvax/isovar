@@ -180,16 +180,6 @@ class Translation(TranslationKey):
         table = getattr(context, "translation_table", 1)
         return ((strand, (len(seq_before) - codon_offset) % 3, table),)
 
-    def as_translation_key(self):
-        """
-        Project Translation object or any other derived class into just a
-        TranslationKey, which has fewer fields and can be used as a
-        dictionary key.
-        """
-        return TranslationKey(**{
-            name: getattr(self, name)
-            for name in TranslationKey._fields})
-
 
 @dataclass(frozen=True, slots=True)
 class SVReferenceContext:
