@@ -14,7 +14,7 @@
 
 from importlib import import_module
 
-__version__ = "2.39.8"
+__version__ = "2.39.9"
 
 # Lazily resolved top-level public API so importing ``isovar`` (or its CLI)
 # stays fast and avoids loading heavy runtime dependencies until needed.
@@ -158,6 +158,7 @@ _LAZY_EXPORTS = {
     "reconstruct_cell_groups_from_sample_results": (".cell_reconstruction", "reconstruct_cell_groups_from_sample_results"),
     "ProteinSequence": (".protein_sequence", "ProteinSequence"),
     "ProteinSequenceCreator": (".protein_sequence_creator", "ProteinSequenceCreator"),
+    "limit_protein_sequences": (".protein_sequence_helpers", "limit_protein_sequences"),
     "ReadCollector": (".read_collector", "ReadCollector"),
     "SOFT_CLIP_MODES": (".default_parameters", "SOFT_CLIP_MODES"),
     "resolve_soft_clips": (".soft_clip_screening", "resolve_soft_clips"),

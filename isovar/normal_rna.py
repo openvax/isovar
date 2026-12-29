@@ -4,6 +4,8 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 
+from varcode import Variant, as_literal_variant
+
 from .allele_read_helpers import allele_reads_from_locus_reads, split_reads_into_ref_alt_other
 from .contig_resolution import UnresolvedContigError, require_resolved_contig
 from .default_parameters import SV_BREAKPOINT_WINDOW
@@ -53,6 +55,45 @@ def _deletion_counts(variant, interval, bam, collector, options):
     return count_reads(alts), None if unknown else count_reads(refs), None if unknown else count_reads(others)
 
 
+def _normal_local_variant(variant, vcf_info=None):
+    """Return a bounded literal ``Variant`` for normal RNA counting, or ``None``.
+
+    Sequence-resolved structural insertions map via ``varcode.as_literal_variant``
+    (or VCF ``INSSEQ``/``SVINSSEQ``) to the same local insertion allele as a
+    literal caller so normal RNA counts match regardless of representation (#1092).
+    """
+    if not getattr(variant, "is_structural", False):
+        return None if len(variant.ref) > SV_BREAKPOINT_WINDOW else variant
+    if getattr(variant, "sv_type", None) != "INS":
+        return None
+    info = {**(vcf_info or {}), **(getattr(variant, "info", None) or {})}
+    if (
+        info.get("imprecise")
+        or info.get("IMPRECISE")
+        or any(ci and any(ci) for ci in (getattr(variant, "ci_start", None), getattr(variant, "ci_end", None)))
+    ):
+        return None
+    literal = as_literal_variant(variant, max_ref_bases=0)
+    if literal is not None:
+        return literal
+    raw_seq = info.get("INSSEQ") or info.get("SVINSSEQ")
+    if isinstance(raw_seq, (list, tuple)) and len(raw_seq) == 1:
+        raw_seq = raw_seq[0]
+    if isinstance(raw_seq, str):
+        upper = raw_seq.strip().upper()
+        if upper and set(upper) <= set("ACGT"):
+            return Variant(
+                variant.contig,
+                variant.start,
+                "",
+                upper,
+                genome=variant.genome,
+                normalize_contig_names=False,
+                convert_ucsc_contig_names=False,
+            )
+    return None
+
+
 @dataclass(frozen=True, slots=True)
 class NormalRNAEvidence:
     """Counts from a single normal library, independent of the tumor read sets.
@@ -90,15 +131,15 @@ class NormalRNAEvidence:
 
         variant = result.variant
         try:
-            if getattr(variant, "is_structural", False) or (
-                    not variant.alt and len(variant.ref) > SV_BREAKPOINT_WINDOW):
+            local_variant = _normal_local_variant(variant, vcf_info)
+            if local_variant is None:
                 interval = precise_deletion_interval(variant, vcf_info)
                 if interval is None:
                     return cls(source, "unsupported_variant")
                 alt, ref, other = _deletion_counts(
                     variant, interval, alignment_file, read_collector, sv_options)
             else:
-                reads = read_collector.read_evidence_for_variant(variant, alignment_file)
+                reads = read_collector.read_evidence_for_variant(local_variant, alignment_file)
                 alt = count_reads(reads.alt_reads)
                 ref = count_reads(reads.ref_reads)
                 other = count_reads(reads.other_reads)
@@ -139,9 +180,8 @@ class NormalRNAEvidence:
 
         for idx, result in enumerate(results):
             variant = result.variant
-            if getattr(variant, "is_structural", False) or (
-                not variant.alt and len(variant.ref) > SV_BREAKPOINT_WINDOW
-            ):
+            local_variant = _normal_local_variant(variant, info_map.get(variant))
+            if local_variant is None:
                 outputs[idx] = cls.collect(
                     result,
                     alignment_file,
@@ -151,7 +191,7 @@ class NormalRNAEvidence:
                 )
                 continue
             small_indices.append(idx)
-            small_variants.append(variant)
+            small_variants.append(local_variant)
 
         if small_variants:
             for idx, variant in zip(small_indices, small_variants):

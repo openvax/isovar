@@ -10,6 +10,7 @@ from varcode.structural_variant import Breakend
 from varcode.sv_allele_parser import breakend_local_side
 
 from .contig_resolution import resolve_reference_contig
+from .dna import reverse_complement_dna
 from .fusion import FusionBreakpoint, FusionReference
 from .sv_rna_reconciliation import hypotheses_from_varcode
 from .sv_sources import SVSourceRecord
@@ -219,6 +220,7 @@ class SVSourceView:
     donor: FusionBreakpoint | None
     acceptor: FusionBreakpoint | None
     regions: tuple[tuple[str, int, int], ...]
+    inserted_sequence: str = ""
 
     def to_dict(self, reference_name: str) -> dict[str, Any]:
         """Return the audit's existing input schema, without RNA evidence."""
@@ -371,11 +373,26 @@ def prepare_sv_source_record(record: SVSourceRecord, genome: Genome,
                   tuple(hypotheses_from_varcode(record.for_annotation(genome, resolver).effects())))
     views = []
     for index, (first, second) in enumerate(junctions, 1):
+        forward_ins = ""
+        get_ins = getattr(variant, "junction_inserted_sequence", None)
+        if callable(get_ins):
+            try:
+                raw_ins = get_ins((first, second))
+            except (TypeError, ValueError):
+                raw_ins = None
+            if isinstance(raw_ins, str) and raw_ins and set(raw_ins.upper()) <= _DNA_BASES:
+                forward_ins = raw_ins.upper()
         for orientation, (left, right) in (('forward', (first, second)), ('reverse', (second, first))):
             regions = tuple((end.contig, max(0, end.position - 1 - region_flank),
                              end.position + region_flank) for end in (left, right))
+            view_ins = (
+                forward_ins
+                if orientation == "forward"
+                else (reverse_complement_dna(forward_ins) if forward_ins else "")
+            )
             views.append(SVSourceView(f'{index}-{orientation}', breakend_to_fusion_breakpoint(left, True),
-                                      breakend_to_fusion_breakpoint(right, False), regions))
+                                      breakend_to_fusion_breakpoint(right, False), regions,
+                                      inserted_sequence=view_ins))
     for index, end in enumerate(single_breakends, 1):
         region = ((end.contig, max(0, end.position - 1 - region_flank), end.position + region_flank),)
         views.append(SVSourceView(f'single-{index}-donor', breakend_to_fusion_breakpoint(end, True), None, region))

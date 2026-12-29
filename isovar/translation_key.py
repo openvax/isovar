@@ -40,3 +40,9 @@ class TranslationKey(ValueObject):
         # was the variant a frameshift relative to the reference sequence?
         "frameshift"
     ]
+
+    def as_translation_key(self):
+        """Project this translation or derived object to a bare :class:`TranslationKey`."""
+        return TranslationKey(**{
+            name: getattr(self, name)
+            for name in TranslationKey._fields})

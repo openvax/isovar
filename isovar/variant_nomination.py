@@ -101,16 +101,48 @@ def extract_vcf_record_info(variants) -> dict[Any, dict[str, Any]]:
 
 
 def indel_structural_variant(literal: Variant) -> StructuralVariant:
-    """Express a junction-eligible literal indel as retained bases for oriented junctions."""
+    """Express a junction-eligible literal indel as an oriented structural variant.
+
+    Pure deletions map to ``DEL``, pure insertions map to ``INS``, and compound
+    indels (both ``ref`` and ``alt`` non-empty) map to an oriented ``BND``
+    carrying the replacement bases so ``varcode.allele_junctions`` matches the
+    original literal indel identically.
+    """
     edit = literal_indel_for_junction(literal)
     if edit is None:
         raise ValueError("Expected a junction-eligible literal indel")
+    if not literal.ref:
+        return StructuralVariant(
+            contig=literal.contig,
+            start=edit.start0,
+            end=edit.end0,
+            sv_type="INS",
+            alt_assembly=edit.alt or None,
+            genome=literal.genome,
+            normalize_contig_names=False,
+            convert_ucsc_contig_names=False,
+        )
+    if not literal.alt:
+        return StructuralVariant(
+            contig=literal.contig,
+            start=edit.start0,
+            end=edit.end0,
+            sv_type="DEL",
+            affected_start=edit.start0 + 1,
+            genome=literal.genome,
+            normalize_contig_names=False,
+            convert_ucsc_contig_names=False,
+        )
+    inserted = edit.alt or ""
     return StructuralVariant(
         contig=literal.contig,
         start=edit.start0,
         end=edit.end0,
-        sv_type="DEL" if literal.ref else "INS",
-        affected_start=edit.start0 + 1 if literal.ref else None,
+        sv_type="BND",
+        mate_contig=literal.contig,
+        mate_start=edit.end0 + 1,
+        ref="N",
+        alt=f"N{inserted}[{literal.contig}:{edit.end0 + 1}[",
         alt_assembly=edit.alt or None,
         genome=literal.genome,
         normalize_contig_names=False,
@@ -255,11 +287,11 @@ class VariantNomination:
       or insertion-site geometry eligible for breakpoint-window RNA path
       reconstruction (:func:`isovar.reconstruct_sv_rna`).
 
-    Bounded pure indels ``>= 50 bp`` carry both strategies so local assembly
-    runs first and breakpoint-window reconstruction runs if local assembly
-    yields no protein. Exact bounded symbolic deletions and sequence-resolved
-    insertions resolve their local equivalent on demand via
-    :meth:`resolve_local_variant`.
+    Bounded literal indels (pure or compound) ``>= 50 bp`` carry both
+    strategies so local assembly runs first and breakpoint-window
+    reconstruction runs if local assembly yields no protein. Exact bounded
+    symbolic deletions and sequence-resolved insertions resolve their local
+    equivalent on demand via :meth:`resolve_local_variant`.
     """
 
     record_id: str
@@ -396,8 +428,8 @@ def nominate_sv_inputs(
     Parameters
     ----------
     sv_variants : str, Path, SVSourceRecord, Variant, iterable, or None
-        Structural variants, pure literal indels of at least 50 bases with a
-        retained left anchor, ``SVSourceRecord`` objects, or SV VCF paths.
+        Structural variants, literal indels of at least 50 bases with retained
+        flanking anchors, ``SVSourceRecord`` objects, or SV VCF paths.
     genome : pyensembl.Genome or str or None
         Genome context used to infer ``reference_name`` when loading VCFs.
     reference_name : str or None
@@ -666,8 +698,8 @@ def load_sv_source_records(
     Parameters
     ----------
     sv_variants : str, Path, SVSourceRecord, Variant, iterable, or None
-        VCF paths, resolved records, structural variants or pure literal
-        indels of at least 50 bases with a retained left anchor.
+        VCF paths, resolved records, structural variants or literal indels of
+        at least 50 bases with retained flanking anchors.
     genome : pyensembl.Genome or str or None
         Genome context used to infer ``reference_name`` when loading VCFs.
     reference_name : str or None
