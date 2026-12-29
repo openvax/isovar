@@ -125,7 +125,14 @@ def locus_read_sort_key(locus_read):
 
 
 def base_tokens_from_compact_locus_read(locus_read):
-    """Tokenize aligned blocks without reconstructing a coordinate list."""
+    """Tokenize aligned blocks without reconstructing a coordinate list.
+
+    Token keys use ``(anchor, kind, offset)`` so aligned bases (``kind=0`` at
+    ``2 * ref_pos``), left soft clips before the first aligned base
+    (``kind=0`` with negative anchor-relative offsets), internal insertions
+    (``kind=1``), and right soft clips after the last aligned base (``kind=2``)
+    occupy disjoint namespaces and never collide across adjacent mates (#1061).
+    """
     sequence = locus_read.sequence
     quality_scores = locus_read.quality_scores
     tokens = []
@@ -136,20 +143,26 @@ def base_tokens_from_compact_locus_read(locus_read):
     for query_start, query_end, reference_start, reference_end in (
             locus_read.reference_blocks):
         if query_position < query_start:
-            anchor = (
-                2 * previous_reference_position + 1
-                if previous_reference_position is not None
-                else 2 * reference_start - 1)
-            for offset, index in enumerate(range(query_position, query_start)):
-                key = (anchor, offset)
-                tokens.append((
-                    key, None, sequence[index], quality_scores[index]))
-                index_to_key[index] = key
+            if previous_reference_position is None:
+                anchor = 2 * reference_start - 1
+                clip_len = query_start - query_position
+                for offset, index in enumerate(range(query_position, query_start)):
+                    key = (anchor, 0, offset - clip_len)
+                    tokens.append((
+                        key, None, sequence[index], quality_scores[index]))
+                    index_to_key[index] = key
+            else:
+                anchor = 2 * previous_reference_position + 1
+                for offset, index in enumerate(range(query_position, query_start)):
+                    key = (anchor, 1, offset)
+                    tokens.append((
+                        key, None, sequence[index], quality_scores[index]))
+                    index_to_key[index] = key
 
         for index, reference_position in zip(
                 range(query_start, query_end),
                 range(reference_start, reference_end)):
-            key = (2 * reference_position, 0)
+            key = (2 * reference_position, 0, 0)
             tokens.append((
                 key,
                 reference_position,
@@ -165,7 +178,7 @@ def base_tokens_from_compact_locus_read(locus_read):
             return None, None
         anchor = 2 * previous_reference_position + 1
         for offset, index in enumerate(range(query_position, len(sequence))):
-            key = (anchor, offset)
+            key = (anchor, 2, offset)
             tokens.append((key, None, sequence[index], quality_scores[index]))
             index_to_key[index] = key
     return tokens, index_to_key
@@ -187,7 +200,7 @@ def base_tokens_from_locus_read(locus_read):
     while i < n:
         reference_position = reference_positions[i]
         if reference_position is not None:
-            key = (2 * reference_position, 0)
+            key = (2 * reference_position, 0, 0)
             tokens.append((key, reference_position, sequence[i], quality_scores[i]))
             index_to_key[i] = key
             i += 1
@@ -213,13 +226,18 @@ def base_tokens_from_locus_read(locus_read):
             if next_reference_position is None:
                 return None, None
             anchor = 2 * next_reference_position - 1
+            clip_len = j - i
+            for offset, k in enumerate(range(i, j)):
+                key = (anchor, 0, offset - clip_len)
+                tokens.append((key, None, sequence[k], quality_scores[k]))
+                index_to_key[k] = key
         else:
             anchor = 2 * previous_reference_position + 1
-
-        for offset, k in enumerate(range(i, j)):
-            key = (anchor, offset)
-            tokens.append((key, None, sequence[k], quality_scores[k]))
-            index_to_key[k] = key
+            kind = 2 if next_reference_position is None else 1
+            for offset, k in enumerate(range(i, j)):
+                key = (anchor, kind, offset)
+                tokens.append((key, None, sequence[k], quality_scores[k]))
+                index_to_key[k] = key
         i = j
 
     return tokens, index_to_key
@@ -280,7 +298,9 @@ def merge_locus_read_pair(
 
     first_keys = {key for key, _, _, _ in first_tokens}
     second_keys = {key for key, _, _, _ in second_tokens}
-    if not first_keys.intersection(second_keys):
+    first_aligned_keys = {key for key, ref_pos, _, _ in first_tokens if ref_pos is not None}
+    second_aligned_keys = {key for key, ref_pos, _, _ in second_tokens if ref_pos is not None}
+    if not (first_aligned_keys & second_aligned_keys):
         return None
 
     # Both reads must describe the same alignment path where they overlap.

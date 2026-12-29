@@ -109,3 +109,28 @@ def test_normalization_without_query_sequence_is_not_an_exception():
     read = make_pysam_read("AAACCC", "3M1D3M", mdtag="3^A3")
     read.query_sequence = None
     assert ReadCollector._left_aligned_indel_intervals_for_variant(read, 1, "A", "") is None
+
+
+def test_insertion_left_alignment_stops_at_snv_and_skips_md_without_indel_1061():
+    """#1061: Insertion left-shift stops at mismatching query bases and reads lacking I/D skip MD decoding."""
+    # Reference is ACA CCC (pos 3 = A), read has SNV A>G at pos 3 + 1bp insertion A after pos 3: ACG A CCC.
+    # Shifting the insertion left across G would falsely slice 'G' as inserted 'A'.
+    read_snv_ins = make_pysam_read("ACGACCC", "2=1X1I3=", mdtag="2A3")
+    assert ReadCollector._left_aligned_indel_intervals_for_variant(read_snv_ins, 2, "", "A") is None
+    # The true right-side position (after pos 3) still matches its actual inserted 'A'.
+    assert ReadCollector._left_aligned_indel_intervals_for_variant(read_snv_ins, 3, "", "A") == ((3, 4), (3, 4))
+
+    # Reference-supporting read without CIGAR I/D must not invoke get_reference_sequence().
+    class NoRefSeqRead:
+        def __init__(self, base_read):
+            self._base = base_read
+
+        def __getattr__(self, name):
+            return getattr(self._base, name)
+
+        def get_reference_sequence(self):
+            raise AssertionError("Should skip MD decoding when CIGAR lacks target indel op")
+
+    ref_read = NoRefSeqRead(make_pysam_read("ACACCC", "6M", mdtag="6"))
+    assert ReadCollector._left_aligned_indel_intervals_for_variant(ref_read, 1, "A", "") is None
+    assert ReadCollector._left_aligned_indel_intervals_for_variant(ref_read, 1, "", "A") is None

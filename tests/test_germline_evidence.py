@@ -312,3 +312,53 @@ def test_matched_dna_table_resolves_baseline_before_retaining_reads(tmp_path, mo
     assert calls[:3] == [("DNA", SOMATIC), ("DNA", DISTANT), ("RNA", None)]
     assert [r.to_record() for r in results] == expected_rows
     assert results[0].germline_read_evidence[GERMLINE].alt_read_names == {"alt0", "alt1", "alt2"}
+
+
+def test_mate_reference_blocks_skips_merged_fr_pairs_and_ignores_forward_secondary_1061(tmp_path):
+    """#1061: source[1][3] is is_reverse (not is_secondary); merged FR pairs skip locus fetch while secondary does not block primary mates."""
+    from isovar.germline_evidence import _mate_reference_blocks
+
+    # 1. Merged FR pair (R1 forward, R2 reverse, both covering SOMATIC): _mate_reference_blocks
+    #    must skip the BAM fetch entirely rather than treating R2's is_reverse=True as secondary.
+    r1 = read("fr0", "G", "C")
+    r1.flag = 0x43  # paired, proper, R1 forward
+    r1.next_reference_id = r1.reference_id
+    r1.next_reference_start = r1.reference_start
+    r2 = read("fr0", "G", "C")
+    r2.flag = 0x93  # paired, proper, R2 reverse (is_reverse=True)
+    r2.next_reference_id = r2.reference_id
+    r2.next_reference_start = r2.reference_start
+    merged_dir = tmp_path / "merged"
+    merged_dir.mkdir()
+    merged_result, = results_for(merged_dir, [r1, r2], germline=(GERMLINE,))
+    assert len(merged_result.read_evidence.alt_reads) == 1
+    assert len(merged_result.read_evidence.alt_reads[0].source_alignments) == 2
+
+    class NoFetchBam:
+        references = ("17",)
+
+        def fetch(self, *args, **kwargs):
+            raise AssertionError("Merged primary FR pair should skip BAM re-fetch")
+
+    assert list(_mate_reference_blocks(merged_result, NoFetchBam())) == []
+
+    # 2. Forward secondary alignment of R2 at SOMATIC (use_secondary_alignments=True) must NOT
+    #    suppress recovery of R2's primary mate at MATE_GERMLINE.
+    reads = []
+    for i in range(3):
+        left, right = separated_pair(f"sec{i}", mc=False)
+        sec_r2 = read(f"sec{i}", "G", "C")
+        sec_r2.flag = 0x181  # paired, R2, secondary, forward (is_reverse=False)
+        sec_r2.next_reference_id = left.reference_id
+        sec_r2.next_reference_start = left.reference_start
+        reads.extend([left, right, sec_r2])
+    collector = ReadCollector(use_secondary_alignments=True)
+    path = write_bam(tmp_path / "sec_mate.bam", reads)
+    sec_result, = run_isovar(
+        [SOMATIC],
+        str(path),
+        read_collector=collector,
+        germline_variants=[MATE_GERMLINE],
+        nc_orf_catalog=False,
+    )
+    assert IsovarReadPhasing([sec_result]).in_cis(SOMATIC, MATE_GERMLINE) is True

@@ -110,18 +110,65 @@ def resolve_soft_clips(
     return soft_clips
 
 
-def normalize_adapter_sequences(extra_adapters: Sequence[str] = ()) -> tuple[str, ...]:
-    """Return deduplicated uppercase forward + RC adapter sequences including built-in catalogue."""
+@lru_cache(maxsize=256)
+def _normalize_adapter_sequences_cached(extra_adapters: tuple[str, ...]) -> tuple[str, ...]:
     base = _builtin_adapter_sequences()
     if not extra_adapters:
         return base
     seen: dict[str, None] = {seq: None for seq in base}
     for raw in extra_adapters:
         seq = raw.upper()
-        if seq:
+        if len(seq) >= MIN_ADAPTER_EXACT_EDGE:
             seen.setdefault(seq, None)
             seen.setdefault(reverse_complement_dna(seq), None)
     return tuple(seen)
+
+
+def normalize_adapter_sequences(extra_adapters: Sequence[str] = ()) -> tuple[str, ...]:
+    """Return deduplicated uppercase forward + RC adapter sequences including built-in catalogue."""
+    if not extra_adapters:
+        return _builtin_adapter_sequences()
+    return _normalize_adapter_sequences_cached(tuple(extra_adapters))
+
+
+@lru_cache(maxsize=256)
+def _reversed_adapter_sequences(adapters: tuple[str, ...]) -> tuple[str, ...]:
+    """Return cached reversed adapter strings for left-edge clip trimming."""
+    return tuple(adapter[::-1] for adapter in adapters)
+
+
+@lru_cache(maxsize=2048)
+def _adapter_pigeonhole_seeds(
+    adapter: str, max_error_rate: float
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Return exact lossless ``(full_seeds, partial_seeds)`` for ``edlib`` prefiltering.
+
+    By the pigeonhole principle, any full alignment with ``<= budget`` edits
+    must contain at least one of ``budget + 1`` disjoint blocks verbatim, and
+    any partial prefix alignment of length ``>= MIN_ADAPTER_FUZZY_OVERLAP``
+    with ``<= int(ov * max_error_rate)`` edits must contain at least one
+    disjoint 4-mer (when ``max_error_rate < 0.20``) or 3-mer (when
+    ``max_error_rate < 0.25``) verbatim.
+    """
+    alen = len(adapter)
+    full_budget = int(alen * max_error_rate)
+    n_full = full_budget + 1
+    step = max(1, alen // n_full)
+    full_seeds = tuple(
+        adapter[i * step : (i + 1) * step]
+        for i in range(n_full)
+        if (i + 1) * step <= alen
+    ) or (adapter,)
+    if max_error_rate < 0.20:
+        k = 4
+    elif max_error_rate < 0.25:
+        k = 3
+    else:
+        k = 2
+    partial_seeds = tuple(
+        adapter[pos : pos + k] for pos in range(0, alen - k + 1, k)
+    ) or (adapter,)
+    return full_seeds, partial_seeds
 
 
 def is_low_complexity_homopolymer(seq: str) -> bool:
@@ -413,38 +460,25 @@ def trim_poly_at_tail(
     return (best, n) if side == "left" else (0, n - best)
 
 
-def trim_adapter_from_clip(
+@lru_cache(maxsize=8192)
+def _trim_adapter_from_clip_right(
     clip: str,
-    *,
-    side: str,
     adapters: tuple[str, ...],
-    max_error_rate: float = MAX_ADAPTER_ERROR_RATE,
+    max_error_rate: float,
 ) -> tuple[int, int]:
-    """Strip any known adapter/primer match reaching the outer edge of ``clip``.
-
-    Iterates until convergence (bounded) so stacked outer + inner adapters
-    (e.g. ONT ligation adapter + cDNA primer) are stripped regardless of
-    catalogue order. Biological sequence between the genomic alignment anchor
-    and the adapter is preserved; only adapters and sequence beyond them toward
-    the read end are removed.
-    """
+    """Cached right-edge adapter trimmer using pigeonhole prefiltering and bounded reversed SHW."""
     n = len(clip)
     if n < MIN_ADAPTER_EXACT_EDGE:
         return 0, n
-
-    if side == "left":
-        rev_lo, rev_hi = trim_adapter_from_clip(
-            clip[::-1],
-            side="right",
-            adapters=tuple(adapter[::-1] for adapter in adapters),
-            max_error_rate=max_error_rate,
-        )
-        return n - rev_hi, n - rev_lo
 
     try:
         import edlib  # ty: ignore[import-not-found]
     except ImportError:
         edlib = None
+
+    valid_adapters = tuple(a for a in adapters if len(a) >= MIN_ADAPTER_EXACT_EDGE)
+    if not valid_adapters:
+        return 0, n
 
     cut = n
     for _ in range(4):
@@ -454,7 +488,7 @@ def trim_adapter_from_clip(
         sub = clip[:cut]
         # 1. Exact prefix of an adapter at/before the right edge (>= 8 bp)
         #    covering from match_pos to the right end (or full adapter inside clip).
-        for adapter in adapters:
+        for adapter in valid_adapters:
             seed = adapter[:MIN_ADAPTER_EXACT_EDGE]
             pos = sub.find(seed)
             while pos != -1 and pos < cut:
@@ -476,8 +510,10 @@ def trim_adapter_from_clip(
 
         # 2. Error-tolerant partial/full adapter match on the surviving clip using edlib.
         if edlib is not None and cut >= MIN_ADAPTER_FUZZY_OVERLAP:
-            for adapter in adapters:
-                if len(sub) >= len(adapter):
+            sub_rev = sub[::-1]
+            for adapter in valid_adapters:
+                full_seeds, partial_seeds = _adapter_pigeonhole_seeds(adapter, max_error_rate)
+                if len(sub) >= len(adapter) and any(s in sub for s in full_seeds):
                     budget = int(len(adapter) * max_error_rate)
                     res = edlib.align(adapter, sub, mode="HW", task="locations", k=budget)
                     dist = res["editDistance"]
@@ -503,32 +539,77 @@ def trim_adapter_from_clip(
                         if start_pos < cut:
                             cut = start_pos
                             sub = clip[:cut]
+                            sub_rev = sub[::-1]
                             if cut < MIN_ADAPTER_FUZZY_OVERLAP:
                                 break
-                # Partial adapter prefix anchored at the right edge of sub: maximize (ov - 3*errors)
-                # so extending into a mismatching biological base never beats an exact shorter match.
+                # Partial adapter prefix anchored at the right edge of sub via bounded reversed
+                # SHW (catches 1-bp indel partials and maximizes ov - 3*errors).
                 max_ov = min(len(sub), len(adapter))
+                max_budget = int(max_ov * max_error_rate)
+                tail_slice = sub[max(0, len(sub) - (max_ov + max_budget)) :]
+                if not any(s in tail_slice for s in partial_seeds):
+                    continue
                 best_score: tuple[int, int, int] | None = None
-                best_ov = 0
+                best_consumed = 0
                 for ov in range(MIN_ADAPTER_FUZZY_OVERLAP, max_ov + 1):
                     budget = int(ov * max_error_rate)
                     res = edlib.align(
-                        adapter[:ov], sub[len(sub) - ov :], mode="NW", task="distance", k=budget
+                        adapter[:ov][::-1],
+                        sub_rev[: ov + budget],
+                        mode="SHW",
+                        task="locations",
+                        k=budget,
                     )
                     dist = res["editDistance"]
-                    if 0 <= dist <= budget:
-                        score = (ov - 3 * dist, -dist, ov)
-                        if best_score is None or score > best_score:
-                            best_score = score
-                            best_ov = ov
-                if best_ov:
-                    cut = len(sub) - best_ov
+                    if 0 <= dist <= budget and res["locations"]:
+                        # Pick shortest consumed suffix on tie so we never over-cut into biology.
+                        consumed = min(
+                            loc[1] for loc in res["locations"] if loc[1] is not None
+                        ) + 1
+                        if consumed <= len(sub):
+                            score = (ov - 3 * dist, -dist, ov)
+                            if best_score is None or score > best_score:
+                                best_score = score
+                                best_consumed = consumed
+                if best_consumed:
+                    cut = len(sub) - best_consumed
                     sub = clip[:cut]
+                    sub_rev = sub[::-1]
                     if cut < MIN_ADAPTER_FUZZY_OVERLAP:
                         break
         if cut >= start_cut:
             break
     return 0, cut
+
+
+def trim_adapter_from_clip(
+    clip: str,
+    *,
+    side: str,
+    adapters: tuple[str, ...],
+    max_error_rate: float = MAX_ADAPTER_ERROR_RATE,
+) -> tuple[int, int]:
+    """Strip any known adapter/primer match reaching the outer edge of ``clip``.
+
+    Iterates until convergence (bounded) so stacked outer + inner adapters
+    (e.g. ONT ligation adapter + cDNA primer) are stripped regardless of
+    catalogue order. Biological sequence between the genomic alignment anchor
+    and the adapter is preserved; only adapters and sequence beyond them toward
+    the read end are removed.
+    """
+    n = len(clip)
+    if n < MIN_ADAPTER_EXACT_EDGE:
+        return 0, n
+
+    if side == "left":
+        rev_lo, rev_hi = _trim_adapter_from_clip_right(
+            clip[::-1],
+            _reversed_adapter_sequences(adapters),
+            max_error_rate,
+        )
+        return n - rev_hi, n - rev_lo
+
+    return _trim_adapter_from_clip_right(clip, adapters, max_error_rate)
 
 
 def screen_terminal_soft_clip(
@@ -855,7 +936,7 @@ def resolve_soft_clipped_variant_interval(
                             )
                     else:
                         if not tail or not target.downstream_refs:
-                            verified_end = s_hi if not target.downstream_refs else q_var_end
+                            verified_end = q_var_end
                             if (verified_end - query_alignment_end) >= MIN_CLIP_RESCUE_BASES:
                                 return SoftClipVariantRescue(
                                     read_start=q_var_start,
@@ -923,7 +1004,7 @@ def resolve_soft_clipped_variant_interval(
                             )
                     else:
                         if not head or not target.upstream_refs:
-                            verified_start = s_lo if not target.upstream_refs else q_var_start
+                            verified_start = q_var_start
                             if (query_alignment_start - verified_start) >= MIN_CLIP_RESCUE_BASES:
                                 return SoftClipVariantRescue(
                                     read_start=q_var_start,

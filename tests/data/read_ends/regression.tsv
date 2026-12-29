@@ -8,5 +8,5 @@ hcc1395_colo829_original/hcc1395_srr23456710.bam	d46cd11d4da900634814c4233453742
 colo829_whole_run/SMAFI23EHXSO.sv3-splice.bam	8b51dd387c870ea842e36f065cc94a195d890f34dea4f21fd975500395f2d69e	SMAFI23EHXSO	PacBio-Kinnex	unknown	5	0	0	0	insufficient_sample		0	0
 wlos0001_tp53/wlos0001-tp53.bam	f0943702c838bc8dcc2db67410f0dd34d31ab65654b63a87c1b6f7e303ac3e00	WLOS0001	Illumina	unknown	1087	2	0	69	insufficient_sample,no_adapter_detected		0	69
 read_ends/ont_pcs114_hg002.bam	2e1aaeaa37a8277396a36b853ef3a4a486f8bf4bd1bab5b8d2dd743d43fcb7bf	HG002-PCS114-PolyA-1	ONT	SQK-PCS114	60	36	0	60	supported	ont_cdna_ssp_5p,ont_cdna_vnp_3p	57	60
-read_ends/ont_pcb114_hg002.bam	31f2e486f06de627d42cb7245e65cad534dd20bc60f4ff4c345e63f13c046013	HG002-PCB114-24-barcode01	ONT	SQK-PCB114-24	60	34	0	60	supported	ont_cdna_ssp_5p,ont_cdna_vnp_3p	57	60
+read_ends/ont_pcb114_hg002.bam	31f2e486f06de627d42cb7245e65cad534dd20bc60f4ff4c345e63f13c046013	HG002-PCB114-24-barcode01	ONT	SQK-PCB114-24	60	35	0	60	supported	ont_cdna_ssp_5p,ont_cdna_vnp_3p	57	60
 read_ends/ont_rna004_hg002.bam	1a8d9bd32782de6caf7f2449d80939bbbcbd33a2a7459b9e562bcffda114d9bf	HG002-RNA004-PolyA-1	ONT	SQK-RNA004	60	7	0	49	no_adapter_detected		9	49

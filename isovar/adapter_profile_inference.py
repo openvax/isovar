@@ -201,7 +201,7 @@ class SampledRead:
     locus_key: str = ""
     has_qualities: bool = True
     aligned_bases: int = 0
-    aligned_edits: int | None = None
+    aligned_edits: int | float | None = None
     edit_source: CalibrationErrorRateSource | None = None
     aligned_core_median_quality: int | None = None
     aligned_at_bases: int = 0
@@ -224,6 +224,7 @@ class AdapterCandidateEvidence:
     mean_error_rate: float
     accepted: bool
     rejection_reason: str | None = None
+    matched_end: Literal["left", "right"] | None = None
 
     @property
     def discovery_rate(self) -> float:
@@ -475,8 +476,14 @@ def _sampled_read_from_pysam(record: pysam.AlignedSegment) -> SampledRead | None
         return None
     seq_bam = seq.upper()
     cigartuples = record.cigartuples or ()
-    bam_left_clip = cigartuples[0][1] if cigartuples and cigartuples[0][0] == 4 else 0
-    bam_right_clip = cigartuples[-1][1] if cigartuples and cigartuples[-1][0] == 4 else 0
+    is_mapped = not record.is_unmapped and record.reference_id >= 0 and record.reference_start >= 0
+    if is_mapped:
+        # Use query_alignment_start/end so H+S CIGARs (e.g. 10H20S80M) measure real soft clips.
+        bam_left_clip = record.query_alignment_start
+        bam_right_clip = max(0, len(seq_bam) - record.query_alignment_end)
+    else:
+        bam_left_clip = cigartuples[0][1] if cigartuples and cigartuples[0][0] == 4 else 0
+        bam_right_clip = cigartuples[-1][1] if cigartuples and cigartuples[-1][0] == 4 else 0
     if record.is_reverse:
         seq = reverse_complement_dna(seq_bam)
         left_clip, right_clip = bam_right_clip, bam_left_clip
@@ -494,9 +501,8 @@ def _sampled_read_from_pysam(record: pysam.AlignedSegment) -> SampledRead | None
     else:
         mate = 0
 
-    is_mapped = not record.is_unmapped and record.reference_id >= 0 and record.reference_start >= 0
     aligned_bases = 0
-    aligned_edits: int | None = None
+    aligned_edits: int | float | None = None
     edit_source: CalibrationErrorRateSource | None = None
     aligned_at_bases = 0
     aligned_gc_bases = 0
@@ -517,7 +523,14 @@ def _sampled_read_from_pysam(record: pysam.AlignedSegment) -> SampledRead | None
                     aligned_edits = None
             elif record.has_tag("nM"):
                 try:
-                    aligned_edits = int(record.get_tag("nM")) + indels
+                    # STAR's nM tag counts mismatches across both mates of a mapped pair.
+                    raw_nm = int(record.get_tag("nM"))
+                    per_mate_nm = (
+                        raw_nm / 2.0
+                        if (record.is_paired and not record.mate_is_unmapped)
+                        else float(raw_nm)
+                    )
+                    aligned_edits = per_mate_nm + indels
                     edit_source = "star_nm_tag"
                 except (TypeError, ValueError):
                     aligned_edits = None
@@ -588,16 +601,19 @@ def sample_reads_for_adapter_inference(
         libs = list(libraries)
         if not libs:
             return [], "pooled_empty", 0, 0
-        per_lib_reads = max(1, math.ceil(max_reads / len(libs)))
-        per_lib_inspected = max(1, math.ceil(max_inspected_records / len(libs)))
+        n_libs = len(libs)
+        base_reads, rem_reads = divmod(max_reads, n_libs)
+        base_insp, rem_insp = divmod(max_inspected_records, n_libs)
         all_sampled: list[SampledRead] = []
         total_inspected = 0
         max_contigs = 0
-        for _lib_id, lib_bam in libs:
+        for idx, (_lib_id, lib_bam) in enumerate(libs):
+            lib_read_quota = max(1, base_reads + (1 if idx < rem_reads else 0))
+            lib_insp_quota = max(1, base_insp + (1 if idx < rem_insp else 0))
             sub_reads, _sub_scope, sub_insp, sub_contigs = sample_reads_for_adapter_inference(
                 lib_bam,
-                max_reads=per_lib_reads,
-                max_inspected_records=per_lib_inspected,
+                max_reads=lib_read_quota,
+                max_inspected_records=lib_insp_quota,
                 regions=regions,
                 reference_filename=reference_filename,
             )
@@ -676,16 +692,38 @@ def sample_reads_for_adapter_inference(
                 mapped_contigs = [(contig, 1) for contig in bam.references[:24]]
 
             if mapped_contigs:
-                # Sample evenly across mapped contigs (capped at 24 contigs) so
-                # coordinate-sorted BAMs don't over-sample a single locus on chr1.
+                # Sample evenly across mapped contigs (capped at 24 contigs) with dynamic
+                # remaining-quota redistribution so sparse/CRAM contigs don't starve sampling.
                 chosen = mapped_contigs[:24]
-                per_contig = max(1, math.ceil(max_reads / len(chosen)))
-                for contig, _ in chosen:
+                for idx, (contig, _) in enumerate(chosen):
                     if len(sampled) >= max_reads or inspected >= max_inspected_records:
                         break
+                    remaining_reads = max_reads - len(sampled)
+                    remaining_contigs = len(chosen) - idx
+                    per_contig = max(1, math.ceil(remaining_reads / remaining_contigs))
                     _collect_from_iter(bam.fetch(contig), per_contig)
-                # Fill any remaining quota from unmapped reads if present and needed
+                # Top up from contigs that actually yielded reads first (works reliably on
+                # both indexed BAM and indexed CRAM where bam.reset() cannot rewind after fetch).
+                if len(sampled) < max_reads and inspected < max_inspected_records and seen_contigs:
+                    populated = [bam.references[rid] for rid in sorted(seen_contigs)]
+                    for idx, contig in enumerate(populated):
+                        if len(sampled) >= max_reads or inspected >= max_inspected_records:
+                            break
+                        remaining_reads = max_reads - len(sampled)
+                        remaining_contigs = len(populated) - idx
+                        top_up = max(1, math.ceil(remaining_reads / remaining_contigs))
+                        _collect_from_iter(bam.fetch(contig), top_up)
+                # Fill any remaining quota from unmapped/remaining records if present.
                 if len(sampled) < max_reads and inspected < max_inspected_records:
+                    try:
+                        _collect_from_iter(bam.fetch("*"), max_reads - len(sampled))
+                    except Exception:
+                        pass
+                if len(sampled) < max_reads and inspected < max_inspected_records:
+                    try:
+                        bam.reset()
+                    except Exception:
+                        pass
                     try:
                         _collect_from_iter(bam.fetch(until_eof=True), max_reads - len(sampled))
                     except Exception:
@@ -737,22 +775,39 @@ def _match_terminal_motif(
         if start_w is not None and end_w is not None:
             return win_offset + start_w, win_offset + end_w + 1, dist, len(motif)
 
-    # 2. Partial terminal overlap right at the read end (3' prefix of adapter, or 5' suffix).
+    # 2. Partial terminal overlap anchored at the read end via bounded SHW
+    #    (catches 1-bp indel partials while bounding target length to overlap + budget).
     max_partial = min(len(motif) - 1, len(window))
+    window_rev = window[::-1] if end == "right" else None
     for overlap in range(max_partial, min_overlap - 1, -1):
         budget = int(math.floor(overlap * max_error_rate))
         if end == "right":
-            sub_motif = motif[:overlap]
-            sub_target = window[len(window) - overlap :]
+            assert window_rev is not None
+            pres = edlib.align(
+                motif[:overlap][::-1],
+                window_rev[: overlap + budget],
+                mode="SHW",
+                task="locations",
+                k=budget,
+            )
+            pdist = pres["editDistance"]
+            if 0 <= pdist <= budget and pres["locations"]:
+                consumed = min(loc[1] for loc in pres["locations"] if loc[1] is not None) + 1
+                if consumed <= len(window):
+                    return seq_len - consumed, seq_len, pdist, overlap
         else:
-            sub_motif = motif[len(motif) - overlap :]
-            sub_target = window[:overlap]
-        pres = edlib.align(sub_motif, sub_target, mode="NW", task="distance", k=budget)
-        pdist = pres["editDistance"]
-        if 0 <= pdist <= budget:
-            if end == "right":
-                return seq_len - overlap, seq_len, pdist, overlap
-            return 0, overlap, pdist, overlap
+            pres = edlib.align(
+                motif[len(motif) - overlap :],
+                window[: overlap + budget],
+                mode="SHW",
+                task="locations",
+                k=budget,
+            )
+            pdist = pres["editDistance"]
+            if 0 <= pdist <= budget and pres["locations"]:
+                consumed = min(loc[1] for loc in pres["locations"] if loc[1] is not None) + 1
+                if consumed <= len(window):
+                    return 0, consumed, pdist, overlap
     return None
 
 
@@ -818,6 +873,7 @@ def _discover_novel_terminal_motifs(
     matched_sequences: set[str],
     min_split_hits: int,
     min_distinct_loci: int,
+    end_window: int = READ_END_WINDOW,
     kmer_size: int = 12,
 ) -> tuple[NovelMotifCandidate, ...]:
     """Find enriched soft-clipped terminal motifs absent from the known catalogue.
@@ -909,7 +965,7 @@ def _discover_novel_terminal_motifs(
                     read.sequence,
                     motif,
                     end=end,
-                    end_window=READ_END_WINDOW,
+                    end_window=end_window,
                     min_overlap=kmer_size,
                     max_error_rate=0.15,
                 )
@@ -1020,14 +1076,22 @@ def infer_adapter_profiles_from_reads(
         for adapter in catalogue:
             if adapter.mate != 0 and mate != 0 and adapter.mate != mate:
                 continue
-            orientations: list[tuple[Literal["+", "-"], str]] = [("+", adapter.sequence)]
+            opposite_end: Literal["left", "right"] = "left" if adapter.end == "right" else "right"
+            orientations: list[tuple[Literal["+", "-"], Literal["left", "right"], str]] = [
+                ("+", adapter.end, adapter.sequence)
+            ]
             if check_reverse_complement:
                 rc = reverse_complement_dna(adapter.sequence)
+                # For unpaired/full-length cDNA reads (mate == 0), also test physical
+                # reverse-complement read orientation (RC on the opposite end).
+                if mate == 0:
+                    orientations.append(("-", opposite_end, rc))
                 if rc != adapter.sequence:
-                    orientations.append(("-", rc))
+                    orientations.append(("-", adapter.end, rc))
 
             best_row: AdapterCandidateEvidence | None = None
-            for orient, motif_seq in orientations:
+            best_edge_dist: float = float("inf")
+            for orient, test_end, motif_seq in orientations:
                 disc_hits = 0
                 disc_loci: set[str] = set()
                 held_hits = 0
@@ -1035,13 +1099,14 @@ def infer_adapter_profiles_from_reads(
                 mapped_hits = 0
                 aligned_only_hits = 0
                 err_rates: list[float] = []
+                edge_distances: list[int] = []
 
                 for split_idx, split_reads in ((0, discovery), (1, heldout)):
                     for read in split_reads:
                         hit = _match_terminal_motif(
                             read.sequence,
                             motif_seq,
-                            end=adapter.end,
+                            end=test_end,
                             end_window=end_window,
                             min_overlap=adapter.min_overlap,
                             max_error_rate=adapter.max_error_rate,
@@ -1050,6 +1115,9 @@ def infer_adapter_profiles_from_reads(
                             continue
                         h_start, h_end, errs, ov = hit
                         err_rates.append(errs / max(1, ov))
+                        edge_distances.append(
+                            h_start if test_end == "left" else max(0, len(read.sequence) - h_end)
+                        )
                         if read.is_mapped:
                             mapped_hits += 1
                             if _hit_is_aligned_only(read, h_start, h_end):
@@ -1066,6 +1134,9 @@ def infer_adapter_profiles_from_reads(
 
                 aligned_frac = aligned_only_hits / mapped_hits if mapped_hits else 0.0
                 mean_err = sum(err_rates) / len(err_rates) if err_rates else 0.0
+                mean_edge_dist = (
+                    sum(edge_distances) / len(edge_distances) if edge_distances else float("inf")
+                )
                 held_rate = held_hits / len(heldout) if heldout else 0.0
                 disc_rate = disc_hits / len(discovery) if discovery else 0.0
 
@@ -1092,51 +1163,87 @@ def infer_adapter_profiles_from_reads(
                     mean_error_rate=mean_err,
                     accepted=(rejection is None),
                     rejection_reason=rejection,
+                    matched_end=test_end,
                 )
-                if best_row is None or (row.accepted, row.heldout_rate, -row.mean_error_rate) > (
+                if best_row is None or (
+                    row.accepted,
+                    row.heldout_rate,
+                    -round(mean_edge_dist, 1),
+                    row.matched_end == adapter.end,
+                    -row.mean_error_rate,
+                ) > (
                     best_row.accepted,
                     best_row.heldout_rate,
+                    -round(best_edge_dist, 1),
+                    best_row.matched_end == adapter.end,
                     -best_row.mean_error_rate,
                 ):
                     best_row = row
+                    best_edge_dist = mean_edge_dist
 
             if best_row is not None:
                 evidence_rows.append(best_row)
                 if best_row.accepted:
                     passing_by_end_role[(adapter.end, adapter.role)].append(best_row)
 
-        selected: list[Adapter] = []
+        def _effective_matched_seq(cand: AdapterCandidateEvidence) -> str:
+            return (
+                reverse_complement_dna(cand.adapter.sequence)
+                if cand.orientation == "-"
+                else cand.adapter.sequence
+            )
+
+        selected_rows: list[tuple[AdapterCandidateEvidence, Adapter]] = []
         tied_names: list[str] = []
         for (_end, _role), passing in sorted(passing_by_end_role.items()):
-            # Deduplicate identical sequences (e.g., TruSeq R1 vs TruSeq Universal).
+            # Deduplicate identical matched sequences (e.g., TruSeq R1 vs TruSeq Universal).
             by_seq: dict[str, AdapterCandidateEvidence] = {}
             for cand in passing:
-                prev = by_seq.get(cand.adapter.sequence)
-                # Prefer mate-specific adapter name over mate=0 universal when sequence is identical.
-                if prev is None or (cand.adapter.mate == mate and prev.adapter.mate != mate):
-                    by_seq[cand.adapter.sequence] = cand
+                eff_seq = _effective_matched_seq(cand)
+                prev = by_seq.get(eff_seq)
+                # Prefer mate-specific and canonical-end matches when matched sequence is identical.
+                if prev is None or (
+                    cand.adapter.mate == mate,
+                    cand.matched_end == cand.adapter.end,
+                ) > (
+                    prev.adapter.mate == mate,
+                    prev.matched_end == prev.adapter.end,
+                ):
+                    by_seq[eff_seq] = cand
             deduped = sorted(
                 by_seq.values(),
-                key=lambda c: (c.heldout_rate, len(c.adapter.sequence), -c.mean_error_rate),
+                key=lambda c: (
+                    c.heldout_rate,
+                    c.matched_end == c.adapter.end,
+                    len(_effective_matched_seq(c)),
+                    -c.mean_error_rate,
+                ),
                 reverse=True,
             )
             top = deduped[0]
+            top_eff_seq = _effective_matched_seq(top)
             competitors = [
                 c
                 for c in deduped[1:]
                 if abs(top.heldout_rate - c.heldout_rate) <= tie_tolerance
-                and c.adapter.sequence not in top.adapter.sequence
-                and top.adapter.sequence not in c.adapter.sequence
+                and _effective_matched_seq(c) not in top_eff_seq
+                and top_eff_seq not in _effective_matched_seq(c)
             ]
             if competitors:
                 tied_names.extend([top.adapter.name] + [c.adapter.name for c in competitors])
             else:
-                # Emit the adapter sequence in the orientation actually observed at
-                # ``top.adapter.end`` so ReadEndProfile(both_orientations=True) matches
-                # it on that end (and its reverse complement on the opposite end).
+                # When matched as RC on the opposite end (physical reverse-strand cDNA),
+                # keep the canonical (sequence, end) and enable both_orientations=True so
+                # ReadEndProfile matches both forward on ``end`` and RC on the opposite end.
+                # When matched as RC on the SAME end (e.g. 3' primer stored in oligo
+                # orientation), emit RC on ``end`` with both_orientations=True.
+                same_end_rc = (
+                    top.orientation == "-"
+                    and (top.matched_end is None or top.matched_end == top.adapter.end)
+                )
                 matched_seq = (
                     reverse_complement_dna(top.adapter.sequence)
-                    if top.orientation == "-"
+                    if same_end_rc
                     else top.adapter.sequence
                 )
                 chosen_adapter = Adapter(
@@ -1149,9 +1256,28 @@ def infer_adapter_profiles_from_reads(
                     role=top.adapter.role,
                     source=top.adapter.source,
                 )
-                selected.append(chosen_adapter)
-                if top.orientation == "-":
-                    both_orient_by_rg[rg] = True
+                selected_rows.append((top, chosen_adapter))
+
+        # Drop an opposite-end-RC-only match when a canonical-end winner on that same
+        # physical end already explains the overlapping motif (e.g. RC(smarter_10x_tso_5p)
+        # overlapping pacbio_isoseq_3p at the 3' end of Kinnex arrays).
+        canonical_by_end: dict[str, list[str]] = defaultdict(list)
+        for cand, _ad in selected_rows:
+            if cand.matched_end is None or cand.matched_end == cand.adapter.end:
+                canonical_by_end[cand.adapter.end].append(_effective_matched_seq(cand))
+        selected: list[Adapter] = []
+        for cand, chosen_adapter in selected_rows:
+            eff_end = cand.matched_end or cand.adapter.end
+            if eff_end != cand.adapter.end:
+                eff_seq = _effective_matched_seq(cand)
+                if any(
+                    eff_seq in canon_seq or canon_seq in eff_seq
+                    for canon_seq in canonical_by_end.get(eff_end, ())
+                ):
+                    continue
+            selected.append(chosen_adapter)
+            if cand.orientation == "-":
+                both_orient_by_rg[rg] = True
 
         matched_seqs = {a.sequence for a in selected} | {
             reverse_complement_dna(a.sequence) for a in selected
@@ -1163,6 +1289,7 @@ def infer_adapter_profiles_from_reads(
             matched_sequences=matched_seqs,
             min_split_hits=min_split_hits,
             min_distinct_loci=min_distinct_loci,
+            end_window=end_window,
         )
 
         if tied_names:

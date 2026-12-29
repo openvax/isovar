@@ -743,3 +743,61 @@ def test_ont_kit14_and_rna004_truth_panels_explicit_and_auto():
     assert rna_explicit_trimmed >= 7
     assert rna_auto_trimmed >= 9
     assert rna_body_fp == 0
+
+
+def test_rejected_terminal_adapter_does_not_mask_outer_polya_tail_1061(tmp_path):
+    """#1061: Rejected adapter (genomic conflict or trim_adapters=False) still allows outer soft-clipped poly-A trimming, including with ClipReference."""
+    from isovar import ClipReference
+    from isovar.file_identity import file_sha256
+
+    # Adapter motif sits inside aligned bases (conflict with soft_clip_bounds), while a 15-bp poly-A tail sits at outer left clip.
+    motif = "TTTCTGTTGGTGCTGATATTGCT"
+    polya = "A" * 15
+    body_left = "CGTACGTACG"
+    body_right = "GCTAGCTAGCTAGCTAGC"
+    seq = polya + body_left + motif + body_right
+    profile = ReadEndProfile(
+        "conflict-test",
+        adapters=(Adapter("ssp", motif, end="left", min_overlap=12, max_error_rate=0.10, role="primer"),),
+    )
+
+    # 1. soft_clip_bounds conflict rejects left adapter -> fallback outer poly-A still trims [0, 15) cleanly.
+    view_conflict = infer_read_ends(
+        seq,
+        profile=profile,
+        soft_clip_bounds=(len(polya), len(seq)),
+        trim_adapters=True,
+        trim_poly_a=True,
+    )
+    assert (view_conflict.start, view_conflict.end) == (len(polya), len(seq))
+
+    # 2. trim_adapters=False with poly-A at outer end (even without soft_clip_bounds) still trims outer poly-A.
+    view_no_adap = infer_read_ends(
+        seq,
+        profile=profile,
+        trim_adapters=False,
+        trim_poly_a=True,
+    )
+    assert view_no_adap.start == len(polya)
+
+    # 3. With ClipReference attached in read_sequence_view_from_alignment: no KeyError on fallback outer poly-A,
+    #    and a templated genomic A-run is still protected.
+    fasta = tmp_path / "ref.fa"
+    contig_seq = ("C" * 100) + ("G" * 50) + body_left + motif + body_right + ("G" * 100)
+    fasta.write_text(f">chr1\n{contig_seq}\n")
+    pysam.faidx(str(fasta))
+    clip_ref = ClipReference(fasta, [polya, motif], name="mini", sha256sum=file_sha256(fasta))
+    header = pysam.AlignmentHeader.from_dict({"HD": {"VN": "1.6"}, "SQ": [{"SN": "chr1", "LN": len(contig_seq)}]})
+    aln = pysam.AlignedSegment(header)
+    aln.query_name = "r1"
+    aln.flag = 0
+    aln.reference_id = 0
+    aln.reference_start = 150
+    aln.mapping_quality = 60
+    aln.query_sequence = seq
+    aln.cigarstring = f"{len(polya)}S{len(seq) - len(polya)}M"
+    aln.query_qualities = pysam.qualitystring_to_array("I" * len(seq))
+    collector = ReadCollector(read_end_profile=profile, trim_adapters=True, trim_poly_a=True, clip_reference=clip_ref)
+    view_with_ref = collector.read_sequence_view(aln)
+    assert (view_with_ref.start, view_with_ref.end) == (len(polya), len(seq))
+    assert any(a.kind == "poly_a" and a.start == 0 for a in view_with_ref.annotations)

@@ -282,3 +282,30 @@ def test_colo829_short_soft_clipped_tails_do_not_enter_consensus():
             assert collector.screened_query_bounds(read) == (0, read.query_alignment_end)
             clips.append(len(clip))
     assert sorted(clips) == [5, 6, 7, 7]
+
+
+class _PicklableEmptyAnnotation:
+    reference_name = "GRCh38"
+
+    def transcripts_at_locus(self, *args):
+        return []
+
+
+def test_clip_reference_reuses_fasta_handle_and_pickles_cleanly_1061(tmp_path):
+    """#1061: ClipReference reuses its lazy pysam.FastaFile handle and pickles/unpickles cleanly."""
+    import pickle
+
+    ref = reference(tmp_path, {"1": "ACGT" * 250}, [MOTIF], _PicklableEmptyAnnotation())
+    read = alignment(BODY, "12M", False, 100)
+    site1 = ref.three_prime_end(read, strand="+")
+    handle1 = ref._fasta
+    assert handle1 is not None and not handle1.closed
+    site2 = ref.three_prime_end(read, strand="+")
+    assert ref._fasta is handle1
+    assert site1 == site2
+
+    restored = pickle.loads(pickle.dumps(ref))
+    assert restored._fasta is None
+    assert restored.three_prime_end(read, strand="+") == site1
+    ref.close()
+    restored.close()
