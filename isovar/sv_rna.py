@@ -22,8 +22,7 @@ from functools import cache
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any
 
-from .read_identity import sam_record_id
-from .rna_observation import ObservationIndex, admits_soft_clips, alignment_gaps
+from .rna_observation import ObservationIndex, admits_soft_clips
 from .rna_observation import RnaObservation as RnaObservation
 from .rna_path_assembly import extend_path_both_directions, supported_alternatives
 from .rna_path_geometry import interval_contains, merge_intervals
@@ -187,7 +186,7 @@ class _SvCollected:
     acquisition: dict[str, Any]
     header: dict[str, Any]
     store: SvObservationStore
-    inclusion_splices: list[dict[str, Any]]
+    inclusion_splices: list[dict[str, Any]] | None
     mapq_255_excluded: bool
     now: Any
     lazy: Any
@@ -306,7 +305,7 @@ def _collect_inclusion_splices(store: SvObservationStore, config: _SvConfig):
                 continue
             if read.mapping_quality != 255 and read.mapping_quality < config.inclusion_min_mapping_quality:
                 continue
-            for left, right, kind, _ in alignment_gaps(read, config.read_collector):
+            for left, right, kind, _ in store.record_gaps(read):
                 if kind == "N":
                     inclusion_splices[left, right].add(identity[:2])
                     inclusion_splices[reverse_position(right), reverse_position(left)].add(identity[:2])
@@ -380,6 +379,8 @@ def extend_intron_records(bam, config, records, acquisition, donors):
                 limitations.add("record_limit")
                 break
             record_map[key] = read
+            if search is not None:
+                search.record_ids_by_obj[id(read)] = key[1] if isinstance(key, tuple) else key
         else:
             if config.budget is not None:
                 covered[contig] = merge_intervals(covered[contig] + [(q_start, q_end)])
@@ -473,11 +474,15 @@ def _collect_sv_observations(bam, config: _SvConfig) -> _SvCollected:
                 exonic if config.exon_anchored_clips else None,
                 splice_donors=splice_donors or None,
             )
-    inclusion_splices, mapq_255_excluded = _collect_inclusion_splices(store, config)
+    mapq_255_excluded = (
+        False
+        if config.inclusion_mapq_255_is_unique
+        else any(read.mapping_quality == 255 for members in store.groups.values() for read in members)
+    )
     return _SvCollected(
         models=models, annotated=annotated, event=event,
         anchored=anchored, exonic=exonic, splice_donors=splice_donors, acquisition=acquisition,
-        header=header, store=store, inclusion_splices=inclusion_splices,
+        header=header, store=store, inclusion_splices=None,
         mapq_255_excluded=mapq_255_excluded, now=now, lazy=lazy, competing=competing,
     )
 
@@ -729,9 +734,28 @@ def _build_sv_path_results(
     for o in store.observations.values():
         for i, j, assignment in event.clips(o.positions, len(o.sequence)):
             clip_support["donor" if assignment[0] == 0 else "acceptor"].append((o, i, j, "clip"))
+    refs_key = config.references
+    peptide_cache = (
+        config.budget.peptide_report_cache.setdefault(refs_key, {})
+        if config.budget is not None
+        else {}
+    )
+
     @cache
     def normal_panel():
+        if config.budget is not None:
+            cached_panel = config.budget.frame_panel_cache.get(refs_key)
+            if cached_panel is None:
+                cached_panel = reference_panel(collected.models)
+                config.budget.frame_panel_cache[refs_key] = cached_panel
+            return cached_panel
         return reference_panel(collected.models)
+
+    @cache
+    def inclusion_splices():
+        if collected.inclusion_splices is None:
+            collected.inclusion_splices, _ = _collect_inclusion_splices(store, config)
+        return collected.inclusion_splices
 
     results, used, junction_cache, witness_groups = [], {}, {}, {}
     for (sequence, positions), (rows, voters) in state.paths.items():
@@ -742,11 +766,12 @@ def _build_sv_path_results(
                 *path, collected.models, config.min_anchor_bases,
                 set(), config.peptide_lengths, normal_panel=normal_panel,
                 allow_retained_introns=bool(collected.splice_donors),
+                peptide_cache=peptide_cache,
             ),
             lambda *path: exploratory_orfs(
                 *path, config.references, store.cell_umi.support,
                 config.min_orf_amino_acids, config.max_orf_candidates,
-                lineage=store.lineage.support, competing_splices=collected.inclusion_splices,
+                lineage=store.lineage.support, competing_splices=inclusion_splices,
                 inclusion_thresholds=inclusion_thresholds,
                 witness_groups=witness_groups,
                 check_budget=config.budget.check if config.budget is not None else None,
@@ -783,7 +808,7 @@ def _build_sv_path_results(
         used.update(evidence)
     record_ids = {rid for o in used.values() for rid in o.records}
     cited_reads = {rid: r for identity in {o.identity for o in used.values()}
-                   for r in store.groups[identity] if (rid := sam_record_id(r)) in record_ids}
+                   for r in store.groups[identity] if (rid := store.record_id(r)) in record_ids}
     return _SvPathResults(results=results, used=used, cited_reads=cited_reads)
 
 

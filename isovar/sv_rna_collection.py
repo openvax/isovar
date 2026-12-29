@@ -7,7 +7,7 @@ from collections import defaultdict, deque
 from copy import deepcopy
 from dataclasses import dataclass, field
 from heapq import heappop, heappush, heappushpop, merge
-from itertools import chain, groupby
+from itertools import chain, groupby, islice
 from math import isfinite
 from time import monotonic
 
@@ -112,6 +112,9 @@ class CompletedSearch:
     records: dict
     audit: dict
     introns: tuple | None = None
+    record_ids_by_obj: dict = field(default_factory=dict, repr=False, compare=False)
+    gaps_cache: dict = field(default_factory=dict, repr=False, compare=False)
+    retained_intron_cache: dict = field(default_factory=dict, repr=False, compare=False)
 
 
 @dataclass(slots=True)
@@ -135,6 +138,8 @@ class SVSearchBudget:
     deadline: float = field(init=False)
     completed_search: CompletedSearch | None = field(default=None, init=False, repr=False, compare=False)
     observation_cache: dict = field(default_factory=dict, init=False, repr=False, compare=False)
+    frame_panel_cache: dict = field(default_factory=dict, init=False, repr=False, compare=False)
+    peptide_report_cache: dict = field(default_factory=dict, init=False, repr=False, compare=False)
 
     def __post_init__(self):
         for name in ("flank", "max_scanned_records", "max_read_groups", "max_query_bases"):
@@ -428,7 +433,7 @@ def collect_sv_records(bam, regions, references, max_records=SV_MAX_RECORDS, max
     queries = 0
 
     def collect(pending, interleave=False, streams=None):
-        """Only breakpoint iterators need independent handles and fair turns."""
+        """Interleave breakpoint windows fairly without reopening the BAM per window (#1069)."""
         targets = defaultdict(set)
         rows = []
         for contig, start, end, fragments in pending:
@@ -441,14 +446,64 @@ def collect_sv_records(bam, regions, references, max_records=SV_MAX_RECORDS, max
                 hops.append(row)
             rows.append(row)
 
-        def fetch(query):
+        # Prefetch the first K - 1 breakpoint windows on the already-open handle
+        # (default multiple_iterators=False) up to a fair bounded cap, then stream
+        # the last window directly on the same handle during round-robin. This avoids
+        # htslib reopening the BAM and reloading .bai/.crai on every breakpoint window
+        # while preserving exact round-robin record order and budget accounting.
+        prefetched: list[tuple[list, bool] | None] = [None] * len(pending)
+        if interleave and streams is None and len(pending) > 1 and "record_limit" not in limitations:
+            num_fetchable = min(len(pending), max(0, max_queries - queries))
+            if num_fetchable > 1:
+                rem_records = max(0, max_records - len(records))
+                if budget is not None:
+                    rem_scans = max(0, budget.max_scanned_records - budget.scanned_records)
+                    buf_cap = min(max(rem_records, 1), (rem_scans // num_fetchable) + 1)
+                else:
+                    buf_cap = max(rem_records, 1)
+                for idx in range(num_fetchable - 1):
+                    contig, start, end, _ = pending[idx]
+                    buf = []
+                    exhausted = True
+                    for step_i, read in enumerate(bam.fetch(contig, start, end)):
+                        if budget is not None and (step_i & 255) == 0:
+                            budget.check()
+                        if len(buf) >= buf_cap:
+                            exhausted = False
+                            break
+                        buf.append(read)
+                    prefetched[idx] = (buf, exhausted)
+
+        def fetch(query, slot):
             contig, start, end, _ = query
-            for read in bam.fetch(contig, start, end, multiple_iterators=interleave):
+            pref = prefetched[slot]
+            if pref is not None:
+                buf, exhausted = pref
+                for read in buf:
+                    if budget is not None:
+                        budget.scan()
+                    yield read
+                if exhausted:
+                    return
+                # Resume only if the fair buffer actually drained. If no other
+                # iterator remains active on ``bam``, reuse the open handle;
+                # otherwise fall back to ``multiple_iterators=True``.
+                resume_stream = (
+                    bam.fetch(contig, start, end, multiple_iterators=True)
+                    if (interleave and len(active) > 1)
+                    else bam.fetch(contig, start, end)
+                )
+                for read in islice(resume_stream, len(buf), None):
+                    if budget is not None:
+                        budget.scan()
+                    yield read
+                return
+            for read in bam.fetch(contig, start, end):
                 if budget is not None:
                     budget.scan()
                 yield read
 
-        def scan(query, row):
+        def scan(query, row, slot):
             nonlocal queries
             contig, start, end, fragments = query
             if queries >= max_queries or "record_limit" in limitations:
@@ -456,7 +511,7 @@ def collect_sv_records(bam, regions, references, max_records=SV_MAX_RECORDS, max
                 return
             queries += 1
             row['fetched'] = True
-            reads = fetch(query) if streams is None else next(streams)
+            reads = fetch(query, slot) if streams is None else next(streams)
             for read in reads:
                 if read.query_name is None:
                     limitations.add("unnamed_records_skipped")
@@ -486,7 +541,7 @@ def collect_sv_records(bam, regions, references, max_records=SV_MAX_RECORDS, max
             if fragments is None:
                 covered[contig] = merge_intervals(covered[contig] + [(start, end)])
 
-        active = deque(scan(query, row) for query, row in zip(pending, rows))
+        active = deque(scan(query, row, slot) for slot, (query, row) in enumerate(zip(pending, rows)))
         try:
             while active and "record_limit" not in limitations:
                 try:
@@ -587,5 +642,11 @@ def collect_sv_records(bam, regions, references, max_records=SV_MAX_RECORDS, max
     # never infer interval coverage from a truncated query. An interrupted
     # search (e.g. a scan budget exception) never reaches this point.
     if budget is not None and plan_links is None:
-        budget.completed_search = CompletedSearch(bam, plan, selected, deepcopy(audit))
+        record_ids_by_obj = {
+            id(read): (key[1] if isinstance(key, tuple) else key)
+            for key, read in selected.items()
+        }
+        budget.completed_search = CompletedSearch(
+            bam, plan, selected, deepcopy(audit), record_ids_by_obj=record_ids_by_obj,
+        )
     return list(selected.values()), audit

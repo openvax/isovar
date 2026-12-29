@@ -662,6 +662,55 @@ def _worker_collect_germline_batch(indexed_qname_triples):
     ]
 
 
+def _worker_reconstruct_sv_nomination(task):
+    """Run ``reconstruct_nomination`` on the warm ``run_isovar`` worker's open BAM handle (#1069)."""
+    from varcode import ContigResolver
+
+    from .sv_integration import reconstruct_nomination
+
+    (
+        slot,
+        nomination,
+        local_ev,
+        precomputed_literal_tail,
+        precomputed_junction_tail,
+        sample_id,
+        source,
+        sv_options,
+    ) = task
+    state = _WORKER_STATE
+    genome = state["genome"]
+    resolver = state.get("resolver")
+    if resolver is None:
+        resolver = ContigResolver(genome.contigs(), reference_name=genome.reference_name)
+        state["resolver"] = resolver
+    rebind_unpickled_genome(nomination, genome)
+    variant, read_evidence, protein_sequences, sv_rna_summary = reconstruct_nomination(
+        nomination,
+        state["alignment"],
+        genome=genome,
+        resolver=resolver,
+        read_collector=state["read_collector"],
+        protein_sequence_creator=state["protein_sequence_creator"],
+        transcript_id_whitelist=state["transcript_id_whitelist"],
+        sample_id=sample_id,
+        source=source,
+        local_evidence=local_ev,
+        precomputed_literal_tail=precomputed_literal_tail,
+        precomputed_junction_tail=precomputed_junction_tail,
+        **sv_options,
+    )
+    reused_local = local_ev is not None and read_evidence is local_ev
+    return (
+        slot,
+        variant,
+        None if reused_local else read_evidence,
+        protein_sequences,
+        sv_rna_summary,
+        reused_local,
+    )
+
+
 def _worker_refine_phasing_task(task):
     """Refine one independent phased cluster or germline singleton batch on a warm worker (#922, #1023, #1036)."""
     state = _WORKER_STATE
@@ -1325,6 +1374,7 @@ def execute_isovar_run(
         results = None
         refined_effects = {}
         post_pool_done = False
+        pool_sv_payload = None
         if (
             num_workers > 1
             and len(small_variants) > 1
@@ -1406,7 +1456,13 @@ def execute_isovar_run(
                         error,
                     )
                 else:
-                    pool_workers = min(workers, len(batches))
+                    sv_candidate_count = sum(
+                        1 for n in nominations if n.supports_junction_reconstruction
+                    )
+                    pool_workers = min(
+                        workers,
+                        max(len(batches), sv_candidate_count if sv_effective_genome == genome else 0),
+                    )
                     mp_context = multiprocessing.get_context("spawn")
                     with ProcessPoolExecutor(
                         max_workers=pool_workers,
@@ -1634,6 +1690,57 @@ def execute_isovar_run(
                                 }
                             post_pool_done = True
 
+                        # Reuse the same warm worker pool (and open BAM/CRAM handles)
+                        # for SV nominations instead of spawning a second pool (#1069).
+                        if sv_effective_genome == genome:
+                            pooled_input = isinstance(alignment_file, PooledAlignmentFiles)
+                            local_by_var_pool = {r.variant: r for r in results}
+                            pool_junction_noms = tuple(
+                                n
+                                for n in nominations
+                                if n.supports_junction_reconstruction
+                                and (
+                                    n.variant not in local_by_var_pool
+                                    or (
+                                        not local_by_var_pool[n.variant].sorted_protein_sequences
+                                        and (not pooled_input or n.variant.is_deletion)
+                                    )
+                                )
+                            )
+                            if pool_junction_noms:
+                                from .sv_integration import run_nomination_junctions
+
+                                pool_local_for_junctions = {
+                                    n.variant: local_by_var_pool[n.variant]
+                                    for n in pool_junction_noms
+                                    if n.variant in local_by_var_pool
+                                }
+                                pool_sv_results = run_nomination_junctions(
+                                    pool_junction_noms,
+                                    alignment_file,
+                                    genome=sv_effective_genome,
+                                    transcript_id_whitelist=transcript_id_whitelist,
+                                    read_collector=read_collector,
+                                    protein_sequence_creator=protein_sequence_creator,
+                                    filter_thresholds=filter_thresholds,
+                                    filter_flags=filter_flags,
+                                    sample_id=effective_sample_id,
+                                    source=rna_source_name,
+                                    sv_options=sv_options,
+                                    local_evidence={
+                                        v: r.read_evidence for v, r in pool_local_for_junctions.items()
+                                    },
+                                    precomputed_effects=precomputed_dna_effects,
+                                    dna_annotation_options=dna_opts,
+                                    retain_varcode_effects=retain_varcode_effects,
+                                    num_workers=num_workers,
+                                    alignment_spec=worker_alignment_spec,
+                                    reference_filename=effective_reference_filename,
+                                    executor=pool,
+                                    executor_task_fn=_worker_reconstruct_sv_nomination,
+                                )
+                                pool_sv_payload = (pool_sv_results, pool_local_for_junctions)
+
         if results is None:
             resolved_nc_catalog, resolved_nc_index = resolve_nc_orf_catalog(
                 nc_orf_catalog, genome=genome)
@@ -1702,48 +1809,56 @@ def execute_isovar_run(
                 output_effects_json=output_phase_refined_effects,
             )
         nomination_info = {n.variant: n.vcf_info for n in nominations if n.vcf_info}
-        pooled = isinstance(alignment_file, PooledAlignmentFiles)
-        local_by_variant = {r.variant: r for r in results}
-        junction_nominations = tuple(
-            n
-            for n in nominations
-            if n.supports_junction_reconstruction
-            and (
-                n.variant not in local_by_variant
-                or (
-                    not local_by_variant[n.variant].sorted_protein_sequences
-                    and (not pooled or n.variant.is_deletion)
+        if pool_sv_payload is not None:
+            sv_results, local_for_junctions = pool_sv_payload
+            has_sv_results = True
+        else:
+            pooled = isinstance(alignment_file, PooledAlignmentFiles)
+            local_by_variant = {r.variant: r for r in results}
+            junction_nominations = tuple(
+                n
+                for n in nominations
+                if n.supports_junction_reconstruction
+                and (
+                    n.variant not in local_by_variant
+                    or (
+                        not local_by_variant[n.variant].sorted_protein_sequences
+                        and (not pooled or n.variant.is_deletion)
+                    )
                 )
             )
-        )
-        if junction_nominations:
-            from .sv_integration import run_nomination_junctions
+            sv_results = []
+            local_for_junctions = {}
+            has_sv_results = bool(junction_nominations)
+            if junction_nominations:
+                from .sv_integration import run_nomination_junctions
 
-            local_for_junctions = {
-                n.variant: local_by_variant[n.variant]
-                for n in junction_nominations
-                if n.variant in local_by_variant
-            }
-            sv_results = run_nomination_junctions(
-                junction_nominations,
-                alignment_file,
-                genome=sv_effective_genome,
-                transcript_id_whitelist=transcript_id_whitelist,
-                read_collector=read_collector,
-                protein_sequence_creator=protein_sequence_creator,
-                filter_thresholds=filter_thresholds,
-                filter_flags=filter_flags,
-                sample_id=effective_sample_id,
-                source=rna_source_name,
-                sv_options=sv_options,
-                local_evidence={v: r.read_evidence for v, r in local_for_junctions.items()},
-                precomputed_effects=precomputed_dna_effects,
-                dna_annotation_options=dna_opts,
-                retain_varcode_effects=retain_varcode_effects,
-                num_workers=num_workers,
-                alignment_spec=worker_alignment_spec,
-                reference_filename=effective_reference_filename,
-            )
+                local_for_junctions = {
+                    n.variant: local_by_variant[n.variant]
+                    for n in junction_nominations
+                    if n.variant in local_by_variant
+                }
+                sv_results = run_nomination_junctions(
+                    junction_nominations,
+                    alignment_file,
+                    genome=sv_effective_genome,
+                    transcript_id_whitelist=transcript_id_whitelist,
+                    read_collector=read_collector,
+                    protein_sequence_creator=protein_sequence_creator,
+                    filter_thresholds=filter_thresholds,
+                    filter_flags=filter_flags,
+                    sample_id=effective_sample_id,
+                    source=rna_source_name,
+                    sv_options=sv_options,
+                    local_evidence={v: r.read_evidence for v, r in local_for_junctions.items()},
+                    precomputed_effects=precomputed_dna_effects,
+                    dna_annotation_options=dna_opts,
+                    retain_varcode_effects=retain_varcode_effects,
+                    num_workers=num_workers,
+                    alignment_spec=worker_alignment_spec,
+                    reference_filename=effective_reference_filename,
+                )
+        if has_sv_results:
             if (
                 resolved_sample_id is not None
                 or resolved_library_ids is not None

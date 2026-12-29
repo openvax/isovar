@@ -252,7 +252,7 @@ class PreparedSVSourceRecord:
                     selection=f'all transcripts of genes overlapping a {self.annotation_flank}bp breakpoint window')
 
 
-def _breakpoint(end: Breakend, donor: bool) -> FusionBreakpoint:
+def breakend_to_fusion_breakpoint(end: Breakend, donor: bool) -> FusionBreakpoint:
     """Convert a retained 1-based base to the corresponding interbase boundary."""
     left = end.keeps == 'left'
     return FusionBreakpoint(end.contig, end.position if left else end.position - 1,
@@ -374,12 +374,12 @@ def prepare_sv_source_record(record: SVSourceRecord, genome: Genome,
         for orientation, (left, right) in (('forward', (first, second)), ('reverse', (second, first))):
             regions = tuple((end.contig, max(0, end.position - 1 - region_flank),
                              end.position + region_flank) for end in (left, right))
-            views.append(SVSourceView(f'{index}-{orientation}', _breakpoint(left, True),
-                                      _breakpoint(right, False), regions))
+            views.append(SVSourceView(f'{index}-{orientation}', breakend_to_fusion_breakpoint(left, True),
+                                      breakend_to_fusion_breakpoint(right, False), regions))
     for index, end in enumerate(single_breakends, 1):
         region = ((end.contig, max(0, end.position - 1 - region_flank), end.position + region_flank),)
-        views.append(SVSourceView(f'single-{index}-donor', _breakpoint(end, True), None, region))
-        views.append(SVSourceView(f'single-{index}-acceptor', None, _breakpoint(end, False), region))
+        views.append(SVSourceView(f'single-{index}-donor', breakend_to_fusion_breakpoint(end, True), None, region))
+        views.append(SVSourceView(f'single-{index}-acceptor', None, breakend_to_fusion_breakpoint(end, False), region))
     return PreparedSVSourceRecord(genome.reference_name, annotation, tuple(references), hypotheses,
                                   tuple(views), tuple(limitations), tuple(sorted(gene_names)),
                                   tuple(dict.fromkeys(f'{end.contig}:{end.position}-{end.position}' for end in ends)),

@@ -30,7 +30,6 @@ from .rna_path_geometry import (
     overlap_offsets,
     path_breaks,
     position_runs,
-    reverse_position,
 )
 
 _RECORD_BIN = 1024  # Genomic bin width of the unbuilt-record index.
@@ -188,7 +187,32 @@ def _record_placements(read, view, intern):
     return placements, kinds
 
 
-def _single_record_geometry(read, view, clip_mode, intern):
+def _run_positions(contig, low, high, strand, intern, cache=None, *, reverse=False):
+    """Return interned ``(contig, base, strand)`` tuples for one contiguous block."""
+    if isinstance(cache, ObservationGeometryCache):
+        pool = cache.coord_pool.get((contig, strand))
+        if pool is None:
+            pool = {}
+            cache.coord_pool[(contig, strand)] = pool
+        coords = range(high - 1, low - 1, -1) if reverse else range(low, high)
+        result = []
+        append = result.append
+        pool_get = pool.get
+        intern_setdefault = intern.setdefault
+        for base in coords:
+            pos = pool_get(base)
+            if pos is None:
+                raw = (contig, base, strand)
+                pos = intern_setdefault(raw, raw)
+                pool[base] = pos
+            append(pos)
+        return result
+    coords = range(high - 1, low - 1, -1) if reverse else range(low, high)
+    intern_setdefault = intern.setdefault
+    return [intern_setdefault(p, p) for p in zip(repeat(contig), coords, repeat(strand))]
+
+
+def _single_record_geometry(read, view, clip_mode, intern, cache=None):
     """Construct single-record geometry by CIGAR runs without per-base dictionaries."""
     blocks = list(_aligned_blocks(read))
     visible = [(max(q, view.start), min(q + n, view.end), r - q)
@@ -206,13 +230,20 @@ def _single_record_geometry(read, view, clip_mode, intern):
     lo, hi = view.sequenced_interval(first - view.start, last - view.start)
     contig, strand = read.reference_name, '-' if read.is_reverse else '+'
     positions, runs = [None] * (last - first), []
-    for a, b, shift in visible:
-        positions[a - first:b - first] = [intern.setdefault(p, p) for p in
-            zip(repeat(contig), range(a + shift, b + shift), repeat(strand))]
-        start, end = (last - b, last - a) if read.is_reverse else (a - first, b - first)
-        runs.append((start, end, contig, a + shift, b + shift, strand))
     if read.is_reverse:
-        positions.reverse()
+        for a, b, shift in visible:
+            start, end = last - b, last - a
+            positions[start:end] = _run_positions(
+                contig, a + shift, b + shift, strand, intern, cache, reverse=True,
+            )
+            runs.append((start, end, contig, a + shift, b + shift, strand))
+    else:
+        for a, b, shift in visible:
+            start, end = a - first, b - first
+            positions[start:end] = _run_positions(
+                contig, a + shift, b + shift, strand, intern, cache, reverse=False,
+            )
+            runs.append((start, end, contig, a + shift, b + shift, strand))
     runs.sort()
     merged = []
     for run in runs:
@@ -247,6 +278,7 @@ class ObservationGeometryCache(OrderedDict):
     def __init__(self):
         super().__init__()
         self.bases = 0
+        self.coord_pool: dict[tuple[str, str], dict[int, tuple[str, int, str]]] = {}
 
     def get(self, key, default=None):
         if key not in self:
@@ -334,7 +366,7 @@ def _segment_path(records, collector, intern, cache=None, views=None):
         start, end = view.sequenced_interval(0, len(view.sequence))
         geometry = cache.get(key) if cache is not None else None
         if geometry is None:
-            built = _single_record_geometry(read, view, clip_mode, intern)
+            built = _single_record_geometry(read, view, clip_mode, intern, cache)
             if built is None:
                 return 'no_unique_placement'
             geometry = (None, *built)
@@ -435,12 +467,20 @@ def _eligible_segment_parts(built: _SegmentPath, views: Sequence[ReadSequenceVie
     return parts
 
 
-def _oriented_observations(part: _SegmentPath, identity, members, intern, cache, split: bool) -> list[RnaObservation]:
+def _oriented_observations(
+    part: _SegmentPath,
+    identity,
+    members,
+    intern,
+    cache,
+    split: bool,
+    record_id_fn=sam_record_id,
+) -> list[RnaObservation]:
     """Represent both strands of one eligible interval with unchanged identity."""
     observations = []
     sequence, positions, breaks, interval, qualities = part
     mapqs = [r.mapping_quality for r in members]
-    record_ids = tuple(sorted(sam_record_id(r) for r in members))
+    record_ids = tuple(sorted(record_id_fn(r) for r in members))
     # Identical SAM records in different technical libraries are distinct
     # observations of the same sequence. Their payload digests stay intact.
     scope = identity[0][0] + ":" if isinstance(identity[0], tuple) else ""
@@ -463,10 +503,17 @@ def _oriented_observations(part: _SegmentPath, identity, members, intern, cache,
     mirror = cache.get(mirror_key) if cache is not None else None
     if mirror is None:
         original_positions = positions
-        positions = PathPositions((None if p is None else intern.setdefault(reverse_position(p), reverse_position(p))
-                                for p in reversed(positions)),
-                               [(n - b, n - a, contig, low, high, '-' if strand == '+' else '+')
-                                for a, b, contig, low, high, strand in reversed(position_runs(original_positions))])
+        orig_runs = position_runs(original_positions)
+        rev_runs = [
+            (n - b, n - a, contig, low, high, '-' if strand == '+' else '+')
+            for a, b, contig, low, high, strand in reversed(orig_runs)
+        ]
+        rev_pos = [None] * n
+        for r_start, r_end, contig, low, high, rev_strand in rev_runs:
+            rev_pos[r_start:r_end] = _run_positions(
+                contig, low, high, rev_strand, intern, cache, reverse=(rev_strand == '-'),
+            )
+        positions = PathPositions(rev_pos, rev_runs)
         # Hold the original tuple so its id cannot be recycled while cached.
         _cache_geometry(cache, mirror_key, (original_positions, positions))
     else:
@@ -490,6 +537,8 @@ def build_segment_observations(
     reasons,
     intern,
     cache=None,
+    *,
+    record_id_fn=sam_record_id,
 ):
     """Build original-segment observation alternatives in both orientations.
 
@@ -526,7 +575,8 @@ def build_segment_observations(
         or (clip_mode == "raw" and collector.uses_builtin_raw_clip_screening())
     )
     observations = []
-    for members in _segment_groupings(sorted(records, key=sam_record_id), reasons):
+    ordered_records = records if len(records) <= 1 else sorted(records, key=record_id_fn)
+    for members in _segment_groupings(ordered_records, reasons):
         if len(records) > 1 and len(members) == 1 and members[0].has_tag("SA"):
             reasons["SA_declared_piece_not_linked"] += 1
         views = [_alignment_view(read, collector) for read in members]
@@ -553,8 +603,11 @@ def build_segment_observations(
         if len(parts) != 1 or (parts and parts[0][3] != built[3]):
             reasons['internal_technical_join_not_spanning_evidence'] += 1
         for part in parts:
-            observations.extend(_oriented_observations(part, identity, members, intern, cache,
-                                                         split=part.query_interval != built.query_interval))
+            observations.extend(_oriented_observations(
+                part, identity, members, intern, cache,
+                split=part.query_interval != built.query_interval,
+                record_id_fn=record_id_fn,
+            ))
     return observations
 
 
@@ -583,47 +636,149 @@ def _aligned_blocks(read):
             gap, r = (spliced or operation == 3, size + n), r + n
 
 
-def can_extend_alignment(read, sequence, positions, window_runs, start):
-    """Screen an untrimmed single record before allocating per-base observations.
+def _runs_agree(path_runs, oriented_blocks, offset):
+    """Compare path runs against aligned read blocks in O(#exons) without base loops."""
+    i = 0
+    j = 0
+    n_path = len(path_runs)
+    n_obs = len(oriented_blocks)
+    while i < n_path and j < n_obs:
+        p0, p1, pc, pl, ph, ps = path_runs[i]
+        q0, q1, qc, ql, qh, qs = oriented_blocks[j]
+        o0 = q0 + offset
+        o1 = q1 + offset
+        if p1 <= o0:
+            i += 1
+            continue
+        if o1 <= p0:
+            j += 1
+            continue
+        left = p0 if p0 >= o0 else o0
+        if pc != qc or ps != qs:
+            return False
+        if ps == "+":
+            if pl + (left - p0) != ql + (left - o0):
+                return False
+        else:
+            if ph - 1 - (left - p0) != qh - 1 - (left - o0):
+                return False
+        if p1 <= o1:
+            i += 1
+        if o1 <= p1:
+            j += 1
+    return True
+
+
+def can_extend_alignment(
+    read,
+    sequence,
+    positions,
+    window_runs,
+    start,
+    *,
+    clip_mode: str = "raw",
+    clip_trim_active: bool = False,
+    path_runs=None,
+    read_screen_info=None,
+):
+    """Screen a single record on its aligned core before allocating per-base observations.
 
     SAM stores SEQ in alignment orientation. Try both directions regardless of
-    sequencing strand. Require exact sequence and every jointly placed base to
-    agree, leaving insertions and clips unplaced. Surviving reads still pass
-    through the ordinary observation builder and assembly checks.
+    sequencing strand. Because terminal soft-clip trimming (adapters, poly-A/T,
+    short-stub, low-Q) never alters aligned-core bases or coordinates, checking
+    block placements and aligned-core sequence agreement is sound across all
+    ``soft_clips`` modes (``"auto"``, ``"raw"``, ``"none"``). Surviving reads
+    still pass through the ordinary observation builder and assembly checks.
     """
+    if read_screen_info is not None:
+        bases, length, blocks, rev_blocks, aligned_start, aligned_end = read_screen_info
+        if blocks is None:
+            return True
+    else:
+        bases = read.query_sequence
+        if not bases or bases.strip("ACGT"):
+            return True  # Preserve the normal rejection diagnostics.
+        length = len(bases)
+        blocks = [(q, q + n, read.reference_name, r, r + n, "+") for q, r, n, _, _ in _aligned_blocks(read)]
+        if not blocks or blocks[0][0] > read.query_alignment_start or blocks[-1][1] < read.query_alignment_end:
+            return True  # Terminal insertions may independently support a breakpoint.
+        rev_blocks = None
+        aligned_start = blocks[0][0]
+        aligned_end = blocks[-1][1]
+    n_seq = len(sequence)
+    if path_runs is None:
+        path_runs = position_runs(positions)
+    check_full_untrimmed = clip_mode == "raw" and not clip_trim_active
+
+    for strand in {run[-1] for run in window_runs}:
+        if strand == "+":
+            oriented = blocks
+            core_lo, core_hi = aligned_start, aligned_end
+        else:
+            oriented = (
+                rev_blocks
+                if rev_blocks is not None
+                else [
+                    (length - b, length - a, c, lo, hi, "-")
+                    for a, b, c, lo, hi, _ in reversed(blocks)
+                ]
+            )
+            core_lo, core_hi = length - aligned_end, length - aligned_start
+        if clip_mode == "none":
+            min_obs_lo, max_obs_hi = core_lo, core_hi
+        elif clip_mode == "auto":
+            min_obs_lo = 0 if core_lo >= MIN_CLIP_CONSENSUS_BASES else core_lo
+            max_obs_hi = length if (length - core_hi) >= MIN_CLIP_CONSENSUS_BASES else core_hi
+        else:
+            min_obs_lo, max_obs_hi = 0, length
+        seq_lo, seq_hi = (0, length) if check_full_untrimmed else (core_lo, core_hi)
+        for _, offset in overlap_offsets(window_runs, start, None, oriented):
+            if offset + min_obs_lo > start or n_seq - offset >= max_obs_hi:
+                continue
+            if not _runs_agree(path_runs, oriented, offset):
+                continue
+            ov_lo = offset + seq_lo
+            if ov_lo < 0:
+                ov_lo = 0
+            ov_hi = offset + seq_hi
+            if ov_hi > n_seq:
+                ov_hi = n_seq
+            if ov_lo >= ov_hi:
+                return True
+            if strand == "+":
+                if bases[ov_lo - offset:ov_hi - offset] == sequence[ov_lo:ov_hi]:
+                    return True
+            else:
+                # Test the short terminal overlap window first before RC-ing a long core.
+                win_lo = start if start > ov_lo else ov_lo
+                if win_lo < ov_hi:
+                    r_lo = length - (ov_hi - offset)
+                    r_hi = length - (win_lo - offset)
+                    if reverse_complement_dna(bases[r_lo:r_hi]) != sequence[win_lo:ov_hi]:
+                        continue
+                if ov_lo < win_lo:
+                    r_lo = length - (win_lo - offset)
+                    r_hi = length - (ov_lo - offset)
+                    if reverse_complement_dna(bases[r_lo:r_hi]) != sequence[ov_lo:win_lo]:
+                        continue
+                return True
+    return False
+
+
+def prepare_alignment_screen_info(read):
+    """Precompute immutable aligned-core block geometry once per read for ``can_extend_alignment``."""
     bases = read.query_sequence
     if not bases or bases.strip("ACGT"):
-        return True  # Preserve the normal rejection diagnostics.
+        return (bases, 0, None, None, 0, 0)
     length = len(bases)
     blocks = [(q, q + n, read.reference_name, r, r + n, "+") for q, r, n, _, _ in _aligned_blocks(read)]
     if not blocks or blocks[0][0] > read.query_alignment_start or blocks[-1][1] < read.query_alignment_end:
-        return True  # Terminal insertions may independently support a breakpoint.
-
-    def agrees(oriented, offset):
-        for a, b, contig, low, high, strand in oriented:
-            first = a + offset
-            # Compare only the shared span of each aligned block.
-            for i in range(max(0, first), min(len(positions), b + offset)):
-                if positions[i] is None:
-                    continue
-                locus = low + (i - first) if strand == "+" else high - 1 - (i - first)
-                if positions[i] != (contig, locus, strand):
-                    return False
-        return True
-
-    for strand in {run[-1] for run in window_runs}:
-        oriented = blocks if strand == "+" else [
-            (length - b, length - a, c, lo, hi, "-") for a, b, c, lo, hi, _ in blocks]
-        for _, offset in overlap_offsets(window_runs, start, None, oriented):
-            end = len(sequence) - offset
-            if offset > start or end >= length:
-                continue
-            size = min(end, len(sequence))
-            shared = (bases[end - size:end] if strand == "+" else
-                      reverse_complement_dna(bases[length - end:length - end + size]))
-            if sequence.endswith(shared) and agrees(oriented, offset):
-                return True
-    return False
+        return (bases, length, None, None, 0, 0)
+    rev_blocks = [
+        (length - b, length - a, c, lo, hi, "-")
+        for a, b, c, lo, hi, _ in reversed(blocks)
+    ]
+    return (bases, length, blocks, rev_blocks, blocks[0][0], blocks[-1][1])
 
 
 def alignment_gaps(read, collector=None):

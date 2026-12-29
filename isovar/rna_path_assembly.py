@@ -10,7 +10,7 @@ from .rna_observation import (
     RnaObservationStore,
     group_observation_choices,
 )
-from .rna_path_geometry import exact_overlap_agrees, reverse_path, reverse_position
+from .rna_path_geometry import PathPositions, exact_overlap_agrees, position_runs, reverse_path, reverse_position
 
 _LOCAL = 20  # Placements this close are local (base/indel) alternatives, not splice choices.
 
@@ -89,7 +89,7 @@ def _vote_members(groups):
     return ((observation, offset) for _, offset, members in groups for observation in members.values())
 
 
-def _gather_extenders(sequence, positions, index, need, used, carried, conflicts=None):
+def _gather_extenders(sequence, positions, index, need, used, carried, conflicts=None, rejected=None):
     """Compare each sequence/placement once, including already agreeing groups."""
     n = len(sequence)
     found = {(o.comparison_key, offset): (o, offset, members) for o, offset, members in carried
@@ -101,9 +101,15 @@ def _gather_extenders(sequence, positions, index, need, used, carried, conflicts
         if offset > n - need or offset + len(o.sequence) <= n:
             continue
         key = o.comparison_key, offset
+        if rejected is not None and key in rejected:
+            continue
         previous = found.get(key)
         keys = members.keys() - previous[2].keys() if previous else members.keys()
-        if not keys or (previous is None and not exact_overlap_agrees(sequence, positions, o, offset, max(0, offset), n)):
+        if not keys:
+            continue
+        if previous is None and not exact_overlap_agrees(sequence, positions, o, offset, max(0, offset), n):
+            if rejected is not None:
+                rejected.add(key)
             continue
         permitted = ObservationChoices((k, members[k]) for k in keys
                                    if used.get(members[k].identity, k) == k)
@@ -172,17 +178,42 @@ def _votes(active, t):
     soft-clipped or inserted copy of a base does not split its placed support.
     """
     votes = defaultdict(list)
+    has_none = False
     for observation, offset, members in active:
-        if t - offset < len(observation.sequence):
-            votes[observation.sequence[t - offset], observation.positions[t - offset]].append(
-                (observation, offset, members))
-    for base, position in [key for key in votes if key[1] is None]:
-        placed = [key for key in votes if key[0] == base and key[1] is not None]
-        if placed:
-            for key in placed:
-                votes[key].extend(votes[base, None])
-            del votes[base, None]
+        idx = t - offset
+        if idx < len(observation.sequence):
+            pos = observation.positions[idx]
+            if pos is None:
+                has_none = True
+            votes[observation.sequence[idx], pos].append((observation, offset, members))
+    if has_none:
+        for base, position in [key for key in votes if key[1] is None]:
+            placed = [key for key in votes if key[0] == base and key[1] is not None]
+            if placed:
+                for key in placed:
+                    votes[key].extend(votes[base, None])
+                del votes[base, None]
     return votes
+
+
+def _extend_runs(runs, added, base_offset):
+    """Incrementally append newly added positions onto an existing ``position_runs`` list."""
+    updated = list(runs)
+    for k, pos in enumerate(added):
+        if pos is None:
+            continue
+        q = base_offset + k
+        if updated and updated[-1][1] == q:
+            start, _, contig, low, high, strand = updated[-1]
+            if pos[0] == contig and pos[2] == strand:
+                if strand == "+" and pos[1] == high:
+                    updated[-1] = (start, q + 1, contig, low, high + 1, strand)
+                    continue
+                if strand == "-" and pos[1] == low - 1:
+                    updated[-1] = (start, q + 1, contig, low - 1, high, strand)
+                    continue
+        updated.append((q, q + 1, pos[0], pos[1], pos[1] + 1, pos[2]))
+    return updated
 
 
 def _extend(sequence, positions, index, min_overlap, thresholds, budget, pruned, notes, mirrored,
@@ -200,27 +231,49 @@ def _extend(sequence, positions, index, min_overlap, thresholds, budget, pruned,
     why this end stopped: ``observations_end`` when no observation extends it,
     ``repeated_genomic_position`` or ``path_limit``.
     """
-    done, stack = [], [(sequence, positions, dict(initial_used or {}), ())]
+    init_positions = positions if isinstance(positions, PathPositions) else PathPositions(positions)
+    done, stack = [], [(sequence, init_positions, dict(initial_used or {}), (), set())]
     while stack:
         if check_budget is not None:
             check_budget()
-        sequence, positions, used, carried = stack.pop()
+        sequence, positions, used, carried, rejected_keys = stack.pop()
         n = len(sequence)
         need = min(min_overlap, n)
-        extenders = _gather_extenders(sequence, positions, index, need, used, carried, conflicts)
+        extenders = _gather_extenders(
+            sequence, positions, index, need, used, carried, conflicts, rejected=rejected_keys
+        )
         if not extenders:
             done.append((sequence, positions, frozenset(used.values()), "observations_end"))
             continue
         if getattr(index, 'sequence_overlaps', False):
-            positions = _refine_unplaced(positions, extenders)
+            refined = _refine_unplaced(positions, extenders)
+            if refined != positions:
+                positions = PathPositions(refined)
         placed = {p for p in positions if p is not None}
         bases, added, active, forks, stopped, dropped = [], [], extenders, None, False, set()
         extender_count = sum(len(members) for _, _, members in extenders)
         while True:
-            if check_budget is not None and len(bases) % 256 == 0:
+            if check_budget is not None and len(added) % 256 == 0:
                 check_budget()
-            votes = _votes(active, n + len(bases))
-            if not votes or (bases and (len(votes) > 1 or
+            if len(active) == 1 and (not added or 2 * len(active[0][2]) >= extender_count):
+                # Single agreeing extender group: bulk-slice its remaining suffix
+                # when no placement repeats, avoiding per-base _votes overhead on
+                # long PacBio/ONT reads.
+                obs, offset, _members = active[0]
+                t0 = n + len(added)
+                rem_start = t0 - offset
+                rem_len = len(obs.sequence) - rem_start
+                if rem_len <= 0:
+                    break
+                rem_pos = obs.positions[rem_start:]
+                non_none = [p for p in rem_pos if p is not None]
+                if placed.isdisjoint(non_none) and len(non_none) == len(set(non_none)):
+                    bases.append(obs.sequence[rem_start:])
+                    added.extend(rem_pos)
+                    placed.update(non_none)
+                    break
+            votes = _votes(active, n + len(added))
+            if not votes or (added and (len(votes) > 1 or
                                        2 * sum(len(g[2]) for v in votes.values() for g in v) < extender_count)):
                 # Reads ending within this step leave fewer voters: decide a
                 # disagreement, or continue once most extenders have ended,
@@ -256,7 +309,10 @@ def _extend(sequence, positions, index, min_overlap, thresholds, budget, pruned,
                 placed.add(position)
             bases.append(base)
             added.append(position)
-        sequence, positions = sequence + "".join(bases), positions + tuple(added)
+        if added:
+            new_runs = _extend_runs(position_runs(positions), added, n)
+            sequence = sequence + "".join(bases)
+            positions = PathPositions(positions + tuple(added), new_runs)
         if stopped or (forks and len(done) + len(stack) + len(forks) > budget):
             if forks:
                 notes.add("path_limit")
@@ -264,14 +320,18 @@ def _extend(sequence, positions, index, min_overlap, thresholds, budget, pruned,
             done.append((sequence, positions, frozenset(voters.values()),
                          "repeated_genomic_position" if stopped else "path_limit"))
         elif forks:
+            base_runs = position_runs(positions)
+            n_now = len(sequence)
             for key in sorted(forks, key=repr):
                 chosen = set().union(*(g[2].keys() for g in forks[key]))
                 rejected = set().union(*(g[2].keys() for other, v in forks.items() if other != key for g in v)) - chosen
                 branch = _choose_voters(used, extenders, rejected | dropped)
-                stack.append((sequence + key[0], positions + (key[1],), branch, _carry_votes(forks[key], branch)))
+                fork_pos = PathPositions(positions + (key[1],), _extend_runs(base_runs, (key[1],), n_now))
+                stack.append((sequence + key[0], fork_pos, branch,
+                              _carry_votes(forks[key], branch), set(rejected_keys)))
         else:
             used = _choose_voters(used, extenders, dropped)
-            stack.append((sequence, positions, used, _carry_votes(active, used) if bases else ()))
+            stack.append((sequence, positions, used, _carry_votes(active, used) if added else (), rejected_keys))
     return done
 
 

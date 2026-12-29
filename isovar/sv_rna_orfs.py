@@ -47,9 +47,12 @@ def exploratory_orfs(sequence, positions, junctions, observations, references, r
             if crossed and (coding_end - q) // 3 >= min_amino_acids:
                 starts.append((q, coding_end, stop is not None, crossed))
     limited = len(starts) > max_candidates
+    resolved_splices = None
     for start, coding_end, has_stop, crossed in reversed(starts[-max_candidates:]):
         if check_budget is not None:
             check_budget()
+        if resolved_splices is None:
+            resolved_splices = competing_splices() if callable(competing_splices) else competing_splices
         end = coding_end + (3 if has_stop else 0)
         aa, _ = standard_genetic_code.translate(sequence[start:coding_end], first_codon_is_start=True)
         witnesses = junction_interval_witnesses(sequence, positions, start, end, [j for _, j, _ in crossed], observations,
@@ -58,7 +61,7 @@ def exploratory_orfs(sequence, positions, junctions, observations, references, r
         start_evidence = annotate_orf_start(sequence, positions, start, references)
         start_evidence = annotate_orf_inclusion(
             start_evidence, sequence, positions, end, references, observations, witnesses,
-            competing_splices=competing_splices, **(inclusion_thresholds or {}))
+            competing_splices=resolved_splices, **(inclusion_thresholds or {}))
         for assessment in start_evidence["assessments"]:
             inclusion = assessment.get("splice_inclusion")
             if inclusion is not None:

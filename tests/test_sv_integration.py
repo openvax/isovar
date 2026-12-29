@@ -1617,8 +1617,25 @@ class PicklableTestGenome:
     def genes_at_locus(self, contig, start, end=None):
         return self.genes_by_contig.get(contig, [])
 
+    def gene_ids_at_locus(self, contig, start, end=None):
+        end = start if end is None else end
+        return [
+            g.id
+            for g in self.genes_by_contig.get(contig, [])
+            if any(t.exons[0].start <= end and t.exons[-1].end >= start for t in g.transcripts)
+        ]
+
     def transcripts_at_locus(self, contig, start, end=None):
         return [t for g in self.genes_by_contig.get(contig, []) for t in g.transcripts]
+
+    def transcript_ids_at_locus(self, contig, start, end=None):
+        end = start if end is None else end
+        return [
+            t.id
+            for g in self.genes_by_contig.get(contig, [])
+            for t in g.transcripts
+            if t.exons[0].start <= end and t.exons[-1].end >= start
+        ]
 
     def transcript_by_id(self, tid):
         return self.tx_by_id[tid]
@@ -1846,3 +1863,262 @@ def test_parallel_sv_reconstruction_pickles_used_read_collector(tmp_path, monkey
         "DEL_UNEXPRESSED",
     ]
     assert results[0].top_protein_sequence.amino_acids == EXPECTED_CHIMERIC_AA
+
+
+def test_reciprocal_bnd_pair_reconstructed_once_and_adapted_to_mate_1068(tmp_path, monkeypatch):
+    """Reciprocal MATEID-linked BND breakend pairs must be reconstructed once (#1068)."""
+    from isovar import sv_integration
+
+    bam_path = _write_chimeric_bam(tmp_path)
+    sv_vcf = tmp_path / "reciprocal_bnd.vcf"
+    sv_vcf.write_text(
+        "##fileformat=VCFv4.2\n"
+        '##INFO=<ID=SVTYPE,Number=1,Type=String,Description="SV type">\n'
+        '##INFO=<ID=MATEID,Number=.,Type=String,Description="Mate breakend ID">\n'
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        "1\t1030\ttx_severus_BND428_1\tT\tT[2:2001[\t.\tPASS\tSVTYPE=BND;MATEID=tx_severus_BND428_2\n"
+        "2\t2001\ttx_severus_BND428_2\tA\t]1:1030]A\t.\tPASS\tSVTYPE=BND;MATEID=tx_severus_BND428_1\n"
+    )
+    genome = _make_fake_genome()
+    monkeypatch.setattr(StructuralVariant, "effects", lambda self: [])
+
+    real_reconstruct = sv_integration.reconstruct_nomination
+    calls = []
+
+    def counting_reconstruct(nomination, *args, **kwargs):
+        calls.append(nomination.record_id)
+        return real_reconstruct(nomination, *args, **kwargs)
+
+    monkeypatch.setattr(sv_integration, "reconstruct_nomination", counting_reconstruct)
+
+    results = run_isovar(
+        variants=(),
+        alignment_file=str(bam_path),
+        sv_variants=str(sv_vcf),
+        sv_genome=genome,
+        read_collector=ReadCollector(soft_clips="raw"),
+        protein_sequence_creator=ProteinSequenceCreator(),
+        nc_orf_catalog=None,
+    )
+
+    assert calls == ["tx_severus_BND428_1"]
+    assert len(results) == 2
+    assert [r.sv_rna_result["event_id"] for r in results] == [
+        "tx_severus_BND428_1",
+        "tx_severus_BND428_2",
+    ]
+    for r in results:
+        assert r.top_protein_sequence is not None
+        assert r.top_protein_sequence.amino_acids == EXPECTED_CHIMERIC_AA
+        assert r.num_alt_fragments == 3
+    # Mate's views and SVTranslation provenance are remapped onto the mate's own event/view IDs.
+    mate_views = results[1].sv_rna_result["views"]
+    assert [v["event_id"] for v in mate_views] == [
+        "tx_severus_BND428_2:1-forward",
+        "tx_severus_BND428_2:1-reverse",
+    ]
+    assert [v["event_provenance"]["record_id"] for v in mate_views] == [
+        "tx_severus_BND428_2",
+        "tx_severus_BND428_2",
+    ]
+    mate_trs = results[1].top_protein_sequence.translations
+    assert all(tr.event_id == "tx_severus_BND428_2" for tr in mate_trs)
+    # In BND428_1 the fusion is 1-forward (chr1 -> chr2); in BND428_2 it is 1-reverse.
+    assert {tr.view_id for tr in results[0].top_protein_sequence.translations} == {"1-forward"}
+    assert {tr.view_id for tr in mate_trs} == {"1-reverse"}
+
+
+def test_mixed_small_and_sv_run_reuses_single_worker_pool_1069(tmp_path, monkeypatch):
+    """Mixed small-variant + SV runs must reuse the warm run_isovar worker pool (#1069)."""
+    from varcode import Variant
+    from isovar import main as isovar_main
+    from isovar import sv_integration
+
+    real_main_pool = isovar_main.ProcessPoolExecutor
+    real_sv_pool = sv_integration.ProcessPoolExecutor
+    main_pools = []
+    sv_pools = []
+
+    def track_main_pool(*args, **kwargs):
+        main_pools.append(kwargs.get("max_workers"))
+        return real_main_pool(*args, **kwargs)
+
+    def track_sv_pool(*args, **kwargs):
+        sv_pools.append(kwargs.get("max_workers"))
+        return real_sv_pool(*args, **kwargs)
+
+    monkeypatch.setattr(isovar_main, "ProcessPoolExecutor", track_main_pool)
+    monkeypatch.setattr(sv_integration, "ProcessPoolExecutor", track_sv_pool)
+    monkeypatch.setattr(StructuralVariant, "effects", lambda self: [])
+    monkeypatch.setattr("isovar.main.linux_worker_budget", lambda requested: requested)
+
+    bam_path = _write_chimeric_bam(tmp_path)
+    sv_vcf = tmp_path / "mixed_sv.vcf"
+    sv_vcf.write_text(
+        "##fileformat=VCFv4.2\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        "1\t1030\tBND_DONOR1_ACC2\tT\tT[2:2001[\t.\tPASS\tSVTYPE=BND\n"
+        "1\t5000\tDEL_UNEXPRESSED\tA\t<DEL>\t.\tPASS\tSVTYPE=DEL;END=5500\n"
+    )
+    genome = PicklableTestGenome()
+    small_variants = [
+        Variant("1", 5010, "A", "G", genome=genome, normalize_contig_names=False, convert_ucsc_contig_names=False),
+        Variant("2", 5020, "C", "T", genome=genome, normalize_contig_names=False, convert_ucsc_contig_names=False),
+    ]
+    common = dict(
+        variants=small_variants,
+        alignment_file=str(bam_path),
+        sv_variants=str(sv_vcf),
+        sv_genome=genome,
+        read_collector=ReadCollector(soft_clips="raw"),
+        protein_sequence_creator=ProteinSequenceCreator(),
+        nc_orf_catalog=None,
+    )
+    serial = run_isovar(num_workers=1, **common)
+    parallel = run_isovar(num_workers=2, **common)
+
+    assert main_pools == [2]
+    assert sv_pools == []
+    assert len(parallel) == len(serial) == 4
+    # Zero-read small variants must retain lazy filter_values after rebind_unpickled_genome (#1074).
+    for small_res in parallel[:2]:
+        assert getattr(small_res.filter_values, "_pending", None)
+    assert [r.sv_rna_result["event_id"] for r in parallel[2:]] == [
+        "BND_DONOR1_ACC2",
+        "DEL_UNEXPRESSED",
+    ]
+    assert parallel[2].top_protein_sequence.amino_acids == EXPECTED_CHIMERIC_AA
+    assert parallel[3].top_protein_sequence is None
+
+
+def test_long_read_deletion_avoids_query_base_limit_on_normal_spliced_reads_1068(tmp_path, monkeypatch):
+    """Normal reference-spliced soft-clipped long reads must not trip query_base_limit (#1068)."""
+    import random
+
+    rng = random.Random(314)
+    sense_codons = [
+        a + b + c for a in "ACGT" for b in "ACGT" for c in "ACGT"
+        if a + b + c not in ("TAA", "TAG", "TGA")
+    ]
+    # 10 coding exons x 210 bp = 2,100 bp transcript (~2.1 kb PacBio Kinnex reads).
+    exons = tuple((10000 + i * 600, 10000 + i * 600 + 210) for i in range(10))
+    full_cdna = (
+        "ACGT" * 7 + "AC"
+        + "ATG" + "".join(rng.choices(sense_codons, k=(2100 - 66) // 3)) + "TAA"
+        + "TGCA" * 7 + "TG"
+    )
+    exon_seqs = [full_cdna[i * 210:(i + 1) * 210] for i in range(10)]
+    intron_seq = "".join(rng.choices("ACGT", k=390))
+
+    def cigar_for(exs, lc=12, rc=12):
+        ops = [(4, lc)] if lc else []
+        for idx, (a, b) in enumerate(exs):
+            if idx > 0:
+                ops.append((3, a - exs[idx - 1][1]))
+            ops.append((0, b - a))
+        if rc:
+            ops.append((4, rc))
+        return ops
+
+    def make_segments(header):
+        clip = "ACGTTGCATGCA"
+        # 5 deletion-spanning reads skipping exons 4 and 5 (bp inside introns 3 and 5).
+        del_exons = exons[:4] + exons[6:]
+        del_seq = clip + "".join(exon_seqs[:4] + exon_seqs[6:]) + clip
+        for i in range(5):
+            r = pysam.AlignedSegment(header)
+            r.query_name = f"del_{i}"
+            r.reference_id = 0
+            r.reference_start = del_exons[0][0]
+            r.cigartuples = cigar_for(del_exons)
+            r.query_sequence = del_seq
+            r.query_qualities = pysam.qualitystring_to_array("I" * len(del_seq))
+            r.mapping_quality = 60
+            yield r
+        # 120 normal reference-spliced soft-clipped Kinnex reads (~255,000 bp total).
+        norm_seq = clip + full_cdna + clip
+        for i in range(120):
+            r = pysam.AlignedSegment(header)
+            r.query_name = f"norm_{i}"
+            r.reference_id = 0
+            r.reference_start = exons[0][0]
+            r.cigartuples = cigar_for(exons)
+            r.query_sequence = norm_seq
+            r.query_qualities = pysam.qualitystring_to_array("I" * len(norm_seq))
+            r.mapping_quality = 60
+            yield r
+        # 2 retained-intron reads at exon 1 so store.retained_introns is populated.
+        ri_exons = exons[:1] + ((exons[1][0], exons[2][1]),) + exons[3:]
+        ri_seq = clip + exon_seqs[0] + exon_seqs[1] + intron_seq + "".join(exon_seqs[2:]) + clip
+        for i in range(2):
+            r = pysam.AlignedSegment(header)
+            r.query_name = f"ri_{i}"
+            r.reference_id = 0
+            r.reference_start = ri_exons[0][0]
+            r.cigartuples = cigar_for(ri_exons)
+            r.query_sequence = ri_seq
+            r.query_qualities = pysam.qualitystring_to_array("I" * len(ri_seq))
+            r.mapping_quality = 60
+            yield r
+
+    bam_path = _write_bam_from_segments(tmp_path, "kinnex_del", ["1"], make_segments)
+    tx = SimpleNamespace(
+        id="ENST_KINNEX_DEL",
+        name="ENST_KINNEX_DEL",
+        contig="1",
+        strand="+",
+        exons=[SimpleNamespace(start=a + 1, end=b) for a, b in exons],
+        sequence=full_cdna,
+        contains_start_codon=True,
+        contains_stop_codon=True,
+        start_codon_complete=True,
+        stop_codon_complete=True,
+        first_start_codon_spliced_offset=30,
+        last_stop_codon_spliced_offset=2069,
+    )
+    gene = SimpleNamespace(name="KINNEXG", start=exons[0][0] + 1, end=exons[-1][1], transcripts=[tx])
+
+    class KinnexGenome:
+        reference_name = "GRCh38"
+        release = 110
+
+        def contigs(self):
+            return ["1"]
+
+        def genes_at_locus(self, contig, start, end):
+            return [gene] if contig == "1" and gene.start <= end and gene.end >= start else []
+
+        def transcript_by_id(self, tid):
+            if tid == tx.id:
+                return tx
+            raise KeyError(tid)
+
+    genome = KinnexGenome()
+    monkeypatch.setattr(StructuralVariant, "effects", lambda self: [])
+    sv = StructuralVariant(
+        contig="1",
+        start=exons[3][1] + 150,
+        end=exons[5][1] + 150,
+        sv_type="DEL",
+        genome="GRCh38",
+        normalize_contig_names=False,
+        convert_ucsc_contig_names=False,
+    )
+    # 50,000 query-base budget fits the 5 deletion + 2 RI reads (~14 kb) easily,
+    # but would immediately abort with query_base_limit if the 120 normal reads (~255 kb) were built.
+    results = run_isovar(
+        variants=(),
+        alignment_file=str(bam_path),
+        sv_variants=[sv],
+        sv_genome=genome,
+        read_collector=ReadCollector(),
+        protein_sequence_creator=ProteinSequenceCreator(),
+        nc_orf_catalog=None,
+        sv_options={"max_query_bases": 50000},
+    )
+    assert len(results) == 1
+    res = results[0]
+    assert res.sv_rna_result.get("status") != "unassessed"
+    assert res.sv_rna_result["budget"]["read_groups"] <= 10
+    assert res.sv_rna_result["budget"]["query_bases"] < 25000
+    assert res.top_protein_sequence is not None

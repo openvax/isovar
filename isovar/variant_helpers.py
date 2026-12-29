@@ -422,8 +422,10 @@ def rebind_unpickled_genome(obj, target_genome):
             continue
 
         if isinstance(current, dict):
-            stack.extend(current.keys())
-            stack.extend(current.values())
+            # Read raw dict storage so lazy dict subclasses like _DeferredFilterValues
+            # do not trigger _materialize_all() during genome rebinding (#1074).
+            stack.extend(dict.keys(current))
+            stack.extend(dict.values(current))
             continue
 
         if isinstance(current, (list, tuple, set, frozenset)):

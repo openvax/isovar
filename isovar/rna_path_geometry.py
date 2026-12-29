@@ -120,7 +120,16 @@ def reverse_path(sequence, positions):
         Reverse-complemented bases and reversed placements with strand flipped.
         Unknown placements remain None.
     """
-    return reverse_complement_dna(sequence), tuple(None if p is None else reverse_position(p) for p in reversed(positions))
+    n = len(positions)
+    rev_runs = [
+        (n - b, n - a, contig, low, high, "-" if strand == "+" else "+")
+        for a, b, contig, low, high, strand in reversed(position_runs(positions))
+    ]
+    rev_pos = PathPositions(
+        (None if p is None else (p[0], p[1], "-" if p[2] == "+" else "+") for p in reversed(positions)),
+        rev_runs,
+    )
+    return reverse_complement_dna(sequence), rev_pos
 
 
 def path_positions(path):
@@ -189,8 +198,12 @@ def path_breaks(positions):
         Indices of the two flanking placed bases, not half-open intervals.
         Intervening unplaced bases remain between those indices.
     """
-    placed = [q for q, p in enumerate(positions) if p is not None]
-    return [(i, j) for i, j in zip(placed, placed[1:]) if positions[j] != next_position(positions[i])]
+    runs = position_runs(positions)
+    return [
+        (r0[1] - 1, r1[0])
+        for r0, r1 in zip(runs, runs[1:])
+        if positions[r1[0]] != next_position(positions[r0[1] - 1])
+    ]
 
 
 def path_insertion_breaks(positions):
@@ -208,11 +221,11 @@ def path_insertion_breaks(positions):
         Flanking placed indices ``(i, j)`` with ``j > i + 1`` whose placements
         are contiguous on the reference (``positions[j] == next_position(positions[i])``).
     """
-    placed = [q for q, p in enumerate(positions) if p is not None]
+    runs = position_runs(positions)
     return [
-        (i, j)
-        for i, j in zip(placed, placed[1:])
-        if j > i + 1 and positions[j] == next_position(positions[i])
+        (r0[1] - 1, r1[0])
+        for r0, r1 in zip(runs, runs[1:])
+        if r1[0] > r0[1] and positions[r1[0]] == next_position(positions[r0[1] - 1])
     ]
 
 

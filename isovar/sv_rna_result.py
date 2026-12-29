@@ -157,6 +157,8 @@ def build_sv_path_result(sequence, positions, voters, store, event, annotated, a
                 continue
             key = ("retained_intron", pair[0], pair[1])
             if key not in junction_cache:
+                for identity in sorted(segments & store.deferred):
+                    store.build(identity)
                 direct = []
                 for identity in sorted(segments):
                     for obs in store.built.get(identity, ()):
