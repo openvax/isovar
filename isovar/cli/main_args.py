@@ -120,19 +120,22 @@ def add_reconstruction_args(parser, *, group=None, group_title=None):
 
 
 def add_nc_orf_catalog_arg(parser, *, default=DEFAULT_NC_ORF_CATALOG, help_text=None, group=None):
-    """Add the catalog flag. Mixed DNA/RNA parsers can defer the default."""
+    """Add the RNA ncORF catalog flag. Mixed DNA/RNA parsers can defer the default."""
     target = group if group is not None else parser
     target.add_argument(
         "--nc-orf-catalog", default=default, metavar="CATALOG",
         help=help_text or (
-            "ORFdata ncORF/uORF catalog for RNA reconstruction (default %(default)s). "
-            "Pass none or false to disable, or a catalog JSON/JSON.gz path."))
+            "ORFdata ncORF/uORF catalog for RNA-side coding-block reconstruction "
+            "(default %(default)s; distinct from DNA-side --extra-orfs). "
+            "Pass none, false, off, or disabled to disable, or a catalog JSON/JSON.gz path."))
 
 
 def nc_orf_catalog_from_args(args):
     """Resolve the shared live RNA catalog choice, including explicit opt-out."""
+    from ..ncorf_catalog import is_nc_orf_catalog_disabled
+
     value = getattr(args, "nc_orf_catalog", DEFAULT_NC_ORF_CATALOG)
-    if isinstance(value, str) and value.strip().lower() in ("none", "false"):
+    if is_nc_orf_catalog_disabled(value):
         return None
     return value
 
@@ -238,7 +241,8 @@ def add_execution_args(
         default=DEFAULT_NUM_WORKERS,
         help="Maximum worker processes for parallel per-variant read collection, "
              "assembly, and translation (default %(default)s, serial; preserves exact "
-             "input order and cross-variant phasing). Linux may reduce the pool for available memory.",
+             "input order and cross-variant phasing). Automatically reduced when "
+             "available memory, OS memory pressure, swap, or CPU load indicate host strain.",
     )
     if include_decompression_threads:
         add_decompression_threads_arg(parser, group=target)

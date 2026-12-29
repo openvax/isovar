@@ -22,7 +22,6 @@ from contextlib import ExitStack
 from copy import deepcopy
 import multiprocessing
 import pickle
-import sys
 from typing import Any
 
 from varcode import ContigResolver, StructuralVariant, Variant, VariantCollection
@@ -81,6 +80,7 @@ from .variant_nomination import (
     load_sv_source_records as load_sv_source_records,
     nominate_sv_inputs,
 )
+from .worker_budget import run_adaptive_pool_tasks, worker_budget_decision
 
 logger = get_logger(__name__)
 
@@ -1375,13 +1375,20 @@ def iter_nomination_reconstructions(
                 error,
             )
         else:
+            from .main import adaptive_worker_budget
+
             dispatched = sorted(
                 shared_tasks,
                 key=lambda item: sv_nomination_priority_key(item[0], item[1]),
             )
-            futures = [executor.submit(executor_task_fn, task) for task in dispatched]
-            for fut in futures:
-                slot, variant, read_evidence, protein_sequences, sv_rna_summary, reused_local = fut.result()
+            completed = run_adaptive_pool_tasks(
+                executor,
+                executor_task_fn,
+                dispatched,
+                max_workers=max(1, num_workers),
+                budget_fn=adaptive_worker_budget,
+            )
+            for slot, variant, read_evidence, protein_sequences, sv_rna_summary, reused_local in completed:
                 nomination = unique_nominations[slot]
                 rebind_unpickled_genome((variant, protein_sequences, sv_rna_summary), genome)
                 if variant == nomination.variant:
@@ -1400,17 +1407,18 @@ def iter_nomination_reconstructions(
         else (resolve_worker_alignment_spec(alignment_file) if num_workers > 1 else None)
     )
     if num_workers > 1 and len(unique_nominations) > 1 and worker_spec is not None:
-        from .main import linux_worker_budget
+        from .main import adaptive_worker_budget
         from .sample_manifest import SampleGroup
 
         requested = min(num_workers, len(unique_nominations))
-        workers = linux_worker_budget(requested) if sys.platform == "linux" else requested
+        workers = adaptive_worker_budget(requested)
         if workers < requested:
+            detail = worker_budget_decision(requested).describe_reduction()
             logger.warning(
-                "Reducing SV RNA workers from %d to %d for available Linux memory "
-                "(estimated 4 GiB per worker plus 1 GiB for the parent).",
+                "Reducing SV RNA workers from %d to %d due to system strain (%s).",
                 requested,
                 workers,
+                detail,
             )
         if workers > 1:
             effective_ref = reference_filename
@@ -1466,11 +1474,13 @@ def iter_nomination_reconstructions(
                     initializer=init_sv_nomination_worker,
                     initargs=(worker_config,),
                 ) as pool:
-                    futures = [
-                        pool.submit(reconstruct_sv_nomination_in_worker, task)
-                        for task in dispatched
-                    ]
-                    completed = [fut.result() for fut in futures]
+                    completed = run_adaptive_pool_tasks(
+                        pool,
+                        reconstruct_sv_nomination_in_worker,
+                        dispatched,
+                        max_workers=workers,
+                        budget_fn=adaptive_worker_budget,
+                    )
                 for (
                     slot,
                     variant,

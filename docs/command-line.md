@@ -101,8 +101,10 @@ isovar evidence-report --vcf somatic-variants.vcf.gz --bam tumor-rna.bam \
     --sample-id tumor-1 --output evidence.pdf
 ```
 
-Use `--nc-orf-catalog` to add reference ncORF coding-block candidates and
-`--self-fasta` to rank mutation-overlapping 9-mers absent from a reference
+Use `--nc-orf-catalog` to configure reference ncORF coding-block candidates
+(default `bundled`, matching the shared `isovar run` convention; pass `none`,
+`false`, `off`, or `disabled` to disable, or pass a catalog JSON/JSON.gz path)
+and `--self-fasta` to rank mutation-overlapping 9-mers absent from a reference
 protein FASTA. The ncORF catalogue is checked against the variant reference;
 the supplied FASTA path and SHA-256 are recorded so its reference identity can
 be reviewed. The
@@ -177,8 +179,12 @@ Resolve omitted settings from the mapping after applying user overrides.
 Use `isovar.cli.sv_kwargs_from_args` to forward search limits and
 `isovar.cli.nc_orf_catalog_from_args` to resolve the RNA catalog.
 
-`isovar run` uses `isovar.DEFAULT_NC_ORF_CATALOG` when omitted. Pass
-`--nc-orf-catalog none` to disable the catalog or supply a JSON path.
+`isovar run` and `isovar evidence-report` both default `--nc-orf-catalog` to
+`isovar.DEFAULT_NC_ORF_CATALOG` (`bundled`) for RNA-side ncORF coding-block
+assessment. Pass `--nc-orf-catalog none` (or `false`, `off`, `disabled`) to
+disable it, or supply a catalog JSON/JSON.gz path. DNA-side Varcode annotation
+(`--extra-orfs`) remains separate and opt-in so standard reference coding
+predictions stay unchanged unless requested.
 The evidence report, protein hypotheses and patient background pairs
 commands explicitly retain all proteins by default for inspection.
 

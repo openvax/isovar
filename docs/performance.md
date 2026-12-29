@@ -25,6 +25,12 @@ When `num_workers > 1`:
 - If inputs are not picklable (for example, an in-memory mock alignment handle
   or a custom `lambda` `read_filter`), `run_isovar` logs a warning and falls
   back cleanly to `num_workers=1`.
+- Both `run_isovar` and standalone SV worker pools bound initial pool size and
+  active in-flight concurrency through `isovar.adaptive_worker_budget` on both
+  macOS and Linux, automatically scaling down when available memory (including
+  Linux cgroup v2 limits), OS memory pressure (`kern.memorystatus_vm_pressure_level`
+  on macOS or Linux memory PSI), swap saturation, or 1-minute CPU load average
+  indicate host strain.
 
 ## High-depth repeated-work optimizations
 

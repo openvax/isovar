@@ -387,7 +387,7 @@ def test_default_auto_soft_clips_enables_inpool_and_windowed_germline_collection
 
     # 2. num_workers=2 uses the in-pool parallel germline path (discover_covered_germline_variants) under screened.
     monkeypatch.setattr(ReadCollector, "read_evidence_generator", orig_gen)
-    monkeypatch.setattr(main_mod, "linux_worker_budget", lambda n: n)
+    monkeypatch.setattr(main_mod, "adaptive_worker_budget", lambda n: n)
     discover_calls = []
     orig_discover = main_mod.discover_covered_germline_variants
 
