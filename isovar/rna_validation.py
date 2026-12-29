@@ -134,42 +134,60 @@ def validate_translation(
         raise ValueError("A protein candidate needs nucleotide/protein sequences and stop status")
     if require_atg and not sequence.startswith("ATG"):
         raise ValueError("Exploratory SV ORFs must retain their ATG start")
+    if start and start_codon is not None:
+        if len(sequence) < 3 or sequence[:3].upper() != start_codon.upper():
+            raise ValueError("RNA coding sequence does not begin with declared start_codon")
+
+    expected_length = 3 * (len(protein) + int(stop))
+
     if recoded or (start and start_codon and start_codon not in ("ATG", "TTG", "CTG")):
         from orfdata import ReferenceContext, TranscriptORF
         from orfdata.rna import SourceRNA
 
         ctx = ReferenceContext(10239, "viruses", "observed", "isovar", "1")
         rna = SourceRNA("validate-coding", sequence, ctx, "validation")
-        checked = TranscriptORF.at(
-            rna,
-            0,
-            orf_id="validate-coding",
-            source="validation",
-            start_codon=start_codon if start else None,
-            recoded=dict(recoded) if recoded else None,
-            translation_table=table,
-            start_complete=start,
-        )
+        try:
+            checked = TranscriptORF.at(
+                rna,
+                0,
+                orf_id="validate-coding",
+                source="validation",
+                start_codon=start_codon if start else None,
+                recoded=dict(recoded) if recoded else None,
+                translation_table=table,
+                start_complete=start,
+            )
+        except KeyError as error:
+            raise ValueError(f"Invalid nucleotide codon in RNA coding sequence: {error}") from error
+        if allow_truncated:
+            if checked.protein_sequence[: len(protein)] != protein or (
+                stop and not (checked.stop_complete and checked.protein_sequence == protein)
+            ):
+                raise ValueError("RNA coding sequence and protein translation disagree")
+            return
         if checked.protein_sequence != protein or checked.stop_complete != stop:
             raise ValueError("RNA coding sequence and protein translation disagree")
-        if not allow_trailing_partial_codon and len(checked.coding_sequence) != 3 * (
-            len(protein) + int(stop)
-        ):
+        if allow_trailing_partial_codon and not stop:
+            if len(sequence) not in (expected_length, expected_length + 1, expected_length + 2):
+                raise ValueError("RNA coding interval and protein length disagree")
+        elif len(sequence) != expected_length or len(checked.coding_sequence) != expected_length:
             raise ValueError("RNA coding interval and protein length disagree")
         return
     if allow_truncated:
-        amino, observed_stop = translate_cdna_with_initiator(
-            sequence,
-            translation_table=table,
-            starts_at_reference_start=start,
-        )
+        try:
+            amino, observed_stop = translate_cdna_with_initiator(
+                sequence,
+                translation_table=table,
+                starts_at_reference_start=start,
+            )
+        except KeyError as error:
+            raise ValueError(f"Invalid nucleotide codon in RNA coding sequence: {error}") from error
         if amino[: len(protein)] != protein or (
             stop and not (observed_stop and amino == protein)
         ):
             raise ValueError("RNA coding sequence and protein translation disagree")
         return
 
-    expected_length = 3 * (len(protein) + int(stop))
     if allow_trailing_partial_codon and not stop:
         if len(sequence) not in (expected_length, expected_length + 1, expected_length + 2):
             raise ValueError("RNA coding interval and protein length disagree")
@@ -179,11 +197,14 @@ def validate_translation(
             raise ValueError("RNA coding interval and protein length disagree")
         coding = sequence
 
-    amino, observed_stop = translate_cdna_with_initiator(
-        coding,
-        translation_table=table,
-        starts_at_reference_start=start,
-    )
+    try:
+        amino, observed_stop = translate_cdna_with_initiator(
+            coding,
+            translation_table=table,
+            starts_at_reference_start=start,
+        )
+    except KeyError as error:
+        raise ValueError(f"Invalid nucleotide codon in RNA coding sequence: {error}") from error
     if amino != protein or observed_stop != stop:
         raise ValueError("RNA coding sequence and protein translation disagree")
 

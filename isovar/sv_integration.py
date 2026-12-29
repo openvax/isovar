@@ -21,15 +21,19 @@ from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack
 from copy import deepcopy
 import multiprocessing
-import os
 import pickle
 import sys
 from typing import Any
 
 from pysam import AlignmentFile
-from varcode import ContigResolver
+from varcode import ContigResolver, StructuralVariant, Variant, VariantCollection
 
-from .alignment_open import open_alignment_file, resolve_cram_reference
+from .alignment_open import (
+    open_worker_alignment,
+    resolve_cram_reference,
+    resolve_worker_alignment_spec,
+)
+from .dna_annotation import DNAAnnotationOptions
 
 from .allele_read import AlleleRead
 from .contig_resolution import resolve_reference_contig
@@ -193,10 +197,24 @@ def top_sv_effect(
     dna_annotation_options=None,
 ):
     """Select the highest-priority Varcode effect for an SV or bounded literal fallback."""
+    opts = (
+        DNAAnnotationOptions.coerce(dna_annotation_options)
+        if dna_annotation_options is not None
+        else None
+    )
+    raise_on_error = opts.raise_on_error if opts is not None else None
+    has_custom_opts = opts is not None and (
+        opts.extra_orfs is not None
+        or opts.annotator is not None
+        or opts.raise_on_error is not None
+    )
     effect = None
     try:
         if precomputed_effects is not None:
             effects = precomputed_effects.effects_for_variant(variant)
+        elif has_custom_opts and isinstance(variant, (Variant, StructuralVariant)):
+            assert opts is not None
+            effects = VariantCollection([variant]).effects(**opts.to_effect_kwargs())
         else:
             effects = variant.effects()
         if transcript_id_whitelist is not None:
@@ -208,17 +226,19 @@ def top_sv_effect(
         if len(effects) > 0:
             effect = effects.top_priority_effect()
     except Exception:
+        if raise_on_error is True:
+            raise
         effect = None
     if literal_fallback is not None and (
         effect is None or getattr(effect, "mutant_protein_sequence", None) is None
     ):
         try:
             literal_kwargs = {}
-            if dna_annotation_options is not None:
+            if opts is not None:
                 literal_kwargs = {
-                    "extra_orfs": dna_annotation_options.extra_orfs,
-                    "annotator": dna_annotation_options.annotator,
-                    "raise_on_error": dna_annotation_options.raise_on_error,
+                    "extra_orfs": opts.extra_orfs,
+                    "annotator": opts.annotator,
+                    "raise_on_error": opts.raise_on_error,
                 }
             literal_effect = top_varcode_effect(
                 variant=literal_fallback,
@@ -229,7 +249,8 @@ def top_sv_effect(
             if literal_effect is not None:
                 return literal_effect
         except Exception:
-            pass
+            if raise_on_error is True:
+                raise
     return effect
 
 
@@ -266,12 +287,15 @@ def annotated_sv_translations(
             for fe in (tr.get("frame_evidence") or ())
             if fe.get("departure") is not None and fe.get("departure_relation") in admitted_relations
         ]
-        mut_start = max(0, (min(departures) - t_start) // 3) if departures else 0
-        mut_start = min(mut_start, max(0, len(aa) - 1))
+        # Never clamp an immediate junction stop backwards onto the final
+        # wild-type amino acid (#1062).
+        raw_mut_start = max(0, (min(departures) - t_start) // 3) if departures else 0
+        mut_start = min(raw_mut_start, len(aa))
+        contains_mutation = mut_start < len(aa)
         transcripts = resolve_transcripts(tr.get("transcript_ids"), genome)
         yield SVTranslation(
             amino_acids=aa,
-            contains_mutation=True,
+            contains_mutation=contains_mutation,
             mutation_start_idx=mut_start,
             mutation_end_idx=len(aa),
             ends_with_stop_codon=bool(tr.get("ends_with_stop_codon", False)),
@@ -858,49 +882,7 @@ def reconstruct_nomination(
     return variant, read_evidence, protein_sequences, sv_rna_summary
 
 
-def reconstruct_sv_protein_sequences(
-    record: SVSourceRecord,
-    alignment_file,
-    *,
-    genome,
-    resolver: ContigResolver,
-    read_collector,
-    protein_sequence_creator,
-    vcf_info=None,
-    **kwargs,
-):
-    """Run ``reconstruct_sv_rna`` for one ``SVSourceRecord`` and assemble ``ProteinSequence`` objects."""
-    nomination = VariantNomination.from_source_record(record, vcf_info=vcf_info)
-    return reconstruct_nomination(
-        nomination,
-        alignment_file,
-        genome=genome,
-        resolver=resolver,
-        read_collector=read_collector,
-        protein_sequence_creator=protein_sequence_creator,
-        **kwargs,
-    )
-
-
 _SV_WORKER_STATE: dict[str, Any] = {}
-
-
-def resolve_sv_worker_alignment_spec(alignment_file):
-    """Return a picklable path or ``SampleGroup`` for SV worker processes, or ``None``."""
-    from .sample_manifest import SampleGroup
-
-    if isinstance(alignment_file, (str, os.PathLike)):
-        return os.fspath(alignment_file)
-    if isinstance(alignment_file, SampleGroup):
-        if all(lib.path is not None for lib in alignment_file.libraries):
-            return alignment_file
-        return None
-    raw_name = getattr(alignment_file, "filename", None)
-    if isinstance(raw_name, bytes):
-        raw_name = raw_name.decode("utf-8", errors="replace")
-    if isinstance(raw_name, str) and raw_name and os.path.isfile(raw_name):
-        return raw_name
-    return None
 
 
 def sv_nomination_priority_key(index: int, nomination: VariantNomination) -> tuple[int, int, int, int, int]:
@@ -933,8 +915,6 @@ def close_sv_nomination_worker() -> None:
 
 def init_sv_nomination_worker(config) -> None:
     """Initialize persistent BAM/CRAM handle and contig resolver once per SV worker (#972)."""
-    from .sample_manifest import SampleGroup
-
     close_sv_nomination_worker()
     (
         alignment_spec,
@@ -949,20 +929,13 @@ def init_sv_nomination_worker(config) -> None:
     ) = config
 
     stack = ExitStack()
-    if isinstance(alignment_spec, SampleGroup):
-        open_kwargs: dict[str, Any] = {"decompression_threads": 1}
-        if reference_filename is not None:
-            open_kwargs["reference_filename"] = reference_filename
-        aln = stack.enter_context(alignment_spec.open_alignments(**open_kwargs))
-    else:
-        aln = stack.enter_context(
-            open_alignment_file(
-                alignment_spec,
-                threads=1,
-                reference_filename=reference_filename,
-                alignment_file_cls=AlignmentFile,
-            )
-        )
+    aln = open_worker_alignment(
+        alignment_spec,
+        stack=stack,
+        reference_filename=reference_filename,
+        threads=1,
+        alignment_file_cls=AlignmentFile,
+    )
     resolver = ContigResolver(genome.contigs(), reference_name=genome.reference_name)
     _SV_WORKER_STATE.update(
         stack=stack,
@@ -1426,7 +1399,7 @@ def iter_nomination_reconstructions(
     worker_spec = (
         alignment_spec
         if alignment_spec is not None
-        else (resolve_sv_worker_alignment_spec(alignment_file) if num_workers > 1 else None)
+        else (resolve_worker_alignment_spec(alignment_file) if num_workers > 1 else None)
     )
     if num_workers > 1 and len(unique_nominations) > 1 and worker_spec is not None:
         from .main import linux_worker_budget
@@ -1592,19 +1565,19 @@ def run_nomination_junctions(
         literal_fallback = None
         if sv_rna_summary.get("resolution_mode") == "literal_alt_assembly":
             literal_fallback = protein_sequences[0].translations[0].reference_context.variant
+        result_variant = (
+            nomination.variant
+            if nomination.from_literal
+            else variant
+        )
         predicted_effect = top_sv_effect(
-            variant,
+            result_variant,
             transcript_id_whitelist=transcript_id_whitelist,
             literal_fallback=literal_fallback,
             precomputed_effects=precomputed_effects,
             dna_annotation_options=dna_annotation_options,
         )
         summary_with_thresholds = dict(sv_rna_summary, junction_thresholds=junction_thresholds)
-        result_variant = (
-            nomination.variant
-            if nomination.from_literal
-            else variant
-        )
         retained_effects = None
         if retain_varcode_effects and precomputed_effects is not None:
             retained_effects = precomputed_effects.effects_for_variant(result_variant)

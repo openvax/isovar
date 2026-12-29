@@ -62,6 +62,10 @@ def run(args=None, prog=None):
         identities = [(r["feature"]["path_id"], r["feature"]["identifier"]) for r in records]
         if len(identities) != len(set(identities)):
             raise ValueError("Duplicate path/feature identity in request")
-        publish_json(output, dict(schema="isovar.rna_feature_measurements.v1", measurements=records))
+        publish_json(
+            output,
+            dict(schema="isovar.rna_feature_measurements.v1", measurements=records),
+            force=options.force,
+        )
     except (OSError, ValueError, TypeError, KeyError) as error:
         input_error(parser, error)

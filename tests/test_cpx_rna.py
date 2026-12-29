@@ -525,3 +525,45 @@ def test_selected_fasta_records_keeps_cdna_and_protein_caches_separate(tmp_path,
     assert rec_p3["ENSP1.1"] == "MKP"
     assert opens.count(str(cdna_fa)) == 1
     assert opens.count(str(prot_fa)) == 2
+
+
+def test_compare_cpx_paths_missing_strand_unassessed_and_fasta_cache_rotates_1062(tmp_path, monkeypatch):
+    """#1062: compare_cpx_paths marks paths on strands without models 'unassessed'; selected_fasta_records rotates full cache."""
+    from isovar import cpx_rna
+
+    # 1. Path on '-' strand when transcripts dict only contains '+' models -> 'unassessed' (no KeyError or false no_sequence_match).
+    path = {
+        "sequence": "ATGAAACCC",
+        "blocks": [[0, 9, "1", 100, 109, "-"]],
+        "spanning_fragments": 3,
+        "transcript_ids": [],
+    }
+    timed_out = cpx_rna.compare_cpx_paths([path], {"+": {}}, "1", SVSearchBudget(100))
+    assert timed_out is False
+    assert path["reference_status"] == "unassessed"
+    assert path["protein_status"] == "unassessed"
+
+    # 2. When merged cache exceeds MAX_PREFETCH_IDS, selected_fasta_records rotates in the newer working set instead of freezing.
+    fa = tmp_path / "rotate.fa"
+    fa.write_text(">ENST1.1\nATGAAA\n>ENST2.1\nATGCCC\n>ENST3.1\nATGGGG\n", encoding="utf-8")
+    opens = []
+    orig_fastx = pysam.FastxFile
+
+    def counting_fastx(p, *args, **kwargs):
+        opens.append(str(p))
+        return orig_fastx(p, *args, **kwargs)
+
+    cpx_rna.recent_fasta.clear()
+    monkeypatch.setattr(cpx_rna, "MAX_PREFETCH_IDS", 2)
+    monkeypatch.setattr(pysam, "FastxFile", counting_fastx)
+    budget = SVSearchBudget(100)
+
+    cpx_rna.selected_fasta_records([str(fa)], ["ENST1", "ENST2"], budget)
+    assert len(opens) == 1
+    # Requesting ENST3 exceeds cap 2 -> rotates cache to {ENST3}.
+    cpx_rna.selected_fasta_records([str(fa)], ["ENST3"], budget)
+    assert len(opens) == 2
+    # Subsequent lookup for ENST3 hits the rotated cache without another FASTA scan!
+    recs, _ = cpx_rna.selected_fasta_records([str(fa)], ["ENST3"], budget)
+    assert recs["ENST3.1"] == "ATGGGG"
+    assert len(opens) == 2

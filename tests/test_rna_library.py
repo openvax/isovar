@@ -268,3 +268,58 @@ def test_templates_and_segments_stream_in_monotonic_offset_order(tmp_path, monke
         assert by_seg[('a', 'm_frag', 64)][0].reference_start == 200
         assert by_seg[('a', 'a_frag', 128)][0].reference_start == 500
         assert read_offsets == sorted(read_offsets)
+
+
+def test_index_records_skips_hashing_unique_paired_end_mates_1062(tmp_path):
+    """#1062: Unique R1/R2 paired mates are not re-read/hashed; duplicate (rg, name, segment) still deduplicated."""
+    import sqlite3
+
+    r1 = record('pair1', '1', 100, '20M', 'A' * 20, flag=65)
+    r2 = record('pair1', '1', 200, '20M', 'C' * 20, flag=129)
+    dup_r1 = record('dup_pair', '1', 300, '20M', 'G' * 20, flag=65)
+    bam = write_bam(tmp_path / 'paired.bam', [r1, r2, dup_r1, dup_r1])
+    prepared = prepare_rna_library(bam, tmp_path / 'indexes')
+    assert prepared.statistics['records_scanned'] == 4
+    assert prepared.statistics['unique_records'] == 3
+    con = sqlite3.connect(prepared.directory / 'records.sqlite')
+    try:
+        pair1_rids = [row[0] for row in con.execute("SELECT rid FROM records WHERE name='pair1'")]
+        dup_rids = [row[0] for row in con.execute("SELECT rid FROM records WHERE name='dup_pair'")]
+    finally:
+        con.close()
+    assert pair1_rids == [None, None]
+    assert all(rid is not None for rid in dup_rids)
+
+
+def test_prepare_rna_library_verifies_cached_cram_source_bam_1062(tmp_path):
+    """#1062: Materialized CRAM source.bam digest is recorded in receipt.json and validated on reuse/open."""
+    fa = tmp_path / 'ref.fa'
+    fa.write_text('>1\n' + ('A' * 500) + '\n>2\n' + ('C' * 500) + '\n')
+    pysam.faidx(str(fa))
+    header = pysam.AlignmentHeader.from_dict({'SQ': [{'SN': '1', 'LN': 500}, {'SN': '2', 'LN': 500}]})
+    cram_path = tmp_path / 'reads.cram'
+    with pysam.AlignmentFile(str(cram_path), 'wc', header=header, reference_filename=str(fa)) as out:
+        seg = pysam.AlignedSegment(header)
+        seg.query_name = 'r1'
+        seg.flag = 0
+        seg.reference_id = 0
+        seg.reference_start = 10
+        seg.mapping_quality = 60
+        seg.cigarstring = '20M'
+        seg.query_sequence = 'A' * 20
+        seg.query_qualities = pysam.qualitystring_to_array('I' * 20)
+        out.write(seg)
+
+    cache = tmp_path / 'cache'
+    prepared = prepare_rna_library(cram_path, cache, reference_filename=fa)
+    assert prepared.indexed_source == prepared.directory / 'source.bam'
+    receipt = json.loads((prepared.directory / 'receipt.json').read_text())
+    assert 'materialized_bam_sha256' in receipt
+
+    # Mutating cached source.bam fails both live RnaLibraryIndex.validate() and subsequent prepare_rna_library().
+    with pytest.raises(ValueError, match='changed during use'), prepared.open() as index:
+        with prepared.indexed_source.open('ab') as handle:
+            handle.write(b'corrupt')
+        index.validate()
+    with pytest.raises(ValueError, match='source BAM'):
+        prepare_rna_library(cram_path, cache, reference_filename=fa)

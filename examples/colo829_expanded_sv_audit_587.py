@@ -129,7 +129,7 @@ def _build_sources(repo_root: Path, gigadb_dir: Path, zenodo_dir: Path) -> list[
             normal_id="COLO829BL",
             source_url="https://zenodo.org/records/13917379",
             license="CC-BY-4.0",
-            profile="colo829_paulin_paz_v2",
+            profile="embedded_bnd_end",
             is_baseline=True,
         ),
     ]

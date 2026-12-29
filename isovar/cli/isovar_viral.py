@@ -111,7 +111,7 @@ def run(args=None, prog=None):
                 library_counts=lib_counts)
         result["input"]["sha256"] = digest(bam_path)
         output.mkdir(parents=True, exist_ok=options.force)
-        publish_json(output / "viral.json", result)
+        publish_json(output / "viral.json", result, force=options.force)
         write_viral_fasta(result, output / "sequences.fa")
         write_viral_proteins(result, output / "proteins.fa", min_amino_acids=options.min_protein_length)
         num_sequences = len(result["sequences"])

@@ -180,9 +180,14 @@ def annotate_orf_start(sequence, positions, start, references):
         The optional mammalian reporter prediction in initiation_efficiency
         is independent of the annotation tier and does not change it.
     """
-    if (len(sequence) != len(positions) or isinstance(start, bool) or not isinstance(start, int)
-            or not 0 <= start <= len(sequence) - 3 or sequence[start:start + 3] != "ATG"):
-        raise ValueError("ORF start requires an ATG offset and one placement per sequence base")
+    if (not isinstance(sequence, str) or len(sequence) != len(positions)
+            or isinstance(start, bool) or not isinstance(start, int)
+            or not 0 <= start <= len(sequence) - 3
+            or set(sequence) - set("ACGT")
+            or sequence[start:start + 3] != "ATG"):
+        raise ValueError(
+            "ORF start requires an uppercase ACGT sequence, an ATG offset, and one placement per base"
+        )
     codon_positions = positions[start:start + 3]
     placed = [p for p in codon_positions if p is not None]
     assessments, comparisons = [], []

@@ -349,21 +349,22 @@ def run_normal_evidence_manifest(
     fields. Original nominations are retained beside their new normal evidence;
     completed cohort receipts and input callsets are never rewritten.
     """
-    manifest_path, output_path = Path(manifest_path).resolve(), Path(output_path).resolve()
+    manifest_path = Path(manifest_path).expanduser().resolve()
+    output_path = Path(output_path).expanduser().resolve()
     manifest = read_json(manifest_path)
     if manifest.get("schema") != "isovar.normal_manifest.v1":
         raise ValueError(f"Unsupported normal evidence manifest schema {manifest.get('schema')!r}; "
                          "expected 'isovar.normal_manifest.v1' (the input of `isovar normal-evidence`, "
                          "not its receipt or an inventory)")
     root = manifest_path.parent
-    nomination_file = (root / manifest["variants"]["path"]).resolve()
+    nomination_file = (root / Path(manifest["variants"]["path"]).expanduser()).resolve()
     if file_sha256(nomination_file) != manifest["variants"]["sha256"]:
         raise ValueError("Normal assessment nomination digest mismatch")
     sources = []
     inputs = {manifest_path, nomination_file}
     additional_regions = []
     if descriptor := manifest.get("additional_background_regions"):
-        region_file = (root / descriptor["path"]).resolve()
+        region_file = (root / Path(descriptor["path"]).expanduser()).resolve()
         if file_sha256(region_file) != descriptor["sha256"]:
             raise ValueError("Normal background-region digest mismatch")
         inputs.add(region_file)
@@ -376,7 +377,7 @@ def run_normal_evidence_manifest(
             descriptor["acquired_regions"] = tuple(tuple(region) for region in descriptor["acquired_regions"])
         for field_name in ("path", "index_path"):
             if descriptor.get(field_name):
-                path = (root / descriptor[field_name]).resolve()
+                path = (root / Path(descriptor[field_name]).expanduser()).resolve()
                 inputs.add(path)
                 descriptor[field_name] = str(path)
         sources.append(NormalSource(**descriptor))

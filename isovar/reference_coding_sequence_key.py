@@ -163,20 +163,6 @@ class ReferenceCodingSequenceKey(ReferenceSequenceKey):
             translation_table=codon_table_for_transcript(transcript).ncbi_id), None
 
     @classmethod
-    def from_variant_and_transcript_and_sequence_key(
-            cls, variant, transcript, sequence_key):
-        """
-        Assuming that the transcript has a coding sequence, take a
-        ReferenceSequenceKey (region of the transcript around the variant) and
-        return a ReferenceCodingSequenceKey (or None).
-        """
-        key, _ = cls.from_variant_and_transcript_and_sequence_key_with_reason(
-            variant=variant,
-            transcript=transcript,
-            sequence_key=sequence_key)
-        return key
-
-    @classmethod
     def from_variant_and_transcript_with_reason(
             cls,
             variant,

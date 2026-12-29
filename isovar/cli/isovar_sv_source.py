@@ -16,8 +16,9 @@ def make_parser(prog: str = 'isovar sv-source'):
     parser.add_argument('--reference-name', required=True,
                         help='Assembly the VCF coordinates refer to, such as GRCh38')
     parser.add_argument('--profile', choices=SV_SOURCE_PROFILE_NAMES, default='standard',
-                        help='Interpretation profile; named profiles require their pinned original '
-                             '(default: %(default)s)')
+                        help='Format interpretation profile: "standard" for strict VCF 4.5 parsing, '
+                             'or "embedded_bnd_end" for symbolic <BND> rows encoding a literal breakend '
+                             'in INFO/END (default: %(default)s)')
     add_output_file_arg(
         parser,
         required=True,

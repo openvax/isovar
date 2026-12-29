@@ -38,7 +38,7 @@ from typing import Any
 import pandas as pd
 from pysam import AlignmentFile
 
-from .contig_resolution import canonical_reference_name
+from .contig_resolution import canonical_reference_name, reference_contig_key
 from .default_parameters import NUM_RNA_DECOMPRESSION_THREADS
 
 
@@ -98,8 +98,17 @@ def _default_labels_from_inputs(inputs: Sequence[Any], prefix: str) -> list[str]
     return [f"{name}_{idx}" for idx, name in enumerate(raw_names, 1)]
 
 
-def _header_contig_maps(alignment_file: Any) -> tuple[dict[str, int], dict[str, int]]:
-    """Return ``(exact_lengths, canonical_lengths)`` from a BAM/CRAM header."""
+def _header_contig_maps(
+    alignment_file: Any,
+    *,
+    reference_name: str | None = None,
+) -> tuple[dict[str, int], dict[str, int]]:
+    """Return ``(exact_lengths, canonical_lengths)`` from a BAM/CRAM header.
+
+    Uses :func:`isovar.contig_resolution.reference_contig_key` so GRCh37/hg19
+    keeps ``chrM`` (NC_001807, 16,571 bp) separate from ``MT`` (rCRS, 16,569 bp)
+    instead of falsely collapsing them into one canonical contig (#1062).
+    """
     references = getattr(alignment_file, "references", None)
     lengths = getattr(alignment_file, "lengths", None)
     if references is None or lengths is None:
@@ -110,13 +119,7 @@ def _header_contig_maps(alignment_file: Any) -> tuple[dict[str, int], dict[str, 
         cname = str(name)
         clen = int(length)
         exact[cname] = clen
-        lower = cname.lower()
-        if lower in ("mt", "chrm", "m"):
-            canon = "MT"
-        elif lower.startswith("chr") and len(cname) > 3:
-            canon = cname[3:]
-        else:
-            canon = cname
+        canon = reference_contig_key(cname, reference_name=reference_name)
         existing = canonical.get(canon)
         if existing is not None and existing != clen:
             raise ValueError(
@@ -287,6 +290,7 @@ def validate_compatible_references(
     if len(libraries) <= 1:
         return
 
+    shared_declared_ref: str | None = None
     if declared_references:
         normalized_declared: dict[str, str] = {}
         raw_declared: dict[str, str] = {}
@@ -303,9 +307,11 @@ def validate_compatible_references(
             raise ValueError(
                 f"Cannot pool libraries with incompatible declared references: {details}"
             )
+        if normalized_declared:
+            shared_declared_ref = next(iter(normalized_declared.values()))
 
     maps = [
-        (lib_id, *_header_contig_maps(bam))
+        (lib_id, *_header_contig_maps(bam, reference_name=shared_declared_ref))
         for lib_id, bam in libraries
     ]
     non_empty = [(lib_id, exact, canon) for lib_id, exact, canon in maps if exact]
@@ -1015,14 +1021,14 @@ def normalize_manifest_row(
         path_text = _clean_label(raw_path, "path")
     except ValueError as error:
         raise ValueError(f"{context}: {error}") from error
-    candidate = Path(path_text)
+    candidate = Path(path_text).expanduser()
     resolved_path = candidate if candidate.is_absolute() else (base_dir / candidate).resolve()
     explicit_lib = optional_text(library_id, "library_id")
     ref_name = optional_text(reference_name, "reference")
     sample_ref = optional_text(sample_reference_name, "reference")
     ref_fasta_text = optional_text(reference_filename, "reference_filename")
     if ref_fasta_text is not None:
-        ref_candidate = Path(ref_fasta_text)
+        ref_candidate = Path(ref_fasta_text).expanduser()
         resolved_ref_fasta: Path | None = (
             ref_candidate if ref_candidate.is_absolute() else (base_dir / ref_candidate).resolve()
         )

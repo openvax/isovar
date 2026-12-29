@@ -68,9 +68,6 @@ def eligibility_policy(collector: ReadCollector, read_filter_identity: str | Non
                 read_filter_identity=read_filter_identity)
 
 
-_eligibility_policy = eligibility_policy
-
-
 def _uses_custom_eligibility(collector: ReadCollector) -> bool:
     return (collector.read_filter is not None or
             getattr(collector.alignment_filter_reason, "__func__", None) is not ReadCollector.alignment_filter_reason)
@@ -116,14 +113,25 @@ def _index_records(source: Path, db: sqlite3.Connection, collector: ReadCollecto
             if scanned % 100000 == 0:
                 db.commit()
     db.execute("CREATE INDEX record_templates ON records (rg, name)")
-    db.execute("CREATE TEMP TABLE repeated (rg TEXT, name TEXT, PRIMARY KEY (rg, name)) WITHOUT ROWID")
-    db.execute("INSERT INTO repeated SELECT rg, name FROM records GROUP BY rg, name HAVING count(*) > 1")
+    # Exact SAM duplicate rows must share (rg, name, segment); grouping by
+    # (rg, name, segment) skips re-reading and hashing ordinary paired-end mates (#1062).
+    db.execute(
+        "CREATE TEMP TABLE repeated (rg TEXT, name TEXT, segment INTEGER, "
+        "PRIMARY KEY (rg, name, segment)) WITHOUT ROWID"
+    )
+    db.execute(
+        "INSERT INTO repeated SELECT rg, name, segment FROM records "
+        "GROUP BY rg, name, segment HAVING count(*) > 1"
+    )
     db.execute("CREATE TEMP TABLE payloads (rid BLOB PRIMARY KEY, offset INTEGER UNIQUE)")
     duplicates = 0
+    hashed_updates = 0
     with ExitStack() as stack:
         reader = stack.enter_context(pysam.AlignmentFile(source, "rb"))
         previous = None
-        for offset, in db.execute("SELECT r.offset FROM records r JOIN repeated USING (rg, name) ORDER BY r.offset"):
+        for offset, in db.execute(
+            "SELECT r.offset FROM records r JOIN repeated USING (rg, name, segment) ORDER BY r.offset"
+        ):
             sam = _read_at(reader, offset).to_string()
             rid = sha256(sam.encode()).digest()
             inserted = db.execute("INSERT OR IGNORE INTO payloads VALUES (?, ?)", (rid, offset)).rowcount
@@ -136,6 +144,9 @@ def _index_records(source: Path, db: sqlite3.Connection, collector: ReadCollecto
                     raise ValueError("Conflicting original SAM payloads share a record digest")
                 duplicates += 1
             db.execute("UPDATE records SET rid=?, duplicate_of=? WHERE offset=?", (rid, original, offset))
+            hashed_updates += 1
+            if hashed_updates % 100000 == 0:
+                db.commit()
     db.execute("CREATE TABLE templates (rg TEXT, name TEXT, first_offset INTEGER, eligible_segments INTEGER, "
                "PRIMARY KEY (rg, name)) WITHOUT ROWID")
     db.execute("INSERT INTO templates SELECT rg, name, min(offset), "
@@ -165,6 +176,7 @@ class PreparedRnaLibrary:
     source_state: tuple[int, int, int, int, int]
     database_state: tuple[int, int, int, int, int]
     indexed_source: Path | None = None
+    indexed_source_state: tuple[int, int, int, int, int] | None = None
 
     @property
     def bam_source(self) -> Path:
@@ -244,6 +256,7 @@ def prepare_rna_library(
         with TemporaryDirectory(prefix=".sv-library-building-", dir=cache_dir) as temporary:
             building = Path(temporary)
             index_input = source
+            materialized_bam_sha256: str | None = None
             if is_cram_path(source) or reference_filename is not None:
                 with open_alignment_file(source, reference_filename=reference_filename) as probe:
                     if probe.is_cram:
@@ -257,6 +270,7 @@ def prepare_rna_library(
                             for read in probe.fetch(until_eof=True):
                                 output.write(read)
                         index_input = materialized
+                        materialized_bam_sha256 = file_sha256(materialized)
                     elif not probe.is_bam:
                         raise ValueError("A reusable RNA library index requires a seekable BAM or CRAM")
             database = building / "records.sqlite"
@@ -269,6 +283,8 @@ def prepare_rna_library(
             if _file_state(source) != before:
                 raise ValueError("Original RNA changed during RNA library preparation")
             receipt = dict(identity=identity, statistics=statistics, database_sha256=file_sha256(database))
+            if materialized_bam_sha256 is not None:
+                receipt["materialized_bam_sha256"] = materialized_bam_sha256
             (building / "receipt.json").write_text(canonical_json(receipt))
             try:
                 building.rename(directory)
@@ -287,10 +303,21 @@ def prepare_rna_library(
     if _file_state(source) != before:
         raise ValueError("Original RNA changed while opening its RNA library index")
     materialized_bam = directory / "source.bam"
-    indexed_source = materialized_bam if materialized_bam.is_file() else None
+    expected_bam_sha = receipt.get("materialized_bam_sha256")
+    if expected_bam_sha is not None:
+        if not materialized_bam.is_file() or file_sha256(materialized_bam) != expected_bam_sha:
+            raise ValueError("RNA library cached source BAM is missing or its digest differs")
+        indexed_source: Path | None = materialized_bam
+        indexed_source_state: tuple[int, int, int, int, int] | None = _file_state(materialized_bam)
+    elif materialized_bam.is_file():
+        raise ValueError("RNA library cache contains an unverified source.bam")
+    else:
+        indexed_source = None
+        indexed_source_state = None
     return PreparedRnaLibrary(
         source, directory, canonical_json(identity), canonical_json(receipt["statistics"]), before,
         _file_state(directory / "records.sqlite"), indexed_source=indexed_source,
+        indexed_source_state=indexed_source_state,
     )
 
 
@@ -328,15 +355,21 @@ class RnaLibraryIndex(Mapping[Segment, list[pysam.AlignedSegment]]):
     def validate_eligibility(self, collector: ReadCollector, *, read_filter_identity: str | None = None) -> None:
         """Reject changed collection policy before reusing original eligibility."""
         self.validate()
-        if _eligibility_policy(collector, read_filter_identity) != self.prepared.identity["eligibility"]:
+        if eligibility_policy(collector, read_filter_identity) != self.prepared.identity["eligibility"]:
             raise ValueError("RNA library index eligibility differs from the current read collector")
 
     def validate(self) -> None:
         """Reject closed contexts or source/cache mutation during this analysis."""
         if self._closed:
             raise ValueError("RNA library index is closed")
-        if (_file_state(self.prepared.source) != self.prepared.source_state or
-                _file_state(self.database) != self._database_state):
+        if (
+            _file_state(self.prepared.source) != self.prepared.source_state
+            or _file_state(self.database) != self._database_state
+            or (
+                self.prepared.indexed_source is not None
+                and _file_state(self.prepared.indexed_source) != self.prepared.indexed_source_state
+            )
+        ):
             raise ValueError("Original RNA or its RNA library index changed during use")
 
     def __enter__(self) -> "RnaLibraryIndex":

@@ -712,3 +712,88 @@ def test_rna_candidate_enforces_coupled_completeness_and_partial_invariants(
             bad["partial"] = part
             with pytest.raises(ValueError, match="completeness"):
                 RNACandidate.from_dict(bad)
+
+
+def test_candidate_set_merge_all_fusion_path_id_library_counts_and_validation_1062():
+    """#1062: merge_all dedups unresolved, multi-path fusions include path_id, mismatched library_counts raise, and validate_translation hardens orfdata/N checks."""
+    from isovar.rna_candidates import RNACandidateSet, candidates_from_result
+    from isovar.rna_validation import validate_translation
+    from isovar.variant_library_counts import VariantLibraryCounts
+
+    # 1. merge_all deduplicates identical unresolved entries in O(N).
+    c1 = RNACandidate("c1", "variant", "MA", "ATGGCT", ((0, 2),), False, True, "partial", True, False, RNASupport(reads=3, fragments=3))
+    c2 = RNACandidate("c2", "variant", "MK", "ATGAAA", ((0, 2),), False, True, "partial", True, False, RNASupport(reads=4, fragments=4))
+    unres = {"kind": "sv", "event_id": "e1", "reason": "zero_product"}
+    s1 = RNACandidateSet(candidates=(c1,), sample_id="S1", source="L1", unresolved=(unres,))
+    s2 = RNACandidateSet(candidates=(c2,), sample_id="S1", source="L1", unresolved=(unres,))
+    merged = RNACandidateSet.merge_all([s1, s2])
+    assert [c.candidate_id for c in merged] == ["c1", "c2"]
+    assert len(merged.unresolved) == 1
+
+    # 2. Multi-path fusion payload yields distinct candidate_ids including path_id.
+    fusion_payload = {
+        "schema": "isovar.fusion_rna.v3",
+        "event_id": "FUS1",
+        "sample_id": "S1",
+        "reference_name": "GRCh38",
+        "status": "translated",
+        "provenance": {"sample_id": "S1", "source": "L1"},
+        "evidence": {
+            "observations": [{"sample_id": "S1", "library_id": "L1", "fragment_id": "f1", "read_id": "r1", "mate_number": 1}],
+            "support": {"reads": 1, "fragments": 1},
+        },
+        "paths": [
+            {
+                "path_id": "pathA",
+                "sequence": "ATGGCTTAA",
+                "junctions": [{"query_interval": [3, 3], "direct_support": {"reads": 1, "fragments": 1}}],
+                "translations": [{
+                    "translation_start": 0, "translation_end": 9, "complete_5prime": True,
+                    "translation_observed": False, "amino_acids": "MA", "ends_with_stop_codon": True,
+                }],
+            },
+            {
+                "path_id": "pathB",
+                "sequence": "ATGAAATAA",
+                "junctions": [{"query_interval": [3, 3], "direct_support": {"reads": 1, "fragments": 1}}],
+                "translations": [{
+                    "translation_start": 0, "translation_end": 9, "complete_5prime": True,
+                    "translation_observed": False, "amino_acids": "MK", "ends_with_stop_codon": True,
+                }],
+            },
+        ],
+    }
+    fset = candidates_from_result(fusion_payload)
+    assert [c.candidate_id for c in fset] == [
+        "FUS1:pathA:translation:0",
+        "FUS1:pathB:translation:0",
+    ]
+
+    # 3. Embedded library_counts with mismatched sample_id raises ValueError instead of silent drop.
+    bad_lc_payload = dict(
+        fusion_payload,
+        library_counts=VariantLibraryCounts.from_dict(
+            {
+                "sample_id": "OTHER",
+                "source": "L1",
+                "reads": 100,
+                "fragments": 100,
+                "read_groups": [],
+                "count_policy": {},
+            }
+        ).to_dict(),
+    )
+    with pytest.raises(ValueError, match="disagrees with result sample_id"):
+        candidates_from_result(bad_lc_payload)
+
+    # 4. validate_translation checks trailing bases after stop, allow_truncated in orfdata branch, start_codon, and N->ValueError.
+    validate_translation("GTGGCCTAG", "MA", True, start=True, start_codon="GTG")
+    validate_translation("GTGGCCTTTTAG", "MA", False, start=True, start_codon="GTG", allow_truncated=True)
+    with pytest.raises(ValueError, match="length disagree"):
+        validate_translation("GTGGCCTAGAAAAAA", "MA", True, start=True, start_codon="GTG")
+    with pytest.raises(ValueError, match="start_codon"):
+        validate_translation("ATGGCCTAG", "MA", True, start=True, start_codon="GTG")
+    with pytest.raises(ValueError, match="Invalid nucleotide codon"):
+        validate_translation("ATGNAA", "MX", False, start=True)
+    with pytest.raises(ValueError, match="Ambiguous|Invalid nucleotide codon"):
+        validate_translation("GTGNAA", "MX", False, start=True, start_codon="GTG")

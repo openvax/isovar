@@ -1497,3 +1497,79 @@ def test_run_isovar_samples_shares_vcf_germline_and_dna_effects_across_samples(t
         nc_orf_catalog=False,
     )
     assert grouped["S2"][0].to_record() == direct_s2[0].to_record()
+
+
+def test_sample_manifest_grch37_mito_tilde_live_export_and_normal_auto_profile_1062(tmp_path, monkeypatch):
+    """#1062: GRCh37 chrM/MT stay distinct, ~ expands in manifests, live_export handles None limit & chr contigs, and normal_bam calibrates auto profile separately."""
+    from types import SimpleNamespace
+    from varcode import VariantCollection
+    from isovar.live_export import (
+        IsovarRunConfig,
+        _infer_retention_policy_from_results,
+        phasing_error_rates_from_metadata,
+        serialize_phasing_calibration,
+    )
+    from isovar.protein_sequence_creator import ProteinSequenceCreator
+    from isovar.read_collector import ReadCollector
+    from isovar.sample_manifest import normalize_manifest_row, validate_compatible_references
+
+    # 1. GRCh37 BAM headers declaring both chrM (16571) and MT (16569) validate cleanly without false collision.
+    b1 = SimpleNamespace(references=("1", "chrM", "MT"), lengths=(249250621, 16571, 16569))
+    b2 = SimpleNamespace(references=("chr1", "chrM", "MT"), lengths=(249250621, 16571, 16569))
+    validate_compatible_references(
+        [("lib1", b1), ("lib2", b2)],
+        declared_references={"lib1": "GRCh37", "lib2": "GRCh37"},
+    )
+
+    # 2. normalize_manifest_row expands '~' in path and reference_filename instead of joining onto base_dir.
+    row = normalize_manifest_row(
+        sample_id="S1",
+        raw_path="~/tumor.bam",
+        base_dir=tmp_path,
+        context="test",
+        reference_filename="~/ref.fa",
+    )
+    assert row.path == Path("~/tumor.bam").expanduser()
+    assert row.reference_filename == Path("~/ref.fa").expanduser()
+
+    # 3. live_export retention_policy treats max_protein_sequences_per_variant=None as retaining all proteins,
+    # and phasing_error_rates_from_metadata preserves chr-prefixed contigs via normalize_contig_names=False.
+    cfg = IsovarRunConfig(protein_sequence_creator=ProteinSequenceCreator(max_protein_sequences_per_variant=None))
+    assert cfg.retention_policy()["retains_all_protein_sequences"] is True
+    inferred = _infer_retention_policy_from_results([
+        SimpleNamespace(protein_sequence_settings=cfg.protein_sequence_creator.settings())
+    ])
+    assert inferred is not None and inferred["retains_all_protein_sequences"] is True
+
+    v_chr = Variant("chr7", 140453136, "A", "T", genome="GRCh37", normalize_contig_names=False, convert_ucsc_contig_names=False)
+    cal = serialize_phasing_calibration({v_chr: (0.01, 0.02)})
+    restored = phasing_error_rates_from_metadata(cal)
+    assert v_chr in restored
+    assert next(iter(restored)).contig == "chr7"
+
+    # 4. Matched normal BAM resolves read_end_profile='auto' against normal_alignment rather than reusing tumor profile.
+    tx, exon, seq, idx1, _idx2, somatic, _germline = _tp53_exon_fixture()
+    header = {"SQ": [{"SN": str(tx.contig), "LN": 81195210}]}
+    mut_seq = _mutate(seq, {idx1: somatic.alt})
+    tumor_bam = _write_indexed_bam(tmp_path / "tumor.bam", header, [{"qname": "t1", "seq": mut_seq, "start": exon.start - 1}])
+    normal_bam = _write_indexed_bam(tmp_path / "normal.bam", header, [{"qname": "n1", "seq": seq, "start": exon.start - 1}])
+
+    resolved_targets = []
+    orig_resolve = ReadCollector.resolve_for_alignment
+
+    def spy_resolve(self, aln, *args, **kwargs):
+        fname = getattr(aln, "filename", b"")
+        if isinstance(fname, bytes):
+            fname = fname.decode()
+        resolved_targets.append(Path(fname).name)
+        return orig_resolve(self, aln, *args, **kwargs)
+
+    monkeypatch.setattr(ReadCollector, "resolve_for_alignment", spy_resolve)
+    run_isovar(
+        VariantCollection([somatic]),
+        tumor_bam,
+        normal_bam=normal_bam,
+        read_collector=ReadCollector(read_end_profile="auto"),
+        nc_orf_catalog=False,
+    )
+    assert resolved_targets == ["tumor.bam", "normal.bam"]

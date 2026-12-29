@@ -31,7 +31,7 @@ import numpy as np
 
 from .value_object import ValueObject
 from .logging import get_logger
-from .read_identity import alignment_constraints, compatible_alignments, observation_groups
+from .read_identity import alignment_constraints, observation_groups
 
 logger = get_logger(__name__)
 _EMPTY_PLACEMENT = object()
@@ -329,20 +329,6 @@ class VariantSequence(ValueObject):
         left = self.compatible_transcript_ids
         right = other.compatible_transcript_ids
         return left is None or right is None or bool(left.intersection(right))
-
-    def can_add_reads_without_narrowing(self, reads):
-        """Whether reads support every transcript currently possible here."""
-        if not compatible_alignments(self._source_alignments, reads):
-            return False
-        compatible_ids = self.compatible_transcript_ids
-        if compatible_ids is None:
-            return all(
-                getattr(read, "compatible_transcript_ids", None) is None
-                for read in reads)
-        return all(
-            getattr(read, "compatible_transcript_ids", None) is None
-            or compatible_ids.issubset(read.compatible_transcript_ids)
-            for read in reads)
 
     def _alignments_compatible_with(self, other_sequence):
         """Whether two VariantSequences share no conflicting segment placements."""

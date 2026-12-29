@@ -28,7 +28,12 @@ from varcode import DNAAnnotation, GermlineContext, StructuralVariant, Variant, 
 from varcode import DEFAULT_GERMLINE_OVERLAP, DEFAULT_GERMLINE_WINDOW_BP, DEFAULT_ONLY_PASSING, DEFAULT_RAISE_ON_ERROR
 from varcode.germline import detect_germline_overlap
 
-from .alignment_open import open_alignment_file, resolve_cram_reference
+from .alignment_open import (
+    open_alignment_file,
+    open_worker_alignment,
+    resolve_cram_reference,
+    resolve_worker_alignment_spec,
+)
 from .default_parameters import (
     DEFAULT_FILTER_FLAGS as DEFAULT_FILTER_FLAGS,
 )
@@ -303,9 +308,9 @@ def partition_variant_batches(
         return [list(enumerate(variants))]
 
     if max_batch_size is None:
-        # Target >= 4 dynamic batches per worker (capped at 6) so heavy loci
-        # split cleanly across workers while amortizing IPC overhead.
-        max_batch_size = max(1, min(6, (n + k * 4 - 1) // (k * 4)))
+        # Target >= 4 dynamic batches per worker (capped at 64) so heavy loci
+        # split cleanly across workers while avoiding tiny-batch IPC overhead (#1062).
+        max_batch_size = max(1, min(64, (n + k * 4 - 1) // (k * 4)))
 
     by_contig = OrderedDict()
     for idx, variant in enumerate(variants):
@@ -353,24 +358,6 @@ def partition_variant_batches(
 
     batches.sort(key=_batch_priority)
     return [batch for _, batch in batches]
-
-
-def _resolve_worker_alignment_spec(alignment_file):
-    """Return a picklable path or SampleGroup for worker processes, or None."""
-    from .sample_manifest import SampleGroup
-
-    if isinstance(alignment_file, (str, os.PathLike)):
-        return os.fspath(alignment_file)
-    if isinstance(alignment_file, SampleGroup):
-        if all(lib.path is not None for lib in alignment_file.libraries):
-            return alignment_file
-        return None
-    raw_name = getattr(alignment_file, "filename", None)
-    if isinstance(raw_name, bytes):
-        raw_name = raw_name.decode("utf-8", errors="replace")
-    if isinstance(raw_name, str) and raw_name and os.path.isfile(raw_name):
-        return raw_name
-    return None
 
 
 def _run_phase1_for_variants(
@@ -546,8 +533,6 @@ def _close_isovar_worker():
 
 def _init_isovar_worker(config):
     """Initialize persistent BAM/CRAM handle and ncORF catalog once per worker (#922)."""
-    from .sample_manifest import SampleGroup
-
     _close_isovar_worker()
     (
         alignment_spec,
@@ -575,21 +560,14 @@ def _init_isovar_worker(config):
         nc_orf_catalog, genome=genome
     )
     stack = ExitStack()
-    if isinstance(alignment_spec, SampleGroup):
-        # Each worker uses 1 htslib decompression thread to avoid N*M oversubscription.
-        open_kwargs = {"decompression_threads": 1}
-        if reference_filename is not None:
-            open_kwargs["reference_filename"] = reference_filename
-        aln = stack.enter_context(alignment_spec.open_alignments(**open_kwargs))
-    else:
-        aln = stack.enter_context(
-            open_alignment_file(
-                alignment_spec,
-                threads=1,
-                reference_filename=reference_filename,
-                alignment_file_cls=AlignmentFile,
-            )
-        )
+    # Each worker uses 1 htslib decompression thread to avoid N*M oversubscription.
+    aln = open_worker_alignment(
+        alignment_spec,
+        stack=stack,
+        reference_filename=reference_filename,
+        threads=1,
+        alignment_file_cls=AlignmentFile,
+    )
     _WORKER_STATE.update(
         stack=stack,
         alignment=aln,
@@ -616,10 +594,10 @@ def _init_isovar_worker(config):
 
 
 def _worker_run_phase1_batch(indexed_variants):
-    """Run one dynamic Phase-1 batch on the worker's persistent handles (#922, #1036)."""
+    """Run one dynamic Phase-1 batch on the worker's persistent handles (#922, #1036, #1062)."""
     state = _WORKER_STATE
     rebind_unpickled_genome(indexed_variants, state["genome"])
-    return _run_phase1_for_variants(
+    chunk_results = _run_phase1_for_variants(
         indexed_variants,
         state["alignment"],
         transcript_id_whitelist=state["transcript_id_whitelist"],
@@ -640,6 +618,15 @@ def _worker_run_phase1_batch(indexed_variants):
         precomputed_coding_transcript_ids=state["precomputed_coding_transcript_ids"],
         defer_dna_effects=state["defer_dna_effects"],
     )
+    # Strip cohort-wide KnownVariants and GermlineContext references before IPC
+    # pickling; the parent reattaches its own shared instances immediately (#1062).
+    for _, res in chunk_results:
+        for protein in res.sorted_protein_sequences:
+            protein.known_variants = None
+        loader = getattr(res, "_predicted_effect_loader", None)
+        if loader is not None:
+            loader.germline = None
+    return chunk_results
 
 
 def _worker_collect_germline_batch(indexed_qname_triples):
@@ -951,7 +938,7 @@ def run_isovar(
 
     sv_options : dict or None
         Optional keyword overrides forwarded to
-        :func:`isovar.sv_integration.reconstruct_sv_protein_sequences`
+        :func:`isovar.sv_integration.reconstruct_nomination`
         (e.g. ``max_scanned_records``, ``max_read_groups``, ``max_query_bases``,
         ``timeout_seconds``, ``max_records``, ``max_queries``, ``max_paths``,
         ``include_exploratory_orfs``, ``exon_anchored_clips``).
@@ -1306,7 +1293,7 @@ def execute_isovar_run(
                     break
 
     worker_alignment_spec = (
-        _resolve_worker_alignment_spec(alignment_file) if num_workers > 1 else None
+        resolve_worker_alignment_spec(alignment_file) if num_workers > 1 else None
     )
 
     with ExitStack() as stack:
@@ -1350,13 +1337,14 @@ def execute_isovar_run(
                 raise ValueError(f"--normal-bam requires an indexed BAM or CRAM: {paths['normal_bam']}")
             validate_compatible_references([*tumors, ("matched normal", normal_alignment)])
 
-        if read_collector is None:
-            read_collector = ReadCollector()
-        elif (
-            read_collector.read_end_profile == "auto"
+        input_read_collector = ReadCollector() if read_collector is None else read_collector
+        if (
+            input_read_collector.read_end_profile == "auto"
             and not isinstance(alignment_file, PooledAlignmentFiles)
         ):
-            read_collector = read_collector.resolve_for_alignment(alignment_file)
+            read_collector = input_read_collector.resolve_for_alignment(alignment_file)
+        else:
+            read_collector = input_read_collector
 
         if protein_sequence_creator is None:
             protein_sequence_creator = ProteinSequenceCreator()
@@ -1480,6 +1468,8 @@ def execute_isovar_run(
                             parent_variant = small_variants[orig_idx]
                             rebind_unpickled_genome(res, genome)
                             res.variant = parent_variant
+                            for protein in res.sorted_protein_sequences:
+                                protein.known_variants = known_variants
                             loader = getattr(res, "_predicted_effect_loader", None)
                             if loader is not None:
                                 loader.variant = parent_variant
@@ -1900,10 +1890,17 @@ def execute_isovar_run(
         if normal_alignment is not None:
             from .normal_rna import NormalRNAEvidence
 
+            # Resolve auto read-end profiles against the matched normal BAM rather
+            # than reusing the tumor-calibrated profile (#1062).
+            normal_read_collector = (
+                input_read_collector.resolve_for_alignment(normal_alignment)
+                if input_read_collector.read_end_profile == "auto"
+                else input_read_collector
+            )
             normal_evidence = NormalRNAEvidence.collect_batch(
                 results,
                 normal_alignment,
-                read_collector,
+                normal_read_collector,
                 sv_options=sv_options,
                 vcf_info_by_variant=nomination_info,
             )

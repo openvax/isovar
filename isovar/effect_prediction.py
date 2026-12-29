@@ -277,26 +277,20 @@ def top_varcode_effect(
     cis/trans patient germline hypotheses.
     Returns subclass of varcode.MutationEffect
     """
-    effects = predicted_effects_for_variant(
+    # Predict once without whitelist and filter in memory so intergenic or
+    # non-whitelisted variants do not run Varcode twice (#1062).
+    all_effects = predicted_effects_for_variant(
         variant,
-        transcript_id_whitelist=transcript_id_whitelist,
+        transcript_id_whitelist=None,
         germline=germline,
         extra_orfs=extra_orfs,
         annotator=annotator,
         raise_on_error=raise_on_error,
         precomputed_effects=precomputed_effects)
-    if len(effects) == 0 and transcript_id_whitelist is not None:
-        # if everything got filtered due to the transcript whitelist,
-        # we still need to return some kind of "top" effect so look
-        # at those which got filtered out by expression
-        effects = predicted_effects_for_variant(
-            variant,
-            transcript_id_whitelist=None,
-            germline=germline,
-            extra_orfs=extra_orfs,
-            annotator=annotator,
-            raise_on_error=raise_on_error,
-            precomputed_effects=precomputed_effects)
+    effects = _filter_effects_by_transcript_whitelist(
+        all_effects,
+        transcript_id_whitelist,
+    )
     if len(effects) == 0:
         raise ValueError(
             "Could not determine top effect prediction for %s" % variant)
@@ -502,7 +496,7 @@ def plan_phasing_refinement_tasks(results, *, germline=None, read_phasing=None):
         parity with a full-cohort ``IsovarReadPhasing`` resolver).
     """
     somatic_clusters, germline_singletons = _connected_phased_clusters(results)
-    if not somatic_clusters and (germline is None or not germline_singletons):
+    if not somatic_clusters and germline is None:
         return [], []
     by_variant = {r.variant: r for r in results}
     order_index = {r.variant: idx for idx, r in enumerate(results)}
@@ -517,9 +511,14 @@ def plan_phasing_refinement_tasks(results, *, germline=None, read_phasing=None):
             if _variant_in_germline(r.variant, germline, germline_set):
                 overlapping_by_contig.setdefault(r.variant.contig, []).append(r)
 
+    if not somatic_clusters and not germline_singletons and not overlapping_by_contig:
+        return [], []
+
     cluster_tasks = []
+    in_somatic_cluster = set()
     for cluster in somatic_clusters:
         cluster_set = set(cluster)
+        in_somatic_cluster.update(cluster_set)
         cluster_results = [
             by_variant[v] for v in sorted(cluster, key=order_index.__getitem__)
         ]
@@ -532,10 +531,29 @@ def plan_phasing_refinement_tasks(results, *, germline=None, read_phasing=None):
         )
         cluster_tasks.append((cluster_results, context))
 
+    singleton_candidates = list(germline_singletons)
+    if germline is not None and overlapping_by_contig:
+        seen_singletons = set(singleton_candidates)
+        # Under germline_overlap="keep", overlapping somatic/germline variants
+        # are excluded from germline_read_evidence; check non-clustered alt-read
+        # variants on those contigs for trans-phasing against them (#1062).
+        for r in results:
+            if (
+                r.variant not in in_somatic_cluster
+                and r.variant not in seen_singletons
+                and r.variant.contig in overlapping_by_contig
+                and getattr(r, "alt_reads", None)
+                and any(ctx.variant != r.variant for ctx in overlapping_by_contig[r.variant.contig])
+                and r.predicted_effect is not None
+                and getattr(r.predicted_effect, "transcript", None) is not None
+            ):
+                singleton_candidates.append(r.variant)
+                seen_singletons.add(r.variant)
+
     singleton_tasks = []
-    if germline is not None and germline_singletons:
+    if germline is not None and singleton_candidates:
         phasing = read_phasing if read_phasing is not None else IsovarReadPhasing(results)
-        for v in germline_singletons:
+        for v in singleton_candidates:
             res = by_variant[v]
             context = tuple(
                 r

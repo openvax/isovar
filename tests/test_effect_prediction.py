@@ -302,3 +302,69 @@ def test_plan_phasing_refinement_skips_undecided_germline_singletons_and_avoids_
     )
     assert refined_single == "refined_fast_path"
     assert len(refine_calls) == 1
+
+
+def test_top_varcode_effect_calls_varcode_once_with_whitelist_fallback_1062(monkeypatch):
+    """#1062: top_varcode_effect calls predicted_effects_for_variant once even when whitelist misses."""
+    import isovar.effect_prediction as ep
+
+    calls = []
+    orig = ep.predicted_effects_for_variant
+
+    def spy(*args, **kwargs):
+        calls.append(kwargs.get("transcript_id_whitelist"))
+        return orig(*args, **kwargs)
+
+    monkeypatch.setattr(ep, "predicted_effects_for_variant", spy)
+    effect = ep.top_varcode_effect(intergenic_variant, transcript_id_whitelist={"ENST_DOES_NOT_EXIST"})
+    assert isinstance(effect, Intergenic)
+    assert calls == [None]
+
+
+def test_plan_phasing_refinement_includes_trans_phased_overlapping_germline_1062():
+    """#1062: Under germline_overlap='keep', non-clustered alt-read variants trans-phased with overlapping somatic/germline are scheduled."""
+    from varcode.germline import GermlineContext
+    from isovar.allele_read import AlleleRead
+    from isovar.effect_prediction import plan_phasing_refinement_tasks
+
+    v_som = Variant("9", 21971015, "A", "T", grch38)
+    v_overlap = Variant("9", 21971017, "G", "A", grch38)
+    gctx = GermlineContext.from_variants([v_overlap])
+    tx = grch38.transcript_by_id("ENST00000579755")
+
+    # Fragments f1/f2 carry v_som ALT + v_overlap REF; f3/f4 carry v_som REF + v_overlap ALT (trans!).
+    def _rd(allele, name):
+        return AlleleRead(
+            prefix="AAA", allele=allele, suffix="GGG", name=name,
+            source_alignments=((("RG1", name, 0), (0, 100, "7M", False)),),
+        )
+
+    res_som = SimpleNamespace(
+        variant=v_som,
+        predicted_effect=SimpleNamespace(transcript=tx),
+        alt_reads=(_rd("T", "f1"), _rd("T", "f2")),
+        ref_reads=(_rd("A", "f3"), _rd("A", "f4")),
+        other_reads=(),
+        num_alt_fragments=2,
+        phased_variants_in_supporting_reads=frozenset(),
+        co_somatic_variants_in_top_protein_sequence=frozenset(),
+        germline_read_evidence={},  # v_overlap excluded via shared overlap set in main.py
+        germline_variants_in_top_protein_sequence=frozenset(),
+        phasing_settings=None,
+    )
+    res_overlap = SimpleNamespace(
+        variant=v_overlap,
+        predicted_effect=SimpleNamespace(transcript=tx),
+        alt_reads=(_rd("A", "f3"), _rd("A", "f4")),
+        ref_reads=(_rd("G", "f1"), _rd("G", "f2")),
+        other_reads=(),
+        num_alt_fragments=2,
+        phased_variants_in_supporting_reads=frozenset(),
+        co_somatic_variants_in_top_protein_sequence=frozenset(),
+        germline_read_evidence={},
+        germline_variants_in_top_protein_sequence=frozenset(),
+        phasing_settings=None,
+    )
+    clusters, singletons = plan_phasing_refinement_tasks([res_som, res_overlap], germline=gctx)
+    assert clusters == []
+    assert any(res.variant == v_som and [r.variant for r in ctx] == [v_overlap] for res, ctx in singletons)

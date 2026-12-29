@@ -496,3 +496,71 @@ def test_viral_overlapping_cds_polycistronic_and_real_hdv_editing(hpv_inputs):
     unedited_seq = s_hdag_model.coding_sequence + l_hdag_model.coding_sequence[len(s_hdag_model.coding_sequence):]
     hdv_unedited_rows = viral_coding_predictions("hdv-unedited", unedited_seq, hdv_pos, hdv_models)
     assert any(r["amino_acids"] == s_hdag_model.protein_sequence and r["status"] == "complete_CDS" for r in hdv_unedited_rows)
+
+
+def test_viral_coding_frameshift_partial_status_and_mature_product_frameshift_tail_1062():
+    """#1062: Partial reads over -1 frameshift stay compatible; frameshift neoantigen tails inside mature products are preserved."""
+    from orfdata.rna import ProteinProduct
+
+    # 1. -1 programmed ribosomal frameshift at coding offset 9 (re-reads genomic base 8).
+    # Pre-shift: ATG(0..3) AAA(3..6) CCC(6..9) -> genomic 0..8
+    # -1 shift re-reads genomic base 8 ('C'), then 9..17: CGG(8..11) TTT(11..14) TAA(14..17)
+    fs_dna = "ATGAAACCCGGTTTTAA"
+    ctx_fs = ReferenceContext(999998, "synthetic_fs", "fixture", "fixture", "1",
+                              sequence_sha256=sha256(fs_dna.encode()).hexdigest())
+    rna_fs = SourceRNA("fs1", fs_dna, ctx_fs, "fs fixture", contig="vfs", strand="+", exons=((1, len(fs_dna)),))
+    model_fs = TranscriptORF.at(rna_fs, 0, orf_id="orf_fs", source="fs fixture", frameshifts=[(9, -1)])
+    # Partial read ending right at the pre-shift boundary (covers base 8 once, before shift).
+    partial_seq = fs_dna[:9]
+    partial_pos = [("vfs", i, "+") for i in range(9)]
+    partial_rows = viral_coding_predictions("fs-partial", partial_seq, partial_pos, [model_fs])
+    assert len(partial_rows) == 1
+    assert partial_rows[0]["reference_orfs"][0]["coding_path"] == "compatible_at_observed_positions"
+
+    # 2. Frameshift inside mature polyprotein product preserves the mutant tail up to premature stop.
+    # Reference polyprotein: ATG(M) AAA(K) CCC(P) GGG(G) TTT(F) CCC(P) TAA(*)
+    # Product spans codons 1..5 (KPGF).
+    poly_ref = "ATGAAACCCGGGTTTCCCTAA"
+    ctx_p = ReferenceContext(999997, "synthetic_poly", "fixture", "fixture", "1",
+                             sequence_sha256=sha256(poly_ref.encode()).hexdigest())
+    rna_p = SourceRNA("poly_ref", poly_ref, ctx_p, "poly fixture", contig="vpoly", strand="+", exons=((1, len(poly_ref)),))
+    prod = ProteinProduct(product_id="mat1", name="mat1", kind="mature_peptide", start=1, end=5, source="poly fixture")
+    model_p = TranscriptORF.at(rna_p, 0, orf_id="orf_poly", source="poly fixture", products=(prod,))
+    # Delete 1 base at index 9 ('G') -> ATG AAA CCC GGT TTC CCT AA -> M K P G F P (wait: pick sequence that creates novel AAs + stop!)
+    # Insert 1 'A' after index 9 (between CCC and GGG): ATG AAA CCC AGG GTT TCC CTA A -> M K P R V S L -> add stop TAA:
+    # Let's make obs delete base 9 ('G') from ATG AAA CCC GGT AAT ...:
+    # Better: use poly_ref = "ATGAAACCCGGAGGGTCTTAATAA" -> wait stop at 18:
+    # Codons: 0:ATG(M) 1:AAA(K) 2:CCC(P) 3:GGT(G) 4:TAG? no -> 3:GGA(G) 4:GAT(D) 5:TTC(F) 6:TAA(*)
+    poly_ref = "ATGAAACCCGGAGATTTCTAA"
+    ctx_p = ReferenceContext(999997, "synthetic_poly", "fixture", "fixture", "1",
+                             sequence_sha256=sha256(poly_ref.encode()).hexdigest())
+    rna_p = SourceRNA("poly_ref", poly_ref, ctx_p, "poly fixture", contig="vpoly", strand="+", exons=((1, len(poly_ref)),))
+    prod = ProteinProduct(product_id="mat1", name="mat1", kind="mature_peptide", start=1, end=5, source="poly fixture")
+    model_p = TranscriptORF.at(rna_p, 0, orf_id="orf_poly", source="poly fixture", products=(prod,))
+    # Insert 'T' after codon 2 (index 9): ATG(M) AAA(K) CCC(P) TGG(W) AGA(R) TTT(F) CTA... -> instead insert 'C' + stop 'TAA':
+    # Delete base 9 ('G') from poly_ref -> ATG AAA CCC GAG ATT TCT AA -> M K P E I S (all shifted, ends without stop)
+    # Better: delete base 9 ('G') from "ATGAAACCCGGATAAGTTTAA" ->
+    # Ref: 0:ATG(M) 1:AAA(K) 2:CCC(P) 3:GGA(G) 4:TAA? no, ref must not stop early!
+    # Ref: 0:ATG(M) 1:AAA(K) 2:CCC(P) 3:GTA(V) 4:ACT(T) 5:TAA(*) -> delete base 9 ('G'):
+    # Obs: ATG AAA CCC TAA CTT AA -> immediate stop; instead ref:
+    # 0:ATG(M) 1:AAA(K) 2:CCC(P) 3:GGT(G) 4:ATT(I) 5:AAC(N) 6:TAA(*) -> delete base 9 ('G'):
+    # Obs: 0:ATG(M) 1:AAA(K) 2:CCC(P) 3:GTA(V) 4:TTA(L) 5:ACT(T) -> wait where's stop?
+    # Ref: 0:ATG(M) 1:AAA(K) 2:CCC(P) 3:GGT(G) 4:AGT(S) 5:AAC(N) 6:TAA(*) ->
+    # Delete base 9 ('G') -> ATG(0..3) AAA(3..6) CCC(6..9) GTA(9..12=V) GTA(12..15=V) ACT(15..18=T)...
+    # Put 'ATAA' in frame +1: ref codons 4='ATA'(I), 5='AAA'(K), 6='TAA'(*) -> shifted frame reads 'TAA' at 13..16!
+    poly_ref = "ATGAAACCCGGTATAAAATAA"  # M K P G I K * (codons 0..6); prod 1..6 = KPGIK
+    ctx_p = ReferenceContext(999997, "synthetic_poly", "fixture", "fixture", "1",
+                             sequence_sha256=sha256(poly_ref.encode()).hexdigest())
+    rna_p = SourceRNA("poly_ref", poly_ref, ctx_p, "poly fixture", contig="vpoly", strand="+", exons=((1, len(poly_ref)),))
+    prod = ProteinProduct(product_id="mat1", name="mat1", kind="mature_peptide", start=1, end=6, source="poly fixture")
+    model_p = TranscriptORF.at(rna_p, 0, orf_id="orf_poly", source="poly fixture", products=(prod,))
+    # Delete base 9 ('G'): ATG(M) AAA(K) CCC(P) GTA(V) TAA(*) ... -> frameshift mutant residue 'V' then early stop!
+    obs_fs_seq = poly_ref[:9] + poly_ref[10:]
+    obs_fs_pos = [("vpoly", i, "+") for i in range(9)] + [("vpoly", i, "+") for i in range(10, len(poly_ref))]
+    fs_rows = viral_coding_predictions("poly-fs", obs_fs_seq, obs_fs_pos, [model_p])
+    assert len(fs_rows) == 1
+    assert fs_rows[0]["amino_acids"] == "MKPV"
+    mat_row = fs_rows[0]["mature_products"][0]
+    assert mat_row["status"] == "truncated_by_early_stop"
+    assert mat_row["matches_reference"] is False
+    assert mat_row["amino_acids"] == "KPV"  # preserves frameshift mutant residue 'V'!

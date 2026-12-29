@@ -316,10 +316,6 @@ class RescueBaitIndex:
                     buckets[kmer].append(idx)
         self._kmer_to_targets = {kmer: tuple(idxs) for kmer, idxs in buckets.items()}
 
-    @property
-    def num_kmers(self) -> int:
-        return len(self._kmer_to_targets)
-
     def candidate_target_indices(self, sequence: str) -> tuple[int, ...]:
         """Return deduplicated target indices hitting at least one bait k-mer in ``sequence``."""
         n = len(sequence)
@@ -433,29 +429,44 @@ def screen_unmapped_read(
     return screened, lo, n - hi, None
 
 
-def _best_infix_alignment(
+def _infix_alignments_for_target(
     query: str,
-    target_seq: str,
+    target: RescueTarget,
     *,
     max_edit_distance: int,
-) -> tuple[int, str, int, int] | None:
-    """Return ``(edit_distance, strand, start_0, end_0_excl)`` or None if > ``max_edit_distance``."""
-    best: tuple[int, str, int, int] | None = None
+    min_aligned_bases: int,
+) -> tuple[tuple[int, str, int, int, str] | None, bool]:
+    """Return the best anchored ``(dist, strand, start_0, end_0, span_mode)`` across both strands.
+
+    Evaluates all optimal ``edlib`` locations on both ``+`` and ``-`` strands
+    without shrinking the opposite-strand distance bound based on an unanchored
+    hit or dropping tied optimal placements (#1062).
+    """
+    best: tuple[int, str, int, int, str] | None = None
+    saw_unanchored = False
     rc_query = reverse_complement_dna(query)
     for strand, q in (("+", query), ("-", rc_query)):
-        limit = best[0] - 1 if best is not None else max_edit_distance
+        limit = best[0] if best is not None else max_edit_distance
         if limit < 0:
             break
-        aln = edlib.align(q, target_seq, mode="HW", task="locations", k=limit)
+        aln = edlib.align(q, target.sequence, mode="HW", task="locations", k=limit)
         dist = aln["editDistance"]
         if dist == -1 or dist > limit:
             continue
         locations = aln.get("locations") or ()
-        if not locations:
-            continue
-        start_0, end_inclusive = locations[0]
-        best = (int(dist), strand, int(start_0), int(end_inclusive) + 1)
-    return best
+        for start_0, end_inclusive in locations:
+            t_start = int(start_0)
+            t_end = int(end_inclusive) + 1
+            if t_end - t_start < min_aligned_bases:
+                continue
+            span_mode = _check_required_span(target, t_start, t_end)
+            if span_mode is None:
+                saw_unanchored = True
+                continue
+            cand = (int(dist), strand, t_start, t_end, span_mode)
+            if best is None or cand[0] < best[0]:
+                best = cand
+    return best, saw_unanchored
 
 
 def _best_competitor_distance(
@@ -521,16 +532,17 @@ def _verify_and_pick_target(
     saw_alignment_without_anchor = False
 
     for target in candidate_targets:
-        hit = _best_infix_alignment(screened_seq, target.sequence, max_edit_distance=max_dist)
+        hit, unanchored = _infix_alignments_for_target(
+            screened_seq,
+            target,
+            max_edit_distance=max_dist,
+            min_aligned_bases=min_aligned_bases,
+        )
+        if unanchored:
+            saw_alignment_without_anchor = True
         if hit is None:
             continue
-        dist, strand, t_start, t_end = hit
-        if t_end - t_start < min_aligned_bases:
-            continue
-        span_mode = _check_required_span(target, t_start, t_end)
-        if span_mode is None:
-            saw_alignment_without_anchor = True
-            continue
+        dist, strand, t_start, t_end, span_mode = hit
         if best_match is None or dist < best_match[0]:
             best_match = (dist, target, strand, t_start, t_end, span_mode)
 
@@ -555,6 +567,72 @@ def _read_sequence_and_qualities(read: pysam.AlignedSegment) -> tuple[str | None
     if not seq:
         return None, None
     return seq.upper(), read.query_qualities
+
+
+def _build_rescued_read(
+    *,
+    seg_id: tuple[str, str, int],
+    origin: str,
+    verified: tuple[RescueTarget, str, int, int, int, int | None, str],
+    screened: str,
+    original_length: int,
+    trimmed_left: int,
+    trimmed_right: int,
+    sam_flag: int,
+) -> RescuedRead:
+    target, strand, t_start, t_end, dist, comp_dist, span_mode = verified
+    return RescuedRead(
+        segment_identity=seg_id,
+        fragment_id=seg_id[:2],
+        origin=origin,
+        target_id=target.target_id,
+        target_kind=target.kind,
+        target_start=t_start,
+        target_end=t_end,
+        strand=strand,
+        edit_distance=dist,
+        aligned_bases=t_end - t_start,
+        competitor_best_distance=comp_dist,
+        span_mode=span_mode,
+        screened_sequence=screened,
+        original_length=original_length,
+        trimmed_left=trimmed_left,
+        trimmed_right=trimmed_right,
+        sam_flag=sam_flag,
+    )
+
+
+def _unmapped_tail_iterator(bam: pysam.AlignmentFile) -> Iterable[pysam.AlignedSegment]:
+    if bam.has_index():
+        return bam.fetch("*")
+    return (
+        r
+        for r in bam.fetch(until_eof=True)
+        if r.is_unmapped and r.reference_id < 0
+    )
+
+
+def _unassessed_tail_report(
+    *,
+    reason: str | None,
+    targets_indexed: int,
+    rejected_counts: Mapping[str, int],
+    has_competitors: bool,
+    library_counts: VariantLibraryCounts | None,
+) -> UnmappedRescueReport:
+    return UnmappedRescueReport(
+        status="unassessed",
+        reason=reason,
+        unmapped_records_unavailable=True,
+        tier="unmapped_tail",
+        targets_indexed=targets_indexed,
+        unmapped_records_scanned=0,
+        prefilter_hits=0,
+        rescued_reads=(),
+        rejected_counts=dict(rejected_counts),
+        competitive_host_verification_performed=has_competitors,
+        library_counts=library_counts,
+    )
 
 
 def rescue_oea_unmapped_mates(
@@ -630,23 +708,13 @@ def rescue_oea_unmapped_mates(
         if verified is None:
             rejected[reject_reason or "rejected"] += 1
             continue
-        target, strand, t_start, t_end, dist, comp_dist, span_mode = verified
         seen_segments.add(seg_id)
         rescued.append(
-            RescuedRead(
-                segment_identity=seg_id,
-                fragment_id=seg_id[:2],
+            _build_rescued_read(
+                seg_id=seg_id,
                 origin="unmapped_oea_rescue",
-                target_id=target.target_id,
-                target_kind=target.kind,
-                target_start=t_start,
-                target_end=t_end,
-                strand=strand,
-                edit_distance=dist,
-                aligned_bases=t_end - t_start,
-                competitor_best_distance=comp_dist,
-                span_mode=span_mode,
-                screened_sequence=screened,
+                verified=verified,
+                screened=screened,
                 original_length=len(seq),
                 trimmed_left=trim_l,
                 trimmed_right=trim_r,
@@ -757,7 +825,9 @@ def _check_unmapped_tail_availability(
     """Return ``(available, unavailable_reason)`` for ``bam.fetch('*')``."""
     if library_counts is not None and library_counts.unmapped_records_unavailable is True:
         return False, "unmapped_records_unavailable"
-    if bam.has_index():
+    # Only BAM indexes (.bai/.csi) carry footer nocoordinate/unmapped counts;
+    # CRAM .crai indexes always report 0 even when unmapped records exist (#1062).
+    if bam.has_index() and not getattr(bam, "is_cram", False):
         nocoord = getattr(bam, "nocoordinate", None)
         unmapped = getattr(bam, "unmapped", None)
         if nocoord == 0 and (unmapped == 0 or unmapped is None):
@@ -803,17 +873,11 @@ def rescue_unmapped_tail(
     try:
         available, unavail_reason = _check_unmapped_tail_availability(bam, library_counts)
         if not available:
-            return UnmappedRescueReport(
-                status="unassessed",
+            return _unassessed_tail_report(
                 reason=unavail_reason,
-                unmapped_records_unavailable=True,
-                tier="unmapped_tail",
                 targets_indexed=len(target_tuple),
-                unmapped_records_scanned=0,
-                prefilter_hits=0,
-                rescued_reads=(),
                 rejected_counts={},
-                competitive_host_verification_performed=has_competitors,
+                has_competitors=has_competitors,
                 library_counts=library_counts,
             )
 
@@ -824,16 +888,7 @@ def rescue_unmapped_tail(
         scanned = 0
         prefilter_hits = 0
 
-        if bam.has_index():
-            iterator = bam.fetch("*")
-        else:
-            iterator = (
-                r
-                for r in bam.fetch(until_eof=True)
-                if r.is_unmapped and r.reference_id < 0
-            )
-
-        for read in iterator:
+        for read in _unmapped_tail_iterator(bam):
             if on_scan is not None:
                 on_scan()
             if not read.is_unmapped or read.is_qcfail:
@@ -875,23 +930,13 @@ def rescue_unmapped_tail(
             if verified is None:
                 rejected[reject_reason or "rejected"] += 1
                 continue
-            target, strand, t_start, t_end, dist, comp_dist, span_mode = verified
             seen_segments.add(seg_id)
             rescued.append(
-                RescuedRead(
-                    segment_identity=seg_id,
-                    fragment_id=seg_id[:2],
+                _build_rescued_read(
+                    seg_id=seg_id,
                     origin="unmapped_tail_rescue",
-                    target_id=target.target_id,
-                    target_kind=target.kind,
-                    target_start=t_start,
-                    target_end=t_end,
-                    strand=strand,
-                    edit_distance=dist,
-                    aligned_bases=t_end - t_start,
-                    competitor_best_distance=comp_dist,
-                    span_mode=span_mode,
-                    screened_sequence=screened,
+                    verified=verified,
+                    screened=screened,
                     original_length=len(seq),
                     trimmed_left=trim_l,
                     trimmed_right=trim_r,
@@ -900,17 +945,11 @@ def rescue_unmapped_tail(
             )
 
         if scanned == 0:
-            return UnmappedRescueReport(
-                status="unassessed",
+            return _unassessed_tail_report(
                 reason="unmapped_records_unavailable",
-                unmapped_records_unavailable=True,
-                tier="unmapped_tail",
                 targets_indexed=len(target_tuple),
-                unmapped_records_scanned=0,
-                prefilter_hits=0,
-                rescued_reads=(),
-                rejected_counts=dict(rejected),
-                competitive_host_verification_performed=has_competitors,
+                rejected_counts=rejected,
+                has_competitors=has_competitors,
                 library_counts=library_counts,
             )
 
@@ -981,17 +1020,11 @@ def rescue_unmapped_tail_by_group(
         if not available:
             return (
                 {
-                    key: UnmappedRescueReport(
-                        status="unassessed",
+                    key: _unassessed_tail_report(
                         reason=unavail_reason,
-                        unmapped_records_unavailable=True,
-                        tier="unmapped_tail",
                         targets_indexed=len(targets),
-                        unmapped_records_scanned=0,
-                        prefilter_hits=0,
-                        rescued_reads=(),
                         rejected_counts={},
-                        competitive_host_verification_performed=has_competitors_by_group[key],
+                        has_competitors=has_competitors_by_group[key],
                         library_counts=library_counts,
                     )
                     for key, targets in groups.items()
@@ -1015,16 +1048,7 @@ def rescue_unmapped_tail_by_group(
         total_iterated = 0
         scanned = 0
 
-        if bam.has_index():
-            iterator = bam.fetch("*")
-        else:
-            iterator = (
-                r
-                for r in bam.fetch(until_eof=True)
-                if r.is_unmapped and r.reference_id < 0
-            )
-
-        for read in iterator:
+        for read in _unmapped_tail_iterator(bam):
             total_iterated += 1
             if on_scan is not None:
                 on_scan()
@@ -1078,23 +1102,13 @@ def rescue_unmapped_tail_by_group(
                 if verified is None:
                     rejected_by_group[gkey][reject_reason or "rejected"] += 1
                     continue
-                target, strand, t_start, t_end, dist, comp_dist, span_mode = verified
                 seen_by_group[gkey].add(seg_id)
                 rescued_by_group[gkey].append(
-                    RescuedRead(
-                        segment_identity=seg_id,
-                        fragment_id=seg_id[:2],
+                    _build_rescued_read(
+                        seg_id=seg_id,
                         origin="unmapped_tail_rescue",
-                        target_id=target.target_id,
-                        target_kind=target.kind,
-                        target_start=t_start,
-                        target_end=t_end,
-                        strand=strand,
-                        edit_distance=dist,
-                        aligned_bases=t_end - t_start,
-                        competitor_best_distance=comp_dist,
-                        span_mode=span_mode,
-                        screened_sequence=screened,
+                        verified=verified,
+                        screened=screened,
                         original_length=len(seq),
                         trimmed_left=trim_l,
                         trimmed_right=trim_r,
@@ -1105,17 +1119,11 @@ def rescue_unmapped_tail_by_group(
         reports: dict[Any, UnmappedRescueReport] = {}
         for key, targets in groups.items():
             if scanned == 0:
-                reports[key] = UnmappedRescueReport(
-                    status="unassessed",
+                reports[key] = _unassessed_tail_report(
                     reason="unmapped_records_unavailable",
-                    unmapped_records_unavailable=True,
-                    tier="unmapped_tail",
                     targets_indexed=len(targets),
-                    unmapped_records_scanned=0,
-                    prefilter_hits=0,
-                    rescued_reads=(),
-                    rejected_counts=dict(rejected_by_group[key]),
-                    competitive_host_verification_performed=has_competitors_by_group[key],
+                    rejected_counts=rejected_by_group[key],
+                    has_competitors=has_competitors_by_group[key],
                     library_counts=library_counts,
                 )
             else:

@@ -19,9 +19,9 @@ def inspect(path, profile='standard', **kwargs):
     return read_sv_source(path, sha256=file_sha256(path), reference_name='GRCh38', profile=profile, **kwargs)
 
 
-def test_colo_profile_resolves_only_documented_breakend_encoding():
+def test_embedded_bnd_end_profile_resolves_documented_breakend_encoding():
     strict = {record.record_id: record for record in inspect(COLO)}
-    records = inspect(COLO, 'colo829_paulin_paz_v2')
+    records = inspect(COLO, 'embedded_bnd_end')
     assert len(records) == 54
     assert Counter(r.state for r in records) == dict(resolved_adjacency=46, invalid=1, unresolved=7)
     repaired = [r for r in records if r.transformations]
@@ -32,6 +32,7 @@ def test_colo_profile_resolves_only_documented_breakend_encoding():
         assert record.original_row == strict[record.record_id].original_row
         assert strict[record.record_id].state == 'invalid'
         assert record.state == 'resolved_adjacency'
+        assert record.transformations == ('literal_breakend_from_END',)
     first = repaired[0].variant.junctions[0]
     assert [(e.contig, e.position, e.keeps) for e in first] == [
         ('chr7', 151049571, 'left'), ('chr15', 84141972, 'right')]
@@ -41,8 +42,8 @@ def test_colo_profile_resolves_only_documented_breakend_encoding():
     assert next(r for r in repaired if 'SV29' in r.record_id).original_row.endswith('\tGT\t0/0')
 
 
-def test_hcc_pcr_flags_and_unresolved_coordinate_claims_are_separate():
-    records = inspect(HCC, 'hcc1395_svscope_2026')
+def test_standard_profile_keeps_pcr_flags_and_unresolved_claims_separate():
+    records = inspect(HCC, 'standard')
     assert len(records) == 1118
     assert sum(r.pcr_validation is True for r in records) == 32
     assert sum(r.pcr_validation is None for r in records) == 1086
@@ -52,15 +53,28 @@ def test_hcc_pcr_flags_and_unresolved_coordinate_claims_are_separate():
     assert {c.mate_position for c in inversion.coordinate_claims} == {169157265}
     assert all(c.mate_position - c.position == 11174717 for c in inversion.coordinate_claims)
     assert 'SVLEN=11174710' in inversion.original_row
-    assert len([r for r in records if r.reasons == ('source_consensus_alleles_require_reference_anchoring',)]) == 22
-    assert all(r.variant is None for r in records if r.record_id.startswith('TDscope.'))
+    assert all(r.variant is None and r.state == 'unresolved' for r in records if r.record_id.startswith('TDscope.'))
 
 
-def test_named_source_profile_rejects_modified_source_bytes(tmp_path):
-    path = tmp_path / 'changed.vcf'
-    path.write_bytes(COLO.read_bytes() + b'\n')
-    with pytest.raises(ValueError, match='pinned GRCh38 original'):
-        inspect(path, 'colo829_paulin_paz_v2')
+def test_hardcoded_dataset_profiles_removed_and_embedded_bnd_is_general(tmp_path):
+    for removed in ('colo829_paulin_paz_v2', 'hcc1395_svscope_2026'):
+        with pytest.raises(ValueError, match='Unknown SV source profile'):
+            inspect(COLO, removed)
+    path = tmp_path / 'custom_embedded_bnd.vcf'
+    path.write_text(
+        'chr1\t100\tbnd_ok\tA\t<BND>\t.\tPASS\tSVTYPE=BND;CHR2=chr2;END=A[chr2:200[\n'
+        'chr1\t100\tbnd_mismatch\tA\t<BND>\t.\tPASS\tSVTYPE=BND;CHR2=chr3;END=A[chr2:200[\n'
+        'chr1\t100\tbnd_no_end\tA\t<BND>\t.\tPASS\tSVTYPE=BND;CHR2=chr2;END=200\n'
+    )
+    records = read_sv_source(
+        path, sha256=file_sha256(path), reference_name='GRCh37', profile='embedded_bnd_end'
+    )
+    by_id = {r.record_id: r for r in records}
+    assert by_id['bnd_ok'].state == 'resolved_adjacency'
+    assert by_id['bnd_ok'].transformations == ('literal_breakend_from_END',)
+    assert by_id['bnd_mismatch'].state == 'invalid'
+    assert 'conflicts with CHR2 or SVTYPE' in by_id['bnd_mismatch'].reasons[0]
+    assert by_id['bnd_no_end'].state == 'invalid'
     with pytest.raises(ValueError, match='checksum mismatch'):
         read_sv_source(path, sha256='0' * 64, reference_name='GRCh38')
 
@@ -90,16 +104,16 @@ def test_invalid_fields_are_retained_without_a_variant(tmp_path, info):
 def test_source_cli_matches_api(tmp_path):
     path = tmp_path / 'report.json.gz'
     run(['sv-source', '--vcf', str(HCC), '--sha256', file_sha256(HCC),
-         '--reference-name', 'GRCh38', '--profile', 'hcc1395_svscope_2026', '--output', str(path)])
-    expected = sv_source_report(inspect(HCC, 'hcc1395_svscope_2026'), sha256=file_sha256(HCC),
-                                reference_name='GRCh38', profile='hcc1395_svscope_2026')
+         '--reference-name', 'GRCh38', '--profile', 'standard', '--output', str(path)])
+    expected = sv_source_report(inspect(HCC, 'standard'), sha256=file_sha256(HCC),
+                                reference_name='GRCh38', profile='standard')
     assert read_json(path) == expected
 
 
 def test_annotation_adapter_resolves_names_without_mutating_source():
     from pyensembl import EnsemblRelease
     from varcode import ContigResolver
-    record = next(r for r in inspect(COLO, 'colo829_paulin_paz_v2') if r.record_id.endswith('SV22_BND'))
+    record = next(r for r in inspect(COLO, 'embedded_bnd_end') if r.record_id.endswith('SV22_BND'))
     genome = EnsemblRelease(87)
     adapted = record.for_annotation(genome, ContigResolver(['7', '15'], reference_name='GRCh38'))
     assert (adapted.contig, adapted.mate_contig) == ('7', '15')

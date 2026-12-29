@@ -311,3 +311,44 @@ def test_installed_command_shape_exports_without_any_gene_or_gtf(tmp_path, input
     with pytest.raises(SystemExit) as error:
         run(args)
     assert error.value.code == 2
+
+
+def test_viral_discover_dedups_reciprocal_chimeras_and_rescue_validates_threads_1062(tmp_path, monkeypatch):
+    """#1062: _discover_viruses deduplicates reciprocal chimeric pairs and rescue_viral_from_unmapped validates threads."""
+    from isovar import viral_sequences as vs
+    from isovar.rna_path_geometry import reverse_path
+
+    # 1. Reciprocal (V1+, V2-) and (V2+, V1-) chimera paths collapse into 1 canonical candidate.
+    seq_a = "ACGTTGCATGCA"
+    pos_a = tuple([("V1", i, "+") for i in range(6)] + [("V2", 100 - i, "-") for i in range(6)])
+    seq_b, pos_b = reverse_path(seq_a, pos_a)
+    empty_counts = dict(
+        target_segments=1, eligible_observed_segments=1, selected_segments=1,
+        distinct_observations=1, truncated=False, limitations=[], observation_rejections={},
+    )
+
+    def fake_discover(_groups, regions, *_args):
+        contig = next(iter(regions))
+        return ([(seq_a, pos_a)] if contig == "V1" else [(seq_b, tuple(pos_b))]), empty_counts
+
+    monkeypatch.setattr(vs, "discover_rna_paths", fake_discover)
+    candidates, _summary = vs._discover_viruses(
+        None,
+        {"V1": [(0, 200, "+")], "V2": [(0, 200, "+")]},
+        None, 100, 10, 5,
+    )
+    assert len(candidates) == 1
+    assert candidates[0]["viral_contigs"] == ["V1", "V2"]
+
+    # 2. Invalid threads raises ValueError instead of being swallowed by flagstat except block.
+    fa = tmp_path / "v.fa"
+    fa.write_text(">V1\nACGTACGTACGTACGTACGTACGTACGT\n")
+    for bad_threads in (0, -1, True):
+        with pytest.raises(ValueError, match="threads must be a positive integer"):
+            vs.rescue_viral_from_unmapped(
+                "unused.bam",
+                viral_fasta=fa,
+                sample_id="S1",
+                source="L1",
+                threads=bad_threads,
+            )

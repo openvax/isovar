@@ -138,7 +138,6 @@ class SharedReadSupportIndex:
             _scan_read(read)
 
         self.conflicting_segments = conflicting_segments
-        self.multi_occurrence_segments = multi_occurrence_segments
 
         by_allele = defaultdict(list)
 

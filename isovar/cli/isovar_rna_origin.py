@@ -58,6 +58,6 @@ def run(args=None, prog=None):
             result = assess_rna_origin(bam, hypotheses, sample_id=options.sample_id, source=options.source_id,
                                       policy=policy, read_collector=collector, library_index=library,
                                       reference_name=reference_name)
-        publish_json(output, result)
+        publish_json(output, result, force=options.force)
     except (OSError, ValueError, TypeError, KeyError) as error:
         input_error(parser, error)

@@ -111,6 +111,10 @@ def selected_fasta_records(paths, transcript_ids, budget, prefetch_transcript_id
         if len(merged_covered) <= MAX_PREFETCH_IDS and merged_bytes <= _MAX_FASTA_CACHE_BYTES:
             recent_fasta[sources] = (merged_covered, merged_records, merged_latest, merged_bytes)
             recent_fasta.move_to_end(sources)
+        elif len(to_scan) <= MAX_PREFETCH_IDS and new_bytes <= _MAX_FASTA_CACHE_BYTES:
+            # Rotate stale entries out instead of freezing the cache permanently (#1062).
+            recent_fasta[sources] = (to_scan, records, latest, new_bytes)
+            recent_fasta.move_to_end(sources)
         return merged_records, merged_latest
     if len(to_scan) <= MAX_PREFETCH_IDS and new_bytes <= _MAX_FASTA_CACHE_BYTES:
         recent_fasta[sources] = (to_scan, records, latest, new_bytes)
@@ -416,7 +420,7 @@ def compare_cpx_paths(paths, transcripts, contig, budget, prefetch_transcript_id
     by_strand = {strand: sorted(models.items()) for strand, models in transcripts.items()}
     strands = {p["blocks"][0][-1] for p in paths}
     try:
-        cdna = cpx_cdna((tx for s in strands for tx in transcripts[s].values()),
+        cdna = cpx_cdna((tx for s in strands for tx in transcripts.get(s, {}).values()),
                         budget, prefetch_transcript_ids)
     except SVBudgetExceeded:
         timed_out = True
@@ -435,14 +439,20 @@ def compare_cpx_paths(paths, transcripts, contig, budget, prefetch_transcript_id
                     timed_out = True
                     status = "unassessed"
             groups[status].append(tid)
-        best = next((s for s in ("exact_match", "sequence_only_match", "unassessed") if groups[s]),
-                    "no_sequence_match")
+        best = (
+            "unassessed"
+            if not any(groups.values())
+            else next(
+                (s for s in ("exact_match", "sequence_only_match", "unassessed") if groups[s]),
+                "no_sequence_match",
+            )
+        )
         path.update(reference_status=best, reference_match_ids=groups["exact_match"],
                     sequence_only_match_ids=groups["sequence_only_match"],
                     sequence_difference_ids=groups["sequence_difference"],
                     unassessed_reference_ids=groups["unassessed"])
         try:
-            annotate_cpx_proteins(path, transcripts[strand], cdna, budget)
+            annotate_cpx_proteins(path, transcripts.get(strand, {}), cdna, budget)
             if path["protein_candidates"]:
                 if strand not in panels:
                     panels[strand] = local_reference_panel(by_strand[strand], cdna, budget)
