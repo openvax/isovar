@@ -77,19 +77,20 @@ class SingleNormalPath(Action):
         setattr(namespace, self.dest, values)
 
 
-def add_normal_rna_args(parser):
+def add_normal_rna_args(parser, *, group=None):
     """Add the optional control arguments to workflows using run_isovar."""
-    group = parser.add_argument_group("Matched-normal RNA")
-    group.add_argument(
+    target = group if group is not None else parser.add_argument_group("Matched-normal RNA")
+    target.add_argument(
         "--normal-bam", action=SingleNormalPath, metavar="PATH",
         help="Indexed matched-normal RNA BAM/CRAM. Report separate small-variant "
              "counts without filtering tumor results. For separate samples use "
              "a path containing {sample_id}.",
     )
-    group.add_argument(
+    target.add_argument(
         "--normal-cram-reference", action=SingleNormalPath, metavar="FASTA",
         help="Reference FASTA for --normal-bam only. May contain {sample_id}.",
     )
+    return target
 
 
 def normal_rna_kwargs_from_args(args):
@@ -104,7 +105,41 @@ def normal_rna_kwargs_from_args(args):
     return inputs
 
 
-def enable_multi_bam_args(parser):
+def add_multi_bam_args(parser, *, group=None):
+    """Add manifest and multi-BAM grouping options to ``parser`` or ``group``."""
+    target = group if group is not None else parser.add_argument_group("Multiple BAM/CRAM inputs")
+    target.add_argument(
+        "--sample-manifest",
+        metavar="FILE",
+        default=None,
+        help="JSON, TSV, or CSV manifest declaring sample_id, library_id, path/bam, "
+             "and optional reference. Separate samples are never pooled; libraries "
+             "sharing a sample_id are pooled as technical libraries.",
+    )
+    target.add_argument(
+        "--rna-multiple-samples",
+        action="store_true",
+        default=False,
+        help="Treat repeated --bam inputs as separate biological samples or timepoints "
+             "(never pooled).",
+    )
+    target.add_argument(
+        "--rna-combine-alignment-files",
+        action="store_true",
+        default=False,
+        help="Pool repeated --bam inputs as technical libraries belonging to one sample "
+             "(validates reference compatibility and scopes read/fragment provenance).",
+    )
+    target.add_argument(
+        "--pooled-sample-id",
+        metavar="SAMPLE_ID",
+        default=None,
+        help="Sample identifier when using --rna-combine-alignment-files (default: 'sample').",
+    )
+    return target
+
+
+def enable_multi_bam_args(parser, *, group=None):
     """Allow repeatable ``--bam`` and ``--sample-manifest`` on a parser with ``add_rna_args``.
 
     Keeps single ``--bam`` invocations 100% compatible (``args.bam`` remains a
@@ -123,37 +158,7 @@ def enable_multi_bam_args(parser):
             action.default = None
             break
     parser.set_defaults(bams=[])
-
-    group = parser.add_argument_group("Multiple BAM/CRAM inputs")
-    group.add_argument(
-        "--sample-manifest",
-        metavar="FILE",
-        default=None,
-        help="JSON, TSV, or CSV manifest declaring sample_id, library_id, path/bam, "
-             "and optional reference. Separate samples are never pooled; libraries "
-             "sharing a sample_id are pooled as technical libraries.",
-    )
-    group.add_argument(
-        "--rna-multiple-samples",
-        action="store_true",
-        default=False,
-        help="Treat repeated --bam inputs as separate biological samples or timepoints "
-             "(never pooled).",
-    )
-    group.add_argument(
-        "--rna-combine-alignment-files",
-        action="store_true",
-        default=False,
-        help="Pool repeated --bam inputs as technical libraries belonging to one sample "
-             "(validates reference compatibility and scopes read/fragment provenance).",
-    )
-    group.add_argument(
-        "--pooled-sample-id",
-        metavar="SAMPLE_ID",
-        default=None,
-        help="Sample identifier when using --rna-combine-alignment-files (default: 'sample').",
-    )
-    return group
+    return add_multi_bam_args(parser, group=group)
 
 
 def sample_manifest_from_args(args):
@@ -215,30 +220,15 @@ def sample_manifest_from_args(args):
         raise CommandInputError(str(error)) from error
 
 
-def add_rna_args(
+def add_rna_input_args(
     parser,
     *,
-    include_fragment_merging=True,
     allow_multiple_bams=False,
-    default_soft_clips=SOFT_CLIPS,
+    group=None,
 ):
-    """
-    Extends an ArgumentParser instance with the following commandline arguments:
-        --bam
-        --min-mapping-quality
-        --use-duplicate-reads
-        --drop-secondary-alignments
-        --soft-clips
-        --require-base-qualities
-        --infer-read-ends
-        --read-end-profile
-        --trim-adapters / --no-trim-adapters
-        --trim-poly-a / --no-trim-poly-a
-        --no-merge-overlapping-fragments
-        --num-rna-decompression-threads
-    """
-    rna_group = parser.add_argument_group("RNA")
-    rna_group.add_argument(
+    """Add ``--bam`` and ``--cram-reference`` RNA alignment input arguments."""
+    target = group if group is not None else parser.add_argument_group("RNA inputs")
+    target.add_argument(
         "--bam",
         action=BamPathAction,
         allow_multiple=allow_multiple_bams,
@@ -248,7 +238,7 @@ def add_rna_args(
     if allow_multiple_bams:
         parser.set_defaults(bams=[])
 
-    rna_group.add_argument(
+    target.add_argument(
         "--cram-reference",
         default=None,
         metavar="FILE",
@@ -256,28 +246,54 @@ def add_rna_args(
             "Reference FASTA for decoding CRAM inputs when the CRAM header UR: "
             "or REF_PATH/REF_CACHE cannot be used (falls back to --genome-fasta "
             "or an installed genome FASTA when omitted)."))
+    return target
 
-    rna_group.add_argument(
+
+def add_decompression_threads_arg(parser, *, group=None):
+    """Add ``--num-rna-decompression-threads`` to ``group`` or ``parser``."""
+    target = group if group is not None else parser
+    target.add_argument(
+        "--num-rna-decompression-threads",
+        type=positive_int,
+        help=(
+            "Number of threads to use for decompression of BAM/CRAM files "
+            "(default %(default)s)."),
+        default=NUM_RNA_DECOMPRESSION_THREADS)
+    return target
+
+
+def add_rna_read_handling_args(
+    parser,
+    *,
+    include_fragment_merging=True,
+    default_soft_clips=SOFT_CLIPS,
+    include_decompression_threads=True,
+    group=None,
+):
+    """Add RNA read filtering, soft-clip, adapter/poly-A, and mate-merging arguments."""
+    target = group if group is not None else parser.add_argument_group("RNA read handling")
+
+    target.add_argument(
         "--min-mapping-quality",
         type=non_negative_int,
         default=MIN_READ_MAPPING_QUALITY,
         help="Minimum MAPQ value to allow for a read (default %(default)s)")
 
-    rna_group.add_argument(
+    target.add_argument(
         "--use-duplicate-reads",
         default=USE_DUPLICATE_READS,
         action="store_true",
         help=(
             "Include reads marked as duplicates (default %(default)s)."))
 
-    rna_group.add_argument(
+    target.add_argument(
         "--drop-secondary-alignments",
         default=not USE_SECONDARY_ALIGNMENTS,
         action="store_true",
         help=(
             "Drop secondary alignments (default %(default)s)."))
 
-    rna_group.add_argument(
+    target.add_argument(
         "--soft-clips",
         choices=SOFT_CLIP_MODES,
         default=default_soft_clips,
@@ -291,48 +307,85 @@ def add_rna_args(
         ),
     )
 
-    rna_group.add_argument(
+    target.add_argument(
         "--require-base-qualities",
         dest="use_reads_without_base_qualities",
         default=USE_READS_WITHOUT_BASE_QUALITIES,
         action="store_false",
         help="Discard reads with missing QUAL instead of retaining sequence/alignment evidence with unknown base quality.")
 
-    rna_group.add_argument(
+    target.add_argument(
         "--infer-read-ends", action="store_true", default=INFER_READ_ENDS,
         help="Annotate candidate adapter/poly-A/T ends on ReadSequenceView without changing BAM records.")
-    rna_group.add_argument(
+    target.add_argument(
         "--read-end-profile", type=read_end_profile_argument, default=READ_END_PROFILE,
         help="JSON adapter/kit profile (optionally keyed by read_groups), or 'auto' for bounded "
              "held-out adapter inference from the alignment file; also enables end annotation.")
-    rna_group.add_argument(
+    target.add_argument(
         "--trim-adapters", action=BooleanOptionalAction, default=TRIM_ADAPTERS,
         help="Trim known adapters from terminal soft clips, plus configured kit/internal motifs when "
              "--read-end-profile is given (default: %(default)s; raw BAM unchanged).")
-    rna_group.add_argument(
+    target.add_argument(
         "--trim-poly-a", action=BooleanOptionalAction, default=TRIM_POLY_A,
         help="Trim poly-A/T tails from terminal soft clips (default: %(default)s; preserves aligned bases).")
-    rna_group.add_argument(
+    target.add_argument(
         "--match-mitochondrion-by-length", action="store_true", default=MATCH_MITOCHONDRION_BY_LENGTH,
         help="Under GRCh37, treat a BAM chrM/M of 16,569 bp as the rCRS (matching MT), as in GENCODE's GRCh37; "
              "by default mitochondrial contigs match by name alone.")
 
     if include_fragment_merging:
-        rna_group.add_argument(
+        target.add_argument(
             "--no-merge-overlapping-fragments",
             dest="merge_overlapping_fragments",
             action="store_false",
             default=MERGE_OVERLAPPING_FRAGMENTS,
             help="Keep overlapping mates as separate reads (merge by default: %(default)s).")
 
-    rna_group.add_argument(
-        "--num-rna-decompression-threads",
-        type=positive_int,
-        help=(
-            "Number of threads to use for decompression of BAM/CRAM files "
-            "(default %(default)s)."),
-        default=NUM_RNA_DECOMPRESSION_THREADS)
+    if include_decompression_threads:
+        add_decompression_threads_arg(parser, group=target)
 
+    return target
+
+
+def add_rna_args(
+    parser,
+    *,
+    include_fragment_merging=True,
+    allow_multiple_bams=False,
+    default_soft_clips=SOFT_CLIPS,
+    include_decompression_threads=True,
+    group=None,
+):
+    """
+    Extends an ArgumentParser instance with the following commandline arguments:
+        --bam
+        --cram-reference
+        --min-mapping-quality
+        --use-duplicate-reads
+        --drop-secondary-alignments
+        --soft-clips
+        --require-base-qualities
+        --infer-read-ends
+        --read-end-profile
+        --trim-adapters / --no-trim-adapters
+        --trim-poly-a / --no-trim-poly-a
+        --match-mitochondrion-by-length
+        --no-merge-overlapping-fragments
+        --num-rna-decompression-threads
+    """
+    rna_group = group if group is not None else parser.add_argument_group("RNA")
+    add_rna_input_args(
+        parser,
+        allow_multiple_bams=allow_multiple_bams,
+        group=rna_group,
+    )
+    add_rna_read_handling_args(
+        parser,
+        include_fragment_merging=include_fragment_merging,
+        default_soft_clips=default_soft_clips,
+        include_decompression_threads=include_decompression_threads,
+        group=rna_group,
+    )
     return rna_group
 
 

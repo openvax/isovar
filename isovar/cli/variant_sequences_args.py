@@ -24,9 +24,14 @@ from .validation import non_negative_int, positive_int
 
 def add_variant_sequence_args(
         parser,
-        add_sequence_length_arg=False):
-    rna_sequence_group = parser.add_argument_group(
-        "Determine coding sequence from RNA")
+        add_sequence_length_arg=False,
+        *,
+        group=None):
+    rna_sequence_group = (
+        group
+        if group is not None
+        else parser.add_argument_group("Determine coding sequence from RNA")
+    )
 
     rna_sequence_group.add_argument(
         "--min-variant-sequence-coverage",

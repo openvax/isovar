@@ -370,3 +370,305 @@ def test_defer_preserves_help_and_explicit_default():
     assert args.min_variant_sequence_coverage == value
     with pytest.raises(ValueError, match="typo"):
         make_isovar_arg_parser(defer_defaults=["typo"])
+
+
+@pytest.mark.parametrize("consolidated_layout", [False, True])
+@pytest.mark.parametrize("key", ["max_reference_transcript_mismatches", "max_transcript_mismatches"])
+def test_defer_defaults_accepts_mismatch_cli_dest_and_api_key(consolidated_layout, key):
+    """#1079: both CLI dest and PROTEIN_SEQUENCE_DEFAULTS key defer --max-reference-transcript-mismatches."""
+    from isovar.cli import reconstruction_kwargs_from_args
+
+    baseline = make_isovar_arg_parser(consolidated_layout=consolidated_layout)
+    deferred = make_isovar_arg_parser(
+        consolidated_layout=consolidated_layout,
+        defer_defaults=[key],
+    )
+    assert deferred.format_help() == baseline.format_help()
+
+    omitted = deferred.parse_args(["--bam", "x"])
+    assert omitted.max_reference_transcript_mismatches is None
+    assert "max_transcript_mismatches" not in reconstruction_kwargs_from_args(omitted)
+
+    default_val = defaults.MAX_REFERENCE_TRANSCRIPT_MISMATCHES
+    explicit_default = deferred.parse_args([
+        "--bam", "x", "--max-reference-transcript-mismatches", str(default_val),
+    ])
+    assert explicit_default.max_reference_transcript_mismatches == default_val
+    assert reconstruction_kwargs_from_args(explicit_default)["max_transcript_mismatches"] == default_val
+
+    with pytest.raises(ValueError, match="min_assembly_overlap_size"):
+        make_isovar_arg_parser(
+            consolidated_layout=consolidated_layout,
+            defer_defaults=["min_assembly_overlap_size"],
+        )
+
+
+def test_add_reconstruction_args_single_group_matches_default_layout():
+    """#1078: single-group and target-group layouts match default on omitted, explicit, and default flags."""
+    from argparse import ArgumentParser
+
+    from isovar.cli import (
+        RECONSTRUCTION_ARG_GROUP_TITLE,
+        add_reconstruction_args,
+        reconstruction_kwargs_from_args,
+    )
+
+    def build_host(mode):
+        host = ArgumentParser(prog="dna-host")
+        host.add_argument("--vcf", default=None)
+        if mode == "default":
+            names = add_reconstruction_args(host)
+        elif mode == "group_title":
+            names = add_reconstruction_args(host, group_title=RECONSTRUCTION_ARG_GROUP_TITLE)
+        elif mode == "group":
+            custom = host.add_argument_group(RECONSTRUCTION_ARG_GROUP_TITLE)
+            names = add_reconstruction_args(host, group=custom)
+        elif mode == "parents":
+            parent = ArgumentParser(add_help=False)
+            names = add_reconstruction_args(parent, group_title=RECONSTRUCTION_ARG_GROUP_TITLE)
+            host = ArgumentParser(prog="dna-host", parents=[parent])
+            host.add_argument("--vcf", default=None)
+        else:
+            raise AssertionError(mode)
+        return host, names
+
+    hosts = {mode: build_host(mode) for mode in ("default", "group_title", "group", "parents")}
+    ref_names = hosts["default"][1]
+    assert len(ref_names) == 11
+    for mode, (host, names) in hosts.items():
+        assert names == ref_names, mode
+        # Every destination returned by add_reconstruction_args is accepted by defer_defaults (#1079).
+        full_deferred = make_isovar_arg_parser(defer_defaults=names)
+        assert all(getattr(full_deferred.parse_args(["--bam", "x"]), d) is None for d in names)
+
+    # Default keeps the 3 legacy titles; single-group modes render all 11 options under one title.
+    default_help = hosts["default"][0].format_help()
+    for legacy_title in (
+        "Determine coding sequence from RNA:",
+        "Translation from cDNA to protein sequence:",
+        "Protein sequences (grouping equivalent translations):",
+    ):
+        assert legacy_title in default_help
+    for mode in ("group_title", "group", "parents"):
+        help_text = hosts[mode][0].format_help()
+        assert f"{RECONSTRUCTION_ARG_GROUP_TITLE}:" in help_text
+        for legacy_title in (
+            "Determine coding sequence from RNA:",
+            "Translation from cDNA to protein sequence:",
+            "Protein sequences (grouping equivalent translations):",
+        ):
+            assert legacy_title not in help_text
+
+    # Compare omitted, explicit defaults, and explicit overrides across all 4 host variants.
+    explicit_default_argv = [
+        "--min-variant-sequence-coverage", str(defaults.MIN_VARIANT_SEQUENCE_COVERAGE),
+        "--min-flank-base-quality", str(defaults.MIN_FLANK_BASE_QUALITY),
+        "--protein-sequence-preference", defaults.PROTEIN_SEQUENCE_PREFERENCE,
+        "--max-reference-transcript-mismatches", str(defaults.MAX_REFERENCE_TRANSCRIPT_MISMATCHES),
+        "--min-transcript-prefix-length", str(defaults.MIN_TRANSCRIPT_PREFIX_LENGTH),
+        "--max-protein-sequences-per-variant", str(defaults.MAX_PROTEIN_SEQUENCES_PER_VARIANT),
+        "--min-protein-sequence-support-fraction", str(defaults.MIN_PROTEIN_SEQUENCE_SUPPORT_FRACTION),
+    ]
+    explicit_override_argv = [
+        "--min-variant-sequence-coverage", "0",
+        "--min-flank-base-quality", "20",
+        "--disable-variant-sequence-assembly",
+        "--protein-sequence-length", "45",
+        "--protein-sequence-preference", "context",
+        "--protein-context-peptide-length", "15",
+        "--max-reference-transcript-mismatches", "0",
+        "--count-mismatches-after-variant",
+        "--min-transcript-prefix-length", "10",
+        "--max-protein-sequences-per-variant", "0",
+        "--min-protein-sequence-support-fraction", "0.5",
+    ]
+    for argv in ([], ["--vcf", "somatic.vcf"], explicit_default_argv, explicit_override_argv):
+        parsed_by_mode = {}
+        kwargs_by_mode = {}
+        settings_by_mode = {}
+        explicit_flags_by_mode = {}
+        for mode, (host, names) in hosts.items():
+            ns = host.parse_args(argv)
+            parsed_by_mode[mode] = {n: getattr(ns, n) for n in names}
+            explicit_flags_by_mode[mode] = {n for n in names if getattr(ns, n) is not None}
+            kw = reconstruction_kwargs_from_args(ns)
+            kwargs_by_mode[mode] = kw
+            settings_by_mode[mode] = ProteinSequenceCreator(**kw).settings()
+        for mode in ("group_title", "group", "parents"):
+            assert parsed_by_mode[mode] == parsed_by_mode["default"]
+            assert explicit_flags_by_mode[mode] == explicit_flags_by_mode["default"]
+            assert kwargs_by_mode[mode] == kwargs_by_mode["default"]
+            assert settings_by_mode[mode] == settings_by_mode["default"]
+
+    # DNA-only host cleanly detects even a single explicit default RNA flag.
+    for mode, (host, names) in hosts.items():
+        dna_only = host.parse_args(["--vcf", "somatic.vcf"])
+        assert {n for n in names if getattr(dna_only, n) is not None} == set()
+        flagged = host.parse_args([
+            "--vcf", "somatic.vcf",
+            "--min-variant-sequence-coverage", str(defaults.MIN_VARIANT_SEQUENCE_COVERAGE),
+        ])
+        assert {n for n in names if getattr(flagged, n) is not None} == {"min_variant_sequence_coverage"}
+
+    # Validation errors fail early and loudly.
+    p1 = ArgumentParser()
+    p2 = ArgumentParser()
+    g1 = p1.add_argument_group("G1")
+    with pytest.raises(ValueError, match="at most one"):
+        add_reconstruction_args(p1, group=g1, group_title="G2")
+    with pytest.raises(ValueError, match="must belong to 'parser'"):
+        add_reconstruction_args(p2, group=g1)
+    with pytest.raises(ValueError, match="non-empty string"):
+        add_reconstruction_args(p2, group_title="   ")
+
+
+def test_isovar_run_help_layout_uniqueness_and_completion():
+    """#1078: isovar run organizes options in pipeline order with short usage and zero duplicates."""
+    from isovar.cli import commands, isovar_main, isovar_protein_sequences, isovar_translations
+
+    run_parser = isovar_main.make_parser("isovar run")
+    help_text = run_parser.format_help()
+
+    # Short usage line and focused-exports pointer appear on the first screen before options:.
+    assert help_text.startswith("usage: isovar run --vcf FILE --bam FILE [options] [-o FILE]\n")
+    intro = help_text[: help_text.index("options:\n")]
+    for subcmd in ("protein-hypotheses", "rna-candidates", "sv-audit", "isoforms", "viral-rna", "isovar --help"):
+        assert subcmd in intro
+
+    # Group order matches pipeline flow and root options: holds only -h/--help.
+    non_empty_groups = [
+        (g.title, [opt for a in g._group_actions for opt in a.option_strings])
+        for g in run_parser._action_groups
+        if g._group_actions
+    ]
+    group_map = dict(non_empty_groups)
+    assert [title for title, _ in non_empty_groups] == [
+        "options",
+        "Variants",
+        "Matched germline",
+        "DNA and ORF annotation",
+        "RNA inputs",
+        "RNA read handling",
+        "RNA assembly and translation",
+        "Structural variants",
+        "Read phasing",
+        "Support filters",
+        "Execution",
+        "Library CPM",
+        "Outputs",
+    ]
+    assert group_map["options"] == ["-h", "--help"]
+    assert {"--extra-orfs", "--output-effects-json", "--nc-orf-catalog"} <= set(group_map["DNA and ORF annotation"])
+    assert {
+        "--bam", "--cram-reference", "--sample-manifest", "--rna-multiple-samples",
+        "--rna-combine-alignment-files", "--pooled-sample-id", "--normal-bam",
+        "--normal-cram-reference", "--sample-id", "--source",
+    } <= set(group_map["RNA inputs"])
+    assert "--sv-review" in group_map["Structural variants"]
+    assert "--include-sv-exploratory-orfs" in group_map["Structural variants"]
+    assert {"--num-workers", "--num-rna-decompression-threads", "--log-level", "-q", "--quiet"} == set(
+        group_map["Execution"]
+    )
+    assert {"-o", "--output", "--output-columns", "--output-rna-candidates"} == set(group_map["Outputs"])
+
+    # Every option string appears exactly once across all groups.
+    all_opts = [opt for _, opts in non_empty_groups for opt in opts]
+    assert len(all_opts) == len(set(all_opts))
+
+    # Every long option on isovar run is reachable in argcomplete completion.
+    completion_parser = commands.build_completion_parser({
+        "_ARGCOMPLETE": "1",
+        "COMP_LINE": "isovar run --",
+        "COMP_POINT": "13",
+    })
+    subparsers_action = next(a for a in completion_parser._actions if hasattr(a, "choices") and isinstance(a.choices, dict))
+    run_comp = subparsers_action.choices["run"]
+    comp_long_opts = {
+        opt for a in run_comp._actions for opt in a.option_strings if opt.startswith("--")
+    }
+    run_long_opts = {opt for opt in all_opts if opt.startswith("--") and opt != "--help"}
+    assert run_long_opts <= comp_long_opts
+
+    # Consolidated and legacy make_isovar_arg_parser expose the exact same option strings and defaults.
+    legacy = make_isovar_arg_parser(consolidated_layout=False)
+    consolidated = make_isovar_arg_parser(consolidated_layout=True)
+    legacy_opts = {opt for a in legacy._actions for opt in a.option_strings}
+    consolidated_opts = {opt for a in consolidated._actions for opt in a.option_strings}
+    assert legacy_opts == consolidated_opts
+    assert vars(legacy.parse_args(["--bam", "a.bam"])) == vars(consolidated.parse_args(["--bam", "a.bam"]))
+
+    # Default make_isovar_arg_parser preserves legacy English titles used by vaxrank help isovar.
+    from isovar.cli.rna_args import add_normal_rna_args, enable_multi_bam_args
+
+    vaxrank_like = make_isovar_arg_parser()
+    enable_multi_bam_args(vaxrank_like)
+    add_normal_rna_args(vaxrank_like)
+    vaxrank_titles = {g.title for g in vaxrank_like._action_groups if g._group_actions}
+    assert {
+        "Variants",
+        "Structural variants",
+        "DNA annotation",
+        "RNA",
+        "Multiple BAM/CRAM inputs",
+        "Matched-normal RNA",
+        "Determine coding sequence from RNA",
+        "Translation from cDNA to protein sequence",
+        "Protein sequences (grouping equivalent translations)",
+        "Filtering",
+        "Matched germline",
+        "Read phasing",
+        "Parallel execution",
+    } <= vaxrank_titles
+
+    # Export commands preserve their smaller option subsets.
+    translations_opts = {opt for a in isovar_translations.make_parser()._actions for opt in a.option_strings}
+    assert "--protein-sequence-length" in translations_opts
+    assert "--max-protein-sequences-per-variant" not in translations_opts
+    assert "--min-alt-rna-reads" not in translations_opts
+    assert "--sv-review" not in translations_opts
+
+    proteins_opts = {opt for a in isovar_protein_sequences.make_parser()._actions for opt in a.option_strings}
+    assert "--max-protein-sequences-per-variant" in proteins_opts
+    assert "--sv-max-scanned-records" in proteins_opts
+    assert "--min-alt-rna-reads" not in proteins_opts
+    assert "--sv-review" not in proteins_opts
+
+    # Support filter help spells out read vs fragment units explicitly.
+    filter_actions = {
+        a.option_strings[0]: (a.help or "").lower()
+        for a in run_parser._actions
+        if a.option_strings and a.option_strings[0].startswith("--min-")
+    }
+    assert "individual rna reads" in filter_actions["--min-alt-rna-reads"]
+    assert "mate" in filter_actions["--min-alt-rna-reads"]
+    assert "unique read-name templates" in filter_actions["--min-alt-rna-fragments"]
+    assert "fragments" in filter_actions["--min-alt-rna-fraction"]
+    assert "individual rna reads" in filter_actions["--min-alt-rna-read-fraction"]
+    assert "fragments" in filter_actions["--min-ratio-alt-to-other-fragments"]
+
+
+def test_sample_manifest_resolves_pysam_alignment_file_dynamically(monkeypatch):
+    """#1080: sample_manifest must not freeze pysam.AlignmentFile at import time."""
+    import pysam
+
+    from isovar.sample_manifest import SampleManifest
+    from .testing_helpers import data_path
+
+    bam_path = data_path("data/primary.chr1.bam")
+    manifest = SampleManifest.from_separate_samples([bam_path])
+    seen = []
+
+    def fake_alignment_file(path, **kwargs):
+        seen.append((path, kwargs))
+        return MockAlignmentFile(["1"], [])
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pysam, "AlignmentFile", fake_alignment_file)
+        with manifest.samples[0].open_alignments() as handle:
+            assert isinstance(handle, MockAlignmentFile)
+    assert len(seen) == 1
+
+    # After the patch exits, sample_manifest must open a real pysam.AlignmentFile.
+    with manifest.samples[0].open_alignments() as real_handle:
+        assert isinstance(real_handle, pysam.AlignmentFile)
+        assert not isinstance(real_handle, MockAlignmentFile)

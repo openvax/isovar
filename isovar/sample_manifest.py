@@ -36,7 +36,6 @@ from pathlib import Path
 from typing import Any
 
 import pandas as pd
-from pysam import AlignmentFile
 
 from .contig_resolution import canonical_reference_name, reference_contig_key
 from .default_parameters import NUM_RNA_DECOMPRESSION_THREADS
@@ -465,7 +464,6 @@ def _open_library_alignment(
         os.fspath(library.path),
         threads=decompression_threads,
         reference_filename=effective_ref,
-        alignment_file_cls=AlignmentFile,
     )
     if not (bam.is_bam or bam.is_cram):
         bam.close()

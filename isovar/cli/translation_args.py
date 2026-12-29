@@ -28,9 +28,12 @@ from ..default_parameters import (
 from .validation import fraction, non_negative_int, positive_int
 from .variant_sequences_args import make_variant_sequences_arg_parser
 
-def add_translation_args(parser):
-    translation_group = parser.add_argument_group(
-        "Translation from cDNA to protein sequence")
+def add_translation_args(parser, *, group=None):
+    translation_group = (
+        group
+        if group is not None
+        else parser.add_argument_group("Translation from cDNA to protein sequence")
+    )
 
     translation_group.add_argument(
         "--protein-sequence-length",

@@ -31,14 +31,17 @@ from .translation_args import (
 )
 
 
-def add_protein_sequence_args(parser):
+def add_protein_sequence_args(parser, *, group=None):
     """
     Extends an ArgumentParser instance with the following args:
         --max-protein-sequences-per-variant
         --min-protein-sequence-support-fraction
     """
-    protein_sequence_group = parser.add_argument_group(
-        "Protein sequences (grouping equivalent translations)")
+    protein_sequence_group = (
+        group
+        if group is not None
+        else parser.add_argument_group("Protein sequences (grouping equivalent translations)")
+    )
     protein_sequence_group.add_argument(
         "--max-protein-sequences-per-variant",
         type=non_negative_int,
@@ -57,13 +60,20 @@ def protein_sequence_creator_from_args(args):
     return ProteinSequenceCreator(**protein_sequence_creator_kwargs_from_args(args))
 
 
-def add_sv_args(parser):
+def add_sv_args(parser, *, group=None, include_sv_review=False):
     """Add optional structural-variant reconstruction arguments.
 
     Structural variants are supplied through the standard repeatable ``--vcf``
     option alongside small variants and partitioned automatically.
     """
-    sv_group = parser.add_argument_group("Structural variants")
+    sv_group = group if group is not None else parser.add_argument_group("Structural variants")
+    if include_sv_review:
+        sv_group.add_argument(
+            "--sv-review",
+            action="store_true",
+            help="Report SV paths with an unresolved DNA effect and a directly supported coding change. "
+                 "Other SVs get a status row. Shared path counts are not additive.",
+        )
     sv_group.add_argument(
         "--include-sv-exploratory-orfs",
         action="store_true",
