@@ -7,7 +7,7 @@ from collections import Counter, defaultdict
 from .read_identity import sam_record_id
 from .rna_observation import (
     RnaObservationStore, alignment_gaps, alignment_insertions, build_segment_observations,
-    can_extend_alignment,
+    can_extend_alignment, prepare_alignment_screen_info,
 )
 from .rna_path_assembly import SEQUENCE_BRIDGE_BASES
 from .rna_path_geometry import next_position, path_insertion_breaks, position_runs, reverse_position
@@ -582,40 +582,101 @@ class SvObservationStore(RnaObservationStore):
         self.deferred = set()
         self.adjacency_segments = set()
         self.ranked_windows = {}
+        self._record_id_cache: dict[int, str] = {}
+        self._gaps_cache: dict[int, list] = {}
+        self._screen_info_cache: dict[int, tuple] = {}
         super().__init__(*args, **kwargs)
+
+    def record_id(self, read) -> str:
+        """Return ``sam_record_id(read)``, cached per live record object."""
+        oid = id(read)
+        cached = self._record_id_cache.get(oid)
+        if cached is not None:
+            return cached
+        search = self.budget.completed_search if self.budget is not None else None
+        if search is not None:
+            cached = search.record_ids_by_obj.get(oid)
+            if cached is not None:
+                self._record_id_cache[oid] = cached
+                return cached
+        digest = sam_record_id(read)
+        self._record_id_cache[oid] = digest
+        return digest
+
+    def record_gaps(self, read):
+        """Return ``alignment_gaps(read, self.collector)``, cached per live record object."""
+        oid = id(read)
+        cached = self._gaps_cache.get(oid)
+        if cached is not None:
+            return cached
+        search = self.budget.completed_search if self.budget is not None else None
+        gap_key = (
+            oid,
+            self.collector.sequence_policy_fingerprint
+            if self.collector.sequence_views_enabled
+            and (self.collector.trim_adapters or self.collector.trim_poly_a)
+            else None,
+        )
+        if search is not None and oid in search.record_ids_by_obj:
+            cached = search.gaps_cache.get(gap_key)
+            if cached is not None:
+                self._gaps_cache[oid] = cached
+                return cached
+        gaps = alignment_gaps(read, self.collector)
+        self._gaps_cache[oid] = gaps
+        if search is not None and oid in search.record_ids_by_obj:
+            search.gaps_cache[gap_key] = gaps
+        return gaps
+
+    def _screen_info(self, read):
+        oid = id(read)
+        info = self._screen_info_cache.get(oid)
+        if info is None:
+            info = prepare_alignment_screen_info(read)
+            self._screen_info_cache[oid] = info
+        return info
 
     def grouped_overlapping(self, positions, lo, hi, *, sequence=None):
         """Defer impossible extenders without admitting lower-ranked replacements."""
-        if (sequence is None or self.budget is None or not self.admits_soft_clips
+        if (sequence is None or self.budget is None
                 or self.collector.sequence_views_enabled or self.sequence_overlaps
-                or self.track_insertions or self.retained_introns):
+                or self.track_insertions):
             return super().grouped_overlapping(positions, lo, hi)
         window = positions[lo:hi]
         if window not in self.ranked_windows:
             runs = position_runs(window)
             self.ranked_windows[window] = runs, self.overlap_candidates(runs)
         runs, candidates = self.ranked_windows[window]
+        clip_mode = self.collector.soft_clips
         clip_trim_active = (
-            self.collector.soft_clips == "auto"
+            clip_mode == "auto"
             or self.collector.trim_adapters
             or self.collector.trim_poly_a
         )
+        path_runs = None
         # Branches can share this terminal window but differ upstream. Only the
         # ranking is reusable. Always retest a deferred record on a new branch.
         possible = []
         for identity in candidates:
             records = self.groups[identity]
             if len(records) == 1 and identity not in self.built and identity not in self.adjacency_segments:
+                self.budget.check()
+                if path_runs is None:
+                    path_runs = position_runs(positions)
                 read = records[0]
-                has_soft_clip = (
-                    read.query_alignment_start > 0
-                    or read.query_alignment_end < (read.query_length or 0)
-                )
-                if not (has_soft_clip and clip_trim_active):
-                    self.budget.check()
-                    if not can_extend_alignment(read, sequence, positions, runs, lo):
-                        self.deferred.add(identity)
-                        continue
+                if not can_extend_alignment(
+                    read,
+                    sequence,
+                    positions,
+                    runs,
+                    lo,
+                    clip_mode=clip_mode,
+                    clip_trim_active=clip_trim_active,
+                    path_runs=path_runs,
+                    read_screen_info=self._screen_info(read),
+                ):
+                    self.deferred.add(identity)
+                    continue
             possible.append(identity)
         return [(o, lo + offset, members) for o, offset, members in self.build_overlap_groups(runs, possible)]
 
@@ -638,7 +699,7 @@ class SvObservationStore(RnaObservationStore):
             collector, cached_policy, record_ids, observations, reasons = cached
             if (collector is self.collector and cached_policy == policy_key
                     and len(records) == len(record_ids)
-                    and all(sam_record_id(r) == key for r, key in zip(records, record_ids))):
+                    and all(self.record_id(r) == key for r, key in zip(records, record_ids))):
                 self.reasons.update(reasons)
                 self._register(identity, observations)
                 return observations
@@ -652,11 +713,12 @@ class SvObservationStore(RnaObservationStore):
             reasons,
             self.intern,
             self.geometry_cache,
+            record_id_fn=self.record_id,
         )
         self.budget.observation_cache[identity] = (
             self.collector,
             policy_key,
-            tuple(map(sam_record_id, records)),
+            tuple(self.record_id(r) for r in records),
             observations,
             reasons,
         )
@@ -684,58 +746,117 @@ class SvObservationStore(RnaObservationStore):
         now, lazy, competing = set(), defaultdict(lambda: defaultdict(set)), defaultdict(set)
         breakpoints = [(b.contig, b.position) for b in (event.donor, event.acceptor) if b is not None]
         donors_by_contig = index_splice_donors_by_contig(splice_donors) if splice_donors else None
+        join_cache: dict[tuple, tuple] = {}
+        search = self.budget.completed_search if self.budget is not None else None
+        ri_cache = None
+        if donors_by_contig and search is not None:
+            ri_cache = search.retained_intron_cache.setdefault(splice_donors, {})
         for identity, records in self.groups.items():
             if self.budget is not None:
                 self.budget.check()
             if donors_by_contig:
                 for rec in records:
-                    for donor_key in retained_intron_boundaries(rec, donors_by_contig):
+                    oid = id(rec)
+                    if search is not None and ri_cache is not None and oid in search.record_ids_by_obj:
+                        donors_hit = ri_cache.get(oid)
+                        if donors_hit is None:
+                            donors_hit = retained_intron_boundaries(rec, donors_by_contig)
+                            ri_cache[oid] = donors_hit
+                    else:
+                        donors_hit = retained_intron_boundaries(rec, donors_by_contig)
+                    for donor_key in donors_hit:
                         self.retained_introns[donor_key].add(identity)
                         lazy["regional_retained_intron"][donor_key].add(identity)
             if len(records) > 1:
-                now.add(identity)
-                continue
-            read, = records
-            if read.has_tag("SA"):
-                self.reasons["SA_declared_piece_not_linked"] += 1  # Its declared pieces were not collected.
-            for left, right, kind, inserted in alignment_gaps(read, self.collector):
-                self.gaps[left, right][identity] = inserted
-                self.gap_kinds[left, right].add(kind)
-                oriented = [(left, right), (reverse_position(right), reverse_position(left))]
-                classes = [classify_join(event, annotated, *join, len(inserted), kind) for join in oriented]
-                uses = [use for use, _ in classes]
-                if "annotated" in uses:
-                    # An annotated join can also support the nominated adjacency.
-                    # Its evidence is pooled across different breakpoint assignments.
-                    if any(relation == "breakpoint_junction" for _, relation in classes):
-                        self.adjacency_segments.add(identity)
-                    for (use, relation), join in zip(classes, oriented):
-                        if use == "annotated" and relation:
-                            competing[join].add(identity[:2])
-                elif "event" in uses:
+                if any(r.has_tag("SA") for r in records):
                     now.add(identity)
-                elif "wobble" in uses:
-                    self.reasons["join_near_annotated_junction"] += 1
-                elif "lazy" in uses:
-                    lazy[next(r for use, r in classes if use == "lazy")][canonical_join(left, right)].add(identity)
-                elif kind != "D" and all(r is None for _, r in classes) and any(
-                        anchored(p) for p in (left, right, reverse_position(left), reverse_position(right))):
-                    lazy["regional_novel_junction"][canonical_join(left, right)].add(identity)
-            if event.is_insertion:
-                for left, right, kind, inserted in alignment_insertions(read, self.collector):
-                    oriented = [(left, right), (reverse_position(right), reverse_position(left))]
-                    if any(classify_join(event, annotated, *join, len(inserted), kind)[0] == "event"
-                           for join in oriented):
-                        self.gaps[left, right][identity] = inserted
-                        self.gap_kinds[left, right].add(kind)
+                    continue
+                # Multi-record segments with zero SA tags (e.g. primary + secondary
+                # paralog alignments) can never form split joins in _segment_groupings.
+                # Screen each placement individually instead of building all upfront.
+                screen_records = records
+            else:
+                if records[0].has_tag("SA"):
+                    self.reasons["SA_declared_piece_not_linked"] += 1  # Its declared pieces were not collected.
+                screen_records = records
+            for read in screen_records:
+                for left, right, kind, inserted in self.record_gaps(read):
+                    self.gaps[left, right][identity] = inserted
+                    self.gap_kinds[left, right].add(kind)
+                    jkey = (left, right, len(inserted), kind)
+                    cached_join = join_cache.get(jkey)
+                    if cached_join is None:
+                        rev_right = reverse_position(right)
+                        rev_left = reverse_position(left)
+                        oriented = ((left, right), (rev_right, rev_left))
+                        classes = tuple(
+                            classify_join(event, annotated, *join, len(inserted), kind)
+                            for join in oriented
+                        )
+                        uses = tuple(use for use, _ in classes)
+                        is_annotated = "annotated" in uses
+                        is_adj = is_annotated and any(
+                            relation == "breakpoint_junction" for _, relation in classes
+                        )
+                        competing_joins = (
+                            tuple(
+                                join
+                                for (use, relation), join in zip(classes, oriented)
+                                if use == "annotated" and relation
+                            )
+                            if is_annotated
+                            else ()
+                        )
+                        canon = None
+                        lazy_rel = None
+                        is_event = not is_annotated and "event" in uses
+                        is_wobble = not is_annotated and not is_event and "wobble" in uses
+                        if not is_annotated and not is_event and not is_wobble:
+                            if "lazy" in uses:
+                                lazy_rel = next(r for use, r in classes if use == "lazy")
+                                canon = canonical_join(left, right)
+                            elif kind != "D" and all(r is None for _, r in classes) and any(
+                                anchored(p) for p in (left, right, rev_left, rev_right)
+                            ):
+                                lazy_rel = "regional_novel_junction"
+                                canon = canonical_join(left, right)
+                        cached_join = (
+                            is_annotated,
+                            is_adj,
+                            competing_joins,
+                            is_event,
+                            is_wobble,
+                            lazy_rel,
+                            canon,
+                        )
+                        join_cache[jkey] = cached_join
+                    is_annotated, is_adj, competing_joins, is_event, is_wobble, lazy_rel, canon = cached_join
+                    if is_annotated:
+                        if is_adj:
+                            self.adjacency_segments.add(identity)
+                        for join in competing_joins:
+                            competing[join].add(identity[:2])
+                    elif is_event:
                         now.add(identity)
-            # SAM permits soft clips inside terminal hard clips.
-            if self.admits_soft_clips and has_breakpoint_clip(read, breakpoints):
-                now.add(identity)
-            if (exonic is not None and self.admits_soft_clips
-                    and has_exon_clip(read, exonic, SEQUENCE_BRIDGE_BASES)):
-                now.add(identity)
-                self.exon_clipped.add(identity)
+                    elif is_wobble:
+                        self.reasons["join_near_annotated_junction"] += 1
+                    elif lazy_rel is not None:
+                        lazy[lazy_rel][canon].add(identity)
+                if event.is_insertion:
+                    for left, right, kind, inserted in alignment_insertions(read, self.collector):
+                        oriented = [(left, right), (reverse_position(right), reverse_position(left))]
+                        if any(classify_join(event, annotated, *join, len(inserted), kind)[0] == "event"
+                               for join in oriented):
+                            self.gaps[left, right][identity] = inserted
+                            self.gap_kinds[left, right].add(kind)
+                            now.add(identity)
+                # SAM permits soft clips inside terminal hard clips.
+                if self.admits_soft_clips and has_breakpoint_clip(read, breakpoints):
+                    now.add(identity)
+                if (exonic is not None and self.admits_soft_clips
+                        and has_exon_clip(read, exonic, SEQUENCE_BRIDGE_BASES)):
+                    now.add(identity)
+                    self.exon_clipped.add(identity)
         return now, lazy, competing
 
     def join_support(self, left, right):

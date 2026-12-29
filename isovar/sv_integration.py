@@ -15,10 +15,11 @@
 from __future__ import annotations
 
 import atexit
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
 from collections.abc import Sequence
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack
+from copy import deepcopy
 import multiprocessing
 import os
 import pickle
@@ -66,7 +67,7 @@ from .rna_path_geometry import merge_intervals
 from .variant_helpers import rebind_unpickled_genome
 from .sv_rna_orf_export import export_sv_rna_orfs
 from .sv_rna_relations import EVENT_LINKED_RELATIONS, RETAINED_INTRON_RELATIONS
-from .sv_source_preparation import prepare_sv_source_record
+from .sv_source_preparation import _breakpoint, prepare_sv_source_record
 from .sv_sources import SVSourceRecord
 from .translation import SVReferenceContext, SVTranslation
 from .unmapped_rescue import RescueTarget, UnmappedRescueReport, rescue_unmapped_tail_by_group
@@ -648,6 +649,7 @@ def reconstruct_nomination(
     sv_rescue_targets: list[RescueTarget] = []
     covered_oea_windows: dict[str, list[tuple[int, int]]] = {}
     cached_oea_reads: dict[Any, Any] = {}
+    regional_covered_loci: set[frozenset] = set()
 
     def unassessed(reason):
         logger.warning(
@@ -693,6 +695,15 @@ def reconstruct_nomination(
             if resolved_c is not None:
                 regions.append((resolved_c, start, end))
 
+        # Regional novel junctions and retained introns are locus-wide, not
+        # orientation-specific; seed them once per breakpoint locus set instead
+        # of repeating all regional paths on both forward and reverse views (#1068).
+        loci_sig = frozenset(regions) | frozenset(
+            (bp.contig, bp.position) for bp in (donor, acceptor) if bp is not None
+        )
+        view_include_regional = include_regional_candidates and (loci_sig not in regional_covered_loci)
+        view_include_retained = include_retained_introns and (loci_sig not in regional_covered_loci)
+
         try:
             res = reconstruct_sv_rna(
                 alignment_file,
@@ -713,13 +724,14 @@ def reconstruct_nomination(
                 max_records=max_records,
                 max_queries=max_queries,
                 max_paths=max_paths,
-                include_regional_candidates=include_regional_candidates,
-                include_retained_introns=include_retained_introns,
+                include_regional_candidates=view_include_regional,
+                include_retained_introns=view_include_retained,
                 exon_anchored_clips=use_exon_clips,
                 budget=budget,
             )
         except SVBudgetExceeded as error:
             return unassessed(error)
+        regional_covered_loci.add(loci_sig)
         results_by_view[view.view_id] = res
         if rescue_unmapped_oea:
             cs = budget.completed_search
@@ -1104,6 +1116,184 @@ def precompute_shared_unmapped_tail_rescue(
     )
 
 
+def _canonical_breakend(end, resolver: ContigResolver) -> tuple[str, int, str | None]:
+    resolved = resolve_reference_contig(resolver, end.contig).resolved_name or end.contig
+    return (resolved, int(end.position), end.keeps)
+
+
+def canonical_sv_geometry_key(
+    nomination: VariantNomination,
+    genome,
+    resolver: ContigResolver,
+) -> tuple | None:
+    """Return an orientation-invariant key for deduplicating reciprocal SV nominations (#1068).
+
+    Pure structural nominations (such as reciprocal ``BND`` breakend pairs
+    ``MATEID``-linked across two VCF rows) evaluate both forward and reverse
+    orientations in ``prepare_sv_source_record``; grouping by canonical
+    unordered breakend pairs lets us reconstruct once and project results onto
+    every reciprocal mate.
+    """
+    if nomination.from_literal or nomination.local_variant is not None:
+        return None
+    record = nomination.structural_record
+    geometry = nomination.geometry
+    if record is None or geometry is None or geometry.literal_insertion_sequence is not None:
+        return None
+    if nomination.resolve_local_variant(genome, resolver) is not None:
+        return None
+    canon_junctions = tuple(
+        sorted(
+            min(
+                (_canonical_breakend(first, resolver), _canonical_breakend(second, resolver)),
+                (_canonical_breakend(second, resolver), _canonical_breakend(first, resolver)),
+            )
+            for first, second in geometry.junctions
+        )
+    )
+    canon_singles = tuple(
+        sorted(_canonical_breakend(end, resolver) for end in geometry.single_breakends)
+    )
+    is_deletion = getattr(record.variant, "sv_type", None) == "DEL"
+    return (
+        is_deletion,
+        canon_junctions,
+        canon_singles,
+        tuple(sorted(set(geometry.limitations))),
+    )
+
+
+def _oriented_view_signatures(nomination: VariantNomination, resolver: ContigResolver) -> list[tuple[str, tuple]]:
+    """Return ordered ``(view_id, normalized_donor_acceptor_key)`` pairs for a nomination."""
+    geometry = nomination.geometry
+    assert geometry is not None
+
+    def norm_bp(end, is_donor: bool):
+        bp = _breakpoint(end, is_donor)
+        resolved = resolve_reference_contig(resolver, bp.contig).resolved_name or bp.contig
+        return (resolved, bp.position, bp.strand)
+
+    sigs: list[tuple[str, tuple]] = []
+    for index, (first, second) in enumerate(geometry.junctions, 1):
+        for orientation, (left, right) in (("forward", (first, second)), ("reverse", (second, first))):
+            sigs.append((f"{index}-{orientation}", (norm_bp(left, True), norm_bp(right, False))))
+    for index, end in enumerate(geometry.single_breakends, 1):
+        sigs.append((f"single-{index}-donor", (norm_bp(end, True), None)))
+        sigs.append((f"single-{index}-acceptor", (None, norm_bp(end, False))))
+    return sigs
+
+
+def sv_view_id_mapping(
+    representative: VariantNomination,
+    mate: VariantNomination,
+    resolver: ContigResolver,
+) -> tuple[dict[str, str], list[str]]:
+    """Map representative view IDs onto a reciprocal mate's view IDs and order."""
+    rep_by_sig: dict[tuple, list[str]] = defaultdict(list)
+    for vid, sig in _oriented_view_signatures(representative, resolver):
+        rep_by_sig[sig].append(vid)
+    rep_to_mate: dict[str, str] = {}
+    mate_order: list[str] = []
+    for mate_vid, sig in _oriented_view_signatures(mate, resolver):
+        mate_order.append(mate_vid)
+        rep_vids = rep_by_sig.get(sig)
+        if rep_vids:
+            rep_to_mate[rep_vids.pop(0)] = mate_vid
+    return rep_to_mate, mate_order
+
+
+def adapt_sv_reconstruction_for_mate(
+    rep_nomination: VariantNomination,
+    rep_result: tuple[Any, ReadEvidence, list[ProteinSequence], dict[str, Any]],
+    mate_nomination: VariantNomination,
+    *,
+    genome,
+    resolver: ContigResolver,
+) -> tuple[Any, ReadEvidence, list[ProteinSequence], dict[str, Any]]:
+    """Project a deduplicated SV RNA reconstruction onto its reciprocal breakend mate."""
+    _rep_variant, rep_read_evidence, rep_proteins, rep_summary = rep_result
+    mate_record = mate_nomination.structural_record
+    assert mate_record is not None
+    mate_variant = sv_variant_for_result(mate_record, genome, resolver)
+    mate_id = mate_record.record_id
+    mate_sv_type = getattr(mate_variant, "sv_type", None)
+    rep_to_mate, mate_order = sv_view_id_mapping(rep_nomination, mate_nomination, resolver)
+
+    mate_read_evidence = ReadEvidence(
+        trimmed_base1_start=getattr(mate_variant, "start", 0),
+        trimmed_ref=getattr(mate_variant, "ref", "") or "",
+        trimmed_alt=getattr(mate_variant, "alt", "") or "",
+        ref_reads=rep_read_evidence.ref_reads,
+        alt_reads=rep_read_evidence.alt_reads,
+        other_reads=rep_read_evidence.other_reads,
+    )
+
+    mate_proteins: list[ProteinSequence] = []
+    for protein in rep_proteins:
+        cloned_translations = []
+        for tr in protein.translations:
+            if isinstance(tr, SVTranslation):
+                new_vid = rep_to_mate.get(tr.view_id, tr.view_id)
+                new_rf = [
+                    (rep_to_mate.get(vid, vid), phase, table)
+                    for vid, phase, table in tr.reading_frame_keys
+                ]
+                cloned_translations.append(
+                    SVTranslation(
+                        amino_acids=tr.amino_acids,
+                        contains_mutation=tr.contains_mutation,
+                        mutation_start_idx=tr.mutation_start_idx,
+                        mutation_end_idx=tr.mutation_end_idx,
+                        ends_with_stop_codon=tr.ends_with_stop_codon,
+                        frameshift=tr.frameshift,
+                        cdna_sequence=tr.cdna_sequence,
+                        reads=tr.reads,
+                        reference_context=tr.reference_context,
+                        event_id=mate_id,
+                        view_id=new_vid,
+                        path_id=tr.path_id,
+                        departure_relations=tr.departure_relations,
+                        source_kind=tr.source_kind,
+                        reading_frame_keys=new_rf,
+                    )
+                )
+            else:
+                cloned_translations.append(tr)
+        mate_proteins.append(ProteinSequence.from_translations(cloned_translations))
+
+    mate_summary = deepcopy(rep_summary)
+    mate_summary["event_id"] = mate_id
+    mate_summary["sv_type"] = mate_sv_type
+    order_index = {vid: pos for pos, vid in enumerate(mate_order)}
+    views = mate_summary.get("views")
+    if isinstance(views, list) and views:
+        remapped_views = []
+        for view in views:
+            prov = view.get("event_provenance")
+            old_vid = (
+                prov.get("view_id")
+                if isinstance(prov, dict) and prov.get("view_id")
+                else str(view.get("event_id", "")).rsplit(":", 1)[-1]
+            )
+            new_vid = rep_to_mate.get(old_vid, old_vid)
+            view["event_id"] = f"{mate_id}:{new_vid}"
+            if isinstance(prov, dict):
+                prov["record_id"] = mate_id
+                prov["view_id"] = new_vid
+                prov["sv_type"] = mate_sv_type
+            remapped_views.append((order_index.get(new_vid, len(order_index)), view))
+        remapped_views.sort(key=lambda item: item[0])
+        mate_summary["views"] = [view for _, view in remapped_views]
+    exploratory = mate_summary.get("exploratory_orfs")
+    if isinstance(exploratory, list):
+        for exp in exploratory:
+            if isinstance(exp, dict) and isinstance(exp.get("event_id"), str):
+                old_vid = exp["event_id"].rsplit(":", 1)[-1]
+                new_vid = rep_to_mate.get(old_vid, old_vid)
+                exp["event_id"] = f"{mate_id}:{new_vid}"
+    return mate_variant, mate_read_evidence, mate_proteins, mate_summary
+
+
 def iter_nomination_reconstructions(
     nominations: Sequence[VariantNomination],
     alignment_file,
@@ -1119,6 +1309,8 @@ def iter_nomination_reconstructions(
     num_workers: int = 1,
     alignment_spec=None,
     reference_filename=None,
+    executor=None,
+    executor_task_fn=None,
 ):
     """Yield reconstruction outputs for each junction-capable ``VariantNomination``."""
     if isinstance(num_workers, bool) or not isinstance(num_workers, int) or num_workers < 1:
@@ -1139,11 +1331,29 @@ def iter_nomination_reconstructions(
     opts = dict(sv_options or {})
     local_map = local_evidence or {}
     resolver = ContigResolver(genome.contigs(), reference_name=genome.reference_name)
+
+    # Deduplicate reciprocal pure-SV nominations (e.g. MATEID-linked BND pairs)
+    # so identical unordered breakend geometries are reconstructed once (#1068).
+    rep_index_by_key: dict[tuple, int] = {}
+    unique_orig_indices: list[int] = []
+    duplicate_to_rep_slot: dict[int, int] = {}
+    for orig_idx, nomination in enumerate(nominations):
+        geom_key = canonical_sv_geometry_key(nomination, genome, resolver)
+        if geom_key is not None and geom_key in rep_index_by_key:
+            duplicate_to_rep_slot[orig_idx] = rep_index_by_key[geom_key]
+        else:
+            slot = len(unique_orig_indices)
+            unique_orig_indices.append(orig_idx)
+            if geom_key is not None:
+                rep_index_by_key[geom_key] = slot
+
+    unique_nominations = [nominations[idx] for idx in unique_orig_indices]
+
     precomputed_tail: dict[tuple[int, str], tuple[UnmappedRescueReport, int]] = {}
-    prepared_by_idx: dict[int, Any] = {}
-    if opts.get("rescue_unmapped_tail", False) and len(nominations) > 1:
-        precomputed_tail, prepared_by_idx = precompute_shared_unmapped_tail_rescue(
-            nominations,
+    prepared_by_slot: dict[int, Any] = {}
+    if opts.get("rescue_unmapped_tail", False) and len(unique_nominations) > 1:
+        precomputed_tail, prepared_by_slot = precompute_shared_unmapped_tail_rescue(
+            unique_nominations,
             alignment_file,
             genome=genome,
             resolver=resolver,
@@ -1151,16 +1361,78 @@ def iter_nomination_reconstructions(
             sv_options=opts,
         )
 
+    slot_by_orig_idx = {orig_idx: slot for slot, orig_idx in enumerate(unique_orig_indices)}
+    reconstructed_by_slot: dict[int, tuple[Any, Any, list[ProteinSequence], dict[str, Any]]] = {}
+
+    def _emit_ordered():
+        for orig_idx, nomination in enumerate(nominations):
+            rep_slot = duplicate_to_rep_slot.get(orig_idx)
+            if rep_slot is None:
+                slot = slot_by_orig_idx[orig_idx]
+                variant, read_evidence, protein_sequences, sv_rna_summary = reconstructed_by_slot[slot]
+            else:
+                rep_nomination = unique_nominations[rep_slot]
+                variant, read_evidence, protein_sequences, sv_rna_summary = adapt_sv_reconstruction_for_mate(
+                    rep_nomination,
+                    reconstructed_by_slot[rep_slot],
+                    nomination,
+                    genome=genome,
+                    resolver=resolver,
+                )
+            yield nomination, variant, read_evidence, protein_sequences, sv_rna_summary, creator
+
+    # Fast path 1: reuse an already-warm worker pool owned by ``run_isovar`` (#1069).
+    if executor is not None and executor_task_fn is not None and len(unique_nominations) > 1:
+        shared_tasks = [
+            (
+                slot,
+                nomination,
+                local_map.get(nomination.local_variant),
+                precomputed_tail.get((slot, "literal")),
+                precomputed_tail.get((slot, "junction")),
+                sample_id,
+                source,
+                opts,
+            )
+            for slot, nomination in enumerate(unique_nominations)
+        ]
+        try:
+            pickle.dumps(shared_tasks[0])
+        except (pickle.PicklingError, TypeError, AttributeError) as error:
+            logger.warning(
+                "Falling back to serial SV RNA reconstruction because inputs are not picklable: %s",
+                error,
+            )
+        else:
+            dispatched = sorted(
+                shared_tasks,
+                key=lambda item: sv_nomination_priority_key(item[0], item[1]),
+            )
+            futures = [executor.submit(executor_task_fn, task) for task in dispatched]
+            for fut in futures:
+                slot, variant, read_evidence, protein_sequences, sv_rna_summary, reused_local = fut.result()
+                nomination = unique_nominations[slot]
+                rebind_unpickled_genome((variant, protein_sequences, sv_rna_summary), genome)
+                if variant == nomination.variant:
+                    variant = nomination.variant
+                elif nomination.local_variant is not None and variant == nomination.local_variant:
+                    variant = nomination.local_variant
+                if reused_local:
+                    read_evidence = local_map.get(nomination.local_variant)
+                reconstructed_by_slot[slot] = (variant, read_evidence, protein_sequences, sv_rna_summary)
+            yield from _emit_ordered()
+            return
+
     worker_spec = (
         alignment_spec
         if alignment_spec is not None
         else (resolve_sv_worker_alignment_spec(alignment_file) if num_workers > 1 else None)
     )
-    if num_workers > 1 and len(nominations) > 1 and worker_spec is not None:
+    if num_workers > 1 and len(unique_nominations) > 1 and worker_spec is not None:
         from .main import linux_worker_budget
         from .sample_manifest import SampleGroup
 
-        requested = min(num_workers, len(nominations))
+        requested = min(num_workers, len(unique_nominations))
         workers = linux_worker_budget(requested) if sys.platform == "linux" else requested
         if workers < requested:
             logger.warning(
@@ -1195,16 +1467,16 @@ def iter_nomination_reconstructions(
             )
             tasks = [
                 (
-                    idx,
+                    slot,
                     nomination,
                     local_map.get(nomination.local_variant),
-                    precomputed_tail.get((idx, "literal")),
-                    precomputed_tail.get((idx, "junction")),
+                    precomputed_tail.get((slot, "literal")),
+                    precomputed_tail.get((slot, "junction")),
                 )
-                for idx, nomination in enumerate(nominations)
+                for slot, nomination in enumerate(unique_nominations)
             ]
             try:
-                pickle.dumps((worker_config, tasks))
+                pickle.dumps((worker_config, tasks[0]))
             except (pickle.PicklingError, TypeError, AttributeError) as error:
                 logger.warning(
                     "Falling back to num_workers=1 for SV RNA reconstruction because inputs "
@@ -1228,16 +1500,15 @@ def iter_nomination_reconstructions(
                         for task in dispatched
                     ]
                     completed = [fut.result() for fut in futures]
-                completed.sort(key=lambda item: item[0])
                 for (
-                    orig_idx,
+                    slot,
                     variant,
                     read_evidence,
                     protein_sequences,
                     sv_rna_summary,
                     reused_local,
                 ) in completed:
-                    nomination = nominations[orig_idx]
+                    nomination = unique_nominations[slot]
                     rebind_unpickled_genome(
                         (variant, protein_sequences, sv_rna_summary), genome
                     )
@@ -1247,11 +1518,12 @@ def iter_nomination_reconstructions(
                         variant = nomination.local_variant
                     if reused_local:
                         read_evidence = local_map.get(nomination.local_variant)
-                    yield nomination, variant, read_evidence, protein_sequences, sv_rna_summary, creator
+                    reconstructed_by_slot[slot] = (variant, read_evidence, protein_sequences, sv_rna_summary)
+                yield from _emit_ordered()
                 return
 
-    for idx, nomination in enumerate(nominations):
-        variant, read_evidence, protein_sequences, sv_rna_summary = reconstruct_nomination(
+    for slot, nomination in enumerate(unique_nominations):
+        reconstructed_by_slot[slot] = reconstruct_nomination(
             nomination,
             alignment_file,
             genome=genome,
@@ -1262,12 +1534,12 @@ def iter_nomination_reconstructions(
             sample_id=sample_id,
             source=source,
             local_evidence=local_map.get(nomination.local_variant),
-            prepared=prepared_by_idx.get(idx),
-            precomputed_literal_tail=precomputed_tail.get((idx, "literal")),
-            precomputed_junction_tail=precomputed_tail.get((idx, "junction")),
+            prepared=prepared_by_slot.get(slot),
+            precomputed_literal_tail=precomputed_tail.get((slot, "literal")),
+            precomputed_junction_tail=precomputed_tail.get((slot, "junction")),
             **opts,
         )
-        yield nomination, variant, read_evidence, protein_sequences, sv_rna_summary, creator
+    yield from _emit_ordered()
 
 
 def run_nomination_junctions(
@@ -1290,6 +1562,8 @@ def run_nomination_junctions(
     num_workers: int = 1,
     alignment_spec=None,
     reference_filename=None,
+    executor=None,
+    executor_task_fn=None,
 ) -> list[IsovarResult]:
     """Reconstruct junctions for pre-normalized :class:`VariantNomination` objects."""
     junction_thresholds = {
@@ -1312,6 +1586,8 @@ def run_nomination_junctions(
         num_workers=num_workers,
         alignment_spec=alignment_spec,
         reference_filename=reference_filename,
+        executor=executor,
+        executor_task_fn=executor_task_fn,
     ):
         literal_fallback = None
         if sv_rna_summary.get("resolution_mode") == "literal_alt_assembly":

@@ -352,3 +352,71 @@ def test_dense_gaps_and_deferred_overflow_reseek_without_losing_placements(tmp_p
     assert traced.scanned == budget.scanned_records
     assert {r.to_string() for r in selected} == {r.to_string() for r in reads}
     assert all(q["complete"] for q in audit["hop_queries"])
+
+
+def test_collect_sv_records_interleaves_breakpoints_without_multiple_iterators_reopen_1069(tmp_path):
+    """Two-breakpoint interleaving must not reopen BAM handles via multiple_iterators=True (#1069)."""
+    reads = [record(f"a{i}", "1", 1000 + i, "10M", "A" * 10) for i in range(12)]
+    reads += [record(f"b{i}", "2", 2000 + i, "10M", "C" * 10) for i in range(12)]
+    path = write_bam(tmp_path / "interleave.bam", reads)
+    breakpoints = [FusionBreakpoint("1", 1005, "+"), FusionBreakpoint("2", 2005, "+")]
+
+    class ReopenCountingBam:
+        def __init__(self, inner):
+            self._inner = inner
+            self.reopen_calls = 0
+            self.fetch_calls = 0
+
+        def fetch(self, *args, **kwargs):
+            self.fetch_calls += 1
+            if kwargs.get("multiple_iterators"):
+                self.reopen_calls += 1
+            return self._inner.fetch(*args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    with pysam.AlignmentFile(str(path)) as raw_bam:
+        # Uncapped: both windows complete on the single open handle with zero reopens.
+        counted = ReopenCountingBam(raw_bam)
+        budget = SVSearchBudget(flank=500, max_scanned_records=100)
+        selected, audit = collect_sv_records(
+            counted, [], [], breakpoints=breakpoints, breakpoint_window=50, budget=budget,
+        )
+        assert counted.reopen_calls == 0
+        assert counted.fetch_calls == 2
+        assert len(selected) == 24
+        assert not audit["limitations"]
+
+        # Capped by max_records: fair alternating admission still uses zero reopens.
+        counted_cap = ReopenCountingBam(raw_bam)
+        budget_cap = SVSearchBudget(flank=500, max_scanned_records=100)
+        selected_cap, audit_cap = collect_sv_records(
+            counted_cap, [], [], max_records=6,
+            breakpoints=breakpoints, breakpoint_window=50, budget=budget_cap,
+        )
+        assert counted_cap.reopen_calls == 0
+        names_cap = {r.query_name for r in selected_cap}
+        assert len(names_cap) == 6
+        assert len([n for n in names_cap if n.startswith("a")]) == 3
+        assert len([n for n in names_cap if n.startswith("b")]) == 3
+        assert audit_cap["limitations"] == ["record_limit"]
+
+        # Overflow fallback when window 0 exceeds buf_cap (duplicate/unnamed records):
+        # resumes seamlessly and recovers every valid read without data loss.
+        dup_reads = [record("dup", "1", 1000, "10M", "A" * 10) for _ in range(10)]
+        dup_reads += [record(f"a_late_{i}", "1", 1001 + i, "10M", "G" * 10) for i in range(4)]
+        dup_reads += [record(f"b_win_{i}", "2", 2000 + i, "10M", "T" * 10) for i in range(6)]
+    overflow_path = write_bam(tmp_path / "overflow.bam", dup_reads)
+    with pysam.AlignmentFile(str(overflow_path)) as raw_bam:
+        budget_ov = SVSearchBudget(flank=500, max_scanned_records=100)
+        selected_ov, audit_ov = collect_sv_records(
+            raw_bam, [], [], max_records=6,
+            breakpoints=breakpoints, breakpoint_window=50, budget=budget_ov,
+        )
+        names_ov = {r.query_name for r in selected_ov}
+        assert len(names_ov) == 6
+        assert "dup" in names_ov
+        assert any(n.startswith("a_late_") for n in names_ov)
+        assert any(n.startswith("b_win_") for n in names_ov)
+        assert audit_ov["limitations"] == ["record_limit"]

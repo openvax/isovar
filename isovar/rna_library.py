@@ -120,7 +120,9 @@ def _index_records(source: Path, db: sqlite3.Connection, collector: ReadCollecto
     db.execute("INSERT INTO repeated SELECT rg, name FROM records GROUP BY rg, name HAVING count(*) > 1")
     db.execute("CREATE TEMP TABLE payloads (rid BLOB PRIMARY KEY, offset INTEGER UNIQUE)")
     duplicates = 0
-    with pysam.AlignmentFile(source, "rb") as reader, pysam.AlignmentFile(source, "rb") as previous:
+    with ExitStack() as stack:
+        reader = stack.enter_context(pysam.AlignmentFile(source, "rb"))
+        previous = None
         for offset, in db.execute("SELECT r.offset FROM records r JOIN repeated USING (rg, name) ORDER BY r.offset"):
             sam = _read_at(reader, offset).to_string()
             rid = sha256(sam.encode()).digest()
@@ -128,6 +130,8 @@ def _index_records(source: Path, db: sqlite3.Connection, collector: ReadCollecto
             original = None
             if not inserted:
                 original, = db.execute("SELECT offset FROM payloads WHERE rid=?", (rid,)).fetchone()
+                if previous is None:
+                    previous = stack.enter_context(pysam.AlignmentFile(source, "rb"))
                 if _read_at(previous, original).to_string() != sam:
                     raise ValueError("Conflicting original SAM payloads share a record digest")
                 duplicates += 1

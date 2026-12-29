@@ -304,3 +304,87 @@ def test_auto_mode_trims_short_terminal_overhangs_on_single_and_linked_segments(
     assert sum(p is None for p in auto_pos) == 4  # Internal junction bases kept; 1-bp tail trimmed.
     raw_seq, _, _, _, _ = _segment_path([primary, supp], ReadCollector(soft_clips="raw"), {})
     assert raw_seq == seq
+
+
+def test_can_extend_alignment_screens_soft_clipped_reads_with_retained_introns_1068():
+    """Soft-clipped incompatible reads must be deferred even when retained introns exist (#1068)."""
+    # Default ReadCollector() has soft_clips="auto", trim_adapters=True, trim_poly_a=True.
+    collector = ReadCollector()
+    # Two-exon path (100..120, 200..220) vs incompatible soft-clipped read placing
+    # exon 1 at 50..70 (splicing to 200..230) plus a compatible soft-clipped read
+    # matching 100..120 -> 200..230.
+    exon1 = "ACGTACGTACGTACGTACGT"
+    exon2 = "TGCATGCATGCATGCATGCA"
+    ext = "GCTAGCTAGC"
+    clip = "ACGTTGCATGCA"
+    incompat = record("incompat_clipped", "1", 50, "12S20M130N30M12S", clip + exon1 + exon2 + ext + clip)
+    compat = record("compat_clipped", "1", 100, "12S20M80N30M12S", clip + exon1 + exon2 + ext + clip)
+    # Retained-intron read populates store.retained_introns; must not disable pre-screening.
+    ri_read = record("ri_read", "1", 100, "40M", exon1 + "CCCCCCCCCCCCCCCCCCCC")
+    budget = SVSearchBudget(flank=1000, max_query_bases=5000)
+    store = SvObservationStore(
+        [incompat, compat, ri_read], collector, 10, HEADER.to_dict(), "sample", "source", budget=budget,
+    )
+    donor_key = (("1", 119, "+"), ("1", 120, "+"))
+    event = OrientedAdjacency(FusionBreakpoint("2", 500, "+"), None, 5, set(), 0)
+    store.classify(event, set(), lambda _: True, splice_donors=frozenset({donor_key}))
+    assert donor_key in store.retained_introns
+
+    path_seq = exon1 + exon2
+    path_pos = tuple(("1", p, "+") for p in [*range(100, 120), *range(200, 220)])
+    # Window sits on exon2 (200..220); incompat_clipped overlaps exon2 and extends to 230
+    # but disagrees on exon1 (50..70 vs 100..120), so can_extend_alignment defers it.
+    groups = store.grouped_overlapping(path_pos, 20, 40, sequence=path_seq)
+    built_names = {identity[1] for identity in store.built}
+    assert "compat_clipped" in built_names
+    assert "incompat_clipped" not in built_names
+    assert segment_identity(incompat) in store.deferred
+    assert any(obs.identity[1] == "compat_clipped" for obs, _, _ in groups)
+
+
+@pytest.mark.parametrize("strand", ["+", "-"])
+def test_exact_anchor_runs_and_collinear_assessment_match_on_both_strands(strand):
+    """Run-accelerated exact_anchor_runs and collinear reading dedup match across strands (#1068)."""
+    from isovar.fusion import FusionReference
+    from isovar.transcript_path_frames import TranscriptPathModel, assess_transcript_path, exact_anchor_runs
+
+    # 3 coding exons (30 bp each = 90 bp): ATG + 28 sense codons + TAA
+    cdna = "ATG" + "GCT" * 9 + "GAC" * 10 + "TTC" * 9 + "TAA"
+    exons = ((100, 130), (200, 230), (300, 330))
+    ref = FusionReference(
+        transcript_id="ENST_STRAND",
+        reference_name="GRCh38",
+        annotation="test",
+        contig="chr1",
+        strand=strand,
+        exons=exons,
+        sequence=cdna,
+        cds_start=0,
+        cds_end=90,
+    )
+    model = TranscriptPathModel(ref)
+    # Introduce two substitutions inside exon 1 and exon 2 so exact_anchor_runs splits
+    # into 3 collinear anchors, then depart into an intergenic tail at offset 75.
+    mut_cdna = list(cdna[:75])
+    mut_cdna[15] = "A" if mut_cdna[15] != "A" else "C"
+    mut_cdna[45] = "A" if mut_cdna[45] != "A" else "C"
+    tail = "GGGGGGGGGGGGGGGTAA"
+    seq = "".join(mut_cdna) + tail
+    positions = model.positions[:75] + tuple(("chr2", 500 + i, "+") for i in range(len(tail)))
+
+    anchors = exact_anchor_runs(seq, positions, model)
+    assert [(a.query_start, a.query_end, a.transcript_start) for a in anchors] == [
+        (0, 15, 0),
+        (16, 45, 16),
+        (46, 75, 46),
+    ]
+    assessment = assess_transcript_path(
+        seq, positions, model, min_anchor_bases=12, permitted_departures={75: "breakpoint_junction"},
+    )
+    assert len(assessment.readings) == 1
+    reading = assessment.readings[0]
+    assert reading.translation_start == 0
+    assert reading.departure == 75
+    assert reading.substitutions == (15, 45)
+    assert len(reading.anchors) == 3
+    assert reading.ends_with_stop_codon is True

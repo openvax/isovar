@@ -195,7 +195,7 @@ def observed_products(path, transcript, contigs):
             evidence=dict(base_origins=origins, partial=True, start_codon_offset=start, frame=frame))
 
 
-def peptide_report(panel, sequence, positions, reading, lengths):
+def peptide_report(panel, sequence, positions, reading, lengths, *, origins=None):
     """Use the same origin-aware comparison for local and structural translations.
 
     Preserve the existing list of candidates absent from the supplied proteins.
@@ -205,7 +205,8 @@ def peptide_report(panel, sequence, positions, reading, lengths):
 
     start = reading.get("translation_start", reading.get("coding_start"))
     amino = reading["amino_acids"]
-    origins = tuple((p[0], p[1] + 1, p[2]) if p else None for p in positions)
+    if origins is None:
+        origins = tuple((p[0], p[1] + 1, p[2]) if p else None for p in positions)
     observed = RealizedTranscriptProduct(
         None, sequence, amino, evidence=dict(partial=True, base_origins=origins, start_codon_offset=start))
     difference = panel.compare(observed, tuple(lengths))
