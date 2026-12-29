@@ -91,12 +91,136 @@ class PooledIndexedAlignments:
         return merge(*streams, key=lambda r: r.reference_start)
 
 
+def structural_record_key(read):
+    """Cheap structural key for O(1) dedup without allocating ``cigarstring`` or SAM text."""
+    lib_id = read.library_id if isinstance(read, _LibraryRead) else ""
+    return (
+        lib_id,
+        read.reference_id,
+        read.reference_start,
+        read.flag,
+        read.query_name or "",
+    )
+
+
 def record_key(read):
     """Deduplicate repeated fetches within a library, retaining original SAM hashes."""
     digest = sam_record_id(read)
     if isinstance(read, _LibraryRead):
         return (read.library_id, digest)
     return digest
+
+
+class RecordDeduplicator:
+    """Two-tier SAM record deduplicator avoiding eager ``to_string()`` / SHA-256 (#1086).
+
+    Unique records pay only a cheap structural tuple lookup. Exact SAM-text
+    comparison runs only when two records share the exact same structural key
+    (such as overlapping breakpoint windows or hop queries), and ``sam_record_id``
+    is computed only if two genuinely distinct records collide on the same key.
+    """
+
+    __slots__ = ("_buckets", "_count")
+
+    def __init__(self, buckets=None, count=0):
+        self._buckets = {} if buckets is None else buckets
+        self._count = count
+
+    def __len__(self):
+        return self._count
+
+    def copy(self):
+        copied = {
+            k: (list(v) if isinstance(v, list) else v)
+            for k, v in self._buckets.items()
+        }
+        return RecordDeduplicator(copied, self._count)
+
+    def contains(self, read) -> bool:
+        """Return True if an identical SAM record is already stored."""
+        skey = structural_record_key(read)
+        existing = self._buckets.get(skey)
+        if existing is None:
+            return False
+        if not isinstance(existing, list):
+            return existing is read or (
+                existing.query_sequence == read.query_sequence
+                and existing.to_string() == read.to_string()
+            )
+        read_text = read.to_string()
+        return any(
+            prev is read
+            or (prev.query_sequence == read.query_sequence and prev.to_string() == read_text)
+            for prev in existing
+        )
+
+    def add(self, read) -> bool:
+        """Insert ``read`` if not already present; return True if newly added."""
+        skey = structural_record_key(read)
+        existing = self._buckets.get(skey)
+        if existing is None:
+            self._buckets[skey] = read
+            self._count += 1
+            return True
+        if not isinstance(existing, list):
+            if existing is read:
+                return False
+            if (
+                existing.query_sequence == read.query_sequence
+                and existing.to_string() == read.to_string()
+            ):
+                return False
+            self._buckets[skey] = [existing, read]
+            self._count += 1
+            return True
+        read_text = read.to_string()
+        for prev in existing:
+            if prev is read or (
+                prev.query_sequence == read.query_sequence
+                and prev.to_string() == read_text
+            ):
+                return False
+        existing.append(read)
+        self._count += 1
+        return True
+
+    def items(self):
+        """Yield deterministic ``(key, read)`` pairs sorted by structural key."""
+        for skey in sorted(self._buckets):
+            entry = self._buckets[skey]
+            if not isinstance(entry, list):
+                yield skey, entry
+            else:
+                for digest, read in sorted((sam_record_id(r), r) for r in entry):
+                    yield (skey, digest), read
+
+    def values(self):
+        """Yield deduplicated records in deterministic sorted order."""
+        for _, read in self.items():
+            yield read
+
+    def filter_excluding_fragments(self, excluded_fragments):
+        """Return a new deduplicator omitting records whose fragment is in ``excluded_fragments``."""
+        if not excluded_fragments:
+            return self
+        kept = RecordDeduplicator()
+        for skey in sorted(self._buckets):
+            entry = self._buckets[skey]
+            if not isinstance(entry, list):
+                if segment_identity(entry)[:2] not in excluded_fragments:
+                    kept._buckets[skey] = entry
+                    kept._count += 1
+            else:
+                remaining = [
+                    r for r in entry if segment_identity(r)[:2] not in excluded_fragments
+                ]
+                if len(remaining) == 1:
+                    kept._buckets[skey] = remaining[0]
+                    kept._count += 1
+                elif remaining:
+                    kept._buckets[skey] = remaining
+                    kept._count += len(remaining)
+        return kept
 
 
 class SVBudgetExceeded(Exception):
@@ -109,9 +233,10 @@ class CompletedSearch:
 
     bam: object
     plan: tuple
-    records: dict
+    records: RecordDeduplicator
     audit: dict
     introns: tuple | None = None
+    record_objs: set = field(default_factory=set, repr=False, compare=False)
     record_ids_by_obj: dict = field(default_factory=dict, repr=False, compare=False)
     gaps_cache: dict = field(default_factory=dict, repr=False, compare=False)
     retained_intron_cache: dict = field(default_factory=dict, repr=False, compare=False)
@@ -427,13 +552,14 @@ def collect_sv_records(bam, regions, references, max_records=SV_MAX_RECORDS, max
             budget.check()
             return list(previous.records.values()), deepcopy(previous.audit)
         budget.completed_search = None
-    records, hops, region_queries, requested, limitations = {}, [], [], set(), set()
+    records, hops, region_queries, requested, limitations = RecordDeduplicator(), [], [], set(), set()
     covered = defaultdict(list)
     unresolved = set()
     queries = 0
 
     def collect(pending, interleave=False, streams=None):
         """Interleave breakpoint windows fairly without reopening the BAM per window (#1069)."""
+        nonlocal queries
         targets = defaultdict(set)
         rows = []
         for contig, start, end, fragments in pending:
@@ -503,6 +629,64 @@ def collect_sv_records(bam, regions, references, max_records=SV_MAX_RECORDS, max
                     budget.scan()
                 yield read
 
+        def _process_read(read, fragments, targets):
+            if read.query_name is None:
+                limitations.add("unnamed_records_skipped")
+                return "skipped"
+            fragment = segment_identity(read)[:2]
+            if fragments is not None and fragment not in fragments:
+                return "skipped"
+            if len(records) >= max_records:
+                if records.contains(read):
+                    return "skipped"
+                limitations.add("record_limit")
+                return "limit"
+            if not records.add(read):
+                return "skipped"
+            hop_targets, notes = _hop_targets(read)
+            limitations.update(notes)
+            for target_contig, position in hop_targets:
+                if target_contig not in lengths or not 0 <= position < lengths[target_contig]:
+                    limitations.add("unavailable_SA_or_mate_contig")
+                elif restricted and not interval_contains(windows.get(target_contig, ()), position):
+                    limitations.add("link_outside_breakpoint_windows")
+                elif (target_contig, position, fragment) not in requested:
+                    requested.add((target_contig, position, fragment))
+                    targets[target_contig, position].add(fragment)
+            return "added"
+
+        if not interleave or len(pending) <= 1:
+            try:
+                for slot, (query, row) in enumerate(zip(pending, rows)):
+                    contig, start, end, fragments = query
+                    if queries >= max_queries or "record_limit" in limitations:
+                        limitations.add("query_limit" if queries >= max_queries else "record_limit")
+                        continue
+                    queries += 1
+                    row['fetched'] = True
+                    reads = fetch(query, slot) if streams is None else next(streams)
+                    stopped = False
+                    for read in reads:
+                        if _process_read(read, fragments, targets) == "limit":
+                            stopped = True
+                            break
+                    if stopped:
+                        break
+                    row['complete'] = True
+                    if fragments is None:
+                        covered[contig] = merge_intervals(covered[contig] + [(start, end)])
+            except SVBudgetExceeded as exc:
+                if plan_links is None or not pending or pending[0][3] is None or str(exc) != "scanned_record_limit":
+                    raise
+                limitations.add(str(exc))
+            if plan_links is not None:
+                for (_, _, _, fragments), row in zip(pending, rows):
+                    if fragments and not row["complete"]:
+                        unresolved.update(fragments)
+            return targets
+
+        yield_batch = max(1, min(64, max_records // (2 * len(pending))))
+
         def scan(query, row, slot):
             nonlocal queries
             contig, start, end, fragments = query
@@ -512,31 +696,16 @@ def collect_sv_records(bam, regions, references, max_records=SV_MAX_RECORDS, max
             queries += 1
             row['fetched'] = True
             reads = fetch(query, slot) if streams is None else next(streams)
+            batch_count = 0
             for read in reads:
-                if read.query_name is None:
-                    limitations.add("unnamed_records_skipped")
-                    continue
-                fragment = segment_identity(read)[:2]
-                if fragments is not None and fragment not in fragments:
-                    continue
-                key = record_key(read)
-                if key in records:
-                    continue
-                if len(records) >= max_records:
-                    limitations.add("record_limit")
+                status = _process_read(read, fragments, targets)
+                if status == "limit":
                     return
-                records[key] = read
-                hop_targets, notes = _hop_targets(read)
-                limitations.update(notes)
-                for target_contig, position in hop_targets:
-                    if target_contig not in lengths or not 0 <= position < lengths[target_contig]:
-                        limitations.add("unavailable_SA_or_mate_contig")
-                    elif restricted and not interval_contains(windows.get(target_contig, ()), position):
-                        limitations.add("link_outside_breakpoint_windows")
-                    elif (target_contig, position, fragment) not in requested:
-                        requested.add((target_contig, position, fragment))
-                        targets[target_contig, position].add(fragment)
-                yield
+                if status == "added":
+                    batch_count += 1
+                    if batch_count >= yield_batch:
+                        batch_count = 0
+                        yield
             row['complete'] = True
             if fragments is None:
                 covered[contig] = merge_intervals(covered[contig] + [(start, end)])
@@ -549,8 +718,7 @@ def collect_sv_records(bam, regions, references, max_records=SV_MAX_RECORDS, max
                 except StopIteration:
                     active.popleft()
                 else:
-                    if interleave:
-                        active.rotate(-1)
+                    active.rotate(-1)
         except SVBudgetExceeded as exc:
             # Only filtered links may fail independently of a completed
             # regional search. A partial region or expired deadline aborts.
@@ -624,11 +792,11 @@ def collect_sv_records(bam, regions, references, max_records=SV_MAX_RECORDS, max
         recover(targets, priority_fragments)
     if unresolved:
         limitations.add("incomplete_fragment_links")
-    selected = {key: records[key] for key in sorted(records)
-                if not unresolved or segment_identity(records[key])[:2] not in unresolved}
+    selected = records.filter_excluding_fragments(unresolved)
+    selected_list = list(selected.values())
     audit = dict(
         searched_regions=[[c, a, b] for c in sorted(searched) for a, b in searched[c]],
-        region_queries=region_queries, hop_queries=hops, queries=queries, records=len(selected),
+        region_queries=region_queries, hop_queries=hops, queries=queries, records=len(selected_list),
         limitations=sorted(limitations),
         scope=("breakpoint_windows" if restricted else "indexed_regions_and_observed_SA_or_mate_locations"),
         **({"breakpoint_windows": [[c, a, b] for c in sorted(windows) for a, b in windows[c]]}
@@ -636,17 +804,14 @@ def collect_sv_records(bam, regions, references, max_records=SV_MAX_RECORDS, max
         genome_wide_competing_placements_assessed=False)
     if unresolved:
         audit["unassessed_link_fragments"] = len(unresolved)
-        audit["excluded_link_records"] = len(records) - len(selected)
+        audit["excluded_link_records"] = len(records) - len(selected_list)
     # The plan includes both caps and the ordered breakpoint queries. Repeating
     # it selects the same records even at a cap. Replay the audit verbatim,
     # never infer interval coverage from a truncated query. An interrupted
     # search (e.g. a scan budget exception) never reaches this point.
     if budget is not None and plan_links is None:
-        record_ids_by_obj = {
-            id(read): (key[1] if isinstance(key, tuple) else key)
-            for key, read in selected.items()
-        }
+        record_objs = {id(read) for read in selected_list}
         budget.completed_search = CompletedSearch(
-            bam, plan, selected, deepcopy(audit), record_ids_by_obj=record_ids_by_obj,
+            bam, plan, selected, deepcopy(audit), record_objs=record_objs,
         )
-    return list(selected.values()), audit
+    return selected_list, audit

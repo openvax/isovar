@@ -14,6 +14,9 @@ from .read_identity import source_read_ids
 STATUSES = ("passed", "failed", "unassessed")
 
 
+_tuple_new = tuple.__new__
+
+
 class AlleleQualityFootprint(NamedTuple):
     """Original evidence for one alignment's normalized focal allele.
 
@@ -41,16 +44,17 @@ class AlleleQualityFootprint(NamedTuple):
         c_start, c_end = canonical_interval
         if start < end:
             if end - start == 1:
-                indices = (start,)
-                scores = (None if qualities is None else qualities[start],)
-                return cls(
-                    source_alignment,
-                    sequence[c_start:c_end],
-                    (start, end),
-                    canonical_interval,
-                    indices,
-                    scores,
-                    "allele_bases",
+                return _tuple_new(
+                    cls,
+                    (
+                        source_alignment,
+                        sequence[c_start:c_end],
+                        (start, end),
+                        canonical_interval,
+                        (start,),
+                        (None if qualities is None else qualities[start],),
+                        "allele_bases",
+                    ),
                 )
             indices, role = tuple(range(start, end)), "allele_bases"
         else:
@@ -58,13 +62,30 @@ class AlleleQualityFootprint(NamedTuple):
                             for i in (start - 1, end))
             role = "flanking_anchors"
         scores = tuple(None if i is None or qualities is None else qualities[i] for i in indices)
-        return cls(source_alignment, sequence[c_start:c_end], (start, end),
-                   canonical_interval, indices, scores, role)
+        return _tuple_new(
+            cls,
+            (
+                source_alignment,
+                sequence[c_start:c_end],
+                (start, end),
+                canonical_interval,
+                indices,
+                scores,
+                role,
+            ),
+        )
 
     @classmethod
     def from_alignment(cls, source_alignment, sequence, qualities, reference_positions,
                        canonical_interval, original_interval=None):
         """Capture before trimming or mate merging; intervals are half-open."""
+        if canonical_interval is None:
+            return None
+        start, end = original_interval or canonical_interval
+        if start < end:
+            return cls._from_mapped_check(
+                source_alignment, sequence, qualities, None, canonical_interval, original_interval
+            )
         return cls._from_mapped_check(
             source_alignment,
             sequence,
@@ -78,6 +99,13 @@ class AlleleQualityFootprint(NamedTuple):
     def from_alignment_blocks(cls, source_alignment, sequence, qualities, reference_blocks,
                               canonical_interval, original_interval=None):
         """Capture directly from gapless ``(q_start, q_end, r_start, r_end)`` blocks."""
+        if canonical_interval is None:
+            return None
+        start, end = original_interval or canonical_interval
+        if start < end:
+            return cls._from_mapped_check(
+                source_alignment, sequence, qualities, None, canonical_interval, original_interval
+            )
         return cls._from_mapped_check(
             source_alignment,
             sequence,

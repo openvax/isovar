@@ -17,6 +17,48 @@ from .file_identity import file_sha256
 from .soft_clip_screening import poly_a_tail_length
 
 
+def contiguous_reference_span_for_query_interval(cigartuples, ref_start, lo, hi):
+    """Return ``(ref_lo, ref_hi)`` if query ``[lo, hi)`` lies in one ungapped aligned block.
+
+    Walks ``cigartuples`` in O(len(cigartuples)) without allocating a per-base
+    ``get_reference_positions(full_length=True)`` list.
+    """
+    if not cigartuples or ref_start is None or ref_start < 0 or lo < 0 or hi <= lo:
+        return None
+    q_pos = 0
+    r_pos = ref_start
+    block_q_start = None
+    block_q_end = None
+    block_r_start = None
+    for op, length in cigartuples:
+        if op in (0, 7, 8):
+            if length > 0:
+                if block_q_end == q_pos and block_r_start is not None:
+                    block_q_end = q_pos + length
+                else:
+                    block_q_start = q_pos
+                    block_q_end = q_pos + length
+                    block_r_start = r_pos
+                if block_q_start <= lo and hi <= block_q_end:
+                    ref_lo = block_r_start + (lo - block_q_start)
+                    return ref_lo, ref_lo + (hi - lo)
+                q_pos += length
+                r_pos += length
+        elif op in (5, 6):
+            continue
+        else:
+            if block_q_end is not None and block_q_end > lo:
+                return None
+            block_q_start = block_q_end = block_r_start = None
+            if op in (1, 4):
+                q_pos += length
+            elif op in (2, 3):
+                r_pos += length
+        if q_pos >= hi:
+            break
+    return None
+
+
 def clip_queries(reads, collector):
     """Yield original soft clips and candidate motifs for a batch of alignments.
 
@@ -311,12 +353,13 @@ class ClipReference:
             contig = resolve_reference_contig(self.contigs, read.reference_name).resolved_name
             if contig is None:
                 return "reference_unavailable"
-            positions = read.get_reference_positions(full_length=True)[lo:hi]
-            fasta = self._fasta_handle()
-            if (positions and positions[0] is not None
-                    and positions == list(range(positions[0], positions[0] + hi - lo))
-                    and fasta.fetch(contig, positions[0], positions[-1]+1).upper() == read.query_sequence[lo:hi].upper()):
-                return "templated"
+            ref_span = contiguous_reference_span_for_query_interval(
+                read.cigartuples, read.reference_start, lo, hi
+            )
+            if ref_span is not None:
+                fasta = self._fasta_handle()
+                if fasta.fetch(contig, ref_span[0], ref_span[1]).upper() == read.query_sequence[lo:hi].upper():
+                    return "templated"
             return "unassessed"
         site = self.three_prime_end(read, strand="-" if left else "+")
         if site.matching_clip_bases is not None and site.matching_clip_bases >= (boundary - lo if left else hi - boundary):

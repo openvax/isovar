@@ -632,12 +632,14 @@ def placement_uncertainty(template):
     for read in template:
         segments[segment_identity(read)].append(read)
     for identity, records in segments.items():
+        non_supp_count = sum(not r.is_supplementary for r in records)
         for read in records:
             if read.mapping_quality == 0:
                 reasons.add("mapping_quality_zero")
-            if read.mapping_quality == 255 and not read.has_tag("NH"):
+            nh = read.get_tag("NH") if read.has_tag("NH") else None
+            if read.mapping_quality == 255 and nh is None:
                 reasons.add("mapping_quality_unavailable")
-            if read.has_tag("NH") and read.get_tag("NH") > sum(not r.is_supplementary for r in records):
+            if nh is not None and nh > non_supp_count:
                 reasons.add("unreported_NH_placements")
             if read.is_paired and not read.mate_is_unmapped:
                 mate = 128 if read.is_read1 else 64

@@ -594,11 +594,15 @@ class SvObservationStore(RnaObservationStore):
         if cached is not None:
             return cached
         search = self.budget.completed_search if self.budget is not None else None
-        if search is not None:
+        if search is not None and oid in search.record_objs:
             cached = search.record_ids_by_obj.get(oid)
             if cached is not None:
                 self._record_id_cache[oid] = cached
                 return cached
+            digest = sam_record_id(read)
+            search.record_ids_by_obj[oid] = digest
+            self._record_id_cache[oid] = digest
+            return digest
         digest = sam_record_id(read)
         self._record_id_cache[oid] = digest
         return digest
@@ -617,14 +621,14 @@ class SvObservationStore(RnaObservationStore):
             and (self.collector.trim_adapters or self.collector.trim_poly_a)
             else None,
         )
-        if search is not None and oid in search.record_ids_by_obj:
+        if search is not None and oid in search.record_objs:
             cached = search.gaps_cache.get(gap_key)
             if cached is not None:
                 self._gaps_cache[oid] = cached
                 return cached
         gaps = alignment_gaps(read, self.collector)
         self._gaps_cache[oid] = gaps
-        if search is not None and oid in search.record_ids_by_obj:
+        if search is not None and oid in search.record_objs:
             search.gaps_cache[gap_key] = gaps
         return gaps
 
@@ -757,7 +761,7 @@ class SvObservationStore(RnaObservationStore):
             if donors_by_contig:
                 for rec in records:
                     oid = id(rec)
-                    if search is not None and ri_cache is not None and oid in search.record_ids_by_obj:
+                    if search is not None and ri_cache is not None and oid in search.record_objs:
                         donors_hit = ri_cache.get(oid)
                         if donors_hit is None:
                             donors_hit = retained_intron_boundaries(rec, donors_by_contig)
