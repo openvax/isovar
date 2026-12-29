@@ -67,7 +67,7 @@ from .rna_path_geometry import merge_intervals
 from .variant_helpers import rebind_unpickled_genome
 from .sv_rna_orf_export import export_sv_rna_orfs
 from .sv_rna_relations import EVENT_LINKED_RELATIONS, RETAINED_INTRON_RELATIONS
-from .sv_source_preparation import _breakpoint, prepare_sv_source_record
+from .sv_source_preparation import breakend_to_fusion_breakpoint, prepare_sv_source_record
 from .sv_sources import SVSourceRecord
 from .translation import SVReferenceContext, SVTranslation
 from .unmapped_rescue import RescueTarget, UnmappedRescueReport, rescue_unmapped_tail_by_group
@@ -1169,7 +1169,7 @@ def _oriented_view_signatures(nomination: VariantNomination, resolver: ContigRes
     assert geometry is not None
 
     def norm_bp(end, is_donor: bool):
-        bp = _breakpoint(end, is_donor)
+        bp = breakend_to_fusion_breakpoint(end, is_donor)
         resolved = resolve_reference_contig(resolver, bp.contig).resolved_name or bp.contig
         return (resolved, bp.position, bp.strand)
 
