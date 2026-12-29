@@ -1,7 +1,32 @@
-library	orientation	positive	detected	boundary	overtrimmed	negative	negative_cut
-SRR29091014	R1	10440	10362	10360	0	18002	1
-SRR29091014	R2	10440	10409	10407	0	18002	2
-SRR29091014	R1+mate	10440	10362	10360	0	18002	0
-SRR29091014	R2+mate	10440	10409	10407	0	18002	0
-Revio-UHRR	forward	151	150	151	0	151	0
-Revio-UHRR	reverse	98	95	95	0	98	0
+library	kit	mode	orientation	positive	detected	boundary	overtrimmed	negative	negative_cut
+SRR29091014	Illumina-TruSeq	explicit	R1	10440	10362	10360	0	18002	1
+SRR29091014	Illumina-TruSeq	explicit	R2	10440	10409	10407	0	18002	2
+SRR29091014	Illumina-TruSeq	explicit	R1+mate	10440	10362	10360	0	18002	0
+SRR29091014	Illumina-TruSeq	explicit	R2+mate	10440	10409	10407	0	18002	0
+SRR29091014	Illumina-TruSeq	auto	R1	10440	10362	10360	0	18002	1
+SRR29091014	Illumina-TruSeq	auto	R2	10440	10409	10407	0	18002	2
+SRR29091014	Illumina-TruSeq	auto	R1+mate	10440	10362	10360	0	18002	0
+SRR29091014	Illumina-TruSeq	auto	R2+mate	10440	10409	10407	0	18002	0
+SRR30246354	Illumina-Nextera-XT	explicit	R1	3635	3621	3621	0	17721	1
+SRR30246354	Illumina-Nextera-XT	explicit	R2	3635	3633	3633	0	17721	4
+SRR30246354	Illumina-Nextera-XT	explicit	R1+mate	3635	3621	3621	0	17721	0
+SRR30246354	Illumina-Nextera-XT	explicit	R2+mate	3635	3633	3633	0	17721	0
+SRR30246354	Illumina-Nextera-XT	auto	R1	3635	3621	3621	0	17721	1
+SRR30246354	Illumina-Nextera-XT	auto	R2	3635	3633	3633	0	17721	4
+SRR30246354	Illumina-Nextera-XT	auto	R1+mate	3635	3621	3621	0	17721	0
+SRR30246354	Illumina-Nextera-XT	auto	R2+mate	3635	3633	3633	0	17721	0
+SRR40335151	Illumina-KAPA-HyperPrep	explicit	R1	24098	24060	24060	0	23644	1
+SRR40335151	Illumina-KAPA-HyperPrep	explicit	R2	24098	24023	24023	0	23644	0
+SRR40335151	Illumina-KAPA-HyperPrep	explicit	R1+mate	24098	24060	24060	0	23644	0
+SRR40335151	Illumina-KAPA-HyperPrep	explicit	R2+mate	24098	24023	24023	0	23644	0
+SRR40335151	Illumina-KAPA-HyperPrep	auto	R1	24098	24060	24060	0	23644	1
+SRR40335151	Illumina-KAPA-HyperPrep	auto	R2	24098	24023	24023	0	23644	0
+SRR40335151	Illumina-KAPA-HyperPrep	auto	R1+mate	24098	24060	24060	0	23644	0
+SRR40335151	Illumina-KAPA-HyperPrep	auto	R2+mate	24098	24023	24023	0	23644	0
+Revio-UHRR	PacBio-Kinnex-v1-terminal	explicit	forward	151	150	151	0	151	0
+Revio-UHRR	PacBio-Kinnex-v1-terminal	explicit	reverse	98	95	95	0	98	0
+RevioSPRQNx-UHRR-8fold	PacBio-Kinnex-v2-MAS8-internal	explicit	internal_joins	2751	2750	2750	0	3169	0
+HG002-PCB114-24	ONT-SQK-PCB114-24	explicit	aligned_clips	1406	1397	1397	0	239	0
+HG002-PCB114-24	ONT-SQK-PCB114-24	auto	aligned_clips	1406	1397	1397	0	239	0
+HG002-RNA004	ONT-SQK-RNA004	explicit	aligned_clips	352	119	119	0	80	4
+HG002-RNA004	ONT-SQK-RNA004	auto	aligned_clips	352	136	136	0	80	1

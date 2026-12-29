@@ -296,8 +296,7 @@ them through the Python API.
 
 - Auto-trimming novel, uncatalogued motifs (`--read-end-profile auto` runs
   bounded held-out inference against the built-in adapter catalogue and leaves
-  novel motifs labelled-only; per-kit calibration remains open in
-  [#838](https://github.com/openvax/isovar/issues/838))
+  novel motifs labelled-only)
 - Estimating tails from raw signal
 - Exhaustive whole-genome competition for unplaced clips. Input CIGAR/MD claims
   and explicitly supplied reference evidence are available; missing context
@@ -321,8 +320,9 @@ them through the Python API.
 - [PacBio BAM specification](https://pacbiofileformats.readthedocs.io/en/13.0/BAM.html):
   parent and segment query intervals are zero-based and end-exclusive.
 - [Skera adapters](https://skera.how/adapters.html): supplied linker sequences and
-  their order depend on the actual preparation. The internal positive regression
-  fixtures here are simulated, not measured adapter-positive PacBio libraries.
+  their order depend on the actual preparation. Internal MAS-8 barrier
+  sensitivity and FLNC negative-control specificity are measured directly on
+  real unsegmented PacBio Kinnex v2 8-fold HiFi arrays below.
 - [pysam aligned pairs](https://pysam.readthedocs.io/en/latest/api.html#pysam.AlignedSegment.get_aligned_pairs):
   MD-derived reference claims and SAM query offsets.
 - [Iso-Seq workflow](https://isoseq.how/clustering/cli-workflow.html): primers and
@@ -455,57 +455,88 @@ These selected examples do not estimate a library-wide error rate.
 ### Real-read checks
 
 The [regression panel](https://github.com/openvax/isovar/blob/master/tests/data/read_ends/regression.tsv)
-pins eight Illumina, ONT and PacBio (Iso-Seq and Kinnex) alignment subsets.
-Running `tests/test_clip_reference.py` challenges all 6,356 mapped records with
-sequence across three modes (the built-in adapter catalogue profile with 130
-terminal cuts/barriers, default `ReadCollector()` with `soft_clips="auto"`, and
+pins eleven Illumina, ONT (including Kit14 `SQK-PCS114`, `SQK-PCB114-24`, and
+direct-RNA `SQK-RNA004` from `ont-open-data/UHRR_HG002_2026.06`), and PacBio
+(Iso-Seq and Kinnex) alignment subsets.
+Running `tests/test_clip_reference.py` challenges all 6,536 mapped records with
+sequence across three modes (the built-in adapter catalogue profile, default
+`ReadCollector()` with `soft_clips="auto"`, and
 `ReadCollector(read_end_profile="auto")`) and verifies that zero records lose
-aligned bases and original BAM records remain unchanged. These counts are
-alignment checks; the panel lacks independent labels for most kit revisions and
-technical junctions. Per-kit sensitivity and specificity remain open in
-[#838](https://github.com/openvax/isovar/issues/838).
+aligned bases and original BAM records remain unchanged.
 
 ### Independent terminal sequence checks
 
-Isovar 2.16.0, 2026-12-19. The [benchmark](https://github.com/openvax/isovar/blob/master/tests/data/read_ends/benchmark.py)
-compares explicit primer or adapter trimming with boundaries obtained
-independently of the Isovar motif matcher. It uses checksum-pinned prefixes
-of public files. These are selected pairs or segments with usable comparators.
-Their rates cannot be extrapolated to whole libraries or other kits.
+Isovar 2.39.1, 2026-12-29. The [benchmark](https://github.com/openvax/isovar/blob/master/tests/data/read_ends/benchmark.py)
+compares both explicit `ReadEndProfile` and `read_end_profile="auto"` trimming
+(and internal MAS-8 barrier detection) against boundaries obtained independently
+of the Isovar motif matcher using checksum-pinned 4 MiB prefixes of public
+files fetched via `datacache`. These are selected pairs, arrays, or alignments
+with usable comparators; their rates cannot be extrapolated blindly to whole
+libraries or untested kits.
 
-| Library and orientation | Positive | Detected | Exact boundary | Negative | Negative trimmed |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| TruSeq stranded mRNA R1 | 10,440 | 10,362 | 10,360 | 18,002 | 1 |
-| TruSeq stranded mRNA R2 | 10,440 | 10,409 | 10,407 | 18,002 | 2 |
-| Kinnex UHRR forward | 151 | 150 | 151 | 151 | 0 |
-| Kinnex UHRR reverse | 98 | 95 | 95 | 98 | 0 |
+| Library and kit | Mode | Orientation / scope | Positive | Detected | Exact / clean | Overtrimmed | Negative | Negative trimmed |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `SRR29091014` (Illumina TruSeq) | explicit / auto | R1 / R1+mate | 10,440 | 10,362 | 10,360 | 0 | 18,002 | 1 / 0 |
+| `SRR29091014` (Illumina TruSeq) | explicit / auto | R2 / R2+mate | 10,440 | 10,409 | 10,407 | 0 | 18,002 | 2 / 0 |
+| `SRR30246354` (Illumina Nextera XT) | explicit / auto | R1 / R1+mate | 3,635 | 3,621 | 3,621 | 0 | 17,721 | 1 / 0 |
+| `SRR30246354` (Illumina Nextera XT) | explicit / auto | R2 / R2+mate | 3,635 | 3,633 | 3,633 | 0 | 17,721 | 4 / 0 |
+| `SRR40335151` (Illumina KAPA HyperPrep) | explicit / auto | R1 / R1+mate | 24,098 | 24,060 | 24,060 | 0 | 23,644 | 1 / 0 |
+| `SRR40335151` (Illumina KAPA HyperPrep) | explicit / auto | R2 / R2+mate | 24,098 | 24,023 | 24,023 | 0 | 23,644 | 0 / 0 |
+| `Revio-UHRR` (PacBio Kinnex v1) | explicit | forward | 151 | 150 | 151 | 0 | 151 | 0 |
+| `Revio-UHRR` (PacBio Kinnex v1) | explicit | reverse | 98 | 95 | 95 | 0 | 98 | 0 |
+| `RevioSPRQNx-UHRR-8fold` (PacBio Kinnex v2 MAS-8) | explicit | internal joins | 2,751 | 2,750 | 2,750 | 0 | 3,169 | 0 |
+| `HG002-PCB114-24` (ONT `SQK-PCB114-24`) | explicit / auto | aligned clips | 1,406 | 1,397 | 1,397 | 0 | 239 | 0 |
+| `HG002-RNA004` (ONT `SQK-RNA004`) | explicit | aligned clips | 352 | 119 | 119 | 0 | 80 | 4 |
+| `HG002-RNA004` (ONT `SQK-RNA004`) | auto | aligned clips | 352 | 136 | 136 | 0 | 80 | 1 |
 
-**Illumina.** [GSM8292297](https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSM8292297)
-identifies the kit and paired 151-base design of SRR29091014. We infer
-insert length from a unique, ungapped, perfect reverse-complement overlap
-of at least 50 bases containing all four nucleotides, using the principle
-of [overlap-based adapter detection](https://pmc.ncbi.nlm.nih.gov/articles/PMC3532080/).
-A short pair leaves at least 12 bases of expected read-through. A negative
-pair has a longer insert than either read. Detection means a terminal cut.
-Exact recovery places the cut at the inferred boundary. Three negative
-ends lost 10 or 11 bases to short one-edit hits. See
-[#883](https://github.com/openvax/isovar/issues/883). The two mate rows
-refer to the same pairs.
+**Illumina (TruSeq, Nextera XT, KAPA HyperPrep).**
+[GSM8292297](https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSM8292297)
+(`SRR29091014`, TruSeq stranded mRNA, 2x151),
+[GSE274944](https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE274944)
+(`SRR30246354`, Smart-seq2 + Nextera XT, 2x100), and
+[GSM9992497](https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSM9992497)
+(`SRR40335151`, KAPA HyperPrep mRNA, 2x150) provide independent insert lengths
+via unique, ungapped, perfect reverse-complement overlap of at least 50 bases
+containing all four nucleotides, using the principle of
+[overlap-based adapter detection](https://pmc.ncbi.nlm.nih.gov/articles/PMC3532080/).
+A short pair leaves at least 12 bases of expected read-through; a negative pair
+has a longer insert than either read. On all three chemistries,
+`read_end_profile="auto"` inferred the exact kit adapters (`illumina_truseq_r1_3p`
+/ `illumina_truseq_r2_3p` on TruSeq and KAPA HyperPrep; `illumina_nextera_3p` on
+both mates of Nextera XT) and matched the explicit profile on every pair, while
+paired `mate_sequence` protection eliminated all single-end false cuts (`0`
+negative cuts across 118,734 negative ends).
 
-**PacBio.** The [Revio UHRR release](https://downloads.pacbcloud.com/public/dataset/Kinnex-full-length-RNA/)
-provides segmented reads and full-length non-concatemer (FLNC) reads
-processed by Lima 2.9.0 and Refine 4.1.0. Match by movie, well and segment,
-then require each retained sequence to occur uniquely on one strand.
-Use all 12 supplied barcoded 5′ primers and the reverse complement of
-the 3′ primer. Detection requires cuts on both ends. Exact boundary
-measures the 5′ end alone because the vendor also removes the poly(A)
-tail at the 3′ end. Each processed FLNC read is a paired preservation
-control. Vendor processing supplies a comparator with its own selection
-biases and possible errors.
+**PacBio Kinnex (terminal primers and v2 MAS-8 internal linkers).** The
+[Revio UHRR release](https://downloads.pacbcloud.com/public/dataset/Kinnex-full-length-RNA/)
+provides segmented reads and FLNC reads processed by Lima 2.9.0 and Refine 4.1.0
+for terminal primer checks (`DATA-Revio-UHRR`), plus unsegmented 8-fold
+concatenated HiFi reads (`DATA-Kinnex_v2-RevioSPRQNx-UHRR_SIRV_8fold`) paired
+with independent Skera+Lima+Refine FLNC transcripts and `mas8_primers.fasta`
+(`MAS-Seq_Adapter_v3`). Across 418 shared ZMWs (2,751 adjacent inter-FLNC
+joins), configuring internal MAS-8 linkers (`B` through `H`,
+`placement="internal"`, `max_error_rate=0.10`) with terminal `A`/`Q` detected
+2,750/2,751 internal joins strictly inside the inter-FLNC gaps, preserved
+3,169/3,169 FLNC segments intact inside single `usable_intervals`, and triggered
+0/3,169 false internal barriers on the FLNC transcripts.
 
-Neither assay removed any inferred insert bases on its positive examples.
-These checks cover raw terminal matching with explicit profiles. They do
-not measure internal linker detection, aligned clipping or tail chemistry.
+**ONT Kit14 cDNA (`SQK-PCS114`, `SQK-PCB114-24`) and direct RNA (`SQK-RNA004`).**
+Matched HG002 PromethION R10.4.1 cDNA (`tm=none`) and RNA004 direct-RNA
+(`tm=adapter,primer`) alignments from `ont-open-data/UHRR_HG002_2026.06` check
+terminal clip detection, calibrated poly(A) rescue, and aligned-base
+preservation. On `SQK-PCS114` and `SQK-PCB114-24`, `read_end_profile="auto"`
+inferred `ont_cdna_ssp_5p` and `ont_cdna_vnp_3p`, surfaced the Kit14
+flanking/barcode sequence as a labelled-only novel motif, disabled 2-color
+poly-G trimming, and matched explicit trimming (`1,397/1,406` clipped reads, `0`
+aligned conflicts, `0/239` unclipped cuts). On `SQK-RNA004`,
+`read_end_profile="auto"` returned `no_adapter_detected` (zero false adapter
+calls) and rescued additional real poly(A) tails (`136` vs `119`) while reducing
+short-clip cuts (`1` vs `4`) with `0` aligned conflicts.
+
+Compact checksum-pinned extracts of all new panels (`nextera_pairs.tsv`,
+`kapa_pairs.tsv`, `kinnex_v2_mas8.json.gz`, `ont_pcs114_hg002.bam`,
+`ont_pcb114_hg002.bam`, and `ont_rna004_hg002.bam`) run offline in
+`tests/test_read_end_inference.py` and `tests/test_clip_reference.py`.
 
 ### Protect raw paired inserts
 
