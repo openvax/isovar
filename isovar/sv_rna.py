@@ -27,7 +27,7 @@ from .rna_observation import RnaObservation as RnaObservation
 from .rna_path_assembly import extend_path_both_directions, supported_alternatives
 from .rna_path_geometry import interval_contains, merge_intervals
 from .sv_rna_witnesses import count_sv_junction_windows, splice_overlaps, sv_junction_windows
-from .sv_rna_collection import SVSearchBudget, collect_sv_records, record_key
+from .sv_rna_collection import RecordDeduplicator, SVSearchBudget, collect_sv_records
 from .sv_rna_event import (
     MIN_RETAINED_INTRON_OVERHANG,
     OrientedAdjacency,
@@ -366,28 +366,33 @@ def extend_intron_records(bam, config, records, acquisition, donors):
         if any(a <= q_start and q_end <= b for a, b in covered[contig]):
             continue
         if record_map is None:
-            record_map = search.records.copy() if search is not None else {record_key(r): r for r in records}
+            if search is not None:
+                record_map = search.records.copy()
+            else:
+                record_map = RecordDeduplicator()
+                for existing in records:
+                    record_map.add(existing)
         for read in bam.fetch(contig, q_start, q_end):
             if config.budget is not None:
                 config.budget.scan()
             if read.query_name is None:
                 continue
-            key = record_key(read)
-            if key in record_map:
-                continue
             if len(record_map) >= config.max_records:
+                if record_map.contains(read):
+                    continue
                 limitations.add("record_limit")
                 break
-            record_map[key] = read
+            if not record_map.add(read):
+                continue
             if search is not None:
-                search.record_ids_by_obj[id(read)] = key[1] if isinstance(key, tuple) else key
+                search.record_objs.add(id(read))
         else:
             if config.budget is not None:
                 covered[contig] = merge_intervals(covered[contig] + [(q_start, q_end)])
     acquisition.update(queries=queries, limitations=sorted(limitations))
     if record_map is not None and len(record_map) > len(records):
         acquisition["records"] = len(record_map)
-        records = [record_map[k] for k in sorted(record_map)]
+        records = list(record_map.values())
     if search is not None and not limitations & {"query_limit", "record_limit"}:
         search.introns = (donors, queries, records)
     return records

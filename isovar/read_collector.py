@@ -15,6 +15,7 @@
 import array
 from collections.abc import Iterable, Iterator, Mapping
 from itertools import groupby
+import logging
 import os
 from pathlib import Path
 from typing import Any
@@ -199,11 +200,12 @@ def _junctions_overlap_interval(junctions, base0_start_inclusive, base0_end_excl
 
 
 def _scan_cigar_for_locus(cigartuples, ref_start, base0_start_inclusive, base0_end_exclusive):
-    """Walk CIGAR once to compute skip overlap, gapless blocks, splices, and insertions.
+    """Walk CIGAR once to compute skip overlap, gapless blocks, splices, insertions, and locus span.
 
     Returns ``None`` if ``cigartuples`` overlaps an intron skip (``N``) at the
     target interval; otherwise returns ``(blocks, splice_junctions, ins_start,
-    ins_end, query_length)``.
+    ins_end, query_length, locus_span)`` where ``locus_span`` is
+    ``(q_start, q_end, missing_anchor)``.
     """
     blocks = []
     junctions = []
@@ -243,7 +245,54 @@ def _scan_cigar_for_locus(cigartuples, ref_start, base0_start_inclusive, base0_e
         elif operation == 4:
             q_pos += length
 
-    return tuple(blocks), tuple(junctions), ins_start, ins_end, q_pos
+    blocks_tuple = tuple(blocks)
+    locus_span = resolve_locus_query_span(
+        blocks_tuple,
+        base0_start_inclusive,
+        base0_end_exclusive,
+        ins_start=ins_start,
+        ins_end=ins_end,
+    )
+    return blocks_tuple, tuple(junctions), ins_start, ins_end, q_pos, locus_span
+
+
+def resolve_locus_query_span(
+    reference_blocks,
+    base0_start_inclusive,
+    base0_end_exclusive,
+    *,
+    ins_start=None,
+    ins_end=None,
+):
+    """Map ``[base0_start_inclusive, base0_end_exclusive)`` to ``(q_start, q_end, missing_anchor)``."""
+    reference_interval_size = base0_end_exclusive - base0_start_inclusive
+    if reference_interval_size == 0:
+        if ins_start is not None:
+            return ins_start, ins_end, False
+        before = _query_pos_from_blocks(reference_blocks, base0_start_inclusive - 1)
+        after = _query_pos_from_blocks(reference_blocks, base0_start_inclusive)
+        if before is not None and after == before + 1:
+            return after, after, False
+        return None, None, False
+
+    start_pos = _query_pos_from_blocks(reference_blocks, base0_start_inclusive)
+    if start_pos is not None:
+        q_start = start_pos
+    else:
+        prev_pos = _query_pos_from_blocks(reference_blocks, base0_start_inclusive - 1)
+        if prev_pos is None:
+            return None, None, True
+        q_start = prev_pos + 1
+
+    end_pos = _query_pos_from_blocks(reference_blocks, base0_end_exclusive)
+    if end_pos is not None:
+        q_end = end_pos
+    else:
+        prev_end = _query_pos_from_blocks(reference_blocks, base0_end_exclusive - 1)
+        if prev_end is None:
+            return None, None, True
+        q_end = prev_end + 1
+    return q_start, q_end, False
 
 
 def _query_pos_from_blocks(reference_blocks, ref_pos):
@@ -1884,6 +1933,7 @@ class ReadCollector:
         variant_clip_target=None,
         pending_clips=None,
         indel_reference_resolver=None,
+        cigar_cache=None,
     ):
         """
         Create LocusRead from pysam.AlignedSegment object and the start/end indices
@@ -1919,106 +1969,226 @@ class ReadCollector:
             logger.debug("Skipping read %r: %s", name, reason)
             return None
 
-        if self.interval_overlaps_reference_skip(
-                pysam_aligned_segment, base0_start_inclusive, base0_end_exclusive):
-            return None
+        if base0_end_exclusive < base0_start_inclusive:
+            raise ValueError("Unexpected interval start after interval end")
+
+        ref_start = getattr(pysam_aligned_segment, "reference_start", None)
+        cigartuples = getattr(pysam_aligned_segment, "cigartuples", None)
+        cigar_str = None
+        use_cigar_fast = bool(
+            isinstance(cigartuples, (list, tuple))
+            and cigartuples
+            and isinstance(ref_start, int)
+            and ref_start >= 0
+        )
 
         sequence = pysam_aligned_segment.query_sequence
         base_qualities = pysam_aligned_segment.query_qualities
         if base_qualities is None:
             base_qualities = [None] * len(sequence)
-
-        # By default, AlignedSegment.get_reference_positions returns only the
-        # 0-based reference positions aligned to read bases. If full_length is
-        # set, None values are included for soft-clipped or unaligned read
-        # positions, so the returned list has the same length as the read.
-        base0_reference_positions = pysam_aligned_segment.get_reference_positions(
-            full_length=True
-        )
-        if len(base0_reference_positions) != len(base_qualities):
-            logger.warning(
-                "Skipping read '%s' due to mismatch in length of positions (%d) and qualities (%d)"
-                % (name, len(base0_reference_positions), len(base_qualities))
-            )
-            return None
-
-        reference_position_to_read_position = self._build_reference_position_map(
-            base0_reference_positions, shared_positions
-        )
         if isinstance(sequence, bytes):
             sequence = sequence.decode("ascii")
 
         clip_rescue = None
-        resolved = self._resolve_read_interval_for_locus(
-            pysam_aligned_segment=pysam_aligned_segment,
-            base0_start_inclusive=base0_start_inclusive,
-            base0_end_exclusive=base0_end_exclusive,
-            reference_position_to_read_position=reference_position_to_read_position,
-            trimmed_base1_start=trimmed_base1_start,
-            trimmed_ref=trimmed_ref,
-            trimmed_alt=trimmed_alt,
-            indel_reference_resolver=indel_reference_resolver,
-        )
-        should_try_clip_rescue = resolved is None or resolved[0] is None
-        if (
-            not should_try_clip_rescue
-            and self.soft_clips != "none"
-            and variant_clip_target is not None
-            and resolved is not None
-            and resolved[2] is None
-            and trimmed_alt is not None
-            and (
-                pysam_aligned_segment.query_alignment_start >= MIN_CLIP_RESCUE_BASES
-                or (len(sequence) - pysam_aligned_segment.query_alignment_end) >= MIN_CLIP_RESCUE_BASES
-            )
-            and sequence[resolved[0] : resolved[1]].upper() != trimmed_alt.upper()
-        ):
-            should_try_clip_rescue = True
-
-        if should_try_clip_rescue:
-            blocks = AlleleRead._reference_blocks(base0_reference_positions)
-            clip_rescue = self._try_soft_clip_variant_rescue(
-                pysam_aligned_segment,
-                sequence,
-                base_qualities,
-                blocks,
-                variant_clip_target,
-            )
-            if clip_rescue is not None:
-                read_base0_start_inclusive = clip_rescue.read_start
-                read_base0_end_exclusive = clip_rescue.read_end
-                normalized_indel_interval = None
-                if clip_rescue.side == "right" and clip_rescue.read_start < len(base0_reference_positions):
-                    base0_reference_positions = (
-                        list(base0_reference_positions[: clip_rescue.read_start])
-                        + [None] * (len(base0_reference_positions) - clip_rescue.read_start)
-                    )
-                elif clip_rescue.side == "left" and clip_rescue.read_end > 0:
-                    base0_reference_positions = (
-                        [None] * clip_rescue.read_end
-                        + list(base0_reference_positions[clip_rescue.read_end :])
-                    )
-            elif resolved is None:
+        if use_cigar_fast:
+            cigar_key = None
+            scanned = None
+            if cigar_cache is not None and type(pysam_aligned_segment) is AlignedSegment:
+                cigar_str = pysam_aligned_segment.cigarstring
+                if cigar_str:
+                    cigar_key = (ref_start, cigar_str)
+                    if cigar_key in cigar_cache:
+                        scanned = cigar_cache[cigar_key]
+                        if scanned is None:
+                            return None
+            if scanned is None:
+                scanned = _scan_cigar_for_locus(
+                    cigartuples, ref_start, base0_start_inclusive, base0_end_exclusive
+                )
+                if cigar_key is not None and cigar_cache is not None and len(cigar_cache) < 4096:
+                    cigar_cache[cigar_key] = scanned
+                if scanned is None:
+                    return None
+            (
+                reference_blocks,
+                splice_junctions,
+                _ins_start,
+                _ins_end,
+                cigar_query_len,
+                locus_span,
+            ) = scanned
+            if cigar_query_len != len(base_qualities):
+                logger.warning(
+                    "Skipping read '%s' due to mismatch in length of positions (%d) and qualities (%d)"
+                    % (name, cigar_query_len, len(base_qualities))
+                )
                 return None
+
+            normalized_indel_interval = None
+            if (
+                trimmed_base1_start is not None
+                and trimmed_ref is not None
+                and trimmed_alt is not None
+                and len(trimmed_ref) != len(trimmed_alt)
+            ):
+                normalized_indel_interval = self._left_aligned_indel_intervals_for_variant(
+                    pysam_aligned_segment=pysam_aligned_segment,
+                    trimmed_base1_start=trimmed_base1_start,
+                    trimmed_ref=trimmed_ref,
+                    trimmed_alt=trimmed_alt,
+                    indel_reference_resolver=indel_reference_resolver,
+                )
+            if normalized_indel_interval is not None:
+                read_base0_start_inclusive, read_base0_end_exclusive = normalized_indel_interval[0]
+                missing_anchor = False
             else:
-                read_base0_start_inclusive, read_base0_end_exclusive, normalized_indel_interval = resolved
+                read_base0_start_inclusive, read_base0_end_exclusive, missing_anchor = locus_span
+
+            should_try_clip_rescue = missing_anchor or read_base0_start_inclusive is None
+            if (
+                not should_try_clip_rescue
+                and self.soft_clips != "none"
+                and variant_clip_target is not None
+                and normalized_indel_interval is None
+                and trimmed_alt is not None
+                and (
+                    pysam_aligned_segment.query_alignment_start >= MIN_CLIP_RESCUE_BASES
+                    or (len(sequence) - pysam_aligned_segment.query_alignment_end) >= MIN_CLIP_RESCUE_BASES
+                )
+                and sequence[read_base0_start_inclusive:read_base0_end_exclusive].upper()
+                != trimmed_alt.upper()
+            ):
+                should_try_clip_rescue = True
+
+            if should_try_clip_rescue:
+                clip_rescue = self._try_soft_clip_variant_rescue(
+                    pysam_aligned_segment,
+                    sequence,
+                    base_qualities,
+                    reference_blocks,
+                    variant_clip_target,
+                )
+                if clip_rescue is not None:
+                    read_base0_start_inclusive = clip_rescue.read_start
+                    read_base0_end_exclusive = clip_rescue.read_end
+                    normalized_indel_interval = None
+                    if clip_rescue.side == "right":
+                        reference_blocks = _truncate_reference_blocks_keep_coords(
+                            reference_blocks, 0, clip_rescue.read_start
+                        )
+                    else:
+                        reference_blocks = _truncate_reference_blocks_keep_coords(
+                            reference_blocks, clip_rescue.read_end, len(sequence)
+                        )
+                    if splice_junctions:
+                        splice_junctions = _prune_junctions_to_blocks(
+                            splice_junctions, reference_blocks
+                        )
+                elif missing_anchor:
+                    return None
+
+            base0_reference_positions = [None] * len(sequence)
+            if shared_positions is not None:
+                share_position = shared_positions.setdefault
+                for qs, qe, rs, re in reference_blocks:
+                    base0_reference_positions[qs:qe] = [
+                        share_position(pos, pos) for pos in range(rs, re)
+                    ]
+            else:
+                for qs, qe, rs, re in reference_blocks:
+                    base0_reference_positions[qs:qe] = range(rs, re)
         else:
-            assert resolved is not None
-            read_base0_start_inclusive, read_base0_end_exclusive, normalized_indel_interval = resolved
+            if self.interval_overlaps_reference_skip(
+                    pysam_aligned_segment, base0_start_inclusive, base0_end_exclusive):
+                return None
+
+            # By default, AlignedSegment.get_reference_positions returns only the
+            # 0-based reference positions aligned to read bases. If full_length is
+            # set, None values are included for soft-clipped or unaligned read
+            # positions, so the returned list has the same length as the read.
+            base0_reference_positions = pysam_aligned_segment.get_reference_positions(
+                full_length=True
+            )
+            if len(base0_reference_positions) != len(base_qualities):
+                logger.warning(
+                    "Skipping read '%s' due to mismatch in length of positions (%d) and qualities (%d)"
+                    % (name, len(base0_reference_positions), len(base_qualities))
+                )
+                return None
+
+            reference_position_to_read_position = self._build_reference_position_map(
+                base0_reference_positions, shared_positions
+            )
+            resolved = self._resolve_read_interval_for_locus(
+                pysam_aligned_segment=pysam_aligned_segment,
+                base0_start_inclusive=base0_start_inclusive,
+                base0_end_exclusive=base0_end_exclusive,
+                reference_position_to_read_position=reference_position_to_read_position,
+                trimmed_base1_start=trimmed_base1_start,
+                trimmed_ref=trimmed_ref,
+                trimmed_alt=trimmed_alt,
+                indel_reference_resolver=indel_reference_resolver,
+            )
+            should_try_clip_rescue = resolved is None or resolved[0] is None
+            if (
+                not should_try_clip_rescue
+                and self.soft_clips != "none"
+                and variant_clip_target is not None
+                and resolved is not None
+                and resolved[2] is None
+                and trimmed_alt is not None
+                and (
+                    pysam_aligned_segment.query_alignment_start >= MIN_CLIP_RESCUE_BASES
+                    or (len(sequence) - pysam_aligned_segment.query_alignment_end) >= MIN_CLIP_RESCUE_BASES
+                )
+                and sequence[resolved[0] : resolved[1]].upper() != trimmed_alt.upper()
+            ):
+                should_try_clip_rescue = True
+
+            if should_try_clip_rescue:
+                blocks = AlleleRead._reference_blocks(base0_reference_positions)
+                clip_rescue = self._try_soft_clip_variant_rescue(
+                    pysam_aligned_segment,
+                    sequence,
+                    base_qualities,
+                    blocks,
+                    variant_clip_target,
+                )
+                if clip_rescue is not None:
+                    read_base0_start_inclusive = clip_rescue.read_start
+                    read_base0_end_exclusive = clip_rescue.read_end
+                    normalized_indel_interval = None
+                    if clip_rescue.side == "right" and clip_rescue.read_start < len(base0_reference_positions):
+                        base0_reference_positions = (
+                            list(base0_reference_positions[: clip_rescue.read_start])
+                            + [None] * (len(base0_reference_positions) - clip_rescue.read_start)
+                        )
+                    elif clip_rescue.side == "left" and clip_rescue.read_end > 0:
+                        base0_reference_positions = (
+                            [None] * clip_rescue.read_end
+                            + list(base0_reference_positions[clip_rescue.read_end :])
+                        )
+                elif resolved is None:
+                    return None
+                else:
+                    read_base0_start_inclusive, read_base0_end_exclusive, normalized_indel_interval = resolved
+            else:
+                assert resolved is not None
+                read_base0_start_inclusive, read_base0_end_exclusive, normalized_indel_interval = resolved
+            splice_junctions = self._splice_junctions(pysam_aligned_segment)
+            if clip_rescue is not None and splice_junctions:
+                splice_junctions = _prune_junctions_to_blocks(
+                    splice_junctions, AlleleRead._reference_blocks(base0_reference_positions)
+                )
 
         query_interval = (None if read_base0_start_inclusive is None else
                           (read_base0_start_inclusive, read_base0_end_exclusive))
         source_alignments = source_alignments_from_pysam(
-            pysam_aligned_segment, name, library_id=library_id
+            pysam_aligned_segment, name, library_id=library_id, cigar_string=cigar_str
         )
         footprint = AlleleQualityFootprint.from_alignment(
             source_alignments[0], sequence, base_qualities, base0_reference_positions, query_interval,
             None if normalized_indel_interval is None else normalized_indel_interval[1])
-        splice_junctions = self._splice_junctions(pysam_aligned_segment)
-        if clip_rescue is not None and splice_junctions:
-            splice_junctions = _prune_junctions_to_blocks(
-                splice_junctions, AlleleRead._reference_blocks(base0_reference_positions)
-            )
         trimmed = self._apply_read_end_and_clip_trimming(
             pysam_aligned_segment,
             sequence,
@@ -2059,6 +2229,38 @@ class ReadCollector:
             is_secondary=bool(pysam_aligned_segment.is_secondary),
         )
 
+    def allele_read_from_pysam_aligned_segment(
+        self,
+        pysam_aligned_segment,
+        base0_start_inclusive,
+        base0_end_exclusive,
+        trimmed_base1_start=None,
+        trimmed_ref=None,
+        trimmed_alt=None,
+        library_id=None,
+        splice_clip_targets=None,
+        variant_clip_target=None,
+        pending_clips=None,
+        cigar_cache=None,
+        indel_reference_resolver=None,
+    ):
+        """Extract an :class:`AlleleRead` directly from CIGAR blocks without per-base position lists."""
+        compact = self._compact_locus_read_from_pysam_aligned_segment(
+            pysam_aligned_segment,
+            base0_start_inclusive=base0_start_inclusive,
+            base0_end_exclusive=base0_end_exclusive,
+            trimmed_base1_start=trimmed_base1_start,
+            trimmed_ref=trimmed_ref,
+            trimmed_alt=trimmed_alt,
+            library_id=library_id,
+            splice_clip_targets=splice_clip_targets,
+            variant_clip_target=variant_clip_target,
+            pending_clips=pending_clips,
+            cigar_cache=cigar_cache,
+            indel_reference_resolver=indel_reference_resolver,
+        )
+        return None if compact is None else AlleleRead.from_locus_read(compact)
+
     def _compact_locus_read_from_pysam_aligned_segment(
         self,
         pysam_aligned_segment,
@@ -2075,15 +2277,33 @@ class ReadCollector:
         indel_reference_resolver=None,
     ):
         """Build a ``CompactLocusRead`` directly from CIGAR blocks without per-base lists/dicts."""
+        reference_interval_size = base0_end_exclusive - base0_start_inclusive
+        if reference_interval_size < 0:
+            raise ValueError("Unexpected interval start after interval end")
+
+        is_pysam_seg = type(pysam_aligned_segment) is AlignedSegment
+        has_stock_filter = (
+            type(self).alignment_filter_reason is ReadCollector.alignment_filter_reason
+            and "alignment_filter_reason" not in self.__dict__
+            and self.read_filter is None
+        )
+        if is_pysam_seg and has_stock_filter:
+            flag = pysam_aligned_segment.flag
+            reject_mask = (
+                0x4
+                | 0x200
+                | (0 if self.use_duplicate_reads else 0x400)
+                | (0 if self.use_secondary_alignments else 0x100)
+            )
+            if (flag & reject_mask) or pysam_aligned_segment.mapping_quality < self.min_mapping_quality:
+                return None
+
         ref_start = getattr(pysam_aligned_segment, "reference_start", None)
+        valid_ref_start = isinstance(ref_start, int) and ref_start >= 0
+        cigar_str = None
         cigar_key = None
         cached_scan = None
-        if (
-            cigar_cache is not None
-            and type(pysam_aligned_segment) is AlignedSegment
-            and ref_start is not None
-            and ref_start >= 0
-        ):
+        if cigar_cache is not None and is_pysam_seg and valid_ref_start:
             cigar_str = pysam_aligned_segment.cigarstring
             if cigar_str:
                 cigar_key = (ref_start, cigar_str)
@@ -2095,7 +2315,7 @@ class ReadCollector:
         cigartuples = None
         if cached_scan is None:
             cigartuples = getattr(pysam_aligned_segment, "cigartuples", None)
-            if not cigartuples or ref_start is None or ref_start < 0:
+            if not isinstance(cigartuples, (list, tuple)) or not cigartuples or not valid_ref_start:
                 read = self.locus_read_from_pysam_aligned_segment(
                     pysam_aligned_segment,
                     base0_start_inclusive=base0_start_inclusive,
@@ -2111,27 +2331,83 @@ class ReadCollector:
                 )
                 return None if read is None else _CompactLocusRead.from_locus_read(read)
 
-        name = pysam_aligned_segment.query_name
-        reason, sequence, base_qualities = self._filter_and_extract_alignment(pysam_aligned_segment)
-        if reason is not None:
-            logger.debug("Skipping read %r: %s", name, reason)
-            return None
-
-        reference_interval_size = base0_end_exclusive - base0_start_inclusive
-        if reference_interval_size < 0:
-            raise ValueError("Unexpected interval start after interval end")
-
-        if cached_scan is not None:
-            scanned = cached_scan
-        else:
-            scanned = _scan_cigar_for_locus(
-                cigartuples, ref_start, base0_start_inclusive, base0_end_exclusive
-            )
-            if cigar_key is not None and cigar_cache is not None and len(cigar_cache) < 4096:
-                cigar_cache[cigar_key] = scanned
-            if scanned is None:
+        if has_stock_filter:
+            if cached_scan is not None:
+                scanned = cached_scan
+            else:
+                scanned = _scan_cigar_for_locus(
+                    cigartuples, ref_start, base0_start_inclusive, base0_end_exclusive
+                )
+                if cigar_key is not None and cigar_cache is not None and len(cigar_cache) < 4096:
+                    cigar_cache[cigar_key] = scanned
+                if scanned is None:
+                    return None
+            (
+                reference_blocks,
+                splice_junctions,
+                ins_start,
+                ins_end,
+                cigar_query_len,
+                locus_span,
+            ) = scanned
+            if (
+                locus_span[2]
+                and variant_clip_target is None
+                and not (
+                    trimmed_base1_start is not None
+                    and trimmed_ref is not None
+                    and trimmed_alt is not None
+                    and len(trimmed_ref) != len(trimmed_alt)
+                )
+            ):
                 return None
-        reference_blocks, splice_junctions, ins_start, ins_end, cigar_query_len = scanned
+            if is_pysam_seg:
+                name = pysam_aligned_segment.query_name
+                if name is None:
+                    return None
+                sequence = pysam_aligned_segment.query_sequence
+                if not sequence:
+                    return None
+                base_qualities = pysam_aligned_segment.query_qualities
+                if base_qualities is None:
+                    if not self.use_reads_without_base_qualities:
+                        return None
+                elif len(base_qualities) != len(sequence):
+                    return None
+            else:
+                name = pysam_aligned_segment.query_name
+                reason, sequence, base_qualities = self._filter_and_extract_alignment(
+                    pysam_aligned_segment
+                )
+                if reason is not None:
+                    logger.debug("Skipping read %r: %s", name, reason)
+                    return None
+        else:
+            name = pysam_aligned_segment.query_name
+            reason, sequence, base_qualities = self._filter_and_extract_alignment(
+                pysam_aligned_segment
+            )
+            if reason is not None:
+                logger.debug("Skipping read %r: %s", name, reason)
+                return None
+            if cached_scan is not None:
+                scanned = cached_scan
+            else:
+                scanned = _scan_cigar_for_locus(
+                    cigartuples, ref_start, base0_start_inclusive, base0_end_exclusive
+                )
+                if cigar_key is not None and cigar_cache is not None and len(cigar_cache) < 4096:
+                    cigar_cache[cigar_key] = scanned
+                if scanned is None:
+                    return None
+            (
+                reference_blocks,
+                splice_junctions,
+                ins_start,
+                ins_end,
+                cigar_query_len,
+                locus_span,
+            ) = scanned
 
         if base_qualities is None:
             base_qualities = [None] * len(sequence)
@@ -2154,7 +2430,7 @@ class ReadCollector:
             else {}
         )
         source_alignments = source_alignments_from_pysam(
-            pysam_aligned_segment, name, library_id=library_id
+            pysam_aligned_segment, name, library_id=library_id, cigar_string=cigar_str
         )
         is_primary = not (
             pysam_aligned_segment.is_secondary or pysam_aligned_segment.is_supplementary
@@ -2180,6 +2456,7 @@ class ReadCollector:
             variant_clip_target=variant_clip_target,
             pending_clips=pending_clips,
             indel_reference_resolver=indel_reference_resolver,
+            precomputed_locus_span=locus_span,
         )
 
     @staticmethod
@@ -2334,11 +2611,34 @@ class ReadCollector:
         # any reads
         base0_pos_before_start = max(0, base0_start_inclusive - 1)
         base0_pos_after_end = base0_end_exclusive + 1
-        cigar_cache = {} if use_direct_compact else None
+        cigar_cache = {} if has_stock_segment_hook else None
+        has_stock_fast_filter = (
+            has_stock_segment_hook
+            and type(self).alignment_filter_reason is ReadCollector.alignment_filter_reason
+            and "alignment_filter_reason" not in self.__dict__
+            and self.read_filter is None
+            and not logger.isEnabledFor(logging.DEBUG)
+        )
+        reject_flag_mask = (
+            0x4
+            | 0x200
+            | (0 if self.use_duplicate_reads else 0x400)
+            | (0 if self.use_secondary_alignments else 0x100)
+        )
+        min_mapq = self.min_mapping_quality
         if records is None:
             records = alignment_file.fetch(chromosome, base0_pos_before_start, base0_pos_after_end)
         for aligned_segment in records:
             total_count += 1
+            if (
+                has_stock_fast_filter
+                and type(aligned_segment) is AlignedSegment
+                and (
+                    (aligned_segment.flag & reject_flag_mask)
+                    or aligned_segment.mapping_quality < min_mapq
+                )
+            ):
+                continue
             # we get a significant speed up if we skip reads that have spliced
             # out the entire interval of interest. this is redundant with the
             # attempt to find mapping positions in
@@ -2382,6 +2682,7 @@ class ReadCollector:
                     variant_clip_target=variant_clip_target,
                     pending_clips=pending_clips,
                     indel_reference_resolver=indel_reference_resolver,
+                    cigar_cache=cigar_cache,
                 )
             else:
                 extra_kwargs = {"library_id": library_id} if library_id is not None else {}
@@ -2685,12 +2986,13 @@ class ReadCollector:
         precomputed_view=None,
         clip_screen_cache=None,
         indel_reference_resolver=None,
+        precomputed_locus_span=None,
     ):
         """Build a ``CompactLocusRead`` reusing per-read decoded CIGAR/sequence/qualities (#89)."""
         reference_interval_size = base0_end_exclusive - base0_start_inclusive
         if reference_interval_size < 0:
             raise ValueError("Unexpected interval start after interval end")
-        if splice_junctions and _junctions_overlap_interval(
+        if precomputed_locus_span is None and splice_junctions and _junctions_overlap_interval(
             splice_junctions, base0_start_inclusive, base0_end_exclusive
         ):
             return None
@@ -2715,42 +3017,19 @@ class ReadCollector:
         ins_span = None
         if normalized_indel_interval is not None:
             read_base0_start_inclusive, read_base0_end_exclusive = normalized_indel_interval[0]
-        elif reference_interval_size == 0:
-            ins_span = insertions.get(base0_start_inclusive)
-            if ins_span is not None:
-                read_base0_start_inclusive, read_base0_end_exclusive = ins_span
-            else:
-                before = _query_pos_from_blocks(reference_blocks, base0_start_inclusive - 1)
-                after = _query_pos_from_blocks(reference_blocks, base0_start_inclusive)
-                if before is not None and after == before + 1:
-                    read_base0_start_inclusive = read_base0_end_exclusive = after
-                else:
-                    read_base0_start_inclusive = read_base0_end_exclusive = None
+        elif precomputed_locus_span is not None:
+            read_base0_start_inclusive, read_base0_end_exclusive, missing_anchor = precomputed_locus_span
+            if reference_interval_size == 0 and insertions:
+                ins_span = insertions.get(base0_start_inclusive)
         else:
-            start_pos = _query_pos_from_blocks(reference_blocks, base0_start_inclusive)
-            if start_pos is not None:
-                read_base0_start_inclusive = start_pos
-            else:
-                prev_pos = _query_pos_from_blocks(reference_blocks, base0_start_inclusive - 1)
-                if prev_pos is None:
-                    missing_anchor = True
-                    read_base0_start_inclusive = None
-                else:
-                    read_base0_start_inclusive = prev_pos + 1
-
-            if not missing_anchor:
-                end_pos = _query_pos_from_blocks(reference_blocks, base0_end_exclusive)
-                if end_pos is not None:
-                    read_base0_end_exclusive = end_pos
-                else:
-                    prev_end = _query_pos_from_blocks(reference_blocks, base0_end_exclusive - 1)
-                    if prev_end is None:
-                        missing_anchor = True
-                        read_base0_end_exclusive = None
-                    else:
-                        read_base0_end_exclusive = prev_end + 1
-            else:
-                read_base0_end_exclusive = None
+            ins_span = insertions.get(base0_start_inclusive) if reference_interval_size == 0 else None
+            read_base0_start_inclusive, read_base0_end_exclusive, missing_anchor = resolve_locus_query_span(
+                reference_blocks,
+                base0_start_inclusive,
+                base0_end_exclusive,
+                ins_start=None if ins_span is None else ins_span[0],
+                ins_end=None if ins_span is None else ins_span[1],
+            )
 
         out_blocks = reference_blocks
         out_junctions = splice_junctions

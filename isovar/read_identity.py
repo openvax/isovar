@@ -24,7 +24,7 @@ def scoped_read_group(read, *, library_id=None):
     return (library_id, group)
 
 
-def source_alignments_from_pysam(read, name, *, library_id=None):
+def source_alignments_from_pysam(read, name, *, library_id=None, cigar_string=None):
     """The (segment ID, alignment ID) pair identifying one SAM record.
 
     When ``library_id`` is provided (for explicitly pooled technical libraries),
@@ -33,8 +33,9 @@ def source_alignments_from_pysam(read, name, *, library_id=None):
     """
     group = scoped_read_group(read, library_id=library_id)
     segment = read.flag & 0xC0 if read.is_paired else 0
+    cigar = read.cigarstring if cigar_string is None else cigar_string
     return (((group, name, segment), (
-        read.reference_id, read.reference_start, read.cigarstring,
+        read.reference_id, read.reference_start, cigar,
         read.is_reverse)),)
 
 

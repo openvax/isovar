@@ -9,7 +9,6 @@ from typing import Literal, NamedTuple
 
 import pysam
 
-from .allele_read import AlleleRead
 from .read_collector import ReadCollector
 from .read_identity import sam_record_id, segment_identity
 from .rna_observation import (
@@ -118,11 +117,8 @@ def allele_path_seeds(
             for read in members:
                 if read.reference_name != contig:
                     continue
-                extracted = read_collector.locus_read_from_pysam_aligned_segment(
+                allele = read_collector.allele_read_from_pysam_aligned_segment(
                     read, **locus.collection_arguments())
-                if extracted is None:
-                    continue
-                allele = AlleleRead.from_locus_read(extracted)
                 if allele is None:
                     continue
                 state: AlleleState = "ALT" if allele.allele == locus.alt else "REF" if allele.allele == locus.ref else "OTHER"
