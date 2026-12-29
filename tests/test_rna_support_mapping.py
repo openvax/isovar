@@ -40,14 +40,14 @@ def test_candidate_mapping_is_reused_without_changing_support(tmp_path, monkeypa
     with prepared.open() as library, pysam.AlignmentFile(bam) as reader:
         cached = rna_reconstruction.support_rna_paths(library, candidates, regions, collector, reader.header.to_dict(), 'sample', 'original')
         # Original geometries may also be mapped once, but work is independent
-        # of the 20 duplicate geometries / 40 matching attempts per candidate.
+        # of the 20 duplicate geometries / 20 matching attempts per candidate.
         assert len(builds) < 6
         builds.clear()
         monkeypatch.setattr(rna_reconstruction, 'PathPositions', tuple)
         uncached_candidates = deepcopy(before)
         uncached = rna_reconstruction.support_rna_paths(library, uncached_candidates, regions, collector,
                                            reader.header.to_dict(), 'sample', 'original')
-    assert len(builds) >= 80
+    assert len(builds) >= 40
     assert cached == uncached
     assert candidates == uncached_candidates
     assert [c['placements'] for c in candidates] == [c['placements'] for c in before]

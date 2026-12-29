@@ -27,7 +27,9 @@ from .rna_path_geometry import (
     PathPositions,
     PlacementIndex,
     exact_overlap_agrees,
+    merge_intervals,
     overlap_offsets,
+    path_contains,
     position_runs,
     reverse_path,
 )
@@ -61,29 +63,6 @@ def matching_observation_intervals(sequence, positions, observation, *, containe
         lo, hi = max(0, offset), min(len(sequence), offset + len(observation.sequence))
         if lo < hi and exact_overlap_agrees(sequence, positions, observation, offset, lo, hi):
             yield lo, hi
-
-
-def path_contains(first, second):
-    """Check exact sequence and placement containment of two RNA paths.
-
-    Parameters
-    ----------
-    first, second : tuple[str, sequence]
-        (Observed sequence, per-base placements) paths in the same orientation.
-
-    Returns
-    -------
-    bool
-        Whether second is wholly contained in first with identical placements.
-    """
-    sequence, positions = first
-    other, mapping = second
-    start = sequence.find(other)
-    while start >= 0:
-        if positions[start:start + len(other)] == mapping:
-            return True
-        start = sequence.find(other, start + 1)
-    return False
 
 
 def _relevant(read, regions):
@@ -359,26 +338,32 @@ def support_rna_paths(groups, candidates, regions, collector, header, sample_id,
     err_rate = float(max_error_rate)
     compatible_key, overlapping_key = "compatible_" + label + "s", "overlapping_" + label + "s"
     ids_key = label + "_ids"
-    coverage = {c["id"]: [0] * len(c["sequence"]) for c in candidates}
+    cov_diff = {c["id"]: [0] * (len(c["sequence"]) + 1) for c in candidates}
     by_id = {c['id']: c for c in candidates}
     # Reuse each immutable candidate's collinear blocks across the entire
     # original-input recount. Raw output placements remain unchanged.
     placements = {c["id"]: PathPositions(c["placements"]) for c in candidates}
     candidate_index = PlacementIndex({i: c['placements'] for i, c in enumerate(candidates)})
     if err_rate > 0.0:
-        from .long_read_isoforms import error_tolerant_observation_match, observation_splice_chain
+        from .long_read_isoforms import error_tolerant_observation_match, observation_intron_spans
 
         cand_pos_maps = {
             c["id"]: {p: idx for idx, p in enumerate(c["placements"]) if p is not None}
             for c in candidates
         }
-        cand_introns = {
-            c["id"]: set(observation_splice_chain(c["placements"]))
+        cand_intron_spans = {
+            c["id"]: observation_intron_spans(c["placements"])
             for c in candidates
+        }
+        cand_introns = {
+            cid: {j for _qa, _qb, j in spans}
+            for cid, spans in cand_intron_spans.items()
         }
     else:
         error_tolerant_observation_match = None
+        observation_intron_spans = None
         cand_pos_maps = {}
+        cand_intron_spans = {}
         cand_introns = {}
     supporters, whole, assignments = defaultdict(set), defaultdict(set), Counter()
     exact_assignments, tolerant_assignments = Counter(), Counter()
@@ -404,7 +389,7 @@ def support_rna_paths(groups, candidates, regions, collector, header, sample_id,
         outside |= bool(uncertainty)
         for identity, observed in observations:
             compatible, supporting = set(), set()
-            exact_covered_by_cid: dict[str, set[int]] = {}
+            exact_intervals_by_cid: dict[str, list[tuple[int, int]]] = {}
             # An exact overlap needs a shared placed base. Use the same run
             # index as assembly, then retain the original exact checks below.
             relevant = sorted({i for o in observed for i, _ in
@@ -412,37 +397,49 @@ def support_rna_paths(groups, candidates, regions, collector, header, sample_id,
             for i in relevant:
                 candidate = candidates[i]
                 cid = candidate["id"]
-                covered, full = set(), False
+                cand_len = len(candidate["sequence"])
+                cand_intervals: list[tuple[int, int]] = []
+                full = False
                 for o in observed:
+                    obs_len = len(o.sequence)
                     for lo, hi in matching_observation_intervals(candidate["sequence"], placements[cid], o):
                         if cid in linkage:
                             template_matches[cid].append(OriginalPathMatch(identity, o.key, lo, hi))
-                        covered.update(range(lo, hi))
-                        full |= lo == 0 and hi == len(candidate["sequence"])
+                        cand_intervals.append((lo, hi))
+                        full |= lo == 0 and hi == cand_len
+                        if hi - lo == obs_len:
+                            compatible.add(cid)
                         for coding_idx, coding in enumerate(candidate["coding"]):
                             if coding["status"] == "complete_CDS" and lo <= coding["query_start"] and hi >= coding["query_end"]:
                                 whole_cds[cid, coding_idx].add(identity)
-                    if any(matching_observation_intervals(candidate["sequence"], placements[cid], o, contained=True)):
-                        compatible.add(cid)
-                if covered:
-                    exact_covered_by_cid[cid] = covered
+                if cand_intervals:
+                    merged_exact = merge_intervals(cand_intervals)
+                    exact_intervals_by_cid[cid] = merged_exact
                     supporting.add(cid)
                     supporters[cid].add(identity)
-                    for offset in covered:
-                        coverage[cid][offset] += 1
+                    diff = cov_diff[cid]
+                    for lo, hi in merged_exact:
+                        diff[lo] += 1
+                        diff[hi] -= 1
                 if full:
                     whole[cid].add(identity)
 
             # Error-tolerant fallback for noisy long reads lacking an exact contained match.
             seg_match_mode = "exact"
-            if err_rate > 0.0 and not compatible and error_tolerant_observation_match is not None:
+            if (
+                err_rate > 0.0
+                and not compatible
+                and error_tolerant_observation_match is not None
+                and observation_intron_spans is not None
+            ):
+                obs_spans = [observation_intron_spans(o.positions) for o in observed]
                 best_edits: int | None = None
                 tolerant_hits: list[tuple[str, int, int, int, bool]] = []
                 for i in relevant:
                     candidate = candidates[i]
                     cid = candidate["id"]
                     best_for_cand: tuple[int, int, int, bool] | None = None
-                    for o in observed:
+                    for o, q_spans in zip(observed, obs_spans):
                         match = error_tolerant_observation_match(
                             candidate["sequence"],
                             placements[cid],
@@ -450,6 +447,8 @@ def support_rna_paths(groups, candidates, regions, collector, header, sample_id,
                             max_error_rate=err_rate,
                             candidate_index=cand_pos_maps[cid],
                             candidate_introns=cand_introns[cid],
+                            candidate_intron_spans=cand_intron_spans[cid],
+                            query_intron_spans=q_spans,
                         )
                         if match is None:
                             continue
@@ -471,13 +470,29 @@ def support_rna_paths(groups, candidates, regions, collector, header, sample_id,
                     for cid, lo, hi, edits, contained in tolerant_hits:
                         if contained and best_edits is not None and edits == best_edits:
                             compatible.add(cid)
-                        if not contained or best_edits is None or edits == best_edits:
+                        if best_edits is None or edits <= best_edits:
                             supporting.add(cid)
                             supporters[cid].add(identity)
-                            prev_covered = exact_covered_by_cid.get(cid, ())
-                            for offset in range(lo, hi):
-                                if offset not in prev_covered:
-                                    coverage[cid][offset] += 1
+                            prev_exact = exact_intervals_by_cid.get(cid)
+                            diff = cov_diff[cid]
+                            if not prev_exact:
+                                diff[lo] += 1
+                                diff[hi] -= 1
+                            else:
+                                # Only add portions of [lo, hi) not already counted in exact pass.
+                                cursor = lo
+                                for e_lo, e_hi in prev_exact:
+                                    if e_hi <= cursor:
+                                        continue
+                                    if e_lo >= hi:
+                                        break
+                                    if e_lo > cursor:
+                                        diff[cursor] += 1
+                                        diff[min(e_lo, hi)] -= 1
+                                    cursor = max(cursor, e_hi)
+                                if cursor < hi:
+                                    diff[cursor] += 1
+                                    diff[hi] -= 1
                             candidate = by_id[cid]
                             if lo == 0 and hi == len(candidate["sequence"]):
                                 whole[cid].add(identity)
@@ -550,7 +565,13 @@ def support_rna_paths(groups, candidates, regions, collector, header, sample_id,
         labels.cache.clear()
     for candidate in candidates:
         cid = candidate["id"]
-        candidate.update(coverage=coverage[cid], supporting_segments=len(supporters[cid]),
+        diff = cov_diff[cid]
+        cand_cov: list[int] = []
+        running = 0
+        for delta in diff[:-1]:
+            running += delta
+            cand_cov.append(running)
+        candidate.update(coverage=cand_cov, supporting_segments=len(supporters[cid]),
                          supporting_fragments=len({key[:2] for key in supporters[cid]}),
                          whole_path_segments=[list(key) for key in sorted(whole[cid])],
                          unique_fragments=assignments[((cid,), False)],
@@ -563,11 +584,11 @@ def support_rna_paths(groups, candidates, regions, collector, header, sample_id,
                 n for (ids, _), n in tolerant_assignments.items() if cid in ids
             )
         candidate["sequence_status"] = (
-            "whole_path_observed" if whole[cid] else "fully_covered_hypothesis" if all(coverage[cid])
-            else "partially_covered_reference" if any(coverage[cid]) else "not_observed")
+            "whole_path_observed" if whole[cid] else "fully_covered_hypothesis" if all(cand_cov)
+            else "partially_covered_reference" if any(cand_cov) else "not_observed")
         for i, coding in enumerate(candidate["coding"]):
             coding["whole_cds_segments"] = [list(key) for key in sorted(whole_cds[cid, i])]
-            coding["all_bases_observed"] = all(coverage[cid][coding["query_start"]:coding["query_end"]])
+            coding["all_bases_observed"] = all(cand_cov[coding["query_start"]:coding["query_end"]])
         candidate["rna_support"] = labels.support(supporters[cid])
         candidate["signal_support"] = lineage.support(supporters[cid])
         if cid in linkage:

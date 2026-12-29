@@ -58,22 +58,23 @@ def _coding(sequence, positions, models):
 
 def _candidate(sequence, positions, targets, models, model_index, annotated=()):
     positions = tuple(positions)
-    coordinates = defaultdict(set)
-    for position in positions:
-        if position is not None:
-            contig, base, strand = position
-            coordinates[contig, strand].add(base)
-    coordinates = {key: sorted(bases) for key, bases in coordinates.items()}
-    genes = set()
-    for target in targets:
-        reference = target.reference
-        bases = coordinates.get((reference.contig, reference.strand), ())
-        start = bisect_left(bases, reference.exons[0][0])
-        if start < len(bases) and bases[start] < reference.exons[-1][1]:
-            genes.add(target.gene_id)
-    genes = sorted(genes)
     if annotated:
         genes = sorted({t.gene_id for t in targets if t.reference.transcript_id in annotated})
+    else:
+        coordinates = defaultdict(set)
+        for position in positions:
+            if position is not None:
+                contig, base, strand = position
+                coordinates[contig, strand].add(base)
+        coordinates = {key: sorted(bases) for key, bases in coordinates.items()}
+        genes_set = set()
+        for target in targets:
+            reference = target.reference
+            bases = coordinates.get((reference.contig, reference.strand), ())
+            start = bisect_left(bases, reference.exons[0][0])
+            if start < len(bases) and bases[start] < reference.exons[-1][1]:
+                genes_set.add(target.gene_id)
+        genes = sorted(genes_set)
     relevant = sorted({i for i, _ in model_index.overlapping(positions, 0, len(positions))})
     models = [models[i] for i in relevant]
     key = repr((sequence, positions)).encode()
@@ -97,7 +98,7 @@ def _discover_gene_paths(
     error_tolerant=False,
     min_allele_support=2,
     min_allele_fraction=0.20,
-    reference_paths=(),
+    reference_paths_by_gene=None,
     max_error_rate=0.05,
 ):
     """Budget each gene independently, then reconcile/support the combined paths."""
@@ -108,6 +109,11 @@ def _discover_gene_paths(
             (reference.exons[0][0], reference.exons[-1][1], reference.strand))
     paths, searches = {}, []
     for gene_id, regions in sorted(by_gene.items()):
+        gene_refs = (
+            reference_paths_by_gene.get(gene_id, ())
+            if reference_paths_by_gene is not None
+            else ()
+        )
         found, discovery = discover_rna_paths(
             groups,
             regions,
@@ -118,11 +124,18 @@ def _discover_gene_paths(
             error_tolerant=error_tolerant,
             min_allele_support=min_allele_support,
             min_allele_fraction=min_allele_fraction,
-            reference_paths=reference_paths,
+            reference_paths=gene_refs,
             max_error_rate=max_error_rate,
         )
         paths.update((path, None) for path in found)
         searches.append(dict(gene_id=gene_id, paths=len(found), **discovery))
+    # Cross-gene maximality pruning avoids order-dependent partial sequences when genes overlap.
+    all_paths = list(paths)
+    maximal_paths = [
+        p
+        for p in all_paths
+        if not any(len(q[0]) > len(p[0]) and path_contains(q, p) for q in all_paths)
+    ]
     # A segment can occur in several gene partitions. Keep those counts local;
     # the one subsequent support pass supplies unique panel fragment counts.
     summary = dict(scope='per_gene', genes=searches,
@@ -132,7 +145,7 @@ def _discover_gene_paths(
         summary["consensus_mode"] = "error_tolerant"
         summary["min_allele_support"] = min_allele_support
         summary["min_allele_fraction"] = min_allele_fraction
-    return list(paths), summary
+    return maximal_paths, summary
 
 
 def _protein_groups(candidates, support):
@@ -276,6 +289,11 @@ def reconstruct_antigen_isoforms(
         (target.reference.sequence, tuple(model.positions))
         for target, model in zip(targets, models)
     )
+    reference_paths_by_gene: dict[str, list[tuple[str, tuple[Any, ...]]]] = defaultdict(list)
+    for target, model in zip(targets, models):
+        reference_paths_by_gene[target.gene_id].append(
+            (target.reference.sequence, tuple(model.positions))
+        )
     with TemporaryDirectory(dir=scratch_dir, prefix="isovar-isoforms-") as directory, original_library_context(
             bam, collector, directory, library_index=library_index,
             reference_name=targets[0].reference.reference_name, read_filter_identity=read_filter_identity) as groups:
@@ -291,7 +309,7 @@ def reconstruct_antigen_isoforms(
                 error_tolerant=error_tolerant,
                 min_allele_support=min_allele_support,
                 min_allele_fraction=min_allele_fraction,
-                reference_paths=reference_paths,
+                reference_paths_by_gene=reference_paths_by_gene,
                 max_error_rate=float(max_error_rate),
             )
         else:
@@ -317,18 +335,48 @@ def reconstruct_antigen_isoforms(
                 candidates[key]["gene_ids"] = sorted(set(candidates[key]["gene_ids"]) | {target.gene_id})
             else:
                 candidates[key] = _candidate(*key, targets, models, model_index, [r.transcript_id])
-        partial = []
+        # Build all candidate rows first and admit full-length novel isoforms before
+        # computing partial container compatibility so discovery order never affects results.
+        pending_rows = []
         for sequence, positions in paths:
             key = sequence, positions
             if key in candidates:
                 continue
-            row = _candidate(*key, targets, models, model_index)
-            containers = [c["id"] for k, c in candidates.items() if path_contains(k, key)]
-            if containers or not row["reaches_annotated_transcript_ends"]:
-                row["compatible_models"] = sorted(containers)
-                partial.append(row)
+            pending_rows.append((key, _candidate(*key, targets, models, model_index)))
+        ref_keys = list(candidates.keys())
+        novel_full = []
+        potential_partials = []
+        for key, row in pending_rows:
+            contained_in_ref = any(path_contains(rk, key) for rk in ref_keys)
+            if not contained_in_ref and row["reaches_annotated_transcript_ends"]:
+                novel_full.append((key, row))
             else:
-                candidates[key] = row
+                potential_partials.append((key, row))
+        for key, row in novel_full:
+            candidates[key] = row
+        # Index candidates by every placed (contig, strand) they touch to avoid
+        # cross-chromosome scans while preserving chimeric container matches.
+        cands_by_cs: dict[tuple[str, str], list[tuple[tuple[Any, ...], dict[str, Any]]]] = defaultdict(list)
+        all_cand_items = list(candidates.items())
+        for ck, crow in all_cand_items:
+            seen_cs = {(p[0], p[2]) for p in ck[1] if p is not None}
+            for cs in seen_cs:
+                cands_by_cs[cs].append((ck, crow))
+        partial = []
+        for key, row in potential_partials:
+            first_p = next((p for p in key[1] if p is not None), None)
+            search_pool = (
+                all_cand_items
+                if first_p is None
+                else cands_by_cs.get((first_p[0], first_p[2]), ())
+            )
+            containers = [
+                c["id"]
+                for k, c in search_pool
+                if path_contains(k, key)
+            ]
+            row["compatible_models"] = sorted(containers)
+            partial.append(row)
         candidates = sorted(candidates.values(), key=lambda c: c["id"])
         support = support_rna_paths(
             groups,
