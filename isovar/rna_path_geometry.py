@@ -79,6 +79,30 @@ class PathPositions(tuple):
         return self.hash_value
 
 
+def path_contains(first, second):
+    """Check exact sequence and placement containment of two RNA paths.
+
+    Parameters
+    ----------
+    first, second : tuple[str, sequence]
+        (Observed sequence, per-base placements) paths in the same orientation.
+
+    Returns
+    -------
+    bool
+        Whether second is wholly contained in first with identical placements.
+    """
+    sequence, positions = first
+    other, mapping = second
+    mapping_tuple = tuple(mapping)
+    start = sequence.find(other)
+    while start >= 0:
+        if tuple(positions[start:start + len(other)]) == mapping_tuple:
+            return True
+        start = sequence.find(other, start + 1)
+    return False
+
+
 def reverse_path(sequence, positions):
     """Reverse-complement observed RNA and its placements.
 

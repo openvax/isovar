@@ -777,3 +777,268 @@ def test_cli_isoforms_error_tolerant_and_library_cpm_quantify_long_reads(tmp_pat
     assert len(observed_snps) == 1
     assert observed_snps[0]["sequence"] == snp_seq
     assert observed_snps[0]["unique_fragments"] == 2
+
+
+def test_quantify_long_read_isoforms_rejects_mismatched_sample_counts_1057(tmp_path):
+    """#1057: Reject mismatched sample_id on typed and embedded library_counts without mutating result."""
+    from isovar import VariantLibraryCounts, quantify_long_read_isoforms
+
+    counts_b = VariantLibraryCounts(
+        sample_id="B",
+        source="example",
+        read_groups_json="[]",
+        count_policy_json="{}",
+        reads=100,
+        fragments=100,
+        aligned_fragments=100,
+    )
+    counts_a = VariantLibraryCounts(
+        sample_id="A",
+        source="example",
+        read_groups_json="[]",
+        count_policy_json="{}",
+        reads=100,
+        fragments=100,
+        aligned_fragments=None,  # tests effective_aligned_fragments fallback (#1060)
+    )
+    base_result = dict(
+        schema="isovar.antigen_isoforms.v1",
+        sample_id="A",
+        isoforms=[dict(id="a", sequence="X", gene_ids=[], coding=[])],
+        support=dict(equivalence_classes=[dict(isoform_ids=["a"], fragments=5)]),
+    )
+
+    # Control: no denominator -> within-panel 1,000,000 TPM
+    res_ctrl = deepcopy(base_result)
+    q_ctrl = quantify_long_read_isoforms(res_ctrl)["quantification"]
+    assert q_ctrl["denominator_source"] is None
+    assert q_ctrl["normalization_scope"] == "reconstructed_panel_only"
+    assert q_ctrl["estimates"]["a"]["transcript_tpm"] == pytest.approx(1_000_000.0)
+
+    # Matching typed library_counts (using effective_aligned_fragments fallback) succeeds
+    res_ok = deepcopy(base_result)
+    q_ok = quantify_long_read_isoforms(res_ok, library_counts=counts_a)["quantification"]
+    assert q_ok["normalization_scope"] == "declared_library_fragments"
+    assert q_ok["denominator_fragments"] == 100
+    assert q_ok["estimates"]["a"]["transcript_tpm"] == pytest.approx(50_000.0)
+
+    # Matching embedded library_counts succeeds
+    res_emb_ok = deepcopy(base_result)
+    res_emb_ok["library_counts"] = counts_a.to_dict()
+    q_emb_ok = quantify_long_read_isoforms(res_emb_ok)["quantification"]
+    assert q_emb_ok["estimates"]["a"]["transcript_tpm"] == pytest.approx(50_000.0)
+
+    # Mismatched typed library_counts raises ValueError and leaves result unchanged
+    res_bad_typed = deepcopy(base_result)
+    before = deepcopy(res_bad_typed)
+    with pytest.raises(ValueError, match="disagrees with result sample_id"):
+        quantify_long_read_isoforms(res_bad_typed, library_counts=counts_b)
+    assert res_bad_typed == before
+
+    # Mismatched embedded library_counts raises ValueError and leaves result unchanged (Python & CLI)
+    res_bad_emb = deepcopy(base_result)
+    res_bad_emb["library_counts"] = counts_b.to_dict()
+    before_emb = deepcopy(res_bad_emb)
+    with pytest.raises(ValueError, match="disagrees with result sample_id"):
+        quantify_long_read_isoforms(res_bad_emb)
+    assert res_bad_emb == before_emb
+
+    bad_json = tmp_path / "mismatched.json"
+    bad_json.write_text(json.dumps(res_bad_emb))
+    with pytest.raises(SystemExit):
+        run(["isoforms", "quantify-long-reads", "--input", str(bad_json), "--output-dir", str(tmp_path / "cli_bad")])
+    assert not (tmp_path / "cli_bad").exists()
+
+
+def test_quantify_long_read_isoforms_rejects_impossible_denominator_1058():
+    """#1058: Declared whole-library total below assigned fragments is rejected; equality is valid."""
+    from isovar import VariantLibraryCounts, quantify_long_read_isoforms
+
+    row = dict(id="a", sequence="X", gene_ids=[], coding=[], origin="local")
+    base = dict(
+        schema="isovar.antigen_isoforms.v1",
+        sample_id="S1",
+        isoforms=[row],
+        support=dict(equivalence_classes=[dict(isoform_ids=["a"], fragments=5)]),
+    )
+
+    # Total = 2 (< 5 assigned): rejected, result left unchanged
+    res_too_small = deepcopy(base)
+    before = deepcopy(res_too_small)
+    with pytest.raises(ValueError, match="smaller than assigned fragment count"):
+        quantify_long_read_isoforms(res_too_small, total_library_fragments=2)
+    assert res_too_small == before
+
+    # Same via embedded library_counts with aligned_fragments=2
+    small_counts = VariantLibraryCounts(
+        sample_id="S1",
+        source="example",
+        read_groups_json="[]",
+        count_policy_json="{}",
+        reads=2,
+        fragments=2,
+        aligned_fragments=2,
+    )
+    res_emb_small = deepcopy(base)
+    res_emb_small["library_counts"] = small_counts.to_dict()
+    before_emb = deepcopy(res_emb_small)
+    with pytest.raises(ValueError, match="smaller than assigned fragment count"):
+        quantify_long_read_isoforms(res_emb_small)
+    assert res_emb_small == before_emb
+
+    # Equality (5 == 5) is valid -> 1,000,000 TPM
+    res_eq = deepcopy(base)
+    q_eq = quantify_long_read_isoforms(res_eq, total_library_fragments=5)["quantification"]
+    assert q_eq["normalization_scope"] == "declared_library_fragments"
+    assert q_eq["estimates"]["a"]["transcript_tpm"] == pytest.approx(1_000_000.0)
+
+    # Larger total (10 > 5) is valid -> 500,000 TPM
+    res_gt = deepcopy(base)
+    q_gt = quantify_long_read_isoforms(res_gt, total_library_fragments=10)["quantification"]
+    assert q_gt["estimates"]["a"]["transcript_tpm"] == pytest.approx(500_000.0)
+
+    # Outside-target fragments are excluded from panel TPM, and unconverged EM never claims dominance (#1060)
+    res_mix = dict(
+        schema="isovar.antigen_isoforms.v1",
+        sample_id="S1",
+        isoforms=[
+            dict(id="a", sequence="AAA", gene_ids=["G"], coding=[], unique_fragments=10),
+            dict(id="b", sequence="CCC", gene_ids=["G"], coding=[], unique_fragments=2),
+        ],
+        partial_sequences=[],
+        discovery={"truncated": False},
+        support=dict(
+            equivalence_classes=[
+                dict(isoform_ids=["a"], outside_targets=False, fragments=10),
+                dict(isoform_ids=["b"], outside_targets=False, fragments=2),
+                dict(isoform_ids=["a", "b"], outside_targets=False, fragments=8),
+                dict(isoform_ids=["a"], outside_targets=True, fragments=50),
+            ]
+        ),
+    )
+    q_unconv = quantify_long_read_isoforms(res_mix, max_iterations=1)["quantification"]
+    assert q_unconv["assigned_full_transcript_fragments"] == 20
+    assert q_unconv["outside_target_fragments"] == 50
+    assert q_unconv["em_converged"] is False
+    assert q_unconv["genes"][0]["dominant_isoform_id"] is None
+
+
+def test_write_isoform_fastas_rejects_aliased_destinations_1059(tmp_path):
+    """#1059: Reject aliased transcript/protein destinations without truncating existing contents."""
+    import os
+
+    result = {
+        "isoforms": [dict(id="one", origin="local", sequence="ACGT", coding=[])],
+        "partial_sequences": [],
+    }
+    tx_file = tmp_path / "a.fa"
+    prot_file = tmp_path / "b.fa"
+
+    # Distinct destinations succeed even when protein export is empty
+    write_isoform_fastas(result, tx_file, prot_file)
+    original_content = tx_file.read_text()
+    assert original_content.startswith(">one ")
+    assert prot_file.read_text() == ""
+
+    # Same path rejected without modifying existing file
+    with pytest.raises(ValueError, match="distinct files"):
+        write_isoform_fastas(result, tx_file, tx_file)
+    assert tx_file.read_text() == original_content
+
+    # Symlink alias rejected without modifying existing file
+    symlink = tmp_path / "alias.fa"
+    symlink.symlink_to(tx_file)
+    with pytest.raises(ValueError, match="distinct files"):
+        write_isoform_fastas(result, tx_file, symlink)
+    assert tx_file.read_text() == original_content
+
+    # Hardlink alias rejected without modifying existing file
+    hardlink = tmp_path / "hardlink.fa"
+    os.link(tx_file, hardlink)
+    with pytest.raises(ValueError, match="distinct files"):
+        write_isoform_fastas(result, tx_file, hardlink)
+    assert tx_file.read_text() == original_content
+
+
+def test_long_read_consensus_audit_regressions_1060(tmp_path):
+    """#1060: Zero-depth gap separation, clonal small deletion retention, partial-phasing ties, chimeras, empty quals."""
+    from isovar import assemble_error_tolerant_isoforms, error_tolerant_path_match
+    from isovar.rna_observation import RnaObservation
+
+    targets, paths = target_models("+")
+    t1_seq, t1_pos = targets[0].reference.sequence, paths[0]
+
+    # 1. Disjoint unspliced read piles on the same (contig, strand) never fuse across zero-depth gap
+    disjoint_reads = []
+    for i in range(3):
+        disjoint_reads.extend(aligned(f"e1_{i}", t1_seq[:80], t1_pos[:80]))
+        disjoint_reads.extend(aligned(f"e3_{i}", t1_seq[-80:], t1_pos[-80:]))
+    res_disjoint = reconstruct(tmp_path / "disjoint", disjoint_reads, targets, error_tolerant=True)
+    # Neither full-length novel phantom fusion nor bridged 160-bp partial should exist
+    assert all(len(p["sequence"]) == 80 for p in res_disjoint["partial_sequences"])
+    assert not any(r["origin"] == "observed_assembly" for r in res_disjoint["isoforms"])
+
+    # 2. Clonal 15-bp intra-exon coding deletion (< min_intron_gap=20) is preserved, never erased into WT
+    del_seq = t1_seq[:100] + t1_seq[115:]
+    del_pos = t1_pos[:100] + t1_pos[115:]
+    del_reads = [r for i in range(6) for r in aligned(f"egfr_del_{i}", del_seq, del_pos)]
+    res_del = reconstruct(tmp_path / "clonal_del", del_reads, targets, error_tolerant=True)
+    novel_del = [r for r in res_del["isoforms"] if r["origin"] == "observed_assembly"]
+    assert len(novel_del) == 1
+    assert novel_del[0]["sequence"] == del_seq
+    assert novel_del[0]["unique_fragments"] == 6
+
+    def _obs(name, seq, positions, qualities=()):
+        return RnaObservation(
+            key=f"{name}+",
+            identity=("a", name, 0),
+            records=(name,),
+            sequence=seq,
+            positions=tuple(positions),
+            breaks=(),
+            reverse_complement=False,
+            query_interval=(0, len(seq)),
+            missing_qualities=not qualities,
+            secondary=False,
+            qualities=qualities,
+        )
+
+    # 3. Partial haplotype phasing with tied fragment counts and None entries + empty qualities=() never crashes
+    pos_all = [("1", p, "+") for p in range(100, 140)]
+    base_seq = "G" * 40
+    obs_partial = []
+    # Two segregating sites (pos 105 and pos 135) with non-spanning reads + uninformative middle read
+    for i in range(3):
+        obs_partial.append(_obs(f"la{i}", base_seq[:20], pos_all[:20]))
+        s_a = base_seq[:5] + "A" + base_seq[6:20]
+        obs_partial.append(_obs(f"lb{i}", s_a, pos_all[:20]))
+        obs_partial.append(_obs(f"ra{i}", base_seq[15:], pos_all[15:]))
+        s_c = base_seq[15:35] + "C" + base_seq[36:]
+        obs_partial.append(_obs(f"rb{i}", s_c, pos_all[15:]))
+    # Middle read covering neither segregating site -> sig=(None, None) ties all partial haplotypes
+    obs_partial.append(_obs("mid", base_seq[10:25], pos_all[10:25]))
+    polished_paths, _ = assemble_error_tolerant_isoforms(obs_partial)
+    assert polished_paths
+
+    # 4. Chimeric/inverted reads preserve segment order and strand orientation instead of scrambling
+    chim_pos = tuple([("2", 10, "+"), ("2", 11, "+"), ("1", 51, "-"), ("1", 50, "-")])
+    chim_obs = [_obs(f"c{i}", "ACGT", chim_pos) for i in range(3)]
+    chim_paths, _ = assemble_error_tolerant_isoforms(chim_obs)
+    assert chim_paths == [("ACGT", chim_pos)]
+
+    # 5. Mismatched junction insertion is properly penalized in error_tolerant_path_match
+    e1_p = [("1", p, "+") for p in range(100, 200)]
+    e2_p = [("1", p, "+") for p in range(500, 600)]
+    cand_seq = "G" * 100 + "A" * 15 + "T" * 100
+    cand_pos = tuple(e1_p + [None] * 15 + e2_p)
+    bad_q_seq = "G" * 100 + "C" * 14 + "T" * 100
+    bad_q_pos = tuple(e1_p + [None] * 14 + e2_p)
+    assert error_tolerant_path_match(cand_seq, cand_pos, bad_q_seq, bad_q_pos, max_error_rate=0.05) is None
+
+    # 6. Complex indel (deletion + insertion at same site) preserved without fabricating a WT+ins chimera
+    pos_cx = [("1", p, "+") for p in range(200, 220)]
+    cx_del_ins_seq = "A" * 8 + "TT" + "A" * 9  # delete pos 208..210, insert TT after pos 207
+    cx_del_ins_pos = tuple(pos_cx[:8] + [None, None] + pos_cx[11:])
+    cx_obs = [_obs(f"cx{i}", cx_del_ins_seq, cx_del_ins_pos) for i in range(4)]
+    cx_paths, _ = assemble_error_tolerant_isoforms(cx_obs)
+    assert cx_paths == [(cx_del_ins_seq, cx_del_ins_pos)]
