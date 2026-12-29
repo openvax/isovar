@@ -1163,3 +1163,118 @@ def test_soft_clip_rescue_empty_flanks_microhomology_and_indel_adapter_1061(tmp_
     assert (bio_flank + del_partial)[lo:hi] == bio_flank
     norm_with_short = normalize_adapter_sequences(["ACGT"])
     assert "ACGT" not in norm_with_short
+
+
+def test_resolve_soft_clipped_variant_interval_rejects_wt_homopolymer_truncation_1071():
+    """#1071: Wild-type reads truncated inside a homopolymer/repeat must never be rescued as indels."""
+    # Right-side insA at left edge of a 10-bp poly-A homopolymer followed by non-A flank.
+    target_ins_a = VariantClipTarget(
+        base0_start_inclusive=112,
+        base0_end_exclusive=112,
+        trimmed_alt="A",
+        upstream_refs=("ACGTACGTACGT",),
+        downstream_refs=("AAAAAAAAAA" + "GCGTACGTAC",),
+        trimmed_ref="",
+    )
+    # Wild-type read aligns 12 bp anchor + 4 A's, soft-clips 4 more A's (8 A's total, no flank):
+    # mut_match == wt_match == 8, so cannot distinguish mutant from wild-type.
+    wt_truncated = "ACGTACGTACGT" + "AAAA" + "AAAA"
+    assert (
+        resolve_soft_clipped_variant_interval(
+            sequence=wt_truncated,
+            base_qualities=[35] * len(wt_truncated),
+            reference_blocks=((0, 16, 100, 116),),
+            query_alignment_start=0,
+            query_alignment_end=16,
+            view_start=0,
+            view_end=len(wt_truncated),
+            target=target_ins_a,
+        )
+        is None
+    )
+
+    # Deletion delAA inside the same 10-A homopolymer: WT truncated read must also be rejected.
+    target_del_aa = VariantClipTarget(
+        base0_start_inclusive=112,
+        base0_end_exclusive=114,
+        trimmed_alt="",
+        upstream_refs=("ACGTACGTACGT",),
+        downstream_refs=("AAAAAAAA" + "GCGTACGTAC",),
+        trimmed_ref="AA",
+    )
+    assert (
+        resolve_soft_clipped_variant_interval(
+            sequence=wt_truncated,
+            base_qualities=[35] * len(wt_truncated),
+            reference_blocks=((0, 16, 100, 116),),
+            query_alignment_start=0,
+            query_alignment_end=16,
+            view_start=0,
+            view_end=len(wt_truncated),
+            target=target_del_aa,
+        )
+        is None
+    )
+
+    # Right-side insG in 6-G homopolymer (B16 Klf6 pattern):
+    # WT read (6 G's aligned + 'AGAA' clipped) is rejected; mutant (7 G's + 'AGA' clipped) is rescued.
+    target_ins_g = VariantClipTarget(
+        base0_start_inclusive=112,
+        base0_end_exclusive=112,
+        trimmed_alt="G",
+        upstream_refs=("ATTCTAGCTC",),
+        downstream_refs=("GGGGGGAGAAGAAGGAGG",),
+        trimmed_ref="",
+    )
+    wt_6g = "ATTCATTCTAGC" + "GGGGGG" + "AGAA"
+    assert (
+        resolve_soft_clipped_variant_interval(
+            sequence=wt_6g,
+            base_qualities=[35] * len(wt_6g),
+            reference_blocks=((0, 18, 100, 118),),
+            query_alignment_start=0,
+            query_alignment_end=18,
+            view_start=0,
+            view_end=len(wt_6g),
+            target=target_ins_g,
+        )
+        is None
+    )
+    mut_7g = "ATTCATTCTAGC" + "GGGGGG" + "GAGA"
+    rescued = resolve_soft_clipped_variant_interval(
+        sequence=mut_7g,
+        base_qualities=[35] * len(mut_7g),
+        reference_blocks=((0, 18, 100, 118),),
+        query_alignment_start=0,
+        query_alignment_end=18,
+        view_start=0,
+        view_end=len(mut_7g),
+        target=target_ins_g,
+    )
+    assert rescued is not None
+    assert (rescued.read_start, rescued.read_end) == (12, 13)
+    assert mut_7g[rescued.read_start : rescued.read_end] == "G"
+
+    # Symmetric left-side WT homopolymer truncation must also be rejected.
+    target_left_ins_a = VariantClipTarget(
+        base0_start_inclusive=112,
+        base0_end_exclusive=112,
+        trimmed_alt="A",
+        upstream_refs=("GCGTACGTAC" + "AAAAAAAAAA",),
+        downstream_refs=("ACGTACGTACGT",),
+        trimmed_ref="",
+    )
+    wt_left = "AAAA" + "AAAA" + "ACGTACGTACGT"
+    assert (
+        resolve_soft_clipped_variant_interval(
+            sequence=wt_left,
+            base_qualities=[35] * len(wt_left),
+            reference_blocks=((4, 20, 108, 124),),
+            query_alignment_start=4,
+            query_alignment_end=20,
+            view_start=0,
+            view_end=len(wt_left),
+            target=target_left_ins_a,
+        )
+        is None
+    )

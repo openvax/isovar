@@ -80,6 +80,79 @@ WINDOWED_FETCH_MAX_SPAN_BP = 32768
 WINDOWED_FETCH_MAX_BATCH = 64
 
 
+def _reference_slice_resolver_for_variant(variant, clip_reference=None):
+    """Build a lazy per-variant genomic reference slice lookup for MD-less indel normalization.
+
+    Returns a callable ``(base0_start, base0_end) -> str | None`` that resolves
+    contiguous ``+``-strand genomic DNA from ``clip_reference`` FASTA or a
+    single enclosing exon on ``variant.transcripts`` without crossing introns.
+    Nothing is loaded unless an MD-less alignment actually needs left-alignment.
+    """
+    cache: dict[tuple[int, int], str | None] = {}
+    transcripts_loaded = False
+    transcripts: tuple[Any, ...] = ()
+
+    def resolve(base0_start: int, base0_end: int) -> str | None:
+        nonlocal transcripts_loaded, transcripts
+        if base0_start < 0 or base0_end <= base0_start:
+            return None
+        key = (base0_start, base0_end)
+        if key in cache:
+            return cache[key]
+        expected_len = base0_end - base0_start
+        if clip_reference is not None and getattr(clip_reference, "contigs", None) is not None:
+            try:
+                contig = resolve_reference_contig(
+                    clip_reference.contigs, variant_source_contig(variant)
+                ).resolved_name
+                if contig is not None:
+                    sub = clip_reference._fasta_handle().fetch(
+                        contig, base0_start, base0_end
+                    ).upper()
+                    if len(sub) == expected_len:
+                        cache[key] = sub
+                        return sub
+            except Exception:
+                pass
+        if not transcripts_loaded:
+            transcripts_loaded = True
+            try:
+                transcripts = tuple(getattr(variant, "transcripts", ()) or ())
+            except Exception:
+                transcripts = ()
+        base1_start = base0_start + 1
+        base1_end = base0_end
+        for transcript in transcripts:
+            try:
+                exons = getattr(transcript, "exons", None) or ()
+                if not exons:
+                    continue
+                cdna_offset = 0
+                for exon in exons:
+                    exon_len = exon.end - exon.start + 1
+                    if exon.start <= base1_start and base1_end <= exon.end:
+                        seq = getattr(transcript, "sequence", None)
+                        if not seq:
+                            break
+                        if getattr(transcript, "strand", "+") == "+":
+                            s = cdna_offset + (base1_start - exon.start)
+                            sub = seq[s : s + expected_len].upper()
+                        else:
+                            s = cdna_offset + (exon.end - base1_end)
+                            sub = reverse_complement_dna(seq[s : s + expected_len].upper())
+                        if len(sub) == expected_len:
+                            cache[key] = sub
+                            return sub
+                        break
+                    cdna_offset += exon_len
+            except Exception:
+                continue
+        cache[key] = None
+        return None
+
+    return resolve
+
+
 def _decode_cigar_once(cigartuples, ref_start):
     """Walk CIGAR once per fetched read into gapless blocks, introns, and insertions."""
     blocks = []
@@ -1321,6 +1394,7 @@ class ReadCollector:
         trimmed_base1_start,
         trimmed_ref,
         trimmed_alt,
+        indel_reference_resolver=None,
     ):
         """
         If the read contains an equivalent indel aligned to the right of the
@@ -1335,57 +1409,37 @@ class ReadCollector:
         read = pysam_aligned_segment
         cigar = read.cigartuples or []
         target_op = 1 if is_insertion else 2
-        if not any(op == target_op for op, _ in cigar):
-            return None
+        target_len = len(trimmed_alt) if is_insertion else len(trimmed_ref)
+        target_base0_start = trimmed_base1_start if is_insertion else trimmed_base1_start - 1
 
-        query_sequence = read.query_sequence
-        if query_sequence is None:
-            return None
-        if isinstance(query_sequence, bytes):
-            query_sequence = query_sequence.decode("ascii")
-        # MD describes M/=/X and D, but not N. Reconstructing this compact
-        # reference avoids expanding potentially megabase introns into pairs
-        # and keeps unavailable intronic bases out of deletion sequences.
-        try:
-            reference_sequence = read.get_reference_sequence().upper()
-        except ValueError:
-            logger.debug(
-                "Skipping indel left-alignment for read '%s' because the alignment "
-                "does not expose reference bases (for example, missing MD tag)",
-                pysam_aligned_segment.query_name,
-            )
-            return None
-
-        if len(reference_sequence) != sum(n for op, n in cigar if op in (0, 2, 7, 8)):
-            logger.debug("Skipping indel normalization for inconsistent MD/CIGAR on '%s'", read.query_name)
-            return None
+        # Scan CIGAR once to see if any candidate I/D of matching length lies at
+        # or to the right of target_base0_start within a contiguous aligned block
+        # covering target_base0_start. Avoids MD decoding and reference lookups
+        # for REF reads and distant/intron-separated indels (#1061, #1070).
         query_pos, ref_pos, md_pos = 0, read.reference_start, 0
-        preceding_reference = ""
-        preceding_query = ""
-        # Adjacent identical operations are legal and describe one event.
+        block_ref_start = None
+        block_q_start = 0
+        block_md_start = 0
+        candidates = []
         for operation, group in groupby(cigar, key=lambda pair: pair[0]):
             length = sum(n for _, n in group)
             if operation in (0, 7, 8):
-                preceding_reference += reference_sequence[md_pos:md_pos + length]
-                preceding_query += query_sequence[query_pos:query_pos + length]
+                if block_ref_start is None:
+                    block_ref_start = ref_pos
+                    block_q_start = query_pos
+                    block_md_start = md_pos
                 query_pos += length
                 ref_pos += length
                 md_pos += length
                 continue
-            if (is_insertion and operation == 1) or (is_deletion and operation == 2):
-                event_ref = reference_sequence[md_pos:md_pos + length] if operation == 2 else ""
-                event_alt = query_sequence[query_pos:query_pos + length] if operation == 1 else ""
-                for position, ref, alt, start, end in cls._iter_left_aligned_indel_events(
-                        preceding_reference=preceding_reference,
-                        base1_start=ref_pos + (operation == 2), ref=event_ref, alt=event_alt,
-                        read_start=query_pos, read_end=query_pos + (length if operation == 1 else 0),
-                        preceding_query=preceding_query):
-                    if (position == trimmed_base1_start and ref == trimmed_ref.upper()
-                            and alt == trimmed_alt.upper()):
-                        return (start, end), (query_pos, query_pos + len(event_alt))
-            # N, I, D, S, H and P all break the contiguous shifting context.
-            preceding_reference = ""
-            preceding_query = ""
+            if operation == target_op and length == target_len and ref_pos >= target_base0_start:
+                if ref_pos == target_base0_start or (
+                    block_ref_start is not None and block_ref_start <= target_base0_start
+                ):
+                    candidates.append(
+                        (block_ref_start, block_q_start, block_md_start, ref_pos, query_pos, md_pos, length)
+                    )
+            block_ref_start = None
             if operation in (1, 4):
                 query_pos += length
             elif operation == 2:
@@ -1393,6 +1447,106 @@ class ReadCollector:
                 md_pos += length
             elif operation == 3:
                 ref_pos += length
+
+        if not candidates:
+            return None
+
+        query_sequence = read.query_sequence
+        if query_sequence is None:
+            return None
+        if isinstance(query_sequence, bytes):
+            query_sequence = query_sequence.decode("ascii")
+        trimmed_ref_upper = trimmed_ref.upper()
+        trimmed_alt_upper = trimmed_alt.upper()
+
+        # Exact-position insertion needs no reference sequence at all.
+        if is_insertion:
+            for _b_ref, _b_q, _b_md, ev_ref_pos, ev_q_pos, _ev_md, length in candidates:
+                if ev_ref_pos == target_base0_start:
+                    if query_sequence[ev_q_pos : ev_q_pos + length].upper() == trimmed_alt_upper:
+                        return (ev_q_pos, ev_q_pos + length), (ev_q_pos, ev_q_pos + length)
+
+        # MD describes M/=/X and D, but not N. Reconstructing this compact
+        # reference avoids expanding potentially megabase introns into pairs
+        # and keeps unavailable intronic bases out of deletion sequences.
+        reference_sequence = None
+        try:
+            reference_sequence = read.get_reference_sequence().upper()
+        except ValueError:
+            reference_sequence = None
+
+        if reference_sequence is not None:
+            if len(reference_sequence) != sum(n for op, n in cigar if op in (0, 2, 7, 8)):
+                logger.debug(
+                    "Skipping indel normalization for inconsistent MD/CIGAR on '%s'",
+                    read.query_name,
+                )
+                return None
+            for b_ref, b_q, b_md, ev_ref_pos, ev_q_pos, ev_md, length in candidates:
+                if b_ref is None:
+                    preceding_reference = ""
+                    preceding_query = ""
+                else:
+                    prec_len = ev_ref_pos - b_ref
+                    preceding_reference = reference_sequence[b_md : b_md + prec_len]
+                    preceding_query = query_sequence[b_q : b_q + prec_len]
+                event_ref = reference_sequence[ev_md : ev_md + length] if is_deletion else ""
+                event_alt = query_sequence[ev_q_pos : ev_q_pos + length] if is_insertion else ""
+                for position, ref, alt, start, end in cls._iter_left_aligned_indel_events(
+                    preceding_reference=preceding_reference,
+                    base1_start=ev_ref_pos + (1 if is_deletion else 0),
+                    ref=event_ref,
+                    alt=event_alt,
+                    read_start=ev_q_pos,
+                    read_end=ev_q_pos + (length if is_insertion else 0),
+                    preceding_query=preceding_query,
+                ):
+                    if (
+                        position == trimmed_base1_start
+                        and ref == trimmed_ref_upper
+                        and alt == trimmed_alt_upper
+                    ):
+                        return (start, end), (ev_q_pos, ev_q_pos + len(event_alt))
+            return None
+
+        # Fallback for MD-less BAMs (default STAR/minimap2 output): resolve the
+        # contiguous genomic reference slice covering [target_base0_start, need_end)
+        # from clip_reference FASTA or an enclosing single exon (#1070).
+        if indel_reference_resolver is None:
+            logger.debug(
+                "Skipping indel left-alignment for read '%s' because the alignment "
+                "does not expose reference bases (for example, missing MD tag)",
+                pysam_aligned_segment.query_name,
+            )
+            return None
+
+        for _b_ref, _b_q, _b_md, ev_ref_pos, ev_q_pos, _ev_md, length in candidates:
+            need_end = ev_ref_pos + (length if is_deletion else 0)
+            if need_end <= target_base0_start:
+                continue
+            ref_span = indel_reference_resolver(target_base0_start, need_end)
+            if ref_span is None or len(ref_span) != (need_end - target_base0_start):
+                continue
+            prec_len = ev_ref_pos - target_base0_start
+            preceding_reference = ref_span[:prec_len]
+            preceding_query = query_sequence[ev_q_pos - prec_len : ev_q_pos]
+            event_ref = ref_span[prec_len:] if is_deletion else ""
+            event_alt = query_sequence[ev_q_pos : ev_q_pos + length] if is_insertion else ""
+            for position, ref, alt, start, end in cls._iter_left_aligned_indel_events(
+                preceding_reference=preceding_reference,
+                base1_start=ev_ref_pos + (1 if is_deletion else 0),
+                ref=event_ref,
+                alt=event_alt,
+                read_start=ev_q_pos,
+                read_end=ev_q_pos + (length if is_insertion else 0),
+                preceding_query=preceding_query,
+            ):
+                if (
+                    position == trimmed_base1_start
+                    and ref == trimmed_ref_upper
+                    and alt == trimmed_alt_upper
+                ):
+                    return (start, end), (ev_q_pos, ev_q_pos + len(event_alt))
         return None
 
     @staticmethod
@@ -1495,6 +1649,7 @@ class ReadCollector:
         trimmed_base1_start,
         trimmed_ref,
         trimmed_alt,
+        indel_reference_resolver=None,
     ):
         """Resolve a 0-based half-open reference interval to read query indices.
 
@@ -1516,6 +1671,7 @@ class ReadCollector:
                 trimmed_base1_start=trimmed_base1_start,
                 trimmed_ref=trimmed_ref,
                 trimmed_alt=trimmed_alt,
+                indel_reference_resolver=indel_reference_resolver,
             )
 
         if normalized_indel_interval is not None:
@@ -1727,6 +1883,7 @@ class ReadCollector:
         splice_clip_targets=None,
         variant_clip_target=None,
         pending_clips=None,
+        indel_reference_resolver=None,
     ):
         """
         Create LocusRead from pysam.AlignedSegment object and the start/end indices
@@ -1800,6 +1957,7 @@ class ReadCollector:
             trimmed_base1_start=trimmed_base1_start,
             trimmed_ref=trimmed_ref,
             trimmed_alt=trimmed_alt,
+            indel_reference_resolver=indel_reference_resolver,
         )
         should_try_clip_rescue = resolved is None or resolved[0] is None
         if (
@@ -1914,6 +2072,7 @@ class ReadCollector:
         variant_clip_target=None,
         pending_clips=None,
         cigar_cache=None,
+        indel_reference_resolver=None,
     ):
         """Build a ``CompactLocusRead`` directly from CIGAR blocks without per-base lists/dicts."""
         ref_start = getattr(pysam_aligned_segment, "reference_start", None)
@@ -1948,6 +2107,7 @@ class ReadCollector:
                     splice_clip_targets=splice_clip_targets,
                     variant_clip_target=variant_clip_target,
                     pending_clips=pending_clips,
+                    indel_reference_resolver=indel_reference_resolver,
                 )
                 return None if read is None else _CompactLocusRead.from_locus_read(read)
 
@@ -2019,6 +2179,7 @@ class ReadCollector:
             splice_clip_targets=splice_clip_targets,
             variant_clip_target=variant_clip_target,
             pending_clips=pending_clips,
+            indel_reference_resolver=indel_reference_resolver,
         )
 
     @staticmethod
@@ -2062,6 +2223,7 @@ class ReadCollector:
         library_id=None,
         splice_clip_targets=None,
         variant_clip_target=None,
+        indel_reference_resolver=None,
     ):
         """Return ``LocusRead`` objects overlapping a locus.
 
@@ -2080,6 +2242,7 @@ class ReadCollector:
             library_id=library_id,
             splice_clip_targets=splice_clip_targets,
             variant_clip_target=variant_clip_target,
+            indel_reference_resolver=indel_reference_resolver,
         )
 
     def collect_locus_reads_with_optional_compaction(
@@ -2096,6 +2259,7 @@ class ReadCollector:
         splice_clip_targets=None,
         variant_clip_target=None,
         records=None,
+        indel_reference_resolver=None,
     ):
         """
         Collect public LocusReads or compact internal equivalents.
@@ -2141,6 +2305,7 @@ class ReadCollector:
                 splice_clip_targets=splice_clip_targets,
                 variant_clip_target=variant_clip_target,
                 records=records,
+                indel_reference_resolver=indel_reference_resolver,
             )
         logger.debug(
             "Gathering reads at locus %s:%d-%d",
@@ -2198,6 +2363,7 @@ class ReadCollector:
                     variant_clip_target=variant_clip_target,
                     pending_clips=pending_clips,
                     cigar_cache=cigar_cache,
+                    indel_reference_resolver=indel_reference_resolver,
                 )
                 if read is not None:
                     reads.append(read)
@@ -2215,6 +2381,7 @@ class ReadCollector:
                     splice_clip_targets=splice_clip_targets,
                     variant_clip_target=variant_clip_target,
                     pending_clips=pending_clips,
+                    indel_reference_resolver=indel_reference_resolver,
                 )
             else:
                 extra_kwargs = {"library_id": library_id} if library_id is not None else {}
@@ -2342,6 +2509,10 @@ class ReadCollector:
             if self.soft_clips != "none":
                 kwargs["variant_clip_target"] = _LazyClipTarget(
                     variant_clip_target_for_variant, variant
+                )
+            if len(kwargs["trimmed_ref"]) != len(kwargs["trimmed_alt"]):
+                kwargs["indel_reference_resolver"] = _reference_slice_resolver_for_variant(
+                    variant, clip_reference=self.clip_reference
                 )
         if compact:
             return self.collect_locus_reads_with_optional_compaction(compact=True, **kwargs)
@@ -2513,6 +2684,7 @@ class ReadCollector:
         pending_clips=None,
         precomputed_view=None,
         clip_screen_cache=None,
+        indel_reference_resolver=None,
     ):
         """Build a ``CompactLocusRead`` reusing per-read decoded CIGAR/sequence/qualities (#89)."""
         reference_interval_size = base0_end_exclusive - base0_start_inclusive
@@ -2535,6 +2707,7 @@ class ReadCollector:
                 trimmed_base1_start=trimmed_base1_start,
                 trimmed_ref=trimmed_ref,
                 trimmed_alt=trimmed_alt,
+                indel_reference_resolver=indel_reference_resolver,
             )
 
         clip_rescue = None
@@ -2782,6 +2955,12 @@ class ReadCollector:
             else None
             for variant, _v_before, _v_after, _args in batch
         ]
+        per_variant_indel_resolvers = [
+            _reference_slice_resolver_for_variant(variant, clip_reference=self.clip_reference)
+            if len(args["trimmed_ref"]) != len(args["trimmed_alt"])
+            else None
+            for variant, _v_before, _v_after, args in batch
+        ]
         per_variant_qnames = (
             [allowed_query_names_by_variant.get(variant) for variant, *_ in batch]
             if allowed_query_names_by_variant is not None
@@ -2833,6 +3012,7 @@ class ReadCollector:
                             splice_clip_targets=per_variant_splice_targets[idx],
                             variant_clip_target=per_variant_clip_targets[idx],
                             pending_clips=per_variant_pending_clips[idx],
+                            indel_reference_resolver=per_variant_indel_resolvers[idx],
                             **args,
                         )
                         if read is not None:
@@ -2893,6 +3073,7 @@ class ReadCollector:
                     pending_clips=per_variant_pending_clips[idx],
                     precomputed_view=precomputed_view,
                     clip_screen_cache=clip_screen_cache,
+                    indel_reference_resolver=per_variant_indel_resolvers[idx],
                     **args,
                 )
                 if read is not None:

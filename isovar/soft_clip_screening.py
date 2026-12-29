@@ -752,6 +752,7 @@ class VariantClipTarget:
     trimmed_alt: str
     upstream_refs: tuple[str, ...]
     downstream_refs: tuple[str, ...]
+    trimmed_ref: str = ""
 
 
 @dataclass(frozen=True)
@@ -820,6 +821,7 @@ def variant_clip_target_for_variant(variant: Any) -> VariantClipTarget | None:
         trimmed_alt=alt_str,
         upstream_refs=tuple(upstream),
         downstream_refs=tuple(downstream),
+        trimmed_ref=ref_str,
     )
 
 
@@ -898,7 +900,11 @@ def resolve_soft_clipped_variant_interval(
     right_clip_end = min(view_end, len(sequence))
     if query_alignment_end < right_clip_end:
         q_left = _query_pos(target.base0_start_inclusive - 1)
-        if q_left is not None and (q_left + 1 - query_alignment_start) >= MIN_CLIP_ANCHOR_BASES:
+        if (
+            q_left is not None
+            and (q_left + 1 - query_alignment_start) >= MIN_CLIP_ANCHOR_BASES
+            and query_alignment_end <= q_left + 1 + alt_len + _FLANK_REF_WINDOW
+        ):
             s_lo, s_hi = screen_terminal_soft_clip(
                 sequence,
                 base_qualities,
@@ -918,6 +924,12 @@ def resolve_soft_clipped_variant_interval(
                 q_var_end = q_var_start + alt_len
                 if q_var_end <= s_hi and sequence[q_var_start:q_var_end].upper() == alt:
                     tail = sequence[q_var_end:s_hi].upper()
+                    wt_refs = (
+                        tuple(target.trimmed_ref + d for d in target.downstream_refs)
+                        if target.downstream_refs
+                        else ((target.trimmed_ref,) if target.trimmed_ref else ())
+                    )
+                    wt_match = _longest_downstream_match(sequence[q_var_start:s_hi].upper(), wt_refs)
                     if alt_len < MIN_CLIP_ANCHOR_BASES:
                         needed = max(MIN_CLIP_ANCHOR_BASES - alt_len, MIN_CLIP_RESCUE_BASES)
                         tail_match = _longest_downstream_match(tail, target.downstream_refs)
@@ -925,6 +937,7 @@ def resolve_soft_clipped_variant_interval(
                         if (
                             tail_match >= needed
                             and (verified_end - query_alignment_end) >= MIN_CLIP_RESCUE_BASES
+                            and (verified_end - q_var_start - wt_match) >= MIN_CLIP_RESCUE_BASES
                             and (verified_end == s_hi or tail_match >= max(12, needed))
                         ):
                             return SoftClipVariantRescue(
@@ -937,7 +950,10 @@ def resolve_soft_clipped_variant_interval(
                     else:
                         if not tail or not target.downstream_refs:
                             verified_end = q_var_end
-                            if (verified_end - query_alignment_end) >= MIN_CLIP_RESCUE_BASES:
+                            if (
+                                (verified_end - query_alignment_end) >= MIN_CLIP_RESCUE_BASES
+                                and (verified_end - q_var_start - wt_match) >= MIN_CLIP_RESCUE_BASES
+                            ):
                                 return SoftClipVariantRescue(
                                     read_start=q_var_start,
                                     read_end=q_var_end,
@@ -952,6 +968,7 @@ def resolve_soft_clipped_variant_interval(
                             if (
                                 tail_match >= check_len
                                 and (verified_end - query_alignment_end) >= MIN_CLIP_RESCUE_BASES
+                                and (verified_end - q_var_start - wt_match) >= MIN_CLIP_RESCUE_BASES
                                 and (verified_end == s_hi or tail_match >= MIN_CLIP_ANCHOR_BASES)
                             ):
                                 return SoftClipVariantRescue(
@@ -966,7 +983,11 @@ def resolve_soft_clipped_variant_interval(
     left_clip_start = max(view_start, 0)
     if query_alignment_start > left_clip_start:
         q_right = _query_pos(target.base0_end_exclusive)
-        if q_right is not None and (query_alignment_end - q_right) >= MIN_CLIP_ANCHOR_BASES:
+        if (
+            q_right is not None
+            and (query_alignment_end - q_right) >= MIN_CLIP_ANCHOR_BASES
+            and query_alignment_start >= q_right - alt_len - _FLANK_REF_WINDOW
+        ):
             s_lo, s_hi = screen_terminal_soft_clip(
                 sequence,
                 base_qualities,
@@ -986,6 +1007,12 @@ def resolve_soft_clipped_variant_interval(
                 q_var_start = q_var_end - alt_len
                 if q_var_start >= s_lo and sequence[q_var_start:q_var_end].upper() == alt:
                     head = sequence[s_lo:q_var_start].upper()
+                    wt_refs = (
+                        tuple(u + target.trimmed_ref for u in target.upstream_refs)
+                        if target.upstream_refs
+                        else ((target.trimmed_ref,) if target.trimmed_ref else ())
+                    )
+                    wt_match = _longest_upstream_match(sequence[s_lo:q_var_end].upper(), wt_refs)
                     if alt_len < MIN_CLIP_ANCHOR_BASES:
                         needed = max(MIN_CLIP_ANCHOR_BASES - alt_len, MIN_CLIP_RESCUE_BASES)
                         head_match = _longest_upstream_match(head, target.upstream_refs)
@@ -993,6 +1020,7 @@ def resolve_soft_clipped_variant_interval(
                         if (
                             head_match >= needed
                             and (query_alignment_start - verified_start) >= MIN_CLIP_RESCUE_BASES
+                            and (q_var_end - verified_start - wt_match) >= MIN_CLIP_RESCUE_BASES
                             and (verified_start == s_lo or head_match >= max(12, needed))
                         ):
                             return SoftClipVariantRescue(
@@ -1005,7 +1033,10 @@ def resolve_soft_clipped_variant_interval(
                     else:
                         if not head or not target.upstream_refs:
                             verified_start = q_var_start
-                            if (query_alignment_start - verified_start) >= MIN_CLIP_RESCUE_BASES:
+                            if (
+                                (query_alignment_start - verified_start) >= MIN_CLIP_RESCUE_BASES
+                                and (q_var_end - verified_start - wt_match) >= MIN_CLIP_RESCUE_BASES
+                            ):
                                 return SoftClipVariantRescue(
                                     read_start=q_var_start,
                                     read_end=q_var_end,
@@ -1020,6 +1051,7 @@ def resolve_soft_clipped_variant_interval(
                             if (
                                 head_match >= check_len
                                 and (query_alignment_start - verified_start) >= MIN_CLIP_RESCUE_BASES
+                                and (q_var_end - verified_start - wt_match) >= MIN_CLIP_RESCUE_BASES
                                 and (verified_start == s_lo or head_match >= MIN_CLIP_ANCHOR_BASES)
                             ):
                                 return SoftClipVariantRescue(

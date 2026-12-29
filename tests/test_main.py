@@ -25,9 +25,9 @@ def test_isovar_main_to_dataframe():
     df = isovar_results_to_dataframe(results)
     print(df)
     assert len(df) == 4
-    # B16 test data has 2/4 variants with enough coverage
-    # to translate protein sequences
-    assert df["passes_all_filters"].sum() == 2
+    # B16 test data has 3/4 variants with enough RNA coverage to translate
+    # protein sequences (chr13 Klf6 p.E107fs, chr9, chrX; chr4 is unexpressed).
+    assert df["passes_all_filters"].sum() == 3
     cli_args = make_isovar_arg_parser().parse_args([
         "--vcf", data_path("data/b16.f10/b16.vcf"),
         "--bam", data_path("data/b16.f10/b16.combined.sorted.bam"),

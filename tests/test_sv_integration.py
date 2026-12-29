@@ -408,9 +408,9 @@ def test_cli_run_combined_small_variants_and_sv_via_repeatable_vcf(tmp_path, mon
         "--log-level", "ERROR",
     ])
     df = pd.read_csv(out_csv)
-    # 4 B16 small variants + 1 SV record in one unified output table
+    # 4 B16 small variants (3 expressed: chr13 Klf6 fs, chr9, chrX) + 1 SV record
     assert len(df) == 5
-    assert df["passes_all_filters"].iloc[:4].sum() == 2
+    assert df["passes_all_filters"].iloc[:4].sum() == 3
 
 
 def test_cli_sv_vcf_flag_is_retired_and_headerless_sv_vcf_requires_genome(tmp_path, capsys):

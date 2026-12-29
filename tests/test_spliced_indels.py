@@ -134,3 +134,74 @@ def test_insertion_left_alignment_stops_at_snv_and_skips_md_without_indel_1061()
     ref_read = NoRefSeqRead(make_pysam_read("ACACCC", "6M", mdtag="6"))
     assert ReadCollector._left_aligned_indel_intervals_for_variant(ref_read, 1, "A", "") is None
     assert ReadCollector._left_aligned_indel_intervals_for_variant(ref_read, 1, "", "A") is None
+
+
+def test_indel_left_alignment_without_md_tag_plus_and_minus_strand_1070():
+    """#1070: MD-less BAM reads still left-align repeat indels via enclosing single-exon reference."""
+    from types import SimpleNamespace
+    from isovar.dna import reverse_complement_dna
+    from isovar.read_collector import _reference_slice_resolver_for_variant
+
+    # + strand exon [100, 129] (1-based inclusive): 'TAGCTC' + 'GGGGGG' + 'AGAAGAAGGAGG...'
+    exon_plus_seq = "TAGCTCGGGGGGAGAAGAAGGAGGAATCAG"
+    plus_tx = SimpleNamespace(
+        strand="+",
+        exons=(SimpleNamespace(start=100, end=129),),
+        sequence=exon_plus_seq,
+    )
+    plus_variant = SimpleNamespace(contig="chr1", transcripts=(plus_tx,))
+    plus_resolver = _reference_slice_resolver_for_variant(plus_variant)
+
+    # Insertion 'G' at trimmed_base1_start=105 (0-based 105, between 'C' at 1-based 105 and 6 G's at 106..111).
+    # Read has NO MD tag and CIGAR places 1I at the right end of the 6 G's (0-based ref 111): 12M1I6M.
+    read_ins_no_md = make_pysam_read("TAGCTCGGGGGGGAGAAGA", "12M1I6M", mdtag=None)
+    read_ins_no_md.reference_start = 99
+    assert (
+        ReadCollector._left_aligned_indel_intervals_for_variant(
+            read_ins_no_md, 105, "", "G", indel_reference_resolver=plus_resolver
+        )
+        == ((6, 7), (12, 13))
+    )
+
+    # SNV inside the homopolymer (GGAGGG + 1I) must NOT left-align across the mismatching query base.
+    read_snv_no_md = make_pysam_read("TAGCTCGGAGGGGAGAAGA", "12M1I6M", mdtag=None)
+    read_snv_no_md.reference_start = 99
+    assert (
+        ReadCollector._left_aligned_indel_intervals_for_variant(
+            read_snv_no_md, 105, "", "G", indel_reference_resolver=plus_resolver
+        )
+        is None
+    )
+
+    # - strand transcript with identical genomic exon [100, 129]: deletion of 'GG' right-aligned at 0-based 109..111.
+    minus_tx = SimpleNamespace(
+        strand="-",
+        exons=(SimpleNamespace(start=100, end=129),),
+        sequence=reverse_complement_dna(exon_plus_seq),
+    )
+    minus_variant = SimpleNamespace(contig="chr1", transcripts=(minus_tx,))
+    minus_resolver = _reference_slice_resolver_for_variant(minus_variant)
+    assert minus_resolver(105, 111) == "GGGGGG"
+    read_del_no_md = make_pysam_read("TAGCTCGGGGAGAAGA", "10M2D6M", mdtag=None)
+    read_del_no_md.reference_start = 99
+    assert (
+        ReadCollector._left_aligned_indel_intervals_for_variant(
+            read_del_no_md, 106, "GG", "", indel_reference_resolver=minus_resolver
+        )
+        == ((6, 6), (10, 10))
+    )
+
+
+def test_b16_klf6_frameshift_recovered_from_mdless_star_bam_1070():
+    """#1070: B16 Klf6 p.E107fs (52 right-aligned 1I + 4 microhomology clips) is recovered without MD tags."""
+    from varcode import Variant
+    from isovar import run_isovar
+    from .testing_helpers import data_path
+
+    klf6 = Variant("13", 5864876, "", "G", "GRCm38")
+    (result,) = run_isovar([klf6], data_path("data/b16.f10/b16.combined.sorted.bam"))
+    assert len(result.read_evidence.alt_reads) >= 50
+    assert result.passes_all_filters
+    assert result.top_protein_sequence is not None
+    assert result.top_protein_sequence.frameshift is True
+    assert result.top_protein_sequence.amino_acids == "PCYVSASEIKFDSQEDLWTKFILARGGEEGGIRTEDFF"
