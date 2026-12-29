@@ -19,9 +19,7 @@ from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack
 import multiprocessing
 import os
-from pathlib import Path
 import pickle
-import sys
 
 from pysam import AlignmentFile
 from varcode import DNAAnnotation, GermlineContext, StructuralVariant, Variant, VariantCollection, load_vcf
@@ -88,6 +86,12 @@ from .read_collector import (
 )
 from .variant_helpers import rebind_unpickled_genome, require_literal_variant
 from .variant_nomination import nominate_sv_inputs, nominate_variants
+from .worker_budget import (
+    adaptive_worker_budget as adaptive_worker_budget,
+    linux_worker_budget as linux_worker_budget,
+    run_adaptive_pool_tasks,
+    worker_budget_decision,
+)
 
 logger = get_logger(__name__)
 
@@ -182,54 +186,6 @@ def _assess_and_select(
             variant, read_evidence.alt_reads, effective_whitelist
         )
     return assessment, creator.protein_sequences_from_assessment(assessment)
-
-
-def linux_worker_budget(requested, *, proc=Path("/proc"), cgroup=Path("/sys/fs/cgroup")):
-    """Bound spawned workers by available RAM and visible Linux memory limits.
-
-    Each spawned interpreter can independently load the sequence dictionaries
-    and ORF index. On GRCh38 the COLO829 serial run alone used over 4 GiB.
-    Estimate 4 GiB per worker and reserve 1 GiB for the parent and results.
-    This is a concurrency estimate, not an allocation limit.
-    """
-    available = []
-    gib = 1024 ** 3
-    try:
-        for line in (proc / "meminfo").read_text().splitlines():
-            if line.startswith("MemAvailable:"):
-                available.append(int(line.split()[1]) * 1024)
-                break
-    except (OSError, ValueError, IndexError):
-        pass
-
-    # A container may see host-wide MemAvailable. Inspect both its own
-    # cgroup and enclosing limits, including cgroup namespaces rooted at /.
-    groups = [cgroup]
-    try:
-        for line in (proc / "self/cgroup").read_text().splitlines():
-            if line.startswith("0::/") and ".." not in Path(line[3:]).parts:
-                for part in Path(line[4:]).parts:
-                    groups.append(groups[-1] / part)
-    except OSError:
-        pass
-    for group in groups:
-        try:
-            limit = int((group / "memory.max").read_text())
-        except (OSError, ValueError):  # "max" means no limit at this level.
-            continue
-        # Account for resident anonymous memory, without counting potentially
-        # reclaimable file cache from earlier BAM reads against the pool.
-        try:
-            for line in (group / "memory.stat").read_text().splitlines():
-                if line.startswith("anon "):
-                    limit -= int(line.split()[1])
-                    break
-        except (OSError, ValueError, IndexError):
-            pass
-        available.append(limit)
-    if not available:
-        return requested
-    return min(requested, max(1, (min(available) - gib) // (4 * gib)))
 
 
 def alignment_contig_mapped_counts(alignment_file):
@@ -1369,11 +1325,15 @@ def execute_isovar_run(
             and worker_alignment_spec is not None
         ):
             requested = min(num_workers, len(small_variants))
-            workers = linux_worker_budget(requested) if sys.platform == "linux" else requested
+            workers = adaptive_worker_budget(requested)
             if workers < requested:
+                detail = worker_budget_decision(requested).describe_reduction()
                 logger.warning(
-                    "Reducing RNA workers from %d to %d for available Linux memory "
-                    "(estimated 4 GiB per worker plus 1 GiB for the parent).", requested, workers)
+                    "Reducing RNA workers from %d to %d due to system strain (%s).",
+                    requested,
+                    workers,
+                    detail,
+                )
             contig_weights = alignment_contig_mapped_counts(alignment_file)
             batches = partition_variant_batches(
                 small_variants,
@@ -1459,9 +1419,14 @@ def execute_isovar_run(
                         initargs=(worker_config,),
                     ) as pool:
                         ordered_pairs = []
-                        futures = [pool.submit(_worker_run_phase1_batch, batch) for batch in batches]
-                        for fut in futures:
-                            ordered_pairs.extend(fut.result())
+                        for batch_pairs in run_adaptive_pool_tasks(
+                            pool,
+                            _worker_run_phase1_batch,
+                            batches,
+                            max_workers=pool_workers,
+                            budget_fn=adaptive_worker_budget,
+                        ):
+                            ordered_pairs.extend(batch_pairs)
                         ordered_pairs.sort(key=lambda item: item[0])
                         results = []
                         for orig_idx, res in ordered_pairs:
@@ -1543,16 +1508,19 @@ def execute_isovar_run(
                                             pool_workers,
                                             contig_weights=contig_weights,
                                         )
-                                        g_futures = [
-                                            pool.submit(
-                                                _worker_collect_germline_batch,
-                                                [(g_idx, v, needed_qnames[v]) for g_idx, v in g_batch],
-                                            )
+                                        g_tasks = [
+                                            [(g_idx, v, needed_qnames[v]) for g_idx, v in g_batch]
                                             for g_batch in g_batches
                                         ]
                                         collected_germline = {}
-                                        for fut in g_futures:
-                                            for g_idx, ev in fut.result():
+                                        for g_res in run_adaptive_pool_tasks(
+                                            pool,
+                                            _worker_collect_germline_batch,
+                                            g_tasks,
+                                            max_workers=pool_workers,
+                                            budget_fn=adaptive_worker_budget,
+                                        ):
+                                            for g_idx, ev in g_res:
                                                 collected_germline[unique_germline[g_idx]] = ev
                                         results = [
                                             result.clone_with_updates(
@@ -1607,17 +1575,14 @@ def execute_isovar_run(
                                         slim_cache[res.variant] = stub
                                     return stub
 
-                                r_futures = [
-                                    pool.submit(
-                                        _worker_refine_phasing_task,
-                                        (
-                                            "cluster",
-                                            [
-                                                (result_idx_by_variant[r.variant], _slim(r))
-                                                for r in task
-                                            ],
-                                            tuple(_slim(r) for r in context),
-                                        ),
+                                refine_tasks = [
+                                    (
+                                        "cluster",
+                                        [
+                                            (result_idx_by_variant[r.variant], _slim(r))
+                                            for r in task
+                                        ],
+                                        tuple(_slim(r) for r in context),
                                     )
                                     for task, context in cluster_tasks
                                 ]
@@ -1637,18 +1602,21 @@ def execute_isovar_run(
                                                     chunk_context_by_var.setdefault(
                                                         ctx_res.variant, _slim(ctx_res)
                                                     )
-                                        r_futures.append(
-                                            pool.submit(
-                                                _worker_refine_phasing_task,
-                                                (
-                                                    "singleton_batch",
-                                                    chunk_indexed,
-                                                    tuple(chunk_context_by_var.values()),
-                                                ),
+                                        refine_tasks.append(
+                                            (
+                                                "singleton_batch",
+                                                chunk_indexed,
+                                                tuple(chunk_context_by_var.values()),
                                             )
                                         )
-                                for fut in r_futures:
-                                    for result_idx, effect in fut.result():
+                                for task_res in run_adaptive_pool_tasks(
+                                    pool,
+                                    _worker_refine_phasing_task,
+                                    refine_tasks,
+                                    max_workers=pool_workers,
+                                    budget_fn=adaptive_worker_budget,
+                                ):
+                                    for result_idx, effect in task_res:
                                         rebind_unpickled_genome(effect, genome)
                                         refined_by_idx[result_idx] = effect
                             elif total_refine_tasks > 0:
@@ -1723,7 +1691,7 @@ def execute_isovar_run(
                                     precomputed_effects=precomputed_dna_effects,
                                     dna_annotation_options=dna_opts,
                                     retain_varcode_effects=retain_varcode_effects,
-                                    num_workers=num_workers,
+                                    num_workers=pool_workers,
                                     alignment_spec=worker_alignment_spec,
                                     reference_filename=effective_reference_filename,
                                     executor=pool,

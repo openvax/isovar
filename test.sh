@@ -6,9 +6,11 @@
 #   - Cross-repo local lock (flock): serializes concurrent local ./test.sh
 #     runs across OpenVax checkouts on the same machine (auto-released by
 #     the OS kernel on exit/crash; skipped in CI or nested test runs).
-#   - Memory budget: uses macOS memory_pressure (with conservative vm_stat
-#     fallback), reserves RAM_RESERVE_GB for OS/apps, and fails safe to 1
-#     worker when the probe fails.
+#   - Memory & strain budget: uses conservative min(memory_pressure, vm_stat)
+#     on macOS and /proc/meminfo on Linux, reserves RAM_RESERVE_GB for OS/apps,
+#     factors in live 1-minute CPU load average, kernel memory pressure
+#     (macOS kern.memorystatus_vm_pressure_level / Linux PSI), and swap
+#     utilization, and fails safe to 1 worker when probes fail.
 #   - No crash-respawn hydra: adds --max-worker-restart=0 under xdist.
 #   - Safe -n guard: rejects -n auto / -n logical / -n N > WORKERS.
 #   - BLAS/OpenMP thread pinning to 1 per worker.
@@ -18,6 +20,7 @@
 #   RAM_RESERVE_GB           RAM reserved for OS/apps in GB (default: 4 locally, 0 in CI)
 #   TEST_SH_MIN              floor on workers (default: 1)
 #   TEST_SH_MAX              hard ceiling on workers (default: unset)
+#   TEST_SH_IGNORE_STRAIN    set to 1 to disable live load/pressure/swap throttling
 #   TEST_SH_ALLOW_CONCURRENT set to 1 to skip the machine-wide local test lock
 #   OPENVAX_TEST_LOCK_FILE   override lock file path
 
@@ -31,6 +34,7 @@ else
 fi
 TEST_SH_MIN="${TEST_SH_MIN:-1}"
 TEST_SH_MAX="${TEST_SH_MAX:-0}"
+TEST_SH_IGNORE_STRAIN="${TEST_SH_IGNORE_STRAIN:-0}"
 TEST_SH_ALLOW_CONCURRENT="${TEST_SH_ALLOW_CONCURRENT:-0}"
 OPENVAX_TEST_LOCK_FILE="${OPENVAX_TEST_LOCK_FILE:-/tmp/openvax-pytest-${UID:-$(id -u)}.lock}"
 
@@ -102,6 +106,7 @@ cpu_cap() {
 
 mac_available_bytes() {
     local mp=""
+    local vm=""
     if command -v memory_pressure >/dev/null 2>&1; then
         mp=$(memory_pressure -Q 2>/dev/null | awk '
             /The system has [0-9]+/ { total = $4 }
@@ -112,9 +117,8 @@ mac_available_bytes() {
                 if (total > 0 && pct != "") printf "%.0f\n", total * pct / 100.0
             }
         ' || true)
-        if [[ "$mp" =~ ^[0-9]+$ ]] && (( mp > 0 )); then
-            echo "$mp"
-            return 0
+        if ! [[ "$mp" =~ ^[0-9]+$ ]] || (( mp <= 0 )); then
+            mp=""
         fi
     fi
     local page_size=""
@@ -122,14 +126,31 @@ mac_available_bytes() {
     if [[ -z "$page_size" ]]; then
         page_size=$(sysctl -n hw.pagesize 2>/dev/null || true)
     fi
-    [[ "$page_size" =~ ^[0-9]+$ ]] && (( page_size > 0 )) || return 1
-    vm_stat 2>/dev/null | awk -v ps="$page_size" '
-        /Pages free/        { gsub(/\./, "", $3); free = $3; found=1 }
-        /Pages speculative/ { gsub(/\./, "", $3); spec = $3 }
-        /Pages purgeable/   { gsub(/\./, "", $3); purg = $3 }
-        /Pages inactive/    { gsub(/\./, "", $3); inact = $3 }
-        END { if (!found) exit 1; printf "%.0f\n", (free + spec + purg + 0.5 * inact) * ps }
-    '
+    if [[ "$page_size" =~ ^[0-9]+$ ]] && (( page_size > 0 )); then
+        vm=$(vm_stat 2>/dev/null | awk -v ps="$page_size" '
+            /Pages free/        { gsub(/\./, "", $3); free = $3; found=1 }
+            /Pages speculative/ { gsub(/\./, "", $3); spec = $3 }
+            /Pages purgeable/   { gsub(/\./, "", $3); purg = $3 }
+            /Pages inactive/    { gsub(/\./, "", $3); inact = $3 }
+            END { if (!found) exit 1; printf "%.0f\n", (free + spec + purg + 0.5 * inact) * ps }
+        ' || true)
+        if ! [[ "$vm" =~ ^[0-9]+$ ]] || (( vm <= 0 )); then
+            vm=""
+        fi
+    fi
+    # Take the conservative minimum so memory_pressure file-cache optimism
+    # cannot mask low free/reclaimable pages under swap or compressor pressure.
+    if [[ -n "$mp" && -n "$vm" ]]; then
+        if (( vm < mp )); then echo "$vm"; else echo "$mp"; fi
+        return 0
+    elif [[ -n "$vm" ]]; then
+        echo "$vm"
+        return 0
+    elif [[ -n "$mp" ]]; then
+        echo "$mp"
+        return 0
+    fi
+    return 1
 }
 
 linux_available_bytes() {
@@ -145,6 +166,107 @@ available_bytes() {
         macos) mac_available_bytes ;;
         linux) linux_available_bytes ;;
         *)     return 1 ;;
+    esac
+}
+
+system_load_1m() {
+    case "$OS" in
+        macos)
+            sysctl -n vm.loadavg 2>/dev/null | awk '
+                {
+                    for (i = 1; i <= NF; i++) {
+                        if ($i ~ /^[0-9]+(\.[0-9]+)?$/) {
+                            print $i
+                            exit
+                        }
+                    }
+                }
+            '
+            ;;
+        linux)
+            [[ -r /proc/loadavg ]] && awk '{ print $1; exit }' /proc/loadavg
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+memory_pressure_tier() {
+    case "$OS" in
+        macos)
+            local lvl=""
+            lvl=$(sysctl -n kern.memorystatus_vm_pressure_level 2>/dev/null || true)
+            if [[ "$lvl" =~ ^[0-9]+$ ]]; then
+                if (( lvl >= 4 )); then echo "critical"
+                elif (( lvl >= 2 )); then echo "warn"
+                else echo "normal"
+                fi
+                return 0
+            fi
+            echo "normal"
+            ;;
+        linux)
+            if [[ -r /proc/pressure/memory ]]; then
+                awk '
+                    /^some / { for (i=2; i<=NF; i++) if ($i ~ /^avg10=/) { split($i, a, "="); some = a[2] + 0 } }
+                    /^full / { for (i=2; i<=NF; i++) if ($i ~ /^avg10=/) { split($i, a, "="); full = a[2] + 0 } }
+                    END {
+                        if (full >= 10.0 || some >= 40.0) print "critical"
+                        else if (some >= 10.0) print "warn"
+                        else print "normal"
+                    }
+                ' /proc/pressure/memory
+                return 0
+            fi
+            echo "normal"
+            ;;
+        *)
+            echo "normal"
+            ;;
+    esac
+}
+
+swap_usage_gb() {
+    case "$OS" in
+        macos)
+            sysctl -n vm.swapusage 2>/dev/null | awk '
+                function to_gb(val,    unit, num) {
+                    unit = substr(val, length(val), 1)
+                    num = val + 0
+                    if (unit == "G") return num
+                    if (unit == "M") return num / 1024.0
+                    if (unit == "K") return num / (1024.0 * 1024.0)
+                    return num / (1024.0 * 1024.0 * 1024.0)
+                }
+                {
+                    for (i = 1; i <= NF; i++) {
+                        if ($i == "total" && $(i+1) == "=") total = to_gb($(i+2))
+                        if ($i == "used"  && $(i+1) == "=") used  = to_gb($(i+2))
+                    }
+                }
+                END {
+                    if (total > 0) printf "%.2f %.2f\n", used, total
+                }
+            '
+            ;;
+        linux)
+            [[ -r /proc/meminfo ]] || return 1
+            awk '
+                /^SwapTotal:/ { total = $2 / (1024.0 * 1024.0) }
+                /^SwapFree:/  { free  = $2 / (1024.0 * 1024.0) }
+                END {
+                    if (total > 0) {
+                        used = total - free
+                        if (used < 0) used = 0
+                        printf "%.2f %.2f\n", used, total
+                    }
+                }
+            ' /proc/meminfo
+            ;;
+        *)
+            return 1
+            ;;
     esac
 }
 
@@ -171,6 +293,55 @@ else
 fi
 
 if (( CPU_CAP < MEM_CAP )); then WORKERS=$CPU_CAP; else WORKERS=$MEM_CAP; fi
+
+strain_note=""
+if [[ -z "${CI:-}" && -z "${GITHUB_ACTIONS:-}" && "$TEST_SH_IGNORE_STRAIN" != "1" ]]; then
+    load_1m=$(system_load_1m 2>/dev/null || true)
+    if [[ "$load_1m" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+        LOAD_CAP=$(awk -v c="$CPUS" -v l="$load_1m" -v cap="$CPU_CAP" 'BEGIN {
+            if (l <= 0.5 * c) {
+                print cap
+            } else {
+                n = int(c - l + 0.5)
+                if (n < 1) n = 1
+                print n
+            }
+        }')
+        if (( LOAD_CAP < WORKERS )); then WORKERS=$LOAD_CAP; fi
+        strain_note="${strain_note} load_1m=${load_1m} load_cap=${LOAD_CAP}"
+    fi
+
+    PRESSURE=$(memory_pressure_tier 2>/dev/null || echo "normal")
+    if [[ "$PRESSURE" == "critical" ]]; then
+        WORKERS=1
+        strain_note="${strain_note} pressure=critical"
+    elif [[ "$PRESSURE" == "warn" ]]; then
+        WORKERS=$(( WORKERS / 2 ))
+        if (( WORKERS < 1 )); then WORKERS=1; fi
+        strain_note="${strain_note} pressure=warn"
+    fi
+
+    swap_info=$(swap_usage_gb 2>/dev/null || true)
+    if [[ -n "$swap_info" ]]; then
+        SWAP_USED_GB="${swap_info%% *}"
+        SWAP_TOTAL_GB="${swap_info##* }"
+        SWAP_TIER=$(awk -v u="$SWAP_USED_GB" -v t="$SWAP_TOTAL_GB" 'BEGIN {
+            if (t <= 0) { print "ok"; exit }
+            r = u / t
+            if ((u >= 4.0 && r >= 0.75) || (u >= 8.0 && r >= 0.50)) print "critical"
+            else if (u >= 2.0 && r >= 0.50) print "elevated"
+            else print "ok"
+        }')
+        if [[ "$SWAP_TIER" == "critical" ]]; then
+            WORKERS=1
+        elif [[ "$SWAP_TIER" == "elevated" ]]; then
+            WORKERS=$(( WORKERS / 2 ))
+            if (( WORKERS < 1 )); then WORKERS=1; fi
+        fi
+        strain_note="${strain_note} swap=${SWAP_USED_GB}/${SWAP_TOTAL_GB}GB(${SWAP_TIER})"
+    fi
+fi
+
 if (( TEST_SH_MAX > 0 && WORKERS > TEST_SH_MAX )); then WORKERS=$TEST_SH_MAX; fi
 if (( WORKERS < TEST_SH_MIN )); then WORKERS=$TEST_SH_MIN; fi
 
@@ -273,7 +444,7 @@ if "${PYTHON}" -c "import xdist" 2>/dev/null; then
             *) XDIST_FLAGS+=(--max-worker-restart=0) ;;
         esac
     fi
-    log "python=${PYTHON} platform=${OS} cpus=${CPUS} cpu_cap=${CPU_CAP} ${mem_note} per_worker=${PER_WORKER_GB}GB"
+    log "python=${PYTHON} platform=${OS} cpus=${CPUS} cpu_cap=${CPU_CAP} ${mem_note}${strain_note} per_worker=${PER_WORKER_GB}GB"
     log "workers=${CALLER_N:-$WORKERS} → exec pytest ${XDIST_FLAGS[*]} ${COV_FLAGS[*]} tests $*"
 else
     log "python=${PYTHON} platform=${OS} cpus=${CPUS} (pytest-xdist not installed; running serial)"

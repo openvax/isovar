@@ -1694,7 +1694,7 @@ def test_parallel_sv_reconstruction_matches_serial(tmp_path, monkeypatch, caplog
     genome = PicklableTestGenome()
     monkeypatch.setattr(StructuralVariant, "effects", lambda self: [])
     # Small in-memory fixture needs negligible RAM; allow 2 workers on 7 GiB CI runners.
-    monkeypatch.setattr("isovar.main.linux_worker_budget", lambda requested: requested)
+    monkeypatch.setattr("isovar.main.adaptive_worker_budget", lambda requested: requested)
 
     opts = dict(
         read_collector=ReadCollector(soft_clips="raw"),
@@ -1775,7 +1775,7 @@ def test_parallel_sv_reconstruction_falls_back_on_unpicklable_genome(tmp_path, m
     )
     genome = _make_fake_genome()
     monkeypatch.setattr(StructuralVariant, "effects", lambda self: [])
-    monkeypatch.setattr("isovar.main.linux_worker_budget", lambda requested: requested)
+    monkeypatch.setattr("isovar.main.adaptive_worker_budget", lambda requested: requested)
 
     opts = dict(
         read_collector=ReadCollector(soft_clips="raw"),
@@ -1831,7 +1831,7 @@ def test_parallel_sv_reconstruction_pickles_used_read_collector(tmp_path, monkey
     )
     genome = PicklableTestGenome()
     monkeypatch.setattr(StructuralVariant, "effects", lambda self: [])
-    monkeypatch.setattr("isovar.main.linux_worker_budget", lambda requested: requested)
+    monkeypatch.setattr("isovar.main.adaptive_worker_budget", lambda requested: requested)
 
     collector = ReadCollector(soft_clips="raw", match_mitochondrion_by_length=True)
     # Simulate Phase 1 SNV collection populating AlignmentContigCache with a pysam.AlignmentHeader.
@@ -1950,7 +1950,7 @@ def test_mixed_small_and_sv_run_reuses_single_worker_pool_1069(tmp_path, monkeyp
     monkeypatch.setattr(isovar_main, "ProcessPoolExecutor", track_main_pool)
     monkeypatch.setattr(sv_integration, "ProcessPoolExecutor", track_sv_pool)
     monkeypatch.setattr(StructuralVariant, "effects", lambda self: [])
-    monkeypatch.setattr("isovar.main.linux_worker_budget", lambda requested: requested)
+    monkeypatch.setattr("isovar.main.adaptive_worker_budget", lambda requested: requested)
 
     bam_path = _write_chimeric_bam(tmp_path)
     sv_vcf = tmp_path / "mixed_sv.vcf"

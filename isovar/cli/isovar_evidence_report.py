@@ -10,8 +10,9 @@ import hashlib
 import json
 from pathlib import Path
 
-from ..default_parameters import ALL_PROTEIN_SEQUENCES, DEFAULT_NC_ORF_CATALOG
+from ..default_parameters import ALL_PROTEIN_SEQUENCES
 from .input_args import add_sample_id_arg
+from .main_args import add_nc_orf_catalog_arg, nc_orf_catalog_from_args
 from .output_args import add_log_level_arg, add_output_file_arg
 from ..logging import configure_cli_logging
 from .protein_sequence_args import make_protein_sequences_arg_parser, protein_sequence_creator_from_args
@@ -30,11 +31,14 @@ def make_parser(prog=None):
                    help="Complete per-call protein paths and witness sets JSON file (default: PDF stem + .json)")
     p.add_argument("--dna-source", help="DNA call-set identity (default: VCF path)")
     p.add_argument("--rna-source", help="RNA read-set identity (default: BAM path)")
-    p.add_argument("--nc-orf-catalog", type=Path,
-                   help="Custom orfdata catalogue for reference coding-block candidates "
-                        "(default: bundled GRCh38 orfdata catalogue when matching genome)")
-    p.add_argument("--no-nc-orf-catalog", action="store_true",
-                   help="Disable default bundled orfdata ncORF coding-block screening")
+    add_nc_orf_catalog_arg(
+        p,
+        help_text=(
+            "ORFdata ncORF/uORF catalog for reference coding-block candidates "
+            "(default %(default)s; uses the bundled GRCh38 catalog when matching genome). "
+            "Pass none, false, off, or disabled to disable, or a catalog JSON/JSON.gz path."
+        ),
+    )
     p.add_argument("--self-fasta", type=Path,
                    help="Optional reference protein FASTA for exact mutant-overlapping 9-mer screen")
     add_log_level_arg(p)
@@ -218,7 +222,13 @@ def run(args=None, *, prog=None):
             evidence_json,
             output_attrs=("output", "per_call", "evidence_json"),
         )
-        for option, path in (("--self-fasta", parsed.self_fasta), ("--nc-orf-catalog", parsed.nc_orf_catalog)):
+        catalog_spec = nc_orf_catalog_from_args(parsed)
+        catalog_path = (
+            catalog_spec
+            if catalog_spec is not None and catalog_spec not in ("bundled", True)
+            else None
+        )
+        for option, path in (("--self-fasta", parsed.self_fasta), ("--nc-orf-catalog", catalog_path)):
             if path is not None and not Path(path).is_file():
                 raise CommandInputError("%s %s does not exist" % (option, path))
         variants = tuple(variant_collection_from_args(parsed))
@@ -228,10 +238,6 @@ def run(args=None, *, prog=None):
         creator = protein_sequence_creator_from_args(parsed)
         from ..ncorf_catalog import resolve_nc_orf_catalog
 
-        catalog_spec = (
-            None if parsed.no_nc_orf_catalog
-            else (parsed.nc_orf_catalog if parsed.nc_orf_catalog is not None else DEFAULT_NC_ORF_CATALOG)
-        )
         catalog, _ = resolve_nc_orf_catalog(catalog_spec, genome=variants[0].genome)
         for path in (output, per_call, evidence_json):
             path.parent.mkdir(parents=True, exist_ok=True)

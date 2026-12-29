@@ -92,18 +92,50 @@ def test_cohort_run_small_variant_source_uses_bundled_ncorf_catalog_by_default(t
     assert row_off["nc_orfs"]["status"] == "not_assessed"
 
 
-def test_evidence_report_cli_supports_no_nc_orf_catalog_flag():
-    evidence_report_parser = make_evidence_report_parser()
-    parsed_default = evidence_report_parser.parse_args(
-        ["--vcf", "a.vcf", "--bam", "a.bam", "--sample-id", "S1", "--output", "out.pdf"]
-    )
-    assert parsed_default.nc_orf_catalog is None
-    assert parsed_default.no_nc_orf_catalog is False
+def test_evidence_report_cli_uses_shared_nc_orf_catalog_flag(tmp_path):
+    """#1082: evidence-report uses add_nc_orf_catalog_arg / nc_orf_catalog_from_args."""
+    import pytest
 
-    parsed_off = evidence_report_parser.parse_args(
-        ["--vcf", "a.vcf", "--bam", "a.bam", "--sample-id", "S1", "--output", "out.pdf", "--no-nc-orf-catalog"]
-    )
-    assert parsed_off.no_nc_orf_catalog is True
+    from isovar.cli import isovar_evidence_report
+    from isovar.cli.main_args import nc_orf_catalog_from_args
+
+    evidence_report_parser = make_evidence_report_parser()
+    option_strings = {
+        opt for action in evidence_report_parser._actions for opt in action.option_strings
+    }
+    assert "--nc-orf-catalog" in option_strings
+    assert "--no-nc-orf-catalog" not in option_strings
+
+    base_args = ["--vcf", "a.vcf", "--bam", "a.bam", "--sample-id", "S1", "--output", "out.pdf"]
+    parsed_default = evidence_report_parser.parse_args(base_args)
+    assert parsed_default.nc_orf_catalog == "bundled"
+    assert nc_orf_catalog_from_args(parsed_default) == "bundled"
+
+    for opt_out in ("none", "NONE", "false", "off", "disabled", ""):
+        parsed_off = evidence_report_parser.parse_args([*base_args, "--nc-orf-catalog", opt_out])
+        assert nc_orf_catalog_from_args(parsed_off) is None
+
+    custom_path = str(tmp_path / "custom.json.gz")
+    parsed_custom = evidence_report_parser.parse_args([*base_args, "--nc-orf-catalog", custom_path])
+    assert nc_orf_catalog_from_args(parsed_custom) == custom_path
+
+    # Nonexistent custom catalog path fails early via CommandInputError (exit 2).
+    with pytest.raises(SystemExit) as exc_info:
+        isovar_evidence_report.run(
+            [
+                "--vcf",
+                str(tmp_path / "missing.vcf"),
+                "--bam",
+                str(tmp_path / "missing.bam"),
+                "--sample-id",
+                "S1",
+                "--output",
+                str(tmp_path / "out.pdf"),
+                "--nc-orf-catalog",
+                custom_path,
+            ]
+        )
+    assert exc_info.value.code == 2
 
 
 def test_bind_nc_orf_record_cross_annotation_release_same_assembly():
