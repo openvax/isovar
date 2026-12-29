@@ -469,3 +469,277 @@ def test_mate_overlap_is_unique_exact_and_raw_only():
                     dict(mate=1, hard_clips=(1, 0))):
         with pytest.raises(ValueError, match="original FASTQ"):
             infer_read_ends(sequence, mate_sequence=sequence, **options)
+
+
+def test_nextera_xt_truth_panel_explicit_and_auto():
+    """#1048: Pinned Illumina Nextera XT (SRR30246354) read-through and negative controls."""
+    import csv
+
+    from isovar import (
+        BUILTIN_ADAPTER_CATALOGUE,
+        SampledRead,
+        infer_adapter_profiles_from_reads,
+        paired_insert_length,
+    )
+    from isovar.file_identity import file_sha256
+
+    panel_path = Path(__file__).parent / "data/read_ends/nextera_pairs.tsv"
+    assert file_sha256(panel_path) == "bcbeca22f5b2f8f0267b131fd6f2bf1b41cdea5a784bba6754aea6586762482d"
+    with panel_path.open() as handle:
+        pairs = list(csv.DictReader(handle, delimiter="\t"))
+    assert len(pairs) == 60
+
+    sampled = []
+    for row in pairs:
+        sampled.append(
+            SampledRead(
+                qname=row["spot"], sequence=row["r1"], mate=1, is_mapped=False, locus_key=f"unmapped:{row['r1'][:20]}"
+            )
+        )
+        sampled.append(
+            SampledRead(
+                qname=row["spot"], sequence=row["r2"], mate=2, is_mapped=False, locus_key=f"unmapped:{row['r2'][:20]}"
+            )
+        )
+    auto_report = infer_adapter_profiles_from_reads(sampled)
+    by_mate = {g.mate: g for g in auto_report.groups}
+    assert by_mate[1].status == "supported"
+    assert by_mate[2].status == "supported"
+    assert [a.name for a in by_mate[1].selected_adapters] == ["illumina_nextera_3p"]
+    assert [a.name for a in by_mate[2].selected_adapters] == ["illumina_nextera_3p"]
+
+    explicit_profile = ReadEndProfile(
+        "Nextera-XT",
+        adapters=tuple(a for a in BUILTIN_ADAPTER_CATALOGUE if a.name == "illumina_nextera_3p"),
+    )
+    for profile in (explicit_profile, auto_report.read_end_profile):
+        collector = ReadCollector(read_end_profile=profile, trim_adapters=True)
+        pos = det = exact = over = neg = single_fp = paired_fp = 0
+        for row in pairs:
+            r1, r2, length = row["r1"], row["r2"], int(row["length"])
+            assert paired_insert_length(r1, r2) == length
+            for mate, (seq, other) in enumerate(((r1, r2), (r2, r1)), 1):
+                single = collector.raw_sequence_view(seq, mate=mate)
+                paired = collector.raw_sequence_view(seq, mate=mate, mate_sequence=other)
+                if length <= len(seq) - 12:
+                    pos += 1
+                    det += int(paired.end < len(seq))
+                    exact += int(paired.end == length)
+                    over += int(paired.end < length)
+                    assert single.end == paired.end
+                else:
+                    neg += 1
+                    single_fp += int(single.end < len(seq))
+                    paired_fp += int(paired.end < len(seq))
+        assert pos == 60 and neg == 60
+        assert det == 60 and exact == 60 and over == 0
+        assert single_fp == 5 and paired_fp == 0
+
+
+def test_kapa_hyperprep_truth_panel_explicit_and_auto():
+    """#1048: Pinned Illumina KAPA RNA HyperPrep (SRR40335151) read-through and negative controls."""
+    import csv
+
+    from isovar import (
+        BUILTIN_ADAPTER_CATALOGUE,
+        SampledRead,
+        infer_adapter_profiles_from_reads,
+        paired_insert_length,
+    )
+    from isovar.file_identity import file_sha256
+
+    panel_path = Path(__file__).parent / "data/read_ends/kapa_pairs.tsv"
+    assert file_sha256(panel_path) == "6aadbfea94839174edff6a1477656b8537ab98d05795c6219da343c147eca68b"
+    with panel_path.open() as handle:
+        pairs = list(csv.DictReader(handle, delimiter="\t"))
+    assert len(pairs) == 60
+
+    sampled = []
+    for row in pairs:
+        sampled.append(
+            SampledRead(
+                qname=row["spot"], sequence=row["r1"], mate=1, is_mapped=False, locus_key=f"unmapped:{row['r1'][:20]}"
+            )
+        )
+        sampled.append(
+            SampledRead(
+                qname=row["spot"], sequence=row["r2"], mate=2, is_mapped=False, locus_key=f"unmapped:{row['r2'][:20]}"
+            )
+        )
+    auto_report = infer_adapter_profiles_from_reads(sampled)
+    by_mate = {g.mate: g for g in auto_report.groups}
+    assert by_mate[1].status == "supported"
+    assert by_mate[2].status == "supported"
+    assert [a.name for a in by_mate[1].selected_adapters] == ["illumina_truseq_r1_3p"]
+    assert [a.name for a in by_mate[2].selected_adapters] == ["illumina_truseq_r2_3p"]
+
+    explicit_profile = ReadEndProfile(
+        "KAPA-HyperPrep",
+        adapters=tuple(a for a in BUILTIN_ADAPTER_CATALOGUE if a.name.startswith("illumina_truseq_r")),
+    )
+    for profile in (explicit_profile, auto_report.read_end_profile):
+        collector = ReadCollector(read_end_profile=profile, trim_adapters=True)
+        pos = det = exact = over = neg = single_fp = paired_fp = 0
+        for row in pairs:
+            r1, r2, length = row["r1"], row["r2"], int(row["length"])
+            assert paired_insert_length(r1, r2) == length
+            for mate, (seq, other) in enumerate(((r1, r2), (r2, r1)), 1):
+                single = collector.raw_sequence_view(seq, mate=mate)
+                paired = collector.raw_sequence_view(seq, mate=mate, mate_sequence=other)
+                if length <= len(seq) - 12:
+                    pos += 1
+                    det += int(paired.end < len(seq))
+                    exact += int(paired.end == length)
+                    over += int(paired.end < length)
+                    assert single.end == paired.end
+                else:
+                    neg += 1
+                    single_fp += int(single.end < len(seq))
+                    paired_fp += int(paired.end < len(seq))
+        assert pos == 60 and neg == 60
+        assert det == 60 and exact == 60 and over == 0
+        assert single_fp == 1 and paired_fp == 0
+
+
+def test_kinnex_v2_mas8_internal_linker_truth_panel():
+    """#1048: Real PacBio Kinnex v2 8-fold unsegmented HiFi internal MAS-8 joins vs FLNC ground truth."""
+    import gzip
+
+    from isovar import SampledRead, infer_adapter_profiles_from_reads
+    from isovar.file_identity import file_sha256
+
+    panel_path = Path(__file__).parent / "data/read_ends/kinnex_v2_mas8.json.gz"
+    assert file_sha256(panel_path) == "79384e95a3b0ed7bd728382960effcbf05f4589906c0fe6e5a9c26fb68f5e1f1"
+    with gzip.open(panel_path, "rt", encoding="utf-8") as handle:
+        panel = json.load(handle)
+
+    mas8 = panel["mas8_primers"]
+    arrays = panel["arrays"]
+    assert len(arrays) == 20
+
+    # 1. Explicit MAS-8 profile (internal B..H linkers + terminal A/Q adapters)
+    adapters = tuple(
+        Adapter(
+            name=name,
+            sequence=seq,
+            role="linker",
+            placement="internal" if name not in {"A", "Q"} else "terminal",
+            end="left" if name == "A" else "right",
+            max_error_rate=0.10,
+        )
+        for name, seq in mas8.items()
+    )
+    profile = ReadEndProfile("Kinnex-v2-MAS8", adapters=adapters, both_orientations=True)
+
+    joins_total = joins_detected = joins_overtrimmed = flnc_total = flnc_clean = flnc_fp = 0
+    for item in arrays:
+        hseq = item["sequence"]
+        segs = item["flnc_segments"]
+        view = infer_read_ends(hseq, profile=profile, trim_adapters=True)
+        for prev_seg, next_seg in zip(segs, segs[1:]):
+            gap_lo, gap_hi = prev_seg["end"], next_seg["start"]
+            assert gap_hi > gap_lo
+            joins_total += 1
+            in_gap = any(iv[0] >= gap_lo and iv[1] <= gap_hi for iv in view.barrier_intervals)
+            joins_detected += int(in_gap)
+            if not in_gap and any(iv[0] < gap_hi and iv[1] > gap_lo for iv in view.barrier_intervals):
+                joins_overtrimmed += 1
+        for seg in segs:
+            flnc_total += 1
+            p_start, p_end = seg["start"], seg["end"]
+            flnc_clean += int(any(lo <= p_start and p_end <= hi for lo, hi in view.usable_intervals))
+            flnc_seq = hseq[p_start:p_end]
+            if seg["orientation"] == "-":
+                flnc_seq = reverse_complement(flnc_seq)
+            flnc_view = infer_read_ends(flnc_seq, profile=profile, trim_adapters=True)
+            flnc_fp += int(bool(flnc_view.barrier_intervals))
+
+    assert joins_total == 135 and flnc_total == 155
+    assert joins_detected == 135
+    assert joins_overtrimmed == 0
+    assert flnc_clean == 155
+    assert flnc_fp == 0
+
+    # 2. Auto-inference on unsegmented HiFi arrays discovers Kinnex 5'/3' primers + MAS-8 A/Q as novel-only
+    sampled = [
+        SampledRead(qname=item["qname"], sequence=item["sequence"], is_mapped=False, locus_key=f"zmw:{item['zmw']}")
+        for item in arrays
+    ]
+    auto_report = infer_adapter_profiles_from_reads(sampled)
+    grp, = auto_report.groups
+    assert grp.status == "supported"
+    selected_names = {a.name for a in grp.selected_adapters}
+    assert selected_names == {"tenx_read1_5p", "pacbio_isoseq_3p"}
+    novel_seqs = {cand.sequence for cand in grp.novel_candidates}
+    assert any(mas8["A"] in seq or reverse_complement(mas8["A"]) in seq for seq in novel_seqs)
+    assert any(mas8["Q"] in seq or reverse_complement(mas8["Q"]) in seq for seq in novel_seqs)
+
+
+def test_ont_kit14_and_rna004_truth_panels_explicit_and_auto():
+    """#1048: Real HG002 ONT SQK-PCS114, SQK-PCB114-24, and SQK-RNA004 panels under explicit and auto profiles."""
+    root = Path(__file__).parent / "data/read_ends"
+    ont_explicit = ReadEndProfile(
+        "ONT-Kit14-cDNA",
+        adapters=(
+            Adapter("ont_cdna_ssp_5p", "TTTCTGTTGGTGCTGATATTGCT", end="left", min_overlap=10, max_error_rate=0.20, role="primer"),
+            Adapter("ont_cdna_vnp_3p", reverse_complement("ACTTGCCTGTCGCTCTATCTTC"), end="right", min_overlap=10, max_error_rate=0.20, role="primer"),
+        ),
+        both_orientations=True,
+    )
+
+    for bam_name in ("ont_pcs114_hg002.bam", "ont_pcb114_hg002.bam"):
+        path = root / bam_name
+        with pysam.AlignmentFile(path) as bam:
+            auto_rc = ReadCollector(read_end_profile="auto").resolve_for_alignment(bam)
+        report = auto_rc.adapter_inference_report
+        assert report is not None
+        assert report.calibration.trim_dark_cycle_poly_g is False
+        assert report.calibration.median_read_length >= 1500
+        grp, = report.groups
+        assert grp.status == "supported"
+        assert {a.name for a in grp.selected_adapters} == {"ont_cdna_ssp_5p", "ont_cdna_vnp_3p"}
+        # Kit14 flanking/barcode motif is surfaced as labelled-only novel candidate, never auto-trimmed
+        assert any("AAGAAAGTTGTCGGTGTCTTTGTG" in c.sequence for c in grp.novel_candidates)
+
+        explicit_rc = ReadCollector(read_end_profile=ont_explicit, trim_adapters=True, trim_poly_a=True)
+        explicit_trimmed = auto_trimmed = 0
+        with pysam.AlignmentFile(path) as bam:
+            for read in bam:
+                ev = explicit_rc.read_sequence_view(read)
+                av = auto_rc.read_sequence_view(read)
+                assert ev.contains_usable_interval(read.query_alignment_start, read.query_alignment_end)
+                assert av.contains_usable_interval(read.query_alignment_start, read.query_alignment_end)
+                explicit_trimmed += int(ev.start > 0 or ev.end < len(read.query_sequence))
+                auto_trimmed += int(av.start > 0 or av.end < len(read.query_sequence))
+        assert explicit_trimmed >= 54
+        assert auto_trimmed >= 54
+
+    rna004_path = root / "ont_rna004_hg002.bam"
+    with pysam.AlignmentFile(rna004_path) as bam:
+        rna_auto_rc = ReadCollector(read_end_profile="auto").resolve_for_alignment(bam)
+    rna_report = rna_auto_rc.adapter_inference_report
+    assert rna_report is not None
+    assert rna_report.calibration.trim_dark_cycle_poly_g is False
+    assert rna_report.calibration.empirical_error_rate <= 0.04
+    rna_grp, = rna_report.groups
+    assert rna_grp.status == "no_adapter_detected"
+    assert rna_grp.selected_adapters == ()
+    assert rna_grp.novel_candidates == ()
+
+    explicit_rna_rc = ReadCollector(read_end_profile=ReadEndProfile("ONT-RNA004", adapters=()), trim_poly_a=True)
+    rna_explicit_trimmed = rna_auto_trimmed = rna_body_fp = 0
+    with pysam.AlignmentFile(rna004_path) as bam:
+        for read in bam:
+            ev = explicit_rna_rc.read_sequence_view(read)
+            av = rna_auto_rc.read_sequence_view(read)
+            assert ev.contains_usable_interval(read.query_alignment_start, read.query_alignment_end)
+            assert av.contains_usable_interval(read.query_alignment_start, read.query_alignment_end)
+            rna_explicit_trimmed += int(ev.start > 0 or ev.end < len(read.query_sequence))
+            rna_auto_trimmed += int(av.start > 0 or av.end < len(read.query_sequence))
+            body = read.query_sequence[read.query_alignment_start:read.query_alignment_end]
+            auto_prof = rna_auto_rc.profile_for_read_group(read.get_tag("RG") if read.has_tag("RG") else "")
+            if auto_prof is not None and infer_read_ends(body, profile=auto_prof, trim_adapters=True).sequence != body:
+                rna_body_fp += 1
+    assert rna_explicit_trimmed >= 7
+    assert rna_auto_trimmed >= 9
+    assert rna_body_fp == 0

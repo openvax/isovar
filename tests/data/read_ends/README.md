@@ -24,7 +24,7 @@ QUAL), tags and read names are unchanged. These are not simulated adapter reads.
 See [#302](https://github.com/openvax/isovar/issues/302) for the investigation
 and the broader platform-aware design. Regression tests require no network.
 
-## Replaying the terminal benchmark
+## Replaying the multi-kit terminal and internal-linker benchmark
 
 From the checkout with Isovar installed, run the following commands.
 
@@ -33,15 +33,40 @@ python tests/data/read_ends/benchmark.py > /tmp/isovar-read-ends.tsv
 diff -u tests/data/read_ends/benchmark.tsv /tmp/isovar-read-ends.tsv
 ```
 
-The benchmark reads the first 4 MiB from each of four public files and
-the PacBio v2 primer FASTA. A mismatched SHA-256 or short input fails
-the replay. A missing BAM EOF warning is expected for each prefix.
-Only complete records are used. No raw library is bundled or retained.
-See [methods and comparator definitions](../../../docs/read-end-inference.md#independent-terminal-sequence-checks).
+The benchmark fetches checksum-pinned 4 MiB Range prefixes (via `datacache`)
+and full primer FASTAs across seven public libraries covering Illumina TruSeq
+(`SRR29091014`), Illumina Nextera XT (`SRR30246354`), Illumina KAPA HyperPrep
+mRNA (`SRR40335151`), PacBio Kinnex v1 terminal primers (`DATA-Revio-UHRR`),
+PacBio Kinnex v2 8-fold unsegmented HiFi internal MAS-8 linkers
+(`DATA-Kinnex_v2-RevioSPRQNx-UHRR_SIRV_8fold`), ONT Kit14 barcoded cDNA
+(`SQK-PCB114-24`, `ont-open-data/UHRR_HG002_2026.06`), and ONT direct RNA
+(`SQK-RNA004`, `ont-open-data/UHRR_HG002_2026.06`). A mismatched SHA-256 or
+short input fails the replay. A missing BAM EOF warning is expected for each
+prefix; only complete records are used and no full raw library is bundled or
+retained. See
+[methods and comparator definitions](../../../docs/read-end-inference.md#independent-terminal-sequence-checks).
 
-`truseq_pairs.tsv` contains the complete R1 and R2 sequences from the
-four indicated SRR29091014 spots in the pinned prefixes. Spot 15 shows
-read-through on both ends. The others reproduce all three false cuts.
-The length column uses the independent exhaustive overlap calculation
-in `benchmark.py`. The paired rows use that same selection criterion,
-so they test consistency with the assumed overlap model.
+## Offline checksum-pinned truth panels
+
+CI exercises compact, checksum-verified extracts of these public datasets with
+zero network access:
+
+- `truseq_pairs.tsv`: four SRR29091014 pairs (including spot 15 read-through
+  and all three single-end false-cut cases protected by `mate_sequence`).
+- `nextera_pairs.tsv`: 60 real paired-end 2x100 NovaSeq 6000 pairs from
+  `SRR30246354` (`GSE274944`, Smart-seq2 + Illumina Nextera XT): 30 read-through
+  positives and 30 long-insert negatives (including all 5 single-end false-cut
+  edge cases from the 4 MiB prefix).
+- `kapa_pairs.tsv`: 60 real paired-end 2x150 NovaSeq pairs from `SRR40335151`
+  (`GSM9992497`, KAPA HyperPrep mRNA): 30 read-through positives and 30
+  long-insert negatives (including the single-end false-cut edge case from the
+  4 MiB prefix).
+- `kinnex_v2_mas8.json.gz`: 20 real unsegmented 8-fold PacBio Revio SPRQ-Nx
+  HiFi arrays (135 real internal MAS-8 joins, 155 independent Skera+Lima+Refine
+  FLNC ground-truth segments) and the official `mas8_primers.fasta` sequences
+  from `DATA-Kinnex_v2-RevioSPRQNx-UHRR_SIRV_8fold`.
+- `ont_pcs114_hg002.bam`, `ont_pcb114_hg002.bam`, and `ont_rna004_hg002.bam`:
+  60 primary HG002 alignments each (10 reads across 6 human chromosomes: `chr1`,
+  `chr6`, `chr7`, `chr12`, `chr17`, `chr19`) from `ont-open-data/UHRR_HG002_2026.06`
+  for `SQK-PCS114`, `SQK-PCB114-24` (barcode01), and `SQK-RNA004`, pinned in
+  `regression.tsv` alongside the eight existing alignment subsets.
