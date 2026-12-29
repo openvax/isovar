@@ -1,8 +1,8 @@
 """Interpret nominated SV source rows without silently repairing coordinates.
 
 Varcode owns breakend geometry. This layer preserves source provenance, separates
-PCR validation from caller support and applies only explicitly selected, pinned
-source conventions. A resolved adjacency is a nomination, not RNA support.
+PCR validation from caller support and applies only explicitly selected format
+conventions. A resolved adjacency is a nomination, not RNA support.
 """
 
 import gzip
@@ -22,13 +22,9 @@ from . import __version__
 from .contig_resolution import resolve_reference_contig
 from .file_identity import file_sha256
 
-SourceProfile = Literal['standard', 'colo829_paulin_paz_v2', 'hcc1395_svscope_2026']
+SourceProfile = Literal['standard', 'embedded_bnd_end']
 SourceState = Literal['resolved_adjacency', 'unresolved', 'invalid']
-SOURCE_PROFILES: dict[SourceProfile, str | None] = {
-    'standard': None,
-    'colo829_paulin_paz_v2': '8ad075bf43aa71d89c591396569e813959ada44a30f171982c2d299411290bac',
-    'hcc1395_svscope_2026': '892222606e3951f20a8608b28ff32e6dc320257d573c9b832108156e9a361424',
-}
+SOURCE_PROFILES: tuple[SourceProfile, ...] = ('standard', 'embedded_bnd_end')
 _CALLER_COORDINATES = re.compile(
     r'^(?:ONT|PB)_TDScope\.(?P<kind>DEL|DUP|INV|BND)\.'
     r'(?P<contig>[^:]+):(?P<position>\d+)-(?P<mate_contig>[^:]+):(?P<mate_position>\d+)(?:_\d+)?$')
@@ -153,34 +149,28 @@ def _interpret_row(line: str, number: int, profile: SourceProfile, reference_nam
         info = parse_vcf_info(columns[7])
         pcr, evidence, claims = _metadata(info)
         interpreted_alt = columns[4]
-        if profile == 'colo829_paulin_paz_v2' and interpreted_alt == '<BND>':
+        if profile == 'embedded_bnd_end' and interpreted_alt == '<BND>':
             embedded = info.get('END')
             mate = breakend_mate(embedded) if isinstance(embedded, str) else None
             if not isinstance(embedded, str) or mate is None:
-                raise ValueError('Pinned COLO829 BND lacks the documented END breakend encoding')
+                raise ValueError('Symbolic <BND> row lacks a literal breakend allele in INFO/END')
             partner = mate[0]
             if info.get('CHR2') != partner or info.get('SVTYPE') != 'BND':
-                raise ValueError('COLO829 embedded breakend conflicts with CHR2 or SVTYPE')
+                raise ValueError('Embedded INFO/END breakend conflicts with CHR2 or SVTYPE')
             interpreted_alt = embedded
             info.pop('END')
-            transformations = ('colo829_v2_literal_breakend_from_END',)
-        if profile == 'hcc1395_svscope_2026' and set(columns[3] + interpreted_alt) <= set('ACGTN'):
-            # The author's writer uses a normal-sample consensus as REF and a
-            # discovery-window start as POS. It is not an ordinary anchored VCF
-            # allele; moving POS or replacing REF would invent a new definition.
-            reasons = ('source_consensus_alleles_require_reference_anchoring',)
+            transformations = ('literal_breakend_from_END',)
+        variant = parse_symbolic_alt(columns[0], int(columns[1]), columns[3], interpreted_alt,
+                                      info, genome=reference_name, normalize_contig_names=False,
+                                      convert_ucsc_contig_names=False)
+        if variant is None:
+            reasons = ('not_a_resolved_structural_allele',)
+        elif not variant.junctions or any(end.keeps not in ('left', 'right')
+                                           for pair in variant.junctions for end in pair):
+            reasons = ('oriented_adjacency_or_inserted_sequence_unresolved',)
+            variant = None
         else:
-            variant = parse_symbolic_alt(columns[0], int(columns[1]), columns[3], interpreted_alt,
-                                          info, genome=reference_name, normalize_contig_names=False,
-                                          convert_ucsc_contig_names=False)
-            if variant is None:
-                reasons = ('not_a_resolved_structural_allele',)
-            elif not variant.junctions or any(end.keeps not in ('left', 'right')
-                                               for pair in variant.junctions for end in pair):
-                reasons = ('oriented_adjacency_or_inserted_sequence_unresolved',)
-                variant = None
-            else:
-                state = 'resolved_adjacency'
+            state = 'resolved_adjacency'
     except (TypeError, ValueError) as error:
         state, reasons, variant = 'invalid', (str(error),), None
     return SVSourceRecord(number, line, record_id, state, reasons, interpreted_alt,
@@ -198,10 +188,12 @@ def read_sv_source(path: str | Path, *, sha256: str, reference_name: str,
     sha256 : str
         Required digest of the source file bytes, including compression.
     reference_name : str
-        Declared assembly. Named source profiles require GRCh38.
-    profile : str, optional
-        Explicit source convention; defaults to strict standard interpretation.
-        Named profiles accept only their documented original file checksum.
+        Declared assembly (for example ``"GRCh38"`` or ``"GRCh37"``).
+    profile : {'standard', 'embedded_bnd_end'}, optional
+        Explicit format convention; defaults to strict VCF 4.5 ``'standard'``
+        interpretation. ``'embedded_bnd_end'`` additionally interprets
+        symbolic ``<BND>`` records that encode a literal VCF breakend allele
+        inside ``INFO/END`` with matching ``INFO/CHR2`` and ``SVTYPE=BND``.
 
     Returns
     -------
@@ -226,9 +218,6 @@ def read_sv_source(path: str | Path, *, sha256: str, reference_name: str,
         raise ValueError(f'Unknown reference assembly {reference_name!r}; name one such as GRCh38') from None
     if len(sha256) != 64 or file_sha256(path) != sha256:
         raise ValueError('SV source checksum mismatch')
-    pinned = SOURCE_PROFILES[profile]
-    if pinned is not None and (sha256 != pinned or reference_name != 'GRCh38'):
-        raise ValueError('Named SV source profiles require their pinned GRCh38 original')
     opener = gzip.open if str(path).endswith('.gz') else open
     with opener(path, 'rt') as stream:
         records = tuple(_interpret_row(line.rstrip('\r\n'), number, profile, reference_name)

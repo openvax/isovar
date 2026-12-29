@@ -168,3 +168,11 @@ def test_reconstruction_through_export_ranks_equal_support_utr_above_intronic(tm
     assert row["start_priority"] == "2" and row["start_tier"] == "five_prime_UTR_ATG"
     metadata, = json.loads(row["start_evidence_json"])
     assert metadata["start_evidence"]["assessments"][0]["annotation"] == "explicit-fixture-v1"
+
+
+@pytest.mark.parametrize("bad_seq", ["ATGNAA", "atgaaa", "ATGXAA", "ATGNNN"])
+def test_annotate_orf_start_rejects_non_acgt_and_lowercase_with_value_error_1064(bad_seq):
+    """#1064: annotate_orf_start raises ValueError (never KeyError) on non-ACGT or lowercase sequence."""
+    positions = [("1", 100 + i, "+") for i in range(len(bad_seq))]
+    with pytest.raises(ValueError, match="uppercase ACGT"):
+        annotate_orf_start(bad_seq, positions, 0, [])

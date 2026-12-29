@@ -40,8 +40,6 @@ from .variant_sequence import VariantSequence
 
 logger = get_logger(__name__)
 
-DEFAULT_ASSEMBLY_KMER_SIZE = 15
-
 
 def _sequence_key(sequence):
     """Canonical identity, including variant position and transcript path."""
@@ -59,8 +57,7 @@ def _candidate_sort_key(sequence):
 
 def _greedy_merge_candidate_pairs(
         variant_sequences,
-        min_overlap_size=MIN_VARIANT_SEQUENCE_ASSEMBLY_OVERLAP_SIZE,
-        max_kmer_size=DEFAULT_ASSEMBLY_KMER_SIZE):
+        min_overlap_size=MIN_VARIANT_SEQUENCE_ASSEMBLY_OVERLAP_SIZE):
     """
     Use an exact anchored prefix-tail and suffix-head index to enumerate only
     sequence pairs that satisfy prefix/suffix containment and overlap length.
@@ -77,7 +74,6 @@ def _greedy_merge_candidate_pairs(
     length finds every valid pair exactly while avoiding the O(N^2) collision
     blow-up of unanchored k-mers on noisy long reads.
     """
-    del max_kmer_size
     if len(variant_sequences) < 2:
         return []
 

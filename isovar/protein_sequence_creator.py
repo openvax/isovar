@@ -393,7 +393,9 @@ class ProteinSequenceCreator:
         flank_pairs = (
             [self._variant_sequence_creator.flanking_sequence_lengths(len(alt_seq))]
             if self.protein_sequence_preference == "support"
-            else self._flank_length_pairs(len(alt_seq))
+            else self._effective_flank_length_pairs(
+                variant_reads, self._flank_length_pairs(len(alt_seq))
+            )
         )
         group_tx_sets = [transcript_ids for transcript_ids, _ in transcript_read_groups]
 
@@ -523,15 +525,27 @@ class ProteinSequenceCreator:
         reads = list(reads)
         if mode not in ("configured", "read_contexts"):
             raise ValueError("assembly mode must be 'configured' or 'read_contexts'")
-        if mode == "read_contexts":
-            if not reads:
-                return []
-            before, after = self._variant_sequence_creator.flanking_sequence_lengths(len(reads[0].allele))
-            sequences = initial_variant_sequences_from_reads(
-                reads, max_nucleotides_before_variant=before, max_nucleotides_after_variant=after)
-            return trim_variant_sequences(sequences, self.min_variant_sequence_coverage)
         reads = trim_low_quality_flanks(reads, self.min_flank_base_quality)
+        if not reads:
+            return []
         transcript_read_groups = self._transcript_read_groups(reads)
+        if mode == "read_contexts":
+            before, after = self._variant_sequence_creator.flanking_sequence_lengths(len(reads[0].allele))
+            if transcript_read_groups is None:
+                sequences = initial_variant_sequences_from_reads(
+                    reads, max_nucleotides_before_variant=before, max_nucleotides_after_variant=after)
+                return trim_variant_sequences(sequences, self.min_variant_sequence_coverage)
+            grouped_sequences = []
+            for _transcript_ids, compatible_reads in transcript_read_groups:
+                batch = initial_variant_sequences_from_reads(
+                    compatible_reads,
+                    max_nucleotides_before_variant=before,
+                    max_nucleotides_after_variant=after,
+                )
+                grouped_sequences.extend(
+                    trim_variant_sequences(batch, self.min_variant_sequence_coverage)
+                )
+            return merge_identical_sequences(grouped_sequences)
         if transcript_read_groups is None:
             return self._variant_sequences_from_compatible_reads(variant, reads)
 

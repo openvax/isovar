@@ -340,11 +340,19 @@ def _complete_translation_on_transcript(
         # Ensure the assumed 5' reference coding span itself does not terminate prematurely.
         upstream_codons_len = (len(candidate_5p) // 3) * 3
         if upstream_codons_len > 0:
-            _, upstream_stopped = translate_cdna(
-                candidate_5p[:upstream_codons_len],
-                first_codon_is_start=True,
-                translation_table=translation.reference_context.translation_table,
-            )
+            try:
+                _, upstream_stopped = translate_cdna(
+                    candidate_5p[:upstream_codons_len],
+                    first_codon_is_start=True,
+                    translation_table=translation.reference_context.translation_table,
+                )
+            except KeyError as error:
+                return None, ReferenceCompletionExclusion(
+                    transcript_id=tx_id,
+                    reason="ambiguous_reference_sequence",
+                    detail=f"Upstream reference CDS on {tx_id} contains non-ACGT bases ({error})",
+                    observed_amino_acids=obs_aa,
+                )
             if upstream_stopped:
                 return None, ReferenceCompletionExclusion(
                     transcript_id=tx_id,
@@ -413,11 +421,19 @@ def _complete_translation_on_transcript(
     translate_first_as_start = (
         starts_with_start if assumed_5p_cdna else (starts_with_start and obs_aa.startswith("M"))
     )
-    completed_aa, ends_with_stop = translate_cdna(
-        full_candidate_cdna[coding_start_offset:],
-        first_codon_is_start=translate_first_as_start,
-        translation_table=translation.reference_context.translation_table,
-    )
+    try:
+        completed_aa, ends_with_stop = translate_cdna(
+            full_candidate_cdna[coding_start_offset:],
+            first_codon_is_start=translate_first_as_start,
+            translation_table=translation.reference_context.translation_table,
+        )
+    except KeyError as error:
+        return None, ReferenceCompletionExclusion(
+            transcript_id=tx_id,
+            reason="ambiguous_reference_sequence",
+            detail=f"Reference-completed cDNA on {tx_id} contains non-ACGT bases ({error})",
+            observed_amino_acids=obs_aa,
+        )
     coding_nt_len = 3 * len(completed_aa) + (3 if ends_with_stop else 0)
     coding_end_offset = coding_start_offset + coding_nt_len
 
@@ -589,7 +605,9 @@ def reference_completion_hypotheses(
 
     hypotheses: list[ReferenceCompletionHypothesis] = []
     exclusions: list[ReferenceCompletionExclusion] = []
-    seen_keys: set[tuple[str, str, str, tuple[int, int]]] = set()
+    seen_keys: set[
+        tuple[str, str, str, tuple[int, int], tuple[int, int], tuple[str, ...]]
+    ] = set()
 
     for translation in translations:
         transcripts = tuple(getattr(translation.reference_context, "transcripts", ()) or ())
@@ -618,6 +636,8 @@ def reference_completion_hypotheses(
                     hyp.cdna_sequence,
                     hyp.amino_acids,
                     hyp.observed_cdna_interval,
+                    hyp.mutation_aa_interval,
+                    hyp.source_read_ids,
                 )
                 if dedup_key not in seen_keys:
                     seen_keys.add(dedup_key)

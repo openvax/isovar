@@ -44,9 +44,15 @@ def write_json(path, value, *, indent=2, sort_keys=False, canonical=False):
         raise
 
 
-def publish_json(path, value, *, compressed=False):
-    """Atomically publish canonical JSON, refusing to overwrite existing content."""
-    path = Path(path)
+def publish_json(path, value, *, compressed=None, force=False):
+    """Atomically publish canonical JSON, gzip-compressed when ``path`` ends in ``.gz``.
+
+    By default (``force=False``), refuses to overwrite an existing destination via
+    ``os.link``. When ``force=True``, atomically replaces any existing destination
+    via ``os.replace`` after writing and fsyncing a sibling temporary file.
+    """
+    path = Path(path).expanduser()
+    use_gzip = str(path).endswith(".gz") if compressed is None else bool(compressed)
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = (
         json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False) + "\n"
@@ -55,14 +61,19 @@ def publish_json(path, value, *, compressed=False):
     try:
         with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
             temporary = Path(handle.name)
-            if compressed:
+            if use_gzip:
                 with gzip.GzipFile(filename="", mode="wb", fileobj=handle, mtime=0) as gz:
                     gz.write(payload)
             else:
                 handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
-        os.link(temporary, path)
+        os.chmod(temporary, 0o666 & ~_umask())
+        if force:
+            os.replace(temporary, path)
+            temporary = None
+        else:
+            os.link(temporary, path)
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)

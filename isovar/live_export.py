@@ -319,6 +319,8 @@ def phasing_error_rates_from_metadata(
             entry["start"],
             entry["ref"],
             entry["alt"],
+            normalize_contig_names=False,
+            convert_ucsc_contig_names=False,
             **kwargs,
         )
         restored[variant] = (entry[ra_key], entry[ar_key])
@@ -683,7 +685,7 @@ class IsovarRunConfig:
         nc_disabled = is_nc_orf_catalog_disabled(self.nc_orf_catalog)
         return {
             "max_protein_sequences_per_variant": limit,
-            "retains_all_protein_sequences": limit == 0,
+            "retains_all_protein_sequences": not limit,
             "distinct_frame_safeguard": True,
             "min_protein_sequence_support_fraction": settings[
                 "min_protein_sequence_support_fraction"
@@ -831,7 +833,7 @@ def _infer_retention_policy_from_results(results: Sequence[Any]) -> dict[str, An
             limit = settings["max_protein_sequences_per_variant"]
             return {
                 "max_protein_sequences_per_variant": limit,
-                "retains_all_protein_sequences": limit == 0,
+                "retains_all_protein_sequences": not limit,
                 "distinct_frame_safeguard": True,
                 "min_protein_sequence_support_fraction": settings.get(
                     "min_protein_sequence_support_fraction"

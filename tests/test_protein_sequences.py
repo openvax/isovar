@@ -506,3 +506,86 @@ def test_transcripts_at_one_locus_are_ordered_by_id_whatever_the_input_order():
         protein.transcripts = transcripts
         result = SimpleNamespace(sorted_protein_sequences=[protein])
         assert [t.id for t in IsovarResult.transcripts_from_protein_sequences(result)] == sorted(ids)
+
+
+def test_protein_sequence_gene_names_filters_empty_and_deduplicates_1072():
+    """#1072: gene_names/gene_name strip empty/whitespace Ensembl gene names and deduplicate."""
+    from types import SimpleNamespace
+    from isovar.protein_sequence import ProteinSequence
+
+    class _Gene:
+        def __init__(self, gid, name):
+            self.id = gid
+            self.name = name
+
+        def __lt__(self, other):
+            return self.id < other.id
+
+    class _Tx:
+        def __init__(self, tid, gene):
+            self.id = tid
+            self.gene = gene
+
+        def __lt__(self, other):
+            return self.id < other.id
+
+    def _protein_for_gene_names(names):
+        txs = [
+            _Tx(f"ENST{i}", _Gene(f"ENSG{i}", name))
+            for i, name in enumerate(names)
+        ]
+        tr = SimpleNamespace(reference_context=SimpleNamespace(transcripts=txs))
+        return ProteinSequence(
+            amino_acids="MAAAA",
+            contains_mutation=True,
+            mutation_start_idx=1,
+            mutation_end_idx=2,
+            ends_with_stop_codon=False,
+            frameshift=False,
+            translations=[tr],
+        )
+
+    p_mixed = _protein_for_gene_names(["", "NUSAP1", "   ", None, "NUSAP1", "OC90"])
+    assert p_mixed.gene_names == ["NUSAP1", "OC90"]
+    assert p_mixed.gene_name == "NUSAP1;OC90"
+
+    assert _protein_for_gene_names(["", "NUSAP1"]).gene_name == "NUSAP1"
+    assert _protein_for_gene_names(["OC90", ""]).gene_name == "OC90"
+    assert _protein_for_gene_names(["", None, "  "]).gene_names == []
+    assert _protein_for_gene_names(["", None, "  "]).gene_name == ""
+
+
+def test_variant_sequences_read_contexts_trims_low_q_and_separates_transcript_groups_1062():
+    """#1062: mode='read_contexts' applies min_flank_base_quality and transcript read groups."""
+    from isovar.allele_read import AlleleRead
+    from isovar.protein_sequence_creator import ProteinSequenceCreator
+
+    r1 = AlleleRead(
+        prefix="TTTAAA",
+        allele="G",
+        suffix="CCCGGG",
+        name="r1",
+        quality_scores=(5, 5, 5, 35, 35, 35, 35, 35, 35, 35, 5, 5, 5),
+        compatible_transcript_ids=frozenset({"T1"}),
+    )
+    r2 = AlleleRead(
+        prefix="AAA",
+        allele="G",
+        suffix="CCC",
+        name="r2",
+        quality_scores=(35, 35, 35, 35, 35, 35, 35),
+        compatible_transcript_ids=frozenset({"T2"}),
+    )
+    creator = ProteinSequenceCreator(
+        protein_sequence_length=3,
+        min_variant_sequence_coverage=1,
+        min_flank_base_quality=20,
+    )
+    seqs = creator.variant_sequences_from_reads(None, [r1, r2], mode="read_contexts")
+    # Low-Q outer flanks ("TTT" and "GGG") were trimmed from r1; T1 and T2 stayed separate groups.
+    assert len(seqs) == 2
+    assert {s.sequence for s in seqs} == {"AAAGCCC"}
+    assert {s.compatible_transcript_ids for s in seqs} == {
+        frozenset({"T1"}),
+        frozenset({"T2"}),
+    }

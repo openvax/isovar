@@ -555,3 +555,35 @@ def test_persistent_pool_with_varcode_genome_fasta_preserves_variant_identity_an
     assert res_ret1 == res_ret2
     assert all(r.variant is v for r, v in zip(res_ret2, variants))
     assert [r.varcode_effects for r in res_ret1] == [r.varcode_effects for r in res_ret2]
+
+
+def test_worker_phase1_batch_strips_cohort_refs_and_parent_reattaches_1062(monkeypatch):
+    """#1062: _worker_run_phase1_batch strips KnownVariants/GermlineContext before IPC pickling and parent shares one instance."""
+    from isovar import main as main_mod
+    from isovar.known_variants import KnownVariants
+
+    kv = KnownVariants(somatic=(), germline=())
+    loader = SimpleNamespace(variant="v", germline="BIG_GERMLINE")
+    prot = SimpleNamespace(known_variants=kv)
+    fake_res = SimpleNamespace(sorted_protein_sequences=[prot], _predicted_effect_loader=loader)
+
+    monkeypatch.setitem(main_mod._WORKER_STATE, "genome", None)
+    for k in (
+        "alignment", "transcript_id_whitelist", "read_collector", "protein_sequence_creator",
+        "filter_thresholds", "filter_flags", "known_variants", "germline_context",
+        "resolved_nc_catalog", "resolved_nc_index", "resolved_sample_id", "resolved_library_ids",
+        "rna_source_name", "library_counts", "retain_rna_assessment", "raise_on_error",
+        "precomputed_coding_transcript_ids", "defer_dna_effects",
+    ):
+        monkeypatch.setitem(main_mod._WORKER_STATE, k, None)
+    monkeypatch.setattr(main_mod, "_run_phase1_for_variants", lambda *a, **kw: [(0, fake_res)])
+
+    out = main_mod._worker_run_phase1_batch([(0, SimpleNamespace(contig="1", start=1, ref="A", alt="G"))])
+    assert out[0][1].sorted_protein_sequences[0].known_variants is None
+    assert out[0][1]._predicted_effect_loader.germline is None
+
+    # Also verify partition_variant_batches scales beyond 6 variants per batch on large cohorts.
+    many = [SimpleNamespace(contig="1", start=100_000 + i * 200_000, ref="A", alt="G") for i in range(1000)]
+    large_batches = partition_variant_batches(many, num_workers=4)
+    assert max(len(b) for b in large_batches) > 6
+    assert max(len(b) for b in large_batches) <= 64

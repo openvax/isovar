@@ -798,3 +798,80 @@ def test_shared_unmapped_tail_rescue_scans_star_once_across_multiple_svs(tmp_pat
         assert res.num_alt_fragments == 2
         assert res.top_protein_sequence is not None
         assert res.top_protein_sequence.amino_acids == EXPECTED_CHIMERIC_AA
+
+
+def test_unmapped_tail_rescue_works_on_crai_indexed_cram_1062(tmp_path):
+    """#1062: Tier 2 unmapped tail rescue works on .crai-indexed CRAM where bam.nocoordinate == 0."""
+    viral_seq = "ACGTACGTTAGCTAGCTAGGCATGCTAGCTAGCATGCATGCTAGCTAGCGATCG"
+    fa = tmp_path / "ref.fa"
+    fa.write_text(">chr1\n" + ("A" * 200) + "\n")
+    pysam.faidx(str(fa))
+    header = pysam.AlignmentHeader.from_dict({"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": 200}]})
+    cram_path = tmp_path / "reads.cram"
+    with pysam.AlignmentFile(str(cram_path), "wc", header=header, reference_filename=str(fa)) as out:
+        mapped = pysam.AlignedSegment(header)
+        mapped.query_name = "m1"
+        mapped.flag = 0
+        mapped.reference_id = 0
+        mapped.reference_start = 10
+        mapped.mapping_quality = 60
+        mapped.cigarstring = "20M"
+        mapped.query_sequence = "A" * 20
+        mapped.query_qualities = pysam.qualitystring_to_array("I" * 20)
+        out.write(mapped)
+
+        unm = pysam.AlignedSegment(header)
+        unm.query_name = "u1"
+        unm.flag = 4
+        unm.reference_id = -1
+        unm.reference_start = -1
+        unm.query_sequence = viral_seq
+        unm.query_qualities = pysam.qualitystring_to_array("I" * len(viral_seq))
+        out.write(unm)
+    pysam.index(str(cram_path))
+
+    target = RescueTarget(target_id="HPV16", kind="viral", sequence=viral_seq)
+    report = rescue_unmapped_tail(cram_path, [target], reference_filename=fa, k=15)
+    assert report.status == "assessed"
+    assert report.unmapped_records_unavailable is False
+    assert len(report.rescued_reads) == 1
+    assert report.rescued_reads[0].target_id == "HPV16"
+
+
+def test_infix_alignment_checks_all_locations_and_both_strands_for_anchor_1062():
+    """#1062: Tied/secondary optimal locations across both strands are evaluated for required_interval anchors."""
+    from isovar.dna import reverse_complement_dna
+    from isovar.unmapped_rescue import _verify_and_pick_target
+
+    # Build a target where the read matches at distance 0 BOTH outside the required
+    # interval (earlier on + strand) and spanning the required interval (later, on - strand).
+    query = "GCTAGCTAGGTTAACCGGAATTCCGGAATTCCGGTT"
+    rc_query = reverse_complement_dna(query)
+    # Place unanchored + match at [0, 36), then spacer, then anchored - match (rc_query) at [56, 92).
+    spacer = "CCCCCCCCCCCCCCCCCCCC"
+    target_seq = query + spacer + rc_query + "TTTTTTTTTT"
+    req_start = len(query) + len(spacer) + 12
+    req_end = req_start + 12
+    target = RescueTarget(
+        target_id="junc",
+        kind="sv_junction",
+        sequence=target_seq,
+        required_interval=(req_start, req_end),
+        min_anchor_bases=8,
+    )
+    verified, reason = _verify_and_pick_target(
+        query,
+        [target],
+        max_error_rate=0.05,
+        min_aligned_bases=25,
+        global_competitors=(),
+        min_competitive_margin=1,
+    )
+    assert reason is None
+    assert verified is not None
+    _target, strand, t_start, t_end, dist, _comp, span_mode = verified
+    assert strand == "-"
+    assert dist == 0
+    assert t_start == len(query) + len(spacer)
+    assert t_end == len(query) + len(spacer) + len(rc_query)
+    assert span_mode == "full_interval"

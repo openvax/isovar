@@ -2122,3 +2122,72 @@ def test_long_read_deletion_avoids_query_base_limit_on_normal_spliced_reads_1068
     assert res.sv_rna_result["budget"]["read_groups"] <= 10
     assert res.sv_rna_result["budget"]["query_bases"] < 25000
     assert res.top_protein_sequence is not None
+
+
+def test_annotated_sv_translations_immediate_junction_stop_and_top_sv_effect_1062(monkeypatch):
+    """#1062: Immediate junction stop does not clamp onto WT residue; top_sv_effect honors dna_annotation_options & literal precomputed effects."""
+    from isovar.dna_annotation import DNAAnnotationOptions
+    from isovar.read_evidence import ReadEvidence
+    from isovar.sv_integration import annotated_sv_translations, run_nomination_junctions, top_sv_effect
+    from isovar.variant_nomination import VariantNomination
+
+    # 1. Immediate junction stop at codon boundary: t_start=0, len(aa)=4 ("MAAA", 12 nt),
+    # departure at nt 12 creates TAA stop -> raw_mut_start == 4 == len(aa) -> contains_mutation=False, no WT clamping.
+    path = {
+        "path_id": "p1",
+        "sequence": "ATGGCTGCTGCTTAA",
+        "translations": [
+            {
+                "amino_acids": "MAAA",
+                "translation_start": 0,
+                "translation_end": 15,
+                "ends_with_stop_codon": True,
+                "departure_relations": ["breakpoint_junction"],
+                "frame_evidence": [{"departure": 12, "departure_relation": "breakpoint_junction"}],
+                "transcript_ids": [],
+            }
+        ],
+    }
+    sv_trs = list(annotated_sv_translations(path, [], "ev1", "v1", None, include_retained_introns=False))
+    assert len(sv_trs) == 1
+    assert sv_trs[0].mutation_start_idx == 4
+    assert sv_trs[0].mutation_end_idx == 4
+    assert sv_trs[0].contains_mutation is False
+
+    # 2. top_sv_effect propagates exceptions when raise_on_error=True instead of swallowing them.
+    class _BrokenSV:
+        def effects(self):
+            raise RuntimeError("boom")
+
+    assert top_sv_effect(_BrokenSV()) is None
+    with pytest.raises(RuntimeError, match="boom"):
+        top_sv_effect(_BrokenSV(), dna_annotation_options=DNAAnnotationOptions(raise_on_error=True))
+
+    # 3. run_nomination_junctions queries precomputed_effects with nomination.variant (literal Variant) on from_literal=True.
+    literal_var = SimpleNamespace(contig="1", start=100, ref="A" * 60, alt="A", is_deletion=True)
+    sv_var = SimpleNamespace(sv_type="DEL", contig="1", start=100, end=159)
+    nomination = VariantNomination(record_id="lit_del", variant=literal_var, local_variant=literal_var, from_literal=True)
+    seen_lookup_variants = []
+
+    class _Precomputed:
+        def effects_for_variant(self, v):
+            seen_lookup_variants.append(v)
+
+            class _EC(list):
+                def top_priority_effect(self):
+                    return self[0]
+
+            return _EC(["PRECOMPUTED_LITERAL_EFFECT"]) if v is literal_var else _EC()
+
+    monkeypatch.setattr(
+        "isovar.sv_integration.iter_nomination_reconstructions",
+        lambda *_a, **_kw: iter([(nomination, sv_var, ReadEvidence(100, "A" * 60, "A", (), (), ()), [], {}, ProteinSequenceCreator())]),
+    )
+    results = run_nomination_junctions(
+        [nomination],
+        alignment_file=None,
+        genome=None,
+        precomputed_effects=_Precomputed(),
+    )
+    assert seen_lookup_variants == [literal_var]
+    assert results[0].predicted_effect == "PRECOMPUTED_LITERAL_EFFECT"

@@ -715,3 +715,78 @@ def test_phase1_exon_pos2_split_codon_stop_and_missense_never_invert_intervals()
                 "observed_aa_interval": (2, 1),
             }
         )
+
+
+def test_reference_completion_handles_n_bases_and_distinct_mutation_intervals_1062():
+    """#1062: N bases in 5'/3' reference produce explicit exclusions (never KeyError); dedup keeps distinct mutation intervals/reads."""
+    exon_start = 9000
+    # 5' reference CDS contains 'NNN' -> returns ambiguous_reference_sequence exclusion.
+    cds_n = "ATGNNNGGGAAATTTTAG"
+    tx_n = _SyntheticTranscript(
+        tx_id="ENST_N_REF",
+        tx_name="NREF-201",
+        gene_id="ENSG_NREF",
+        gene_name="NREF",
+        contig="1",
+        exon_start=exon_start,
+        sequence=cds_n,
+        start_codon_offset=0,
+        stop_codon_offset=15,
+    )
+    v_n = Variant("1", exon_start + 9, "A", "G", ensembl_grch37)
+    tr_n = _build_translation(
+        variant=v_n,
+        transcripts=[tx_n],
+        obs_prefix="GGG",
+        obs_alt="G",
+        obs_suffix="AATTT",
+        ref_prefix="GGG",
+        ref_suffix="AATTTTAG",
+        offset_to_first_codon=0,
+    )
+    rep_n = reference_completion_hypotheses(tr_n)
+    assert rep_n.hypotheses == ()
+    assert len(rep_n.exclusions) == 1
+    assert rep_n.exclusions[0].reason == "ambiguous_reference_sequence"
+
+    # Two cis-phased variants on the same observed cDNA produce identical completed cDNA/AA/observed_cdna_interval
+    # but different mutation_aa_intervals ((2, 3) vs (3, 4)) and must not collapse during dedup.
+    cds_ok = "ATGAAAGGGAAATTTTAG"
+    tx_ok = _SyntheticTranscript(
+        tx_id="ENST_DEDUP_OK",
+        tx_name="DOK-201",
+        gene_id="ENSG_DOK",
+        gene_name="DOK",
+        contig="1",
+        exon_start=exon_start,
+        sequence=cds_ok,
+        start_codon_offset=0,
+        stop_codon_offset=15,
+    )
+    # Cis-phased cDNA has G>A at pos +6 (codon 2 GGG->AGG) and A>G at pos +9 (codon 3 AAA->GAA):
+    # "ATGAAAAGGGAATTTTAG"
+    tr1 = _build_translation(
+        variant=Variant("1", exon_start + 6, "G", "A", ensembl_grch37),
+        transcripts=[tx_ok],
+        obs_prefix="ATGAAA",
+        obs_alt="A",
+        obs_suffix="GGGAATTTTAG",
+        ref_prefix="ATGAAA",
+        ref_suffix="GGAAATTTTAG",
+        offset_to_first_codon=0,
+        contains_start_codon=True,
+    )
+    tr2 = _build_translation(
+        variant=Variant("1", exon_start + 9, "A", "G", ensembl_grch37),
+        transcripts=[tx_ok],
+        obs_prefix="ATGAAAAGG",
+        obs_alt="G",
+        obs_suffix="AATTTTAG",
+        ref_prefix="ATGAAAGGG",
+        ref_suffix="AATTTTAG",
+        offset_to_first_codon=0,
+        contains_start_codon=True,
+    )
+    rep_dedup = reference_completion_hypotheses([tr1, tr2])
+    assert len(rep_dedup.hypotheses) == 2
+    assert {h.mutation_aa_interval for h in rep_dedup.hypotheses} == {(2, 3), (3, 4)}

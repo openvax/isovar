@@ -127,3 +127,47 @@ def open_alignment_file(
     if effective_mode is not None:
         return alignment_file_cls(path_str, effective_mode, **kwargs)
     return alignment_file_cls(path_str, **kwargs)
+
+
+def resolve_worker_alignment_spec(alignment_file: Any) -> Any:
+    """Return a picklable path or ``SampleGroup`` for worker processes, or ``None``."""
+    from .sample_manifest import SampleGroup
+
+    if isinstance(alignment_file, (str, os.PathLike)):
+        return os.fspath(alignment_file)
+    if isinstance(alignment_file, SampleGroup):
+        if all(lib.path is not None for lib in alignment_file.libraries):
+            return alignment_file
+        return None
+    raw_name = getattr(alignment_file, "filename", None)
+    if isinstance(raw_name, bytes):
+        raw_name = raw_name.decode("utf-8", errors="replace")
+    if isinstance(raw_name, str) and raw_name and os.path.isfile(raw_name):
+        return raw_name
+    return None
+
+
+def open_worker_alignment(
+    alignment_spec: Any,
+    *,
+    stack: Any,
+    reference_filename: str | os.PathLike[str] | None = None,
+    threads: int = 1,
+    alignment_file_cls: Any = None,
+) -> Any:
+    """Open a persistent per-worker alignment handle registered on ``stack``."""
+    from .sample_manifest import SampleGroup
+
+    if isinstance(alignment_spec, SampleGroup):
+        open_kwargs: dict[str, Any] = {"decompression_threads": threads}
+        if reference_filename is not None:
+            open_kwargs["reference_filename"] = reference_filename
+        return stack.enter_context(alignment_spec.open_alignments(**open_kwargs))
+    return stack.enter_context(
+        open_alignment_file(
+            alignment_spec,
+            threads=threads,
+            reference_filename=reference_filename,
+            alignment_file_cls=alignment_file_cls,
+        )
+    )

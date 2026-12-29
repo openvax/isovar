@@ -201,7 +201,7 @@ def run(args=None, prog=None):
                 provenance={"input": str(input_path.resolve()), "input_sha256": digest(input_path)},
             )
             output.mkdir(parents=True, exist_ok=options.force)
-            publish_json(output / "isoforms.json", result)
+            publish_json(output / "isoforms.json", result, force=options.force)
             tsv_lines = [
                 "isoform_id\torigin\tgenes\ttranscripts\tlength\tunique_fragments\tcompatible_fragments\testimated_fragments\tpanel_fraction\ttranscript_tpm\tnormalization_scope\n"
             ]
@@ -278,7 +278,7 @@ def run(args=None, prog=None):
             result["input"]["sha256"] = digest(bam_path)
             result["target_selection"] = prepared.target_selection
         output.mkdir(parents=True, exist_ok=options.force)
-        publish_json(output / "isoforms.json", result)
+        publish_json(output / "isoforms.json", result, force=options.force)
         write_isoform_fastas(
             result,
             output / "transcripts.fa",

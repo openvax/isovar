@@ -21,7 +21,7 @@ from .contig_resolution import canonical_reference_name, resolve_declared_refere
 from .file_identity import file_sha256 as digest
 from .read_collector import ReadCollector
 from .rna_library import RnaLibraryIndex, original_library_context
-from .rna_path_geometry import position_runs
+from .rna_path_geometry import position_runs, reverse_path
 from .rna_reconstruction import discover_rna_paths, support_rna_paths
 from .variant_library_counts import VariantLibraryCounts
 from .viral_coding import viral_coding_predictions, viral_coding_references
@@ -40,14 +40,18 @@ def _discover_viruses(groups, regions, collector, max_discovery_reads, max_paths
                                         'selected_segments', 'distinct_observations', 'truncated', 'limitations')}))
         for sequence, positions in paths:
             key = sequence, positions
+            rev_seq, rev_pos = reverse_path(sequence, positions)
+            rev_key = (rev_seq, tuple(rev_pos))
+            if key in candidates or rev_key in candidates:
+                continue
             names = sorted({p[0] for p in positions if p is not None})
-            candidates.setdefault(key, dict(
+            candidates[key] = dict(
                 id="isovar_viral_" + sha256(repr(key).encode()).hexdigest()[:24],
                 sequence=sequence, placements=positions, coding=[], origin="observed_assembly",
                 viral_contigs=sorted(set(names).intersection(regions)),
                 other_contigs=sorted(set(names).difference(regions)),
                 rna_strand="unknown", transcript_completeness="unknown",
-                coding_status="unannotated", orientation="canonical_reference_orientation"))
+                coding_status="unannotated", orientation="canonical_reference_orientation")
     return sorted(candidates.values(), key=lambda row: row["id"]), dict(
         scope="per_viral_contig", template_order="read_group_query_name", max_discovery_reads=max_discovery_reads, max_paths=max_paths,
         peak_discovery_observations=max((r["distinct_observations"] for r in discovery), default=0),
@@ -306,6 +310,8 @@ def rescue_viral_from_unmapped(
 
     if not sample_id or not source:
         raise ValueError("Explicit sample_id and source are required")
+    if isinstance(threads, bool) or not isinstance(threads, int) or threads < 1:
+        raise ValueError(f"threads must be a positive integer, got {threads!r}")
     if library_counts is not None:
         if not isinstance(library_counts, VariantLibraryCounts):
             raise TypeError("library_counts must be a VariantLibraryCounts instance or None")

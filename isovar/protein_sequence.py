@@ -435,16 +435,18 @@ class ProteinSequence(TranslationKey):
     @property
     def gene_names(self):
         """
-        Ensembl genes names which support the reading frame used by
-        Translation objects used in this ProteinSequence.
+        Non-empty Ensembl gene names which support the reading frame used by
+        Translation objects used in this ProteinSequence, deduplicated in order.
 
         Returns list of str
         """
-        return [
-            g.name
-            for g
-            in self.genes
-        ]
+        return list(
+            dict.fromkeys(
+                name
+                for g in self.genes
+                if (name := (g.name or "").strip())
+            )
+        )
 
     @property
     def gene_name(self):

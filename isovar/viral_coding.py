@@ -324,7 +324,23 @@ def project_viral_mature_products(
             ]
             if not matching_aa:
                 continue
-            slice_lo, slice_hi = min(matching_aa), max(matching_aa) + 1
+            slice_lo = min(matching_aa)
+            last_matched = max(matching_aa)
+            if obs_end_last is None:
+                # Preserve frameshift / mutant tails up to the next downstream
+                # reference cleavage boundary (or observed translation end) (#1062).
+                next_ref_aa = next(
+                    (
+                        obs_triplet_to_aa[ref_triplets[i]]
+                        for i in range(prod.end, len(ref_triplets))
+                        if ref_triplets[i] in obs_triplet_to_aa
+                        and obs_triplet_to_aa[ref_triplets[i]] > last_matched
+                    ),
+                    None,
+                )
+                slice_hi = next_ref_aa if next_ref_aa is not None else len(protein)
+            else:
+                slice_hi = last_matched + 1
             prod_aa = protein[slice_lo:slice_hi]
             if (
                 obs_start is not None
@@ -376,17 +392,23 @@ def annotate_viral_coding_architecture(rows: list[dict[str, Any]]) -> list[dict[
     return rows
 
 
-def _reference_path_status(observed, reference_positions, offsets):
-    matches = [(q, offsets[p]) for q, p in enumerate(observed) if p in offsets]
+def _reference_path_status(observed, reference_positions, positions_by_coord):
+    matches = [q for q, p in enumerate(observed) if p in positions_by_coord]
     if not matches:
         return "unplaced"
-    first, low = matches[0]
-    last, high = matches[-1]
-    if low > high or list(observed[first:last + 1]) != reference_positions[low:high + 1]:
-        return "altered"
-    if high < len(reference_positions) - 1 and last < len(observed) - 1:
-        return "altered"
-    return "compatible_at_observed_positions"
+    first, last = matches[0], matches[-1]
+    span = last - first + 1
+    obs_slice = list(observed[first : last + 1])
+    for low in positions_by_coord[observed[first]]:
+        high = low + span - 1
+        if high >= len(reference_positions):
+            continue
+        if obs_slice != reference_positions[low : high + 1]:
+            continue
+        if high < len(reference_positions) - 1 and last < len(observed) - 1:
+            continue
+        return "compatible_at_observed_positions"
+    return "altered"
 
 
 def viral_coding_predictions(sequence_id, sequence, positions, models):
@@ -409,8 +431,17 @@ def viral_coding_predictions(sequence_id, sequence, positions, models):
     reverse_sequence, reverse_positions = reverse_path(sequence, positions)
     views = [("+", sequence, list(positions)),
              ("-", reverse_sequence, list(reverse_positions))]
+    models_by_locus: dict[tuple[str, str], list[Any]] = {}
+    for model in models:
+        models_by_locus.setdefault((model.transcript.contig, model.transcript.strand), []).append(model)
     for orientation, observed_sequence, observed_positions in views:
-        for model in models:
+        observed_loci = {(p[0], p[2]) for p in observed_positions if p is not None}
+        matching_models = [
+            model
+            for locus in observed_loci
+            for model in models_by_locus.get(locus, ())
+        ]
+        for model in matching_models:
             coding_positions = model_coding_positions(model)
             num_codons = len(coding_positions) // 3
             anchorable_codons = num_codons - (1 if model.stop_complete else 0)
@@ -420,7 +451,9 @@ def viral_coding_predictions(sequence_id, sequence, positions, models):
                 if trip not in codon_by_triplet:
                     codon_by_triplet[trip] = k
 
-            offsets = {p: i for i, p in enumerate(coding_positions)}
+            positions_by_coord: dict[tuple[str, int, str], list[int]] = {}
+            for i, p in enumerate(coding_positions):
+                positions_by_coord.setdefault(p, []).append(i)
             for query in range(size - 2):
                 triplet = tuple(observed_positions[query : query + 3])
                 anchor_codon = codon_by_triplet.get(triplet)
@@ -522,7 +555,9 @@ def viral_coding_predictions(sequence_id, sequence, positions, models):
                         reference_coding_offset=offset,
                         coordinates="0-based-oriented-RNA",
                     ),
-                    coding_path=_reference_path_status(obs_coding_positions, coding_positions, offsets),
+                    coding_path=_reference_path_status(
+                        obs_coding_positions, coding_positions, positions_by_coord
+                    ),
                     start_status="observed_source_start"
                     if complete_start
                     else "source_start_altered"

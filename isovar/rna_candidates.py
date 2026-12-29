@@ -847,70 +847,111 @@ class RNACandidateSet:
             raise ValueError(f"Unknown candidate kind {kind!r}; expected one of {CANDIDATE_KINDS}")
         return tuple(c for c in self.candidates if c.kind == kind)
 
+    @classmethod
+    def merge_all(cls, candidate_sets: Sequence[RNACandidateSet]) -> RNACandidateSet:
+        """Combine one or more same-scope candidate sets in a single ``O(N)`` pass (#1062)."""
+        items = list(candidate_sets)
+        if not items:
+            raise ValueError("RNACandidateSet.merge_all requires at least one RNACandidateSet")
+        for item in items:
+            if not isinstance(item, RNACandidateSet):
+                raise TypeError("RNACandidateSet.merge_all expects RNACandidateSet objects")
+        if len(items) == 1:
+            return items[0]
+
+        first = items[0]
+        sample_id = first.sample_id
+        source = first.source
+        reference_name = first.reference_name
+        species = first.species
+        merged_evidence: dict[str, dict[str, Any]] = {}
+        merged_candidates: list[RNACandidate] = []
+        by_id: dict[str, RNACandidate] = {}
+        merged_unresolved: list[dict[str, Any]] = []
+        seen_unresolved: set[str] = set()
+        merged_limitations: list[str] = []
+        merged_sv_path_rows: list[dict[str, Any]] = []
+        merged_transcript_paths: tuple[dict[str, Any], ...] = ()
+        merged_metadata: dict[str, Any] = deepcopy(dict(first.metadata))
+        acc_reference = first.reference_name
+
+        for idx, item in enumerate(items):
+            if item.sample_id != sample_id or item.source != source:
+                raise ValueError(
+                    "Cannot merge RNACandidateSet from different sample_id/source scopes "
+                    f"({sample_id!r}/{source!r} vs {item.sample_id!r}/{item.source!r})"
+                )
+            if reference_name and item.reference_name and reference_name != item.reference_name:
+                raise ValueError(
+                    f"Conflicting reference_name in RNACandidateSet.merge: "
+                    f"{reference_name!r} vs {item.reference_name!r}"
+                )
+            if reference_name is None:
+                reference_name = item.reference_name
+            if species and item.species and species != item.species:
+                raise ValueError(
+                    f"Conflicting species in RNACandidateSet.merge: "
+                    f"{species!r} vs {item.species!r}"
+                )
+            if species is None:
+                species = item.species
+
+            for eid, payload in item.evidence_sets.items():
+                if eid in merged_evidence and merged_evidence[eid] != payload:
+                    raise ValueError(f"Conflicting RNA evidence set {eid!r}")
+                merged_evidence[eid] = deepcopy(payload)
+
+            for candidate in item.candidates:
+                existing = by_id.get(candidate.candidate_id)
+                if existing is not None:
+                    if existing.to_dict() != candidate.to_dict():
+                        raise ValueError(
+                            f"Conflicting RNACandidate with duplicate id {candidate.candidate_id!r}"
+                        )
+                    continue
+                by_id[candidate.candidate_id] = candidate
+                merged_candidates.append(candidate)
+
+            for row in item.unresolved:
+                row_key = canonical_json(row)
+                if row_key not in seen_unresolved:
+                    seen_unresolved.add(row_key)
+                    merged_unresolved.append(row)
+
+            merged_limitations.extend(item.limitations)
+            merged_sv_path_rows.extend(item.sv_path_rows)
+            if item.transcript_paths:
+                merged_transcript_paths = merge_transcript_path_records(
+                    merged_transcript_paths, item.transcript_paths
+                )
+            if idx > 0:
+                merged_metadata = merge_candidate_metadata(
+                    merged_metadata,
+                    item.metadata,
+                    left_reference=acc_reference,
+                    right_reference=item.reference_name,
+                )
+                acc_reference = acc_reference or item.reference_name
+
+        return cls(
+            candidates=tuple(merged_candidates),
+            sample_id=sample_id,
+            source=source,
+            reference_name=reference_name,
+            species=species,
+            evidence_sets=merged_evidence,
+            unresolved=tuple(merged_unresolved),
+            limitations=tuple(merged_limitations),
+            metadata=merged_metadata,
+            sv_path_rows=tuple(merged_sv_path_rows),
+            transcript_paths=merged_transcript_paths,
+        )
+
     def merge(self, other: RNACandidateSet) -> RNACandidateSet:
         """Combine two candidate sets from the same sample/source without dropping provenance."""
         if not isinstance(other, RNACandidateSet):
             raise TypeError("RNACandidateSet.merge expects an RNACandidateSet")
-        if self.sample_id != other.sample_id or self.source != other.source:
-            raise ValueError(
-                "Cannot merge RNACandidateSet from different sample_id/source scopes "
-                f"({self.sample_id!r}/{self.source!r} vs {other.sample_id!r}/{other.source!r})"
-            )
-        if (
-            self.reference_name
-            and other.reference_name
-            and self.reference_name != other.reference_name
-        ):
-            raise ValueError(
-                f"Conflicting reference_name in RNACandidateSet.merge: "
-                f"{self.reference_name!r} vs {other.reference_name!r}"
-            )
-        merged_evidence = deepcopy(self.evidence_sets)
-        for eid, payload in other.evidence_sets.items():
-            if eid in merged_evidence and merged_evidence[eid] != payload:
-                raise ValueError(f"Conflicting RNA evidence set {eid!r}")
-            merged_evidence[eid] = deepcopy(payload)
-
-        merged_candidates = list(self.candidates)
-        by_id = {c.candidate_id: c for c in self.candidates}
-        for candidate in other.candidates:
-            existing = by_id.get(candidate.candidate_id)
-            if existing is not None:
-                if existing.to_dict() != candidate.to_dict():
-                    raise ValueError(
-                        f"Conflicting RNACandidate with duplicate id {candidate.candidate_id!r}"
-                    )
-                continue
-            by_id[candidate.candidate_id] = candidate
-            merged_candidates.append(candidate)
-
-        if self.species and other.species and self.species != other.species:
-            raise ValueError(
-                f"Conflicting species in RNACandidateSet.merge: "
-                f"{self.species!r} vs {other.species!r}"
-            )
-        merged_metadata = merge_candidate_metadata(
-            self.metadata,
-            other.metadata,
-            left_reference=self.reference_name,
-            right_reference=other.reference_name,
-        )
-
-        return RNACandidateSet(
-            candidates=tuple(merged_candidates),
-            sample_id=self.sample_id,
-            source=self.source,
-            reference_name=self.reference_name or other.reference_name,
-            species=self.species or other.species,
-            evidence_sets=merged_evidence,
-            unresolved=self.unresolved + other.unresolved,
-            limitations=self.limitations + other.limitations,
-            metadata=merged_metadata,
-            sv_path_rows=self.sv_path_rows + other.sv_path_rows,
-            transcript_paths=merge_transcript_path_records(
-                self.transcript_paths, other.transcript_paths
-            ),
-        )
+        return RNACandidateSet.merge_all((self, other))
 
     def with_library_counts(self, library_counts: VariantLibraryCounts) -> RNACandidateSet:
         """Return a copy annotated with whole-library RPM/FPM rates on every candidate.
@@ -977,29 +1018,8 @@ class RNACandidateSet:
         evidence_sets = data.get("evidence_sets")
         if not isinstance(evidence_sets, Mapping):
             raise ValueError("RNACandidateSet evidence_sets must be a JSON object")
-        for eid, payload in evidence_sets.items():
-            validate_rna_evidence_set(eid, payload, sample_id, source)
         raw_candidates = validate_json_rows(data.get("candidates"), "RNA candidates")
         candidates = tuple(RNACandidate.from_dict(row) for row in raw_candidates)
-        for candidate in candidates:
-            eid = candidate.rna_support.evidence_set_id
-            if eid is not None:
-                if eid not in evidence_sets:
-                    raise ValueError(
-                        f"RNACandidate {candidate.candidate_id!r} references missing "
-                        f"RNA evidence set {eid!r}"
-                    )
-                ev = evidence_sets[eid]
-                if (
-                    candidate.rna_support.reads is not None
-                    and candidate.rna_support.reads != ev["reads"]
-                ) or (
-                    candidate.rna_support.fragments is not None
-                    and candidate.rna_support.fragments != ev["fragments"]
-                ):
-                    raise ValueError(
-                        f"RNACandidate {candidate.candidate_id!r} support disagrees with evidence set {eid!r}"
-                    )
         unresolved = tuple(
             dict(row) for row in validate_json_rows(data.get("unresolved", []), "Unresolved outcomes")
         )
@@ -1027,7 +1047,7 @@ class RNACandidateSet:
         """Adapt this unified candidate set into an ``orfdata.Proteome``."""
         from .rna_proteome import from_rna_result
 
-        return from_rna_result(self.to_dict(), reference=reference)
+        return from_rna_result(self, reference=reference)
 
 
 def _from_protein_hypotheses(result: Mapping[str, Any]) -> RNACandidateSet:
@@ -1711,7 +1731,7 @@ def _from_fusion(result: Mapping[str, Any]) -> RNACandidateSet:
             )
             candidates.append(
                 RNACandidate(
-                    candidate_id=f"{result['event_id']}:translation:{idx}",
+                    candidate_id=f"{result['event_id']}:{path['path_id']}:translation:{idx}",
                     kind="fusion",
                     amino_acids=aa,
                     nucleotide_sequence=dna,
@@ -2260,13 +2280,19 @@ def _from_isovar_results(
         source=effective_source,
         **export_options,
     )
-    combined = _from_protein_hypotheses(export)
-    for extra in attached_sets:
-        combined = combined.merge(extra)
+    combined = RNACandidateSet.merge_all([_from_protein_hypotheses(export), *attached_sets])
     if attached_library_counts:
         first_counts = attached_library_counts[0]
-        if all(c == first_counts for c in attached_library_counts) and first_counts.sample_id == effective_sample:
-            combined = combined.with_library_counts(first_counts)
+        if any(c != first_counts for c in attached_library_counts[1:]):
+            raise ValueError(
+                "Cannot combine IsovarResult objects with conflicting library_counts"
+            )
+        if first_counts.sample_id != effective_sample:
+            raise ValueError(
+                f"Attached library_counts sample_id {first_counts.sample_id!r} disagrees with "
+                f"effective sample_id {effective_sample!r}"
+            )
+        combined = combined.with_library_counts(first_counts)
     return combined
 
 
@@ -2359,8 +2385,12 @@ def candidates_from_result(
             embedded_counts = result.get("library_counts")
             if isinstance(embedded_counts, Mapping):
                 restored_counts = VariantLibraryCounts.from_dict(embedded_counts)
-                if restored_counts.sample_id == candidate_set.sample_id:
-                    candidate_set = candidate_set.with_library_counts(restored_counts)
+                if restored_counts.sample_id != candidate_set.sample_id:
+                    raise ValueError(
+                        f"Embedded library_counts sample_id {restored_counts.sample_id!r} "
+                        f"disagrees with result sample_id {candidate_set.sample_id!r}"
+                    )
+                candidate_set = candidate_set.with_library_counts(restored_counts)
         if sample_id is not None and candidate_set.sample_id != sample_id:
             raise ValueError("Supplied sample_id disagrees with the RNA result")
         if source is not None and candidate_set.source != source:
@@ -2381,11 +2411,11 @@ def candidates_from_result(
         if all(isinstance(item, IsovarResult) for item in items):
             cset = _from_isovar_results(items, sample_id=sample_id, source=source, **export_options)
             return cset.with_library_counts(library_counts) if library_counts is not None else cset
-        combined: RNACandidateSet | None = None
-        for item in items:
-            adapted = candidates_from_result(item, sample_id=sample_id, source=source)
-            combined = adapted if combined is None else combined.merge(adapted)
-        assert combined is not None
+        adapted_sets = [
+            candidates_from_result(item, sample_id=sample_id, source=source)
+            for item in items
+        ]
+        combined = RNACandidateSet.merge_all(adapted_sets)
         return combined.with_library_counts(library_counts) if library_counts is not None else combined
 
     raise TypeError(f"Unsupported Isovar result type: {type(result).__name__}")
@@ -2484,7 +2514,7 @@ def reconstruct_candidates(
 
         for fusion, references, reads in fusion_inputs:
             fus_res = reconstruct_fusion(fusion, references, reads)
-            sets.append(candidates_from_result(fus_res))
+            sets.append(candidates_from_result(fus_res, sample_id=sample_id, source=source))
 
     if viral_genome_fasta is not None:
         if alignment_file is None:
@@ -2531,9 +2561,7 @@ def reconstruct_candidates(
         empty = RNACandidateSet(candidates=(), sample_id=sample_id, source=source)
         return empty.with_library_counts(library_counts) if library_counts is not None else empty
 
-    combined = sets[0]
-    for extra in sets[1:]:
-        combined = combined.merge(extra)
+    combined = RNACandidateSet.merge_all(sets)
     return combined.with_library_counts(library_counts) if library_counts is not None else combined
 
 
