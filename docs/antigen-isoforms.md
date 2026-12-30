@@ -197,17 +197,21 @@ strictly separate from mass-spectrometry `protein_abundance` (where missing
 [cross-library abundance and translation handoff](library-responsibilities.md#cross-library-abundance-and-translation-handoff)
 for the complete six-stage vocabulary.
 
-## Long-read consensus and quantification
+## Consensus tiling and long-read quantification
 
-For noisy long reads (ONT cDNA / direct-RNA or PacBio Iso-Seq / Kinnex), pass
-`--error-tolerant` (`error_tolerant=True` in `reconstruct_antigen_isoforms`) to
-cluster reads by splice-junction chain, separate well-supported phased alleles
+For noisy RNA reads of any length (short reads, 5′-truncated ONT direct-RNA,
+3′-truncated ONT cDNA, or PacBio Iso-Seq / Kinnex), pass `--error-tolerant`
+(`error_tolerant=True` in `reconstruct_antigen_isoforms`) to tile
+splice-compatible overlapping observations into maximal splice chains (never
+bridging uncovered zero-depth gaps and keeping `whole_path_segments` distinct
+from tiled coverage), separate well-supported phased alleles
 (`--min-allele-support`, `--min-allele-fraction`) from single-read sequencing
-errors, polish each haplotype strictly over observed coordinates (never filling
-uncovered gaps from the reference), and assign noisy reads up to
-`--max-error-rate` (default `0.05`) to the lowest-edit splice-compatible
-candidate(s) while preserving ties across competing paralogs and shared exons.
-Exact and error-tolerant compatible fragment counts remain reported separately.
+errors while keeping unlinked segregating sites unphased, follow explicit SAM
+`CIGAR N` vs `D` evidence, polish strictly over observed coordinates, and
+assign reads up to `--max-error-rate` (default `0.05`) to the lowest-edit
+splice-compatible candidate(s) while preserving ties across competing paralogs
+and shared exons. Exact and error-tolerant compatible fragment counts remain
+reported separately.
 
 ```sh
 isovar isoforms reconstruct \

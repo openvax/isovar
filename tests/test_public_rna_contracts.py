@@ -148,7 +148,7 @@ def test_package_consumers_use_public_cross_module_contracts():
 
 def test_shared_engine_does_not_depend_on_antigen_adapters():
     package = Path(__file__).parents[1] / "isovar"
-    for name in ("rna_path_geometry", "rna_observation", "rna_path_assembly", "rna_reconstruction"):
+    for name in ("rna_path_geometry", "rna_observation", "rna_path_assembly", "rna_consensus", "rna_reconstruction"):
         for node in ast.walk(ast.parse((package / (name + ".py")).read_text())):
             if isinstance(node, ast.ImportFrom) and node.level:
                 assert not (node.module or "").startswith(("sv_", "viral_", "antigen_")), (name, ast.unparse(node))

@@ -73,14 +73,16 @@ and structural-variant stages before reaching for multi-process parallelism:
    tables, and shared fragments where every segment has a single unique
    placement skip pairwise conflict checks while conflicting placements
    continue through `compatible_phasing_alignments()`.
-7. **Columnar RNA consensus and O(#exons) path matching**:
-   `long_read_isoforms` preserves cached `PathPositions` runs throughout
-   discovery and support, projects exon runs onto a `ClusterBackbone` in
-   O(log #exons), accumulates per-fragment allele votes and base qualities in
-   chunked `(L, 5)` NumPy `bincount` passes (`ColumnarVotes`), indexes
-   containment filtering by all touched `(contig, strand)` keys
-   (`prune_contained_paths`), and matches noisy observations against
-   `CandidateMatchIndex` in O(#exons) with early intron-set rejection.
+7. **Unified columnar RNA tiling, consensus, and O(#exons) path matching**:
+   `rna_consensus` preserves cached `PathPositions` runs throughout discovery
+   and support, tiles splice-compatible partial and full-length components
+   through a transitively reduced DAG (`tile_splice_components`), projects exon
+   runs onto a `ClusterBackbone` in O(log #exons), accumulates per-fragment
+   allele votes and base qualities in chunked `(L, 5)` NumPy `bincount` passes
+   (`ColumnarVotes`), indexes containment filtering by all touched
+   `(contig, strand)` keys (`prune_contained_paths`), and matches noisy
+   observations against `CandidateMatchIndex` in O(#exons) with early
+   intron-set rejection.
 
 ## Reproducible stage benchmarks (`isovar 1.111.0`)
 
