@@ -242,6 +242,23 @@ class SVBudgetExceeded(Exception):
     """Stop this event without promoting an incomplete reconstruction."""
 
 
+def _copy_acquisition_audit(audit: dict) -> dict:
+    """Return an independent deep copy of a ``collect_sv_records`` audit dict (#1107)."""
+    copied = {}
+    for key, value in audit.items():
+        if key in ("searched_regions", "breakpoint_windows"):
+            copied[key] = [list(item) for item in value]
+        elif key in ("region_queries", "hop_queries"):
+            copied[key] = [dict(row) for row in value]
+        elif isinstance(value, list):
+            copied[key] = list(value)
+        elif isinstance(value, dict):
+            copied[key] = deepcopy(value)
+        else:
+            copied[key] = value
+    return copied
+
+
 @dataclass(slots=True)
 class CompletedSearch:
     """One event's bounded record selection, its audit and optional intron extension."""
@@ -565,7 +582,7 @@ def collect_sv_records(bam, regions, references, max_records=SV_MAX_RECORDS, max
         previous = budget.completed_search
         if plan_links is None and previous is not None and previous.bam is bam and previous.plan == plan:
             budget.check()
-            return list(previous.records.values()), deepcopy(previous.audit)
+            return list(previous.records.values()), _copy_acquisition_audit(previous.audit)
         budget.completed_search = None
     records, hops, region_queries, requested, limitations = RecordDeduplicator(), [], [], set(), set()
     covered = defaultdict(list)
@@ -827,6 +844,6 @@ def collect_sv_records(bam, regions, references, max_records=SV_MAX_RECORDS, max
     if budget is not None and plan_links is None:
         record_objs = {id(read) for read in selected_list}
         budget.completed_search = CompletedSearch(
-            bam, plan, selected, deepcopy(audit), record_objs=record_objs,
+            bam, plan, selected, _copy_acquisition_audit(audit), record_objs=record_objs,
         )
     return selected_list, audit

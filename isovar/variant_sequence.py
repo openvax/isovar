@@ -67,6 +67,162 @@ def build_read_pool_layout_masks(pool):
     return tuple((lmask, p_len, rb) for (p_len, rb), lmask in by_layout.items())
 
 
+def build_read_pool_delta_masks(pool):
+    """Index ``pool`` blocks by locus-relative delta for O(1) span queries (#1107).
+
+    Every aligned block ``(q0, q1, g0, g1)`` on a read with prefix length
+    ``p_len`` maps to invariant ``abs_delta = g0 - q0 + p_len`` and
+    variant-relative span ``[q0 - p_len, q1 - p_len)``. When all spans sharing
+    ``abs_delta`` intersect a common point (the standard single-exon case), the
+    union over any subset bitmask is ``[min_lo, max_hi)``, resolved by stopping
+    at the first matching bit in sorted endpoint tables.
+    """
+    by_delta = {}
+    for idx, read in enumerate(pool):
+        if read is None:
+            continue
+        bit = 1 << idx
+        p_len = len(read.prefix)
+        previous_end = None
+        for q0, q1, g0, _ in read.reference_blocks:
+            if previous_end is not None and previous_end < q0:
+                ins_lo = previous_end - p_len
+                ins_hi = q0 - p_len
+                by_delta.setdefault(None, []).append((bit, ins_lo, ins_hi))
+            block_start = q0 if (previous_end is None or previous_end <= q0) else previous_end
+            if block_start < q1:
+                abs_delta = g0 - q0 + p_len
+                by_delta.setdefault(abs_delta, []).append(
+                    (bit, block_start - p_len, q1 - p_len)
+                )
+            previous_end = q1
+
+    entries = []
+    for abs_delta, items in by_delta.items():
+        union_mask = 0
+        max_lo = items[0][1]
+        min_hi = items[0][2]
+        for bit, rl, rh in items:
+            union_mask |= bit
+            if rl > max_lo:
+                max_lo = rl
+            if rh < min_hi:
+                min_hi = rh
+        if max_lo <= min_hi:
+            lo_masks = {}
+            hi_masks = {}
+            for bit, rl, rh in items:
+                lo_masks[rl] = lo_masks.get(rl, 0) | bit
+                hi_masks[rh] = hi_masks.get(rh, 0) | bit
+            by_lo = tuple(sorted(lo_masks.items()))
+            by_hi = tuple(sorted(hi_masks.items(), reverse=True))
+            entries.append((abs_delta, union_mask, True, by_lo, by_hi))
+        else:
+            span_masks = {}
+            for bit, rl, rh in items:
+                key = (rl, rh)
+                span_masks[key] = span_masks.get(key, 0) | bit
+            grouped = tuple((bm, rl, rh) for (rl, rh), bm in span_masks.items())
+            entries.append((abs_delta, union_mask, False, grouped, ()))
+    return tuple(entries)
+
+
+@dataclass(frozen=True, slots=True)
+class ReadPoolIdentitySummary:
+    """Bitmask summary of segment and fragment identities across a locus read pool (#1107).
+
+    Enables O(1) bitwise ``(num_supporting_reads, num_supporting_fragments)``
+    computation for any subset mask without unpacking dense ``ReadSupportMask``
+    collections back into individual ``AlleleRead`` objects.
+    """
+
+    seg_weight_masks: tuple[tuple[int, int], ...]
+    shared_seg_masks: tuple[int, ...]
+    shared_seg_union: int
+    frag_weight_masks: tuple[tuple[int, int], ...]
+    shared_frag_masks: tuple[int, ...]
+    shared_frag_union: int
+    has_legacy: bool
+
+    def counts_for_mask(self, mask: int) -> tuple[int, int]:
+        """Return exact ``(num_reads, num_fragments)`` for bitmask ``mask``."""
+        if not mask:
+            return 0, 0
+        num_reads = 0
+        for weight, wmask in self.seg_weight_masks:
+            count = (mask & wmask).bit_count()
+            if count:
+                num_reads += weight * count
+        if mask & self.shared_seg_union:
+            for sm in self.shared_seg_masks:
+                c = (mask & sm).bit_count()
+                if c > 1:
+                    num_reads -= c - 1
+
+        num_frags = 0
+        for weight, wmask in self.frag_weight_masks:
+            count = (mask & wmask).bit_count()
+            if count:
+                num_frags += weight * count
+        if mask & self.shared_frag_union:
+            for fm in self.shared_frag_masks:
+                c = (mask & fm).bit_count()
+                if c > 1:
+                    num_frags -= c - 1
+        return num_reads, num_frags
+
+
+def build_read_pool_identity_summary(pool) -> ReadPoolIdentitySummary:
+    """Precompute segment/fragment bitmask identity tables once per locus pool (#1107)."""
+    seg_to_mask: dict[object, int] = {}
+    frag_to_mask: dict[object, int] = {}
+    seg_weight_to_mask: dict[int, int] = {}
+    frag_weight_to_mask: dict[int, int] = {}
+    has_legacy = False
+    for idx, read in enumerate(pool):
+        if read is None:
+            continue
+        try:
+            alignments = read.source_alignments
+        except AttributeError:
+            alignments = ()
+        if not alignments:
+            has_legacy = True
+            break
+        bit = 1 << idx
+        seg_keys = {key for key, _ in alignments}
+        frag_keys = {key[:2] for key in seg_keys}
+        sw = len(seg_keys)
+        seg_weight_to_mask[sw] = seg_weight_to_mask.get(sw, 0) | bit
+        fw = len(frag_keys)
+        frag_weight_to_mask[fw] = frag_weight_to_mask.get(fw, 0) | bit
+        for sk in seg_keys:
+            seg_to_mask[sk] = seg_to_mask.get(sk, 0) | bit
+        for fk in frag_keys:
+            frag_to_mask[fk] = frag_to_mask.get(fk, 0) | bit
+
+    if has_legacy:
+        return ReadPoolIdentitySummary((), (), 0, (), (), 0, True)
+
+    shared_seg_masks = tuple(m for m in seg_to_mask.values() if m.bit_count() > 1)
+    shared_seg_union = 0
+    for m in shared_seg_masks:
+        shared_seg_union |= m
+    shared_frag_masks = tuple(m for m in frag_to_mask.values() if m.bit_count() > 1)
+    shared_frag_union = 0
+    for m in shared_frag_masks:
+        shared_frag_union |= m
+    return ReadPoolIdentitySummary(
+        seg_weight_masks=tuple(sorted(seg_weight_to_mask.items())),
+        shared_seg_masks=shared_seg_masks,
+        shared_seg_union=shared_seg_union,
+        frag_weight_masks=tuple(sorted(frag_weight_to_mask.items())),
+        shared_frag_masks=shared_frag_masks,
+        shared_frag_union=shared_frag_union,
+        has_legacy=False,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class ReadSupportMask:
     """Exact support using one bit per read in a shared, locus-local pool.
@@ -81,11 +237,17 @@ class ReadSupportMask:
         Precomputed ``(bitmask, len(read.prefix), read.reference_blocks)``
         entries for ``pool`` so ``aligned_positions`` avoids unpacking dense
         bitmasks per sequence (#1100).
+    identity_summary : ReadPoolIdentitySummary or None, optional
+        Precomputed segment/fragment bitmask tables for O(1) support counts (#1107).
     """
 
     pool: tuple
     mask: int
     layout_masks: tuple = field(default=(), repr=False, compare=False)
+    identity_summary: ReadPoolIdentitySummary | None = field(
+        default=None, repr=False, compare=False
+    )
+    delta_masks: tuple = field(default=(), repr=False, compare=False)
 
     def __len__(self):
         return self.mask.bit_count()
@@ -117,6 +279,7 @@ class VariantSequence(ValueObject):
         # private slots are derived from reads, not part of value identity
         "_coverage_cache",
         "_consensus_cache",
+        "_aligned_spans_cache",
         "_aligned_positions_cache",
         "_aligned_position_counts_cache",
         "_prefix_mapping_cache",
@@ -142,6 +305,7 @@ class VariantSequence(ValueObject):
         self.compatible_transcript_ids = compatible_ids
         self._coverage_cache = None
         self._consensus_cache = None
+        self._aligned_spans_cache = None
         self._aligned_positions_cache = None
         self._aligned_position_counts_cache = None
         self._prefix_mapping_cache = None
@@ -171,6 +335,7 @@ class VariantSequence(ValueObject):
         instance._source_alignments_cache = source_alignments
         instance._coverage_cache = coverage_cache
         instance._consensus_cache = None
+        instance._aligned_spans_cache = None
         instance._aligned_positions_cache = None
         instance._aligned_position_counts_cache = None
         instance._prefix_mapping_cache = None
@@ -227,7 +392,8 @@ class VariantSequence(ValueObject):
         return {
             slot: getattr(self, slot)
             for slot in slots
-            if slot not in ("_hash_cache", "_consensus_cache") and hasattr(self, slot)
+            if slot not in ("_hash_cache", "_consensus_cache", "_aligned_spans_cache", "_prefix_mapping_cache")
+            and hasattr(self, slot)
         }
 
     def __setstate__(self, state):
@@ -463,6 +629,191 @@ class VariantSequence(ValueObject):
         self._coverage_cache = coverage_array
         return coverage_array
 
+    def _collect_spans_by_delta(self):
+        """Deduplicate supporting read layouts into ``dict[int | None, list[int]]`` spans."""
+        seq_len = len(self)
+        prefix_len = len(self.prefix)
+        support = self._read_support
+        if isinstance(support, ReadSupportMask) and support.delta_masks:
+            mask = support.mask
+            spans_by_delta = {}
+            for abs_delta, union_mask, is_contiguous, part_a, part_b in support.delta_masks:
+                if not (mask & union_mask):
+                    continue
+                delta = None if abs_delta is None else abs_delta - prefix_len
+                if is_contiguous:
+                    min_lo = 0
+                    for rl, bm in part_a:
+                        if mask & bm:
+                            min_lo = rl
+                            break
+                    max_hi = 0
+                    for rh, bm in part_b:
+                        if mask & bm:
+                            max_hi = rh
+                            break
+                    lo = prefix_len + min_lo
+                    if lo < 0:
+                        lo = 0
+                    hi = prefix_len + max_hi
+                    if hi > seq_len:
+                        hi = seq_len
+                    if lo < hi:
+                        spans_by_delta[delta] = [lo, hi]
+                else:
+                    flat = None
+                    for bm, rl, rh in part_a:
+                        if not (mask & bm):
+                            continue
+                        lo = prefix_len + rl
+                        if lo < 0:
+                            lo = 0
+                        hi = prefix_len + rh
+                        if hi > seq_len:
+                            hi = seq_len
+                        if lo < hi:
+                            if flat is None:
+                                flat = [lo, hi]
+                            elif len(flat) == 2 and lo <= flat[1] and hi >= flat[0]:
+                                if lo < flat[0]:
+                                    flat[0] = lo
+                                if hi > flat[1]:
+                                    flat[1] = hi
+                            else:
+                                flat.append(lo)
+                                flat.append(hi)
+                    if flat is not None:
+                        spans_by_delta[delta] = flat
+            return spans_by_delta
+        if isinstance(support, ReadSupportMask) and support.layout_masks:
+            mask = support.mask
+            unique_layouts = [
+                (p_len, rb)
+                for lmask, p_len, rb in support.layout_masks
+                if mask & lmask
+            ]
+        else:
+            seen_ids = set()
+            unique_layouts = set()
+            for read in support:
+                rb = read.reference_blocks
+                p_len = len(read.prefix)
+                id_key = (p_len, id(rb))
+                if id_key not in seen_ids:
+                    seen_ids.add(id_key)
+                    unique_layouts.add((p_len, rb))
+
+        if len(unique_layouts) == 1:
+            read_prefix_len, ref_blocks = next(iter(unique_layouts))
+            if not ref_blocks:
+                return {}
+            if len(ref_blocks) == 1:
+                shift = prefix_len - read_prefix_len
+                (q0, q1, g0, _), = ref_blocks
+                blk_lo = q0 + shift
+                if blk_lo < 0:
+                    blk_lo = 0
+                blk_hi = q1 + shift
+                if blk_hi > seq_len:
+                    blk_hi = seq_len
+                if blk_lo < blk_hi:
+                    return {g0 - q0 - shift: [blk_lo, blk_hi]}
+                return {}
+
+        spans_by_delta = {}
+        for read_prefix_len, ref_blocks in unique_layouts:
+            shift = prefix_len - read_prefix_len
+            previous_end = None
+            for q0, q1, g0, _ in ref_blocks:
+                # Query bases between blocks are insertions, not unobserved.
+                if previous_end is not None and previous_end < q0:
+                    ins_lo = previous_end + shift
+                    if ins_lo < 0:
+                        ins_lo = 0
+                    ins_hi = q0 + shift
+                    if ins_hi > seq_len:
+                        ins_hi = seq_len
+                    if ins_lo < ins_hi:
+                        existing = spans_by_delta.get(None)
+                        if existing is None:
+                            spans_by_delta[None] = [ins_lo, ins_hi]
+                        elif len(existing) == 2 and ins_lo <= existing[1] and ins_hi >= existing[0]:
+                            if ins_lo < existing[0]:
+                                existing[0] = ins_lo
+                            if ins_hi > existing[1]:
+                                existing[1] = ins_hi
+                        else:
+                            existing.append(ins_lo)
+                            existing.append(ins_hi)
+                if q0 + shift >= seq_len:
+                    break
+                if q1 + shift <= 0:
+                    previous_end = q1
+                    continue
+                block_start = q0 if (previous_end is None or previous_end <= q0) else previous_end
+                blk_lo = block_start + shift
+                if blk_lo < 0:
+                    blk_lo = 0
+                blk_hi = q1 + shift
+                if blk_hi > seq_len:
+                    blk_hi = seq_len
+                if blk_lo < blk_hi:
+                    delta = g0 - q0 - shift
+                    existing = spans_by_delta.get(delta)
+                    if existing is None:
+                        spans_by_delta[delta] = [blk_lo, blk_hi]
+                    elif len(existing) == 2 and blk_lo <= existing[1] and blk_hi >= existing[0]:
+                        if blk_lo < existing[0]:
+                            existing[0] = blk_lo
+                        if blk_hi > existing[1]:
+                            existing[1] = blk_hi
+                    else:
+                        existing.append(blk_lo)
+                        existing.append(blk_hi)
+                previous_end = q1
+        return spans_by_delta
+
+    def aligned_position_spans(self):
+        """Return compact disjoint ``(spans, has_disputes)`` without expanding per-base tuples (#1107).
+
+        Returns
+        -------
+        tuple[tuple[tuple[int, int, int | None], ...] | None, bool]
+            When no supporting reads disagree on any offset, returns
+            ``(sorted_disjoint_spans, False)`` where each span ``(lo, hi, delta)``
+            maps offset ``o in [lo, hi)`` to ``o + delta`` (or ``None`` for an
+            insertion span) and gaps between spans are unobserved. When two
+            distinct deltas overlap at any offset, returns ``(None, True)``.
+        """
+        cached = getattr(self, "_aligned_spans_cache", None)
+        if cached is not None:
+            return cached
+        spans_by_delta = self._collect_spans_by_delta()
+        n_deltas = len(spans_by_delta)
+        if n_deltas == 0:
+            result = ((), False)
+        elif n_deltas == 1:
+            (delta, flat_spans), = spans_by_delta.items()
+            result = (
+                tuple((lo, hi, delta) for lo, hi in _iter_merged_spans(flat_spans)),
+                False,
+            )
+        else:
+            all_spans = [
+                (lo, hi, delta)
+                for delta, flat_spans in spans_by_delta.items()
+                for lo, hi in _iter_merged_spans(flat_spans)
+            ]
+            all_spans.sort()
+            has_disputes = False
+            for idx in range(1, len(all_spans)):
+                if all_spans[idx][0] < all_spans[idx - 1][1]:
+                    has_disputes = True
+                    break
+            result = (None, True) if has_disputes else (tuple(all_spans), False)
+        self._aligned_spans_cache = result
+        return result
+
     def aligned_positions(self):
         """
         Genomic placements that reads observe at each offset of this sequence.
@@ -480,117 +831,41 @@ class VariantSequence(ValueObject):
         # getattr: sequences pickled before this slot existed lack it.
         if getattr(self, "_aligned_positions_cache", None) is None:
             seq_len = len(self)
-            prefix_len = len(self.prefix)
-            # Deduplicate identical (read prefix length, reference_blocks) via
-            # fast pointer-identity filtering first (shared cached tuples on
-            # deep loci avoid repeatedly hashing 40+ CIGAR blocks), then
-            # collapse all blocks sharing the same genomic-to-sequence offset
-            # delta ``g0 - q0 - shift`` into merged spans before filling offsets.
-            support = self._read_support
-            if isinstance(support, ReadSupportMask) and support.layout_masks:
-                mask = support.mask
-                unique_layouts = [
-                    (p_len, rb)
-                    for lmask, p_len, rb in support.layout_masks
-                    if mask & lmask
-                ]
-            else:
-                seen_ids = set()
-                unique_layouts = set()
-                for read in support:
-                    rb = read.reference_blocks
-                    p_len = len(read.prefix)
-                    id_key = (p_len, id(rb))
-                    if id_key not in seen_ids:
-                        seen_ids.add(id_key)
-                        unique_layouts.add((p_len, rb))
-            if len(unique_layouts) == 1:
-                read_prefix_len, ref_blocks = next(iter(unique_layouts))
-                if not ref_blocks:
+            spans, has_disputes = self.aligned_position_spans()
+            if not has_disputes:
+                if not spans:
                     self._aligned_positions_cache = ((),) * seq_len
                     return self._aligned_positions_cache
-                if len(ref_blocks) == 1:
-                    shift = prefix_len - read_prefix_len
-                    (q0, q1, g0, _), = ref_blocks
-                    blk_lo = q0 + shift
-                    if blk_lo < 0:
-                        blk_lo = 0
-                    blk_hi = q1 + shift
-                    if blk_hi > seq_len:
-                        blk_hi = seq_len
-                    if blk_lo < blk_hi:
-                        delta = g0 - q0 - shift
-                        self._aligned_positions_cache = (
-                            ((),) * blk_lo
-                            + tuple(zip(range(blk_lo + delta, blk_hi + delta)))
-                            + ((),) * (seq_len - blk_hi)
-                        )
-                    else:
-                        self._aligned_positions_cache = ((),) * seq_len
-                    return self._aligned_positions_cache
-            spans_by_delta = {}
-            for read_prefix_len, ref_blocks in unique_layouts:
-                shift = prefix_len - read_prefix_len
-                previous_end = None
-                for q0, q1, g0, _ in ref_blocks:
-                    # Query bases between blocks are insertions, not unobserved.
-                    if previous_end is not None and previous_end < q0:
-                        ins_lo = previous_end + shift
-                        if ins_lo < 0:
-                            ins_lo = 0
-                        ins_hi = q0 + shift
-                        if ins_hi > seq_len:
-                            ins_hi = seq_len
-                        if ins_lo < ins_hi:
-                            existing = spans_by_delta.get(None)
-                            if existing is None:
-                                spans_by_delta[None] = [ins_lo, ins_hi]
-                            elif len(existing) == 2 and ins_lo <= existing[1] and ins_hi >= existing[0]:
-                                if ins_lo < existing[0]:
-                                    existing[0] = ins_lo
-                                if ins_hi > existing[1]:
-                                    existing[1] = ins_hi
-                            else:
-                                existing.append(ins_lo)
-                                existing.append(ins_hi)
-                    if q0 + shift >= seq_len:
-                        break
-                    if q1 + shift <= 0:
-                        previous_end = q1
-                        continue
-                    block_start = q0 if (previous_end is None or previous_end <= q0) else previous_end
-                    blk_lo = block_start + shift
-                    if blk_lo < 0:
-                        blk_lo = 0
-                    blk_hi = q1 + shift
-                    if blk_hi > seq_len:
-                        blk_hi = seq_len
-                    if blk_lo < blk_hi:
-                        delta = g0 - q0 - shift
-                        existing = spans_by_delta.get(delta)
-                        if existing is None:
-                            spans_by_delta[delta] = [blk_lo, blk_hi]
-                        elif len(existing) == 2 and blk_lo <= existing[1] and blk_hi >= existing[0]:
-                            if blk_lo < existing[0]:
-                                existing[0] = blk_lo
-                            if blk_hi > existing[1]:
-                                existing[1] = blk_hi
-                        else:
-                            existing.append(blk_lo)
-                            existing.append(blk_hi)
-                    previous_end = q1
-
-            if len(spans_by_delta) == 1:
-                delta, flat_spans = next(iter(spans_by_delta.items()))
-                if delta is not None and len(flat_spans) == 2:
-                    lo, hi = flat_spans
+                if len(spans) == 1:
+                    lo, hi, delta = spans[0]
+                    mid = (
+                        ((None,),) * (hi - lo)
+                        if delta is None
+                        else tuple(zip(range(lo + delta, hi + delta)))
+                    )
                     self._aligned_positions_cache = (
-                        ((),) * lo
-                        + tuple(zip(range(lo + delta, hi + delta)))
-                        + ((),) * (seq_len - hi)
+                        ((),) * lo + mid + ((),) * (seq_len - hi)
                     )
                     return self._aligned_positions_cache
+                parts = []
+                cursor = 0
+                for lo, hi, delta in spans:
+                    if lo > cursor:
+                        parts.append(((),) * (lo - cursor))
+                    if delta is None:
+                        parts.append(((None,),) * (hi - lo))
+                    else:
+                        parts.append(tuple(zip(range(lo + delta, hi + delta))))
+                    cursor = hi
+                if cursor < seq_len:
+                    parts.append(((),) * (seq_len - cursor))
+                out = []
+                for chunk in parts:
+                    out.extend(chunk)
+                self._aligned_positions_cache = tuple(out)
+                return self._aligned_positions_cache
 
+            spans_by_delta = self._collect_spans_by_delta()
             first = [_EMPTY_PLACEMENT] * seq_len
             multi = None
             for delta, flat_spans in spans_by_delta.items():
@@ -764,6 +1039,11 @@ class VariantSequence(ValueObject):
         if upstream_start >= upstream_end:
             self._consensus_cache = (policy, self)
             return self
+        if type(self).aligned_positions is VariantSequence.aligned_positions:
+            _, has_disputes = self.aligned_position_spans()
+            if not has_disputes:
+                self._consensus_cache = (policy, self)
+                return self
         placements = self.aligned_positions()
 
         disputed = [

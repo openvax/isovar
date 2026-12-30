@@ -14,6 +14,7 @@ from dataclasses import dataclass, replace
 from functools import cached_property
 from types import MappingProxyType
 from typing import Any, Literal, NamedTuple
+from weakref import WeakKeyDictionary
 
 from .fusion import FusionReference
 from .genetic_code import standard_genetic_code
@@ -24,6 +25,10 @@ FocalCoverage = Literal[
     "not_assessed", "covered", "partially_covered", "upstream_of_frame_anchor",
     "after_stop", "beyond_observed_translation",
 ]
+
+_JUNCTIONS_BY_REFERENCE: WeakKeyDictionary[
+    FusionReference, frozenset[tuple[Position, Position]]
+] = WeakKeyDictionary()
 
 
 class ExactAnchor(NamedTuple):
@@ -105,13 +110,17 @@ class TranscriptPathModel:
     def junctions(self) -> set[tuple[Position, Position]]:
         """Return annotated exon joins in both path orientations."""
         ref = self.reference
-        contig, exons = ref.contig, ref.exons
-        pairs: set[tuple[Position, Position]] = set()
-        for (_, end), (start, _) in zip(exons, exons[1:]):
-            if start > end:
-                pairs.add(((contig, end - 1, "+"), (contig, start, "+")))
-                pairs.add(((contig, start, "-"), (contig, end - 1, "-")))
-        return pairs
+        cached = _JUNCTIONS_BY_REFERENCE.get(ref)
+        if cached is None:
+            contig, exons = ref.contig, ref.exons
+            pairs = []
+            for (_, end), (start, _) in zip(exons, exons[1:]):
+                if start > end:
+                    pairs.append(((contig, end - 1, "+"), (contig, start, "+")))
+                    pairs.append(((contig, start, "-"), (contig, end - 1, "-")))
+            cached = frozenset(pairs)
+            _JUNCTIONS_BY_REFERENCE[ref] = cached
+        return set(cached)
 
 
 def exact_anchor_runs(
