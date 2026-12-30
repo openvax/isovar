@@ -2,17 +2,40 @@
 
 from dataclasses import asdict
 
-from orfdata import predict_initiation_efficiency
+try:
+    from orfdata.translation_initiation import (
+        score_start_codon_context as _score_start_codon_context,
+    )
+except ImportError:  # pragma: no cover - fallback for orfdata < 0.87
+    from orfdata import (
+        predict_initiation_efficiency as _legacy_predict_initiation_efficiency,
+    )
+
+    _score_start_codon_context = None
+else:
+    _legacy_predict_initiation_efficiency = None
 
 from .genetic_code import standard_genetic_code
 
 
 def initiation_prediction(sequence, start):
     """Return the mammalian reporter estimate and its exact 11-base input, if available."""
-    score = predict_initiation_efficiency(sequence, start)
-    if score is None:
+    if _score_start_codon_context is not None:
+        score = _score_start_codon_context(sequence, start)
+        if score is None or not score.applicable or score.value is None:
+            return None
+        return dict(
+            context=sequence[start - 6:start + 5],
+            efficiency=score.value,
+            lower_bound=score.lower_bound,
+            upper_bound=score.upper_bound,
+            model=score.model,
+        )
+    assert _legacy_predict_initiation_efficiency is not None
+    legacy = _legacy_predict_initiation_efficiency(sequence, start)
+    if legacy is None:
         return None
-    return dict(context=sequence[start - 6:start + 5], **asdict(score))
+    return dict(context=sequence[start - 6:start + 5], **asdict(legacy))
 
 
 def summarize_orf_start_evidence(annotations):

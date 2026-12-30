@@ -2,9 +2,18 @@
 
 import csv
 import json
+import subprocess
+import sys
 from types import SimpleNamespace
 
-from orfdata import predict_initiation_efficiency
+try:
+    from orfdata.translation_initiation import score_start_codon_context
+except ImportError:
+    from orfdata import predict_initiation_efficiency
+
+    def score_start_codon_context(sequence, start_offset):
+        return predict_initiation_efficiency(sequence, start_offset)
+
 import pytest
 from varcode import Variant
 
@@ -55,8 +64,11 @@ def test_negative_strand_tp53_rna_background():
     assert baseline != sequence[start - 6:start + 5]
     assert candidate.origin["initiation_efficiency"]["context"] == observed
     assert candidate.origin["reference_initiation_efficiency"]["context"] == baseline
-    delta = (predict_initiation_efficiency(observed, 6).efficiency
-             - predict_initiation_efficiency(baseline, 6).efficiency)
+    def _score_value(seq, offset):
+        res = score_start_codon_context(seq, offset)
+        return res.value if hasattr(res, "value") else res.efficiency
+
+    delta = _score_value(observed, 6) - _score_value(baseline, 6)
     assert candidate.origin["initiation_efficiency_delta"] == delta
     assert next(iter(protein_hypotheses_tsv_rows(export)))["initiation_efficiency_delta"] == delta
     assert candidate.rna_support.fragments == 3
@@ -154,3 +166,22 @@ def test_zero_delta_is_preserved(noncoding_rna):
     result = assess(*observations(), [reference])
     row, = rna_candidates_tsv_rows(candidates_from_result(result))
     assert row["initiation_efficiency_delta"] == 0
+
+
+def test_importing_initiation_modules_emits_no_orfdata_deprecation_warnings():
+    """#1093: Importing isovar.orf_start and isovar.rna_initiation stays clean under -W error."""
+    code = (
+        "import isovar, isovar.orf_start, isovar.rna_initiation, isovar.variant_initiation\n"
+        "pred = isovar.orf_start.initiation_prediction('AAACCCATGGGGTTT', 6)\n"
+        "assert pred == {'context': 'AAACCCATGGG', 'efficiency': 83, 'lower_bound': 75, "
+        "'upper_bound': 91, 'model': 'noderer2014'}\n"
+        "assert isovar.orf_start.initiation_prediction('CCCATGGGGTTT', 3) is None\n"
+        "assert isovar.orf_start.initiation_prediction('AAACCCCTGGGGTTT', 6) is None\n"
+        "assert isovar.orf_start.initiation_prediction('AAACCNATGGGGTTT', 6) is None\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-W", "error::DeprecationWarning", "-c", code],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr

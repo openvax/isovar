@@ -148,7 +148,7 @@ frame anchor, and position-specific `StartEvidence` with assay provenance.
 Set end completeness only with independent evidence. The optional
 `extra_scorers` argument accepts ORFdata TIS site scorers. In
 [ORFdata 0.81.0](https://github.com/openvax/orfdata/pull/276), TITER
-(`orfdata.models.titer_site_scorer`) defaults to reporting-only experimental
+(`orfdata.translation_initiation.titer_site_scorer`) defaults to reporting-only experimental
 evidence (`affects_selection=False`): disagreements are recorded as
 `experimental_model_conflict:...` in `leading_initiation.model_conflicts`
 without overriding the baseline leading TIS. Pass `affects_selection=True`
@@ -163,7 +163,7 @@ separately on the paired candidate. [ORFdata 0.76.1](https://github.com/openvax/
 preserves ties between scores that differ only by numerical roundoff.
 
 ```python
-from orfdata.models import TranscriptInput
+from orfdata.translation_initiation import TranscriptInput
 from varcode import transcript_product
 
 normal = transcript_product(reference_transcript)
