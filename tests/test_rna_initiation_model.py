@@ -7,7 +7,20 @@ from pathlib import Path
 
 import pysam
 import pytest
-from orfdata.models import SiteScore, StartEvidence, TranscriptInput, assess_initiation
+try:
+    from orfdata.translation_initiation import (
+        SiteScore,
+        StartEvidence,
+        TranscriptInput,
+        predict_start_sites,
+    )
+except ImportError:
+    from orfdata.models import (
+        SiteScore,
+        StartEvidence,
+        TranscriptInput,
+        assess_initiation as predict_start_sites,
+    )
 from pyensembl import cached_release
 from varcode import Variant, transcript_product
 
@@ -75,7 +88,7 @@ def test_supported_leaders_change_the_competition_but_shared_reads_do_not():
         tx = TranscriptInput(seq, cds_start=boundary + 6, cds_end=len(seq), five_prime_complete=True,
                              three_prime_complete=True)
         r = assess_rna_initiation(path, transcript=tx)
-        assert r.assessment == assess_initiation(replace(tx, junction_offsets=(boundary,)))
+        assert r.assessment == predict_start_sites(replace(tx, junction_offsets=(boundary,)))
         coding = next(s for s in r.evidence() if s["start"] == boundary + 6)
         assert len(coding["codon_fragments"]) == 2
         assert coding["junctions"][0]["with_start"] == [("rg", str(i))]
@@ -109,7 +122,7 @@ def test_path_budget_and_genetic_code_are_explicit():
     path = dict(path_id="mt", sequence="ATGTGATAA", exact_matches=[])
     tx = TranscriptInput(path["sequence"], translation_table=2)
     r = assess_rna_initiation(path, transcript=tx, max_bases=9)
-    assert r.assessment == assess_initiation(tx)
+    assert r.assessment == predict_start_sites(tx)
     assert next(r.evidence())["stop"] == 6
     limited = assess_rna_initiation(path, max_bases=8)
     assert limited.selection is None and limited.status == "path_base_limit"

@@ -7,10 +7,28 @@ from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, TextIO
 
-from orfdata.models import (
-    CandidateStart, CoordinateMap, InitiationAssessment, InitiationComparison, SiteScorer,
-    TranscriptInput, assess_initiation, compare_initiation,
-)
+try:
+    from orfdata.translation_initiation import (
+        CandidateStart,
+        CoordinateMap,
+        InitiationAssessment,
+        InitiationComparison,
+        SiteScorer,
+        TranscriptInput,
+        compare_start_sites,
+        predict_start_sites,
+    )
+except ImportError:  # pragma: no cover - fallback for orfdata < 0.87
+    from orfdata.models import (
+        CandidateStart,
+        CoordinateMap,
+        InitiationAssessment,
+        InitiationComparison,
+        SiteScorer,
+        TranscriptInput,
+        assess_initiation as predict_start_sites,
+        compare_initiation as compare_start_sites,
+    )
 from varcode import RealizedTranscriptProduct
 
 from .genetic_code import genetic_code_by_id
@@ -189,17 +207,18 @@ def assess_rna_initiation(
     path : dict
         One assessed SV path or an observed path from reconstruct_cpx_rna
         or reconstruct_variant_rna_paths.
-    transcript : orfdata.models.TranscriptInput, optional
+    transcript : orfdata.translation_initiation.TranscriptInput, optional
         Metadata for exactly this sequence, including verified ends, CDS
         anchors, genetic code and start-specific assays. Both ends default
         to unknown. An observed CDS start alone cannot establish a full leader.
     reference : varcode.RealizedTranscriptProduct, optional
         One normal isoform or haplotype with base origins on the same assembly.
         Only complete, unambiguously mapped paths receive paired conclusions.
-    extra_scorers : sequence of orfdata.models.SiteScorer
+    extra_scorers : sequence of orfdata.translation_initiation.SiteScorer
         Additional local TIS prediction models passed through to ORFdata.
         Reporting-only experimental scorers (``SiteScore.affects_selection=False``,
-        the default for ``orfdata.models.titer_site_scorer`` in ORFdata 0.81+)
+        the default for ``orfdata.translation_initiation.titer_site_scorer`` in
+        ORFdata 0.87+ / ``orfdata.models.titer_site_scorer`` in 0.81+)
         record ``experimental_model_conflict:...`` notes in
         ``leading_initiation.model_conflicts`` while preserving the baseline
         leading TIS; scorers with ``affects_selection=True`` can mark
@@ -265,9 +284,9 @@ def assess_rna_initiation(
                                       five_prime_complete=reference.evidence.get("five_prime_complete"),
                                       three_prime_complete=reference.evidence.get("three_prime_complete"))
                 mapping = CoordinateMap.from_alt_to_ref(ref.length, tuple(o[0] if o else None for o in origins))
-                pair = compare_initiation(ref, tx, mapping, extra_scorers=extra_scorers)
+                pair = compare_start_sites(ref, tx, mapping, extra_scorers=extra_scorers)
                 return RNAInitiation(path, "paired", pair.alternate, pair, observed, reference)
-    return RNAInitiation(path, status, assess_initiation(tx, extra_scorers=extra_scorers),
+    return RNAInitiation(path, status, predict_start_sites(tx, extra_scorers=extra_scorers),
                          observed_product=observed, reference=reference)
 
 
