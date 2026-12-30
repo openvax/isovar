@@ -10,28 +10,256 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Error-tolerant long-read isoform consensus assembly and compatibility matching (#1049).
+"""Columnar error-tolerant isoform consensus assembly and compatibility matching (#1049, #1111).
 
-Clusters noisy long reads (ONT / PacBio) by splice-junction chain and overlapping
+Clusters noisy RNA observations by splice-junction chain and overlapping
 connected components, separates well-supported phased alleles/haplotypes from
-single-read sequencing errors, polishes each phased haplotype by majority vote
-strictly over observed coordinates (never bridging uncovered zero-depth gaps or
-filling uncovered gaps from reference), and attributes noisy reads to compatible
-isoform candidates while preserving competing-paralog and shared-exon ambiguity.
+single-read sequencing errors, polishes each phased haplotype by vectorized
+columnar voting strictly over observed coordinates (never bridging uncovered
+zero-depth gaps or filling uncovered gaps from reference), and attributes noisy
+reads to compatible isoform candidates in O(#exons) while preserving
+competing-paralog and shared-exon ambiguity.
 """
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+from itertools import repeat
 from typing import Any, Sequence
 
+import numpy as np
+
 from .rna_observation import RnaObservation
-from .rna_path_geometry import Position, path_contains, position_runs
+from .rna_path_geometry import (
+    PathPositions,
+    Position,
+    merge_intervals,
+    position_runs,
+    prune_contained_paths,
+)
 
 MIN_INTRON_GAP = 20
 
 IntronSpan = tuple[int, int, tuple[Any, ...]]
+PositionRun = tuple[int, int, str, int, int, str]
+
+# Column order 0..4 matches exact tie-breaking order (a != "-", a):
+# "-" (False, "-") < "A" < "C" < "G" < "T".
+CODE_DEL = 0
+CODE_A = 1
+CODE_C = 2
+CODE_G = 3
+CODE_T = 4
+CODE_OTHER = 255
+CODE_TO_ALLELE = ("-", "A", "C", "G", "T")
+
+_ASCII_TO_CODE = np.full(256, CODE_OTHER, dtype=np.uint8)
+_ASCII_TO_CODE[ord("A")] = CODE_A
+_ASCII_TO_CODE[ord("C")] = CODE_C
+_ASCII_TO_CODE[ord("G")] = CODE_G
+_ASCII_TO_CODE[ord("T")] = CODE_T
+
+_CODE_TO_ASCII = np.frombuffer(b"-ACGT", dtype=np.uint8)
+
+
+def ensure_path_positions(positions: Sequence[Position | None]) -> PathPositions:
+    """Return ``positions`` as a ``PathPositions`` instance, reusing cached runs when present."""
+    return positions if isinstance(positions, PathPositions) else PathPositions(positions)
+
+
+def _count_mismatches(a: str, b: str) -> int:
+    """Count character mismatches between equal-length ASCII strings."""
+    if a == b:
+        return 0
+    if len(a) < 32:
+        return sum(1 for x, y in zip(a, b) if x != y)
+    arr_a = np.frombuffer(a.encode("latin1"), dtype=np.uint8)
+    arr_b = np.frombuffer(b.encode("latin1"), dtype=np.uint8)
+    return int(np.count_nonzero(arr_a != arr_b))
+
+
+@dataclass(frozen=True, slots=True)
+class BackboneRun:
+    """One contiguous genomic interval occupying ``backbone[b_start:b_end]``."""
+
+    b_start: int
+    b_end: int
+    contig: str
+    low: int
+    high: int
+    strand: str
+    slot: int
+
+
+@dataclass(frozen=True, slots=True)
+class ClusterBackbone:
+    """Run-indexed genomic backbone for a splice-compatible observation component."""
+
+    length: int
+    runs: tuple[BackboneRun, ...]
+    slotted: bool
+    run_b_starts: tuple[int, ...]
+    runs_by_key: dict[tuple[int, str, str], tuple[tuple[int, ...], tuple[BackboneRun, ...]]]
+
+    def project_run(
+        self,
+        slot: int,
+        contig: str,
+        low: int,
+        high: int,
+        strand: str,
+    ) -> tuple[int, int] | None:
+        """Project a contiguous genomic run onto ``[b0, b1)`` in O(log #exons)."""
+        bucket = self.runs_by_key.get((slot, contig, strand))
+        if bucket is None:
+            return None
+        lows, runs = bucket
+        idx = bisect_right(lows, low) - 1
+        if idx < 0:
+            return None
+        run = runs[idx]
+        if high > run.high:
+            return None
+        span = high - low
+        if strand == "+":
+            b0 = run.b_start + (low - run.low)
+        else:
+            b0 = run.b_start + (run.high - high)
+        return b0, b0 + span
+
+    def position_at(self, b_idx: int) -> Position:
+        """Materialize the genomic ``Position`` at backbone offset ``b_idx``."""
+        r_idx = bisect_right(self.run_b_starts, b_idx) - 1
+        run = self.runs[r_idx]
+        offset = b_idx - run.b_start
+        base = (run.low + offset) if run.strand == "+" else (run.high - 1 - offset)
+        return (run.contig, base, run.strand)
+
+
+@dataclass(frozen=True, slots=True)
+class ProjectedObservation:
+    """Compact run-projected observation mapped onto a :class:`ClusterBackbone`."""
+
+    fid: int
+    lo: int
+    hi: int
+    run_slices: tuple[tuple[int, int, int, int], ...]  # (q0, q1, b0, b1)
+    run_b_starts: tuple[int, ...]  # sorted b0 when monotonic (used for O(log #runs) lookup)
+    monotonic: bool
+    seq_codes: np.ndarray  # uint8, shape (len(obs.sequence),)
+    qual_weights: np.ndarray | None  # int32, shape (len(obs.sequence),), or None -> constant 20
+    extra_bases: tuple[tuple[int, str, int], ...]  # (b_idx, char, weight) for non-ACGT chars
+    del_spans: tuple[tuple[int, int], ...]  # half-open backbone deletion slices [d0, d1)
+    insertions: dict[int, str]  # b_idx -> non-empty inserted sequence after b_idx
+    gap_bridges: tuple[tuple[int, int], ...]  # (idx_a, idx_b) intra-exon deletion bridges
+    cross_bridges: tuple[tuple[int, int], ...]  # (idx_a, idx_b) inter-run backbone bridges
+    sequence: str
+
+    def allele_at(self, b_idx: int) -> str | None:
+        """Return observed allele (base or ``"-"``) at backbone offset ``b_idx``, else ``None``."""
+        if b_idx < self.lo or b_idx > self.hi:
+            return None
+        if self.monotonic:
+            r_idx = bisect_right(self.run_b_starts, b_idx) - 1
+            if r_idx >= 0:
+                q0, _q1, b0, b1 = self.run_slices[r_idx]
+                if b0 <= b_idx < b1:
+                    return self.sequence[q0 + (b_idx - b0)]
+        else:
+            # Match extract_observation_alleles last-write-wins for rare non-monotonic observations.
+            found: str | None = None
+            for q0, _q1, b0, b1 in self.run_slices:
+                if b0 <= b_idx < b1:
+                    found = self.sequence[q0 + (b_idx - b0)]
+            if found is not None:
+                return found
+        for d0, d1 in self.del_spans:
+            if d0 <= b_idx < d1:
+                return "-"
+        return None
+
+    def has_non_del_base_at(self, b_idx: int) -> bool:
+        """Return True if this observation has a placed non-deletion base at ``b_idx``."""
+        if b_idx < self.lo or b_idx > self.hi:
+            return False
+        if self.monotonic:
+            r_idx = bisect_right(self.run_b_starts, b_idx) - 1
+            if r_idx >= 0:
+                _q0, _q1, b0, b1 = self.run_slices[r_idx]
+                return b0 <= b_idx < b1
+            return False
+        return any(b0 <= b_idx < b1 for _q0, _q1, b0, b1 in self.run_slices)
+
+
+@dataclass(frozen=True, slots=True)
+class CandidateMatchIndex:
+    """Reusable O(#exons) run index for edit-tolerant candidate matching."""
+
+    runs: tuple[PositionRun, ...]
+    runs_by_cs: dict[tuple[str, str], tuple[tuple[int, ...], tuple[int, ...], tuple[PositionRun, ...]]]
+    intron_spans: tuple[IntronSpan, ...]
+    introns: frozenset[tuple[Any, ...]]
+    has_duplicates: bool
+    pos_map: dict[Position, int] | None = None
+
+    @classmethod
+    def from_positions(
+        cls,
+        positions: Sequence[Position | None],
+        *,
+        min_intron_gap: int = MIN_INTRON_GAP,
+        intron_spans: Sequence[IntronSpan] | None = None,
+        introns: set[tuple[Any, ...]] | frozenset[tuple[Any, ...]] | None = None,
+        pos_map: dict[Position, int] | None = None,
+    ) -> CandidateMatchIndex:
+        """Build a reusable run-based match index from ``positions``."""
+        path_pos = ensure_path_positions(positions)
+        runs = tuple(position_runs(path_pos))
+        grouped: dict[tuple[str, str], list[PositionRun]] = defaultdict(list)
+        for run in runs:
+            grouped[(run[2], run[5])].append(run)
+        runs_by_cs: dict[
+            tuple[str, str], tuple[tuple[int, ...], tuple[int, ...], tuple[PositionRun, ...]]
+        ] = {}
+        has_duplicates = False
+        for cs, cs_runs in grouped.items():
+            cs_runs.sort(key=lambda r: (r[3], r[4]))
+            lows: list[int] = []
+            max_highs: list[int] = []
+            cur_max = -1
+            prev_high = -1
+            for run in cs_runs:
+                low, high = run[3], run[4]
+                if low < prev_high:
+                    has_duplicates = True
+                if high > prev_high:
+                    prev_high = high
+                if high > cur_max:
+                    cur_max = high
+                lows.append(low)
+                max_highs.append(cur_max)
+            runs_by_cs[cs] = (tuple(lows), tuple(max_highs), tuple(cs_runs))
+        spans = (
+            observation_intron_spans(path_pos, min_intron_gap=min_intron_gap)
+            if intron_spans is None
+            else tuple(intron_spans)
+        )
+        intron_set = (
+            frozenset(j for _qa, _qb, j in spans) if introns is None else frozenset(introns)
+        )
+        resolved_pos_map = pos_map
+        if has_duplicates and resolved_pos_map is None:
+            resolved_pos_map = {p: i for i, p in enumerate(path_pos) if p is not None}
+        return cls(
+            runs=runs,
+            runs_by_cs=runs_by_cs,
+            intron_spans=spans,
+            introns=intron_set,
+            has_duplicates=has_duplicates,
+            pos_map=resolved_pos_map,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,7 +267,7 @@ class PolishedIsoformPath:
     """Consensus path emitted from a splice-chain haplotype cluster with per-base fragment support."""
 
     sequence: str
-    positions: tuple[Position | None, ...]
+    positions: PathPositions
     base_support: tuple[int, ...]
     deletion_support: dict[Position, int]
     cluster_fragments: int
@@ -102,16 +330,17 @@ def observation_splice_chain(
 ) -> tuple[tuple[Any, ...], ...]:
     """Return the ordered intron / structural junction chain of ``positions``."""
     return tuple(
-        junction for _qa, _qb, junction in observation_intron_spans(positions, min_intron_gap=min_intron_gap)
+        junction
+        for _qa, _qb, junction in observation_intron_spans(positions, min_intron_gap=min_intron_gap)
     )
 
 
 def observation_contig_strand(positions: Sequence[Position | None]) -> tuple[str, str] | None:
     """Return ``(contig, strand)`` of the first placed coordinate in ``positions``."""
-    for pos in positions:
-        if pos is not None:
-            return pos[0], pos[2]
-    return None
+    runs = position_runs(positions)
+    if not runs:
+        return None
+    return runs[0][2], runs[0][5]
 
 
 def split_overlapping_components(
@@ -119,13 +348,16 @@ def split_overlapping_components(
 ) -> list[list[RnaObservation]]:
     """Partition observations sharing a splice chain into coordinate-overlapping components.
 
-    Prevents disjoint unspliced read piles (e.g., two different genes on the same
-    chromosome or exon 1 and exon 3 with zero spanning reads) from being packed
-    onto one backbone and stitched across uncovered zero-depth gaps.
+    Uses an O(#runs log #runs) interval sweep over cached ``position_runs``
+    instead of per-base hashing. Prevents disjoint unspliced read piles (e.g.,
+    two different genes on the same chromosome or exon 1 and exon 3 with zero
+    spanning reads) from being packed onto one backbone and stitched across
+    uncovered zero-depth gaps.
     """
     n = len(cluster_obs)
     if n <= 1:
         return [list(cluster_obs)] if n == 1 else []
+
     parent = list(range(n))
 
     def find(x: int) -> int:
@@ -134,23 +366,72 @@ def split_overlapping_components(
             x = parent[x]
         return x
 
-    first_owner: dict[Position, int] = {}
-    for idx, obs in enumerate(cluster_obs):
-        for pos in obs.positions:
-            if pos is None:
-                continue
-            prev = first_owner.get(pos)
-            if prev is None:
-                first_owner[pos] = idx
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            if ra < rb:
+                parent[rb] = ra
             else:
-                ra, rb = find(prev), find(idx)
-                if ra != rb:
-                    parent[rb] = ra
+                parent[ra] = rb
+
+    by_cs: dict[tuple[str, str], list[tuple[int, int, int]]] = defaultdict(list)
+    for idx, obs in enumerate(cluster_obs):
+        for _q0, _q1, contig, low, high, strand in position_runs(obs.positions):
+            by_cs[(contig, strand)].append((low, high, idx))
+
+    for intervals in by_cs.values():
+        intervals.sort()
+        active_high = -1
+        active_owner = -1
+        for low, high, idx in intervals:
+            if low < active_high:
+                union(active_owner, idx)
+                if high > active_high:
+                    active_high = high
+                    active_owner = idx
+            else:
+                active_high = high
+                active_owner = idx
 
     grouped: dict[int, list[RnaObservation]] = defaultdict(list)
     for idx, obs in enumerate(cluster_obs):
         grouped[find(idx)].append(obs)
     return list(grouped.values())
+
+
+def _append_merged_slot_runs(
+    slot: int,
+    intervals_by_cs: dict[tuple[str, str], list[tuple[int, int]]],
+    sort_strand: str,
+    backbone_runs: list[BackboneRun],
+    runs_by_key: dict[tuple[int, str, str], list[BackboneRun]],
+    cursor: int,
+) -> int:
+    """Merge intervals per ``(contig, strand)`` and append ordered ``BackboneRun``s."""
+    merged_runs: list[tuple[str, int, int, str]] = []
+    for (contig, strand), intervals in intervals_by_cs.items():
+        for low, high in merge_intervals(intervals):
+            merged_runs.append((contig, low, high, strand))
+    if sort_strand == "+":
+        merged_runs.sort(key=lambda r: (r[0], r[1], r[3]))
+    else:
+        merged_runs.sort(key=lambda r: (r[0], -r[2], r[3]))
+
+    for contig, low, high, strand in merged_runs:
+        span = high - low
+        run = BackboneRun(
+            b_start=cursor,
+            b_end=cursor + span,
+            contig=contig,
+            low=low,
+            high=high,
+            strand=strand,
+            slot=slot,
+        )
+        backbone_runs.append(run)
+        runs_by_key[(slot, contig, strand)].append(run)
+        cursor += span
+    return cursor
 
 
 def build_cluster_backbone(
@@ -159,136 +440,484 @@ def build_cluster_backbone(
     primary_strand: str,
     *,
     min_intron_gap: int = MIN_INTRON_GAP,
-) -> tuple[list[Position], dict[tuple[int, Position], int], bool]:
-    """Build an ordered genomic backbone respecting chimeric/inverted/back-spliced segment order.
+) -> ClusterBackbone:
+    """Build a run-indexed genomic backbone respecting chimeric/inverted segment order.
 
-    Returns ``(backbone, slot_pos_to_index, slotted)``. For collinear single-strand
-    clusters ``slotted=False`` and all coordinates use slot ``0``. For clusters
-    with chimeric or noncollinear junctions, coordinates are partitioned by
-    splice-chain segment slot ``0..len(chain)`` and sorted in each slot's own
-    genomic strand orientation.
+    For collinear single-strand clusters ``slotted=False`` and all coordinates use
+    slot ``0``. For clusters with chimeric or noncollinear junctions, runs are
+    partitioned by splice-chain segment slot ``0..len(chain)`` and merged in each
+    slot's own genomic strand orientation.
     """
     needs_slots = any(j and j[0] in ("chimeric", "noncollinear") for j in chain)
+    backbone_runs: list[BackboneRun] = []
+    runs_by_key_lists: dict[tuple[int, str, str], list[BackboneRun]] = defaultdict(list)
+    cursor = 0
+
     if not needs_slots:
-        all_pos = {p for o in cluster_obs for p in o.positions if p is not None}
-        backbone = sorted(
-            all_pos,
-            key=lambda p: (p[0], p[1] if primary_strand == "+" else -p[1], p[2]),
+        intervals_by_cs: dict[tuple[str, str], list[tuple[int, int]]] = defaultdict(list)
+        for obs in cluster_obs:
+            for _q0, _q1, contig, low, high, strand in position_runs(obs.positions):
+                intervals_by_cs[(contig, strand)].append((low, high))
+        cursor = _append_merged_slot_runs(
+            0, intervals_by_cs, primary_strand, backbone_runs, runs_by_key_lists, cursor
         )
-        return backbone, {(0, p): i for i, p in enumerate(backbone)}, False
+    else:
+        n_slots = len(chain) + 1
+        slot_intervals: list[dict[tuple[str, str], list[tuple[int, int]]]] = [
+            defaultdict(list) for _ in range(n_slots)
+        ]
+        slot_strands: list[str | None] = [None] * n_slots
+        for obs in cluster_obs:
+            spans = observation_intron_spans(obs.positions, min_intron_gap=min_intron_gap)
+            obs_runs = position_runs(obs.positions)
+            slot = 0
+            span_idx = 0
+            n_spans = len(spans)
+            for q0, _q1, contig, low, high, strand in obs_runs:
+                while span_idx < n_spans and q0 >= spans[span_idx][1]:
+                    slot += 1
+                    span_idx += 1
+                if slot < n_slots:
+                    slot_intervals[slot][(contig, strand)].append((low, high))
+                    if slot_strands[slot] is None:
+                        slot_strands[slot] = strand
+        for slot, intervals_by_cs in enumerate(slot_intervals):
+            if not intervals_by_cs:
+                continue
+            sort_strand = slot_strands[slot] or primary_strand
+            cursor = _append_merged_slot_runs(
+                slot, intervals_by_cs, sort_strand, backbone_runs, runs_by_key_lists, cursor
+            )
 
-    slot_positions: list[set[Position]] = [set() for _ in range(len(chain) + 1)]
-    for obs in cluster_obs:
-        spans = observation_intron_spans(obs.positions, min_intron_gap=min_intron_gap)
-        slot = 0
-        span_idx = 0
-        n_spans = len(spans)
-        for q, pos in enumerate(obs.positions):
-            while span_idx < n_spans and q >= spans[span_idx][1]:
-                slot += 1
-                span_idx += 1
-            if pos is not None and slot < len(slot_positions):
-                slot_positions[slot].add(pos)
+    indexed_by_key: dict[tuple[int, str, str], tuple[tuple[int, ...], tuple[BackboneRun, ...]]] = {}
+    for key, rlist in runs_by_key_lists.items():
+        rlist.sort(key=lambda r: r.low)
+        indexed_by_key[key] = (tuple(r.low for r in rlist), tuple(rlist))
 
-    backbone = []
-    slot_pos_to_index: dict[tuple[int, Position], int] = {}
-    for slot, pos_set in enumerate(slot_positions):
-        if not pos_set:
+    runs_tuple = tuple(backbone_runs)
+    return ClusterBackbone(
+        length=cursor,
+        runs=runs_tuple,
+        slotted=needs_slots,
+        run_b_starts=tuple(r.b_start for r in runs_tuple),
+        runs_by_key=indexed_by_key,
+    )
+
+
+def _encode_qualities(qualities: tuple[Any, ...], length: int) -> np.ndarray | None:
+    """Encode per-base Phred qualities as an ``int32`` array clamped to ``>= 1``, or ``None`` if absent."""
+    if not qualities:
+        return None
+    if len(qualities) >= length:
+        try:
+            arr = np.asarray(qualities[:length], dtype=np.int32)
+            np.maximum(arr, 1, out=arr)
+            return arr
+        except (TypeError, ValueError):
+            pass
+    out = np.full(length, 20, dtype=np.int32)
+    limit = min(length, len(qualities))
+    for i in range(limit):
+        q = qualities[i]
+        if q is not None:
+            v = int(q)
+            out[i] = v if v >= 1 else 1
+    return out
+
+
+def _subtract_intervals(
+    lo: int, hi: int, blocked: Sequence[tuple[int, int]]
+) -> list[tuple[int, int]]:
+    """Return half-open sub-intervals of ``[lo, hi)`` not covered by sorted ``blocked`` spans."""
+    result: list[tuple[int, int]] = []
+    cursor = lo
+    for b0, b1 in blocked:
+        if b1 <= cursor:
             continue
-        sample_strand = next(iter(pos_set))[2]
-        ordered = sorted(
-            pos_set,
-            key=lambda p: (p[0], p[1] if sample_strand == "+" else -p[1], p[2]),
-        )
-        for pos in ordered:
-            slot_pos_to_index[(slot, pos)] = len(backbone)
-            backbone.append(pos)
-    return backbone, slot_pos_to_index, True
+        if b0 >= hi:
+            break
+        if b0 > cursor:
+            result.append((cursor, b0))
+        if b1 > cursor:
+            cursor = b1
+    if cursor < hi:
+        result.append((cursor, hi))
+    return result
 
 
-def extract_observation_alleles(
+def project_observation(
     obs: RnaObservation,
-    backbone_index: dict[tuple[int, Position], int],
+    fid: int,
+    backbone: ClusterBackbone,
     *,
-    slotted: bool = False,
     min_intron_gap: int = MIN_INTRON_GAP,
-) -> tuple[
-    int,
-    int,
-    dict[int, tuple[str, int]],
-    dict[int, str],
-    set[tuple[Position, Position]],
-    set[tuple[int, int]],
-]:
-    """Map an observation onto ``backbone_index`` as sparse bases, deletions, and non-empty insertions.
+) -> ProjectedObservation | None:
+    """Project an ``RnaObservation`` onto ``backbone`` in O(#exons) without per-base dicts."""
+    obs_runs = position_runs(obs.positions)
+    if not obs_runs:
+        return None
 
-    Only non-empty insertions are stored in ``ins_after_idx`` (avoiding dense
-    ``""`` allocations across every base). Also returns direct intra-exon
-    deletion ``gap_bridges`` (genomic gaps ``1 < gap < min_intron_gap``) and
-    direct consecutive backbone bridges ``idx_bridges``.
-    """
-    base_by_idx: dict[int, tuple[str, int]] = {}
-    ins_after_idx: dict[int, str] = {}
-    gap_bridges: set[tuple[Position, Position]] = set()
-    idx_bridges: set[tuple[int, int]] = set()
-    placed_entries: list[tuple[int, int]] = []  # (query_idx, backbone_idx)
-
-    quals = obs.qualities
-    seq = obs.sequence
-    spans = observation_intron_spans(obs.positions, min_intron_gap=min_intron_gap) if slotted else ()
+    spans = (
+        observation_intron_spans(obs.positions, min_intron_gap=min_intron_gap)
+        if backbone.slotted
+        else ()
+    )
     slot = 0
     span_idx = 0
     n_spans = len(spans)
 
-    for q, pos in enumerate(obs.positions):
-        if slotted:
-            while span_idx < n_spans and q >= spans[span_idx][1]:
+    projected: list[tuple[int, int, int, int, str, int, int, str]] = []
+    for q0, q1, contig, low, high, strand in obs_runs:
+        if backbone.slotted:
+            while span_idx < n_spans and q0 >= spans[span_idx][1]:
                 slot += 1
                 span_idx += 1
-        if pos is None:
+        mapped = backbone.project_run(slot, contig, low, high, strand)
+        if mapped is None:
             continue
-        b_idx = backbone_index.get((slot, pos))
-        if b_idx is None:
-            continue
-        raw_q = None if not quals or q >= len(quals) else quals[q]
-        weight = 20 if raw_q is None else max(1, int(raw_q))
-        base_by_idx[b_idx] = (seq[q], weight)
-        placed_entries.append((q, b_idx))
+        b0, b1 = mapped
+        projected.append((q0, q1, b0, b1, contig, low, high, strand))
 
-    if not placed_entries:
-        return 0, -1, base_by_idx, ins_after_idx, gap_bridges, idx_bridges
+    if not projected:
+        return None
 
-    min_idx = min(b for _, b in placed_entries)
-    max_idx = max(b for _, b in placed_entries)
+    seq = obs.sequence
+    seq_codes = _ASCII_TO_CODE[np.frombuffer(seq.encode("latin1"), dtype=np.uint8)]
+    qual_weights = _encode_qualities(obs.qualities, len(seq))
 
-    for (q_a, idx_a), (q_b, idx_b) in zip(placed_entries, placed_entries[1:]):
-        pos_a = obs.positions[q_a]
-        pos_b = obs.positions[q_b]
-        if pos_a is None or pos_b is None:
-            continue
+    run_slices: list[tuple[int, int, int, int]] = []
+    min_idx = projected[0][2]
+    max_idx = projected[0][3] - 1
+    monotonic = True
+    prev_b1 = -1
+    extra_bases: list[tuple[int, str, int]] = []
+    has_any_other = bool(np.any(seq_codes == CODE_OTHER))
+
+    for q0, q1, b0, b1, _c, _lo, _hi, _s in projected:
+        run_slices.append((q0, q1, b0, b1))
+        if b0 < min_idx:
+            min_idx = b0
+        if b1 - 1 > max_idx:
+            max_idx = b1 - 1
+        if b0 < prev_b1:
+            monotonic = False
+        prev_b1 = b1
+        if has_any_other:
+            other_rel = np.flatnonzero(seq_codes[q0:q1] == CODE_OTHER)
+            for rel in other_rel:
+                q_pos = q0 + int(rel)
+                w = 20 if qual_weights is None else int(qual_weights[q_pos])
+                extra_bases.append((b0 + int(rel), seq[q_pos], w))
+
+    covered_sorted = (
+        None if monotonic else merge_intervals((b0, b1) for _q0, _q1, b0, b1 in run_slices)
+    )
+
+    insertions: dict[int, str] = {}
+    gap_bridges: list[tuple[int, int]] = []
+    cross_bridges: list[tuple[int, int]] = []
+    del_spans: list[tuple[int, int]] = []
+
+    for prev_r, next_r in zip(projected, projected[1:]):
+        _q0_a, q1_a, _b0_a, b1_a, c_a, lo_a, hi_a, s_a = prev_r
+        q0_b, _q1_b, b0_b, _b1_b, c_b, lo_b, hi_b, s_b = next_r
+        q_a = q1_a - 1
+        idx_a = b1_a - 1
+        q_b = q0_b
+        idx_b = b0_b
         if idx_b <= idx_a:
             continue
-        idx_bridges.add((idx_a, idx_b))
-        # Retain any non-empty inserted bases between placed anchors (pure insertions,
-        # complex indels, and untemplated splice-junction insertions).
+        cross_bridges.append((idx_a, idx_b))
         if q_b > q_a + 1:
-            ins_after_idx[idx_a] = seq[q_a + 1 : q_b]
-
-        if (pos_a[0], pos_a[2]) != (pos_b[0], pos_b[2]):
+            insertions[idx_a] = seq[q_a + 1 : q_b]
+        if c_a != c_b or s_a != s_b:
             continue
-        genomic_gap = (
-            (pos_b[1] - pos_a[1] - 1) if pos_a[2] == "+" else (pos_a[1] - pos_b[1] - 1)
-        )
+        if s_a == "+":
+            genomic_gap = lo_b - hi_a
+        else:
+            genomic_gap = lo_a - hi_b
         if genomic_gap >= min_intron_gap or genomic_gap < 0:
             continue
         if genomic_gap > 0:
-            gap_bridges.add((pos_a, pos_b))
-        # Small intra-exon deletion spans backbone positions strictly between idx_a and idx_b.
-        for missing_idx in range(idx_a + 1, idx_b):
-            if missing_idx not in base_by_idx:
-                base_by_idx[missing_idx] = ("-", 10)
+            gap_bridges.append((idx_a, idx_b))
+        if idx_b > idx_a + 1:
+            if covered_sorted is None:
+                del_spans.append((idx_a + 1, idx_b))
+            else:
+                del_spans.extend(_subtract_intervals(idx_a + 1, idx_b, covered_sorted))
 
-    return min_idx, max_idx, base_by_idx, ins_after_idx, gap_bridges, idx_bridges
+    return ProjectedObservation(
+        fid=fid,
+        lo=min_idx,
+        hi=max_idx,
+        run_slices=tuple(run_slices),
+        run_b_starts=tuple(r[2] for r in run_slices),
+        monotonic=monotonic,
+        seq_codes=seq_codes,
+        qual_weights=qual_weights,
+        extra_bases=tuple(extra_bases),
+        del_spans=tuple(del_spans),
+        insertions=insertions,
+        gap_bridges=tuple(gap_bridges),
+        cross_bridges=tuple(cross_bridges),
+        sequence=seq,
+    )
+
+
+@dataclass(slots=True)
+class ColumnarVotes:
+    """Vectorized per-position fragment counts, quality sums, and sparse indels."""
+
+    counts: np.ndarray  # int32, shape (L, 5)
+    quals: np.ndarray  # int64, shape (L, 5)
+    covering: np.ndarray  # int32, shape (L,)
+    non_del_covering: np.ndarray  # int32, shape (L,)
+    bridge_diff: np.ndarray  # int32, shape (L + 1,)
+    ins_frags: dict[int, dict[str, set[int]]]
+    gap_frags: dict[tuple[int, int], set[int]]
+    extra_frags: dict[int, dict[str, set[int]]]
+    extra_quals: dict[int, Counter[str]]
+
+
+def _expand_runs(
+    run_slices: Sequence[tuple[int, int, int, int]],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Expand ``(q0, q1, b0, b1)`` run slices into flat ``(q_idx, b_idx)`` arrays in C."""
+    n_runs = len(run_slices)
+    if n_runs == 1:
+        q0, q1, b0, b1 = run_slices[0]
+        return np.arange(q0, q1, dtype=np.intp), np.arange(b0, b1, dtype=np.intp)
+    arr = np.asarray(run_slices, dtype=np.intp)
+    q_starts = arr[:, 0]
+    b_starts = arr[:, 2]
+    lens = arr[:, 1] - q_starts
+    ends = np.cumsum(lens)
+    total = int(ends[-1])
+    base = np.arange(total, dtype=np.intp)
+    starts_in_flat = ends - lens
+    q_idx = base + np.repeat(q_starts - starts_in_flat, lens)
+    b_idx = base + np.repeat(b_starts - starts_in_flat, lens)
+    return q_idx, b_idx
+
+
+def _expand_spans(spans: Sequence[tuple[int, int]]) -> np.ndarray:
+    """Expand half-open ``(d0, d1)`` spans into one flat ``intp`` index array in C."""
+    n_spans = len(spans)
+    if n_spans == 1:
+        d0, d1 = spans[0]
+        return np.arange(d0, d1, dtype=np.intp)
+    arr = np.asarray(spans, dtype=np.intp)
+    d_starts = arr[:, 0]
+    lens = arr[:, 1] - d_starts
+    ends = np.cumsum(lens)
+    total = int(ends[-1])
+    base = np.arange(total, dtype=np.intp)
+    return base + np.repeat(d_starts - (ends - lens), lens)
+
+
+def accumulate_cluster_votes(
+    members: Sequence[ProjectedObservation],
+    backbone_len: int,
+    *,
+    need_bridges: bool = False,
+    need_gaps: bool = False,
+) -> ColumnarVotes:
+    """Accumulate per-fragment counts and Phred weights into ``(L, 5)`` NumPy arrays."""
+    counts = np.zeros((backbone_len, 5), dtype=np.int32)
+    quals = np.zeros((backbone_len, 5), dtype=np.int64)
+    covering = np.zeros(backbone_len, dtype=np.int32)
+    non_del_covering = np.zeros(backbone_len, dtype=np.int32)
+    bridge_diff = np.zeros(backbone_len + 1, dtype=np.int32) if need_bridges else np.empty(0, dtype=np.int32)
+    ins_frags: dict[int, dict[str, set[int]]] = {}
+    gap_frags: dict[tuple[int, int], set[int]] = {}
+    extra_frags: dict[int, dict[str, set[int]]] = {}
+    extra_quals: dict[int, Counter[str]] = {}
+
+    frag_obs_count = Counter(m.fid for m in members)
+    multi_by_fid: dict[int, list[ProjectedObservation]] = defaultdict(list)
+
+    # Batch unique-fragment monotonic observations in cache-friendly ~64k-base chunks.
+    flat_len = backbone_len * 5
+    key_chunks: list[np.ndarray] = []
+    qual_chunks: list[np.ndarray] = []
+    extra_cov_chunks: list[np.ndarray] = []
+    buffered_bases = 0
+    bridge_inc: list[int] = []
+    bridge_dec: list[int] = []
+
+    def _flush_chunks() -> None:
+        nonlocal buffered_bases
+        if not key_chunks:
+            return
+        all_keys = key_chunks[0] if len(key_chunks) == 1 else np.concatenate(key_chunks)
+        all_quals = qual_chunks[0] if len(qual_chunks) == 1 else np.concatenate(qual_chunks)
+        u_counts = np.bincount(all_keys, minlength=flat_len).astype(np.int32).reshape(backbone_len, 5)
+        u_quals = (
+            np.bincount(all_keys, weights=all_quals, minlength=flat_len)
+            .astype(np.int64)
+            .reshape(backbone_len, 5)
+        )
+        counts[...] += u_counts
+        quals[...] += u_quals
+        non_del_u = u_counts[:, 1:5].sum(axis=1, dtype=np.int32)
+        non_del_covering[...] += non_del_u
+        covering[...] += non_del_u + u_counts[:, 0]
+        key_chunks.clear()
+        qual_chunks.clear()
+        buffered_bases = 0
+
+    def _record_extra(b_pos: int, ch: str, w: int, fid_val: int) -> None:
+        emap = extra_frags.get(b_pos)
+        if emap is None:
+            extra_frags[b_pos] = {ch: {fid_val}}
+        else:
+            fset = emap.get(ch)
+            if fset is None:
+                imap_set = {fid_val}
+                emap[ch] = imap_set
+            else:
+                fset.add(fid_val)
+        eq = extra_quals.get(b_pos)
+        if eq is None:
+            extra_quals[b_pos] = Counter({ch: w})
+        else:
+            eq[ch] += w
+
+    for m in members:
+        fid = m.fid
+        if m.insertions:
+            for idx, ins_seq in m.insertions.items():
+                imap = ins_frags.get(idx)
+                if imap is None:
+                    ins_frags[idx] = {ins_seq: {fid}}
+                else:
+                    fset = imap.get(ins_seq)
+                    if fset is None:
+                        imap[ins_seq] = {fid}
+                    else:
+                        fset.add(fid)
+        if need_gaps and m.gap_bridges:
+            for pair in m.gap_bridges:
+                gset = gap_frags.get(pair)
+                if gset is None:
+                    gap_frags[pair] = {fid}
+                else:
+                    gset.add(fid)
+        if need_bridges:
+            for _q0, _q1, b0, b1 in m.run_slices:
+                if b1 - b0 > 1:
+                    bridge_inc.append(b0)
+                    bridge_dec.append(b1 - 1)
+            for idx_a, idx_b in m.cross_bridges:
+                bridge_inc.append(idx_a)
+                bridge_dec.append(idx_b)
+
+        if frag_obs_count[fid] > 1 or not m.monotonic:
+            multi_by_fid[fid].append(m)
+            continue
+
+        q_idx, b_idx = _expand_runs(m.run_slices)
+        c = m.seq_codes[q_idx]
+        qw = m.qual_weights
+        if m.extra_bases:
+            valid = c != CODE_OTHER
+            extra_cov_chunks.append(b_idx[~valid])
+            q_idx, b_idx, c = q_idx[valid], b_idx[valid], c[valid]
+            for b_pos, ch, w in m.extra_bases:
+                _record_extra(b_pos, ch, w, fid)
+        key_chunks.append(b_idx * 5 + c)
+        qual_chunks.append(
+            np.full(b_idx.size, 20, dtype=np.int32) if qw is None else qw[q_idx]
+        )
+        buffered_bases += b_idx.size
+        if m.del_spans:
+            d_idx = _expand_spans(m.del_spans)
+            key_chunks.append(d_idx * 5)  # CODE_DEL == 0
+            qual_chunks.append(np.full(d_idx.size, 10, dtype=np.int32))
+            buffered_bases += d_idx.size
+        if buffered_bases >= 65536:
+            _flush_chunks()
+
+    if need_bridges and bridge_inc:
+        np.add.at(bridge_diff, np.asarray(bridge_inc, dtype=np.intp), 1)
+        np.add.at(bridge_diff, np.asarray(bridge_dec, dtype=np.intp), -1)
+
+    _flush_chunks()
+    if extra_cov_chunks:
+        all_ext = (
+            extra_cov_chunks[0]
+            if len(extra_cov_chunks) == 1
+            else np.concatenate(extra_cov_chunks)
+        )
+        ext_counts = np.bincount(all_ext, minlength=backbone_len).astype(np.int32)
+        covering += ext_counts
+        non_del_covering += ext_counts
+
+    # Deduplicate fragment counts when a fragment has >1 observation (e.g. overlapping mates)
+    # or a rare non-monotonic observation, while still accumulating per-observation qualities.
+    for fid, f_members in multi_by_fid.items():
+        f_lo = min(m.lo for m in f_members)
+        f_hi = max(m.hi for m in f_members) + 1
+        span = f_hi - f_lo
+        seen = np.zeros((span, 5), dtype=np.bool_)
+        seen_extra: set[int] = set()
+        for m in f_members:
+            codes = m.seq_codes
+            qw = m.qual_weights
+            if m.monotonic:
+                q_idx, b_idx = _expand_runs(m.run_slices)
+                c = codes[q_idx]
+                if m.extra_bases:
+                    valid = c != CODE_OTHER
+                    q_idx, b_idx, c = q_idx[valid], b_idx[valid], c[valid]
+                    for b_pos, ch, w in m.extra_bases:
+                        _record_extra(b_pos, ch, w, fid)
+                        seen_extra.add(b_pos)
+                seen[b_idx - f_lo, c] = True
+                if qw is None:
+                    quals[b_idx, c] += 20
+                else:
+                    quals[b_idx, c] += qw[q_idx]
+            else:
+                obs_bmap: dict[int, tuple[int, str, int]] = {}
+                for q0, q1, b0, b1 in m.run_slices:
+                    for k in range(q1 - q0):
+                        q_pos = q0 + k
+                        b_pos = b0 + k
+                        w = 20 if qw is None else int(qw[q_pos])
+                        obs_bmap[b_pos] = (int(codes[q_pos]), m.sequence[q_pos], w)
+                for b_pos, (code, ch, w) in obs_bmap.items():
+                    if code != CODE_OTHER:
+                        seen[b_pos - f_lo, code] = True
+                        quals[b_pos, code] += w
+                    else:
+                        _record_extra(b_pos, ch, w, fid)
+                        seen_extra.add(b_pos)
+            if m.del_spans:
+                d_idx = _expand_spans(m.del_spans)
+                seen[d_idx - f_lo, CODE_DEL] = True
+                quals[d_idx, CODE_DEL] += 10
+        counts[f_lo:f_hi] += seen
+        any_cov = seen.any(axis=1)
+        any_non_del = seen[:, 1:5].any(axis=1)
+        if seen_extra:
+            for b_pos in seen_extra:
+                any_cov[b_pos - f_lo] = True
+                any_non_del[b_pos - f_lo] = True
+        covering[f_lo:f_hi] += any_cov
+        non_del_covering[f_lo:f_hi] += any_non_del
+
+    return ColumnarVotes(
+        counts=counts,
+        quals=quals,
+        covering=covering,
+        non_del_covering=non_del_covering,
+        bridge_diff=bridge_diff,
+        ins_frags=ins_frags,
+        gap_frags=gap_frags,
+        extra_frags=extra_frags,
+        extra_quals=extra_quals,
+    )
 
 
 def _haplotype_sig_sort_key(sig: tuple[str | None, ...]) -> tuple[tuple[bool, str], ...]:
@@ -296,126 +925,251 @@ def _haplotype_sig_sort_key(sig: tuple[str | None, ...]) -> tuple[tuple[bool, st
     return tuple((val is None, "" if val is None else val) for val in sig)
 
 
+def _append_out_run(
+    out_runs: list[PositionRun],
+    q_start: int,
+    q_end: int,
+    contig: str,
+    low: int,
+    high: int,
+    strand: str,
+) -> None:
+    """Append or coalesce a contiguous genomic run onto ``out_runs``."""
+    if out_runs and out_runs[-1][1] == q_start:
+        prev = out_runs[-1]
+        if prev[2] == contig and prev[5] == strand:
+            if strand == "+" and prev[4] == low:
+                out_runs[-1] = (prev[0], q_end, contig, prev[3], high, strand)
+                return
+            if strand == "-" and prev[3] == high:
+                out_runs[-1] = (prev[0], q_end, contig, low, prev[4], strand)
+                return
+    out_runs.append((q_start, q_end, contig, low, high, strand))
+
+
 def polish_haplotype_cluster(
-    members: list[
-        tuple[
-            int,
-            int,
-            int,
-            dict[int, tuple[str, int]],
-            dict[int, str],
-            set[tuple[Position, Position]],
-            set[tuple[int, int]],
-        ]
-    ],
-    backbone: list[Position],
+    members: Sequence[ProjectedObservation],
+    backbone: ClusterBackbone,
     *,
     min_allele_support: int,
+    precomputed_votes: ColumnarVotes | None = None,
 ) -> list[PolishedIsoformPath]:
     """Build contiguous polished consensus path(s) over observed positions of ``members``.
 
-    Never stitches across zero-depth gaps lacking any directly bridging read.
+    Uses vectorized ``(L, 5)`` NumPy voting and never stitches across zero-depth
+    gaps lacking any directly bridging read.
     """
     if not members:
         return []
-    cluster_frags = len({m[0] for m in members})
-    base_frags: dict[int, dict[str, set[int]]] = defaultdict(lambda: defaultdict(set))
-    base_quals: dict[int, Counter[str]] = defaultdict(Counter)
-    ins_frags: dict[int, dict[str, set[int]]] = defaultdict(lambda: defaultdict(set))
-    gap_frags: dict[tuple[Position, Position], set[int]] = defaultdict(set)
-    bridged_steps: set[int] = set()
-
-    for fid, _lo, _hi, bmap, imap, gbridges, ibridges in members:
-        for idx, (allele, weight) in bmap.items():
-            base_frags[idx][allele].add(fid)
-            base_quals[idx][allele] += weight
-        for idx, ins_seq in imap.items():
-            ins_frags[idx][ins_seq].add(fid)
-        for pair in gbridges:
-            gap_frags[pair].add(fid)
-        for idx_a, idx_b in ibridges:
-            for step in range(idx_a, idx_b):
-                bridged_steps.add(step)
-
-    covered_indices = sorted(base_frags.keys())
-    if not covered_indices:
+    cluster_frags = len({m.fid for m in members})
+    votes = (
+        accumulate_cluster_votes(
+            members,
+            backbone.length,
+            need_bridges=True,
+            need_gaps=True,
+        )
+        if precomputed_votes is None
+        else precomputed_votes
+    )
+    covered_indices = np.flatnonzero(votes.covering > 0)
+    if covered_indices.size == 0:
         return []
 
-    # Split into contiguous observed segments strictly where at least one read bridges
-    # consecutive backbone coordinates (never fabricating joins across zero-depth gaps).
-    segments: list[list[int]] = [[covered_indices[0]]]
-    for idx in covered_indices[1:]:
-        prev_idx = segments[-1][-1]
-        if idx == prev_idx + 1 and prev_idx in bridged_steps:
-            segments[-1].append(idx)
-        else:
-            segments.append([idx])
+    # Vectorized winning allele selection across all L positions simultaneously.
+    # Column indices 0..4 ("-", "A", "C", "G", "T") match exact tie-breaking order.
+    counts = votes.counts
+    quals = votes.quals
+    best_k = np.zeros(backbone.length, dtype=np.uint8)
+    best_c = counts[:, 0].copy()
+    best_q = quals[:, 0].copy()
+    for k in (1, 2, 3, 4):
+        ck = counts[:, k]
+        qk = quals[:, k]
+        better = (ck > best_c) | ((ck == best_c) & (qk >= best_q))
+        best_k = np.where(better, k, best_k)
+        best_c = np.where(better, ck, best_c)
+        best_q = np.where(better, qk, best_q)
+
+    # Apply rare non-ACGT overrides strictly at the few indices where they occurred.
+    extra_override: dict[int, tuple[str, int]] = {}
+    for idx, amap in votes.extra_frags.items():
+        cur_allele = CODE_TO_ALLELE[int(best_k[idx])]
+        cur_key = (int(best_c[idx]), int(best_q[idx]), cur_allele != "-", cur_allele)
+        best_extra: tuple[str, int] | None = None
+        for ch, fset in amap.items():
+            cand_c = len(fset)
+            cand_q = votes.extra_quals[idx][ch]
+            cand_key = (cand_c, cand_q, ch != "-", ch)
+            if cand_key > cur_key:
+                cur_key = cand_key
+                best_extra = (ch, cand_c)
+        if best_extra is not None:
+            extra_override[idx] = best_extra
+
+    # Split covered indices into contiguous segments strictly where at least one
+    # read directly bridges consecutive backbone coordinates.
+    bridged = np.cumsum(votes.bridge_diff[:-1]) > 0
+    if covered_indices.size == 1:
+        seg_ranges = [(int(covered_indices[0]), int(covered_indices[0]) + 1)]
+    else:
+        prev_idx = covered_indices[:-1]
+        next_idx = covered_indices[1:]
+        split_mask = (next_idx != prev_idx + 1) | (~bridged[prev_idx])
+        split_pts = np.flatnonzero(split_mask) + 1
+        starts = np.concatenate(([0], split_pts))
+        ends = np.concatenate((split_pts, [covered_indices.size]))
+        seg_ranges = [
+            (int(covered_indices[int(s)]), int(covered_indices[int(e) - 1]) + 1)
+            for s, e in zip(starts, ends)
+        ]
+
+    # Decide which insertions win before emitting segments (only at sparse ins_frags keys).
+    winning_insertions: dict[int, tuple[str, int]] = {}
+    if votes.ins_frags:
+        min_ins_req = min(min_allele_support, max(1, cluster_frags))
+        for idx, icounts in votes.ins_frags.items():
+            if best_k[idx] == CODE_DEL and idx not in extra_override:
+                continue
+            best_ins = max(icounts.keys(), key=lambda s: (len(icounts[s]), -len(s), s))
+            ins_sup = len(icounts[best_ins])
+            if ins_sup < min_ins_req:
+                continue
+            all_ins_fids = set().union(*icounts.values())
+            max_possible_no_ins = int(votes.non_del_covering[idx]) - len(all_ins_fids)
+            if ins_sup > max_possible_no_ins:
+                winning_insertions[idx] = (best_ins, ins_sup)
+                continue
+            covering_at_idx = {
+                m.fid for m in members if m.hi > idx and m.has_non_del_base_at(idx)
+            }
+            no_ins_sup = len(covering_at_idx - all_ins_fids)
+            if ins_sup > no_ins_sup:
+                winning_insertions[idx] = (best_ins, ins_sup)
 
     results: list[PolishedIsoformPath] = []
-    for seg in segments:
-        seq_chars: list[str] = []
+    for seg_lo, seg_hi in seg_ranges:
+        seq_chunks: list[str] = []
         pos_list: list[Position | None] = []
+        out_runs: list[PositionRun] = []
         support_list: list[int] = []
         deletion_support: dict[Position, int] = {}
-        seg_gap_support: dict[tuple[Position, Position], int] = {}
+        emitted_b_indices: set[int] = set() if not backbone.slotted else set()
+        seg_pos_set: set[Position] = set() if backbone.slotted else set()
 
-        # Decide winning allele at every index in the segment first so insertion voting
-        # only considers reads agreeing with the flanking non-deletion state.
-        called_alleles: dict[int, str] = {}
-        for idx in seg:
-            counts = base_frags[idx]
-            called_alleles[idx] = max(
-                counts.keys(),
-                key=lambda a: (len(counts[a]), base_quals[idx][a], a != "-", a),
-            )
-
-        seg_pos_set: set[Position] = set()
-        for idx in seg:
-            best_allele = called_alleles[idx]
-            counts = base_frags[idx]
-            if best_allele != "-":
-                seq_chars.append(best_allele)
-                pos_list.append(backbone[idx])
-                support_list.append(len(counts[best_allele]))
-                seg_pos_set.add(backbone[idx])
+        def _emit_clean_run_slice(run_obj: BackboneRun, lo_i: int, hi_i: int) -> None:
+            if lo_i >= hi_i:
+                return
+            q_out = len(pos_list)
+            span = hi_i - lo_i
+            c_contig = run_obj.contig
+            c_strand = run_obj.strand
+            seq_chunks.append(_CODE_TO_ASCII[best_k[lo_i:hi_i]].tobytes().decode("ascii"))
+            support_list.extend(best_c[lo_i:hi_i].tolist())
+            if c_strand == "+":
+                g_lo = run_obj.low + (lo_i - run_obj.b_start)
+                g_hi = g_lo + span
+                coords = range(g_lo, g_hi)
             else:
-                deletion_support[backbone[idx]] = len(counts["-"])
+                g_hi = run_obj.high - (lo_i - run_obj.b_start)
+                g_lo = g_hi - span
+                coords = range(g_hi - 1, g_lo - 1, -1)
+            new_positions = list(zip(repeat(c_contig), coords, repeat(c_strand)))
+            pos_list.extend(new_positions)
+            _append_out_run(out_runs, q_out, q_out + span, c_contig, g_lo, g_hi, c_strand)
+            if backbone.slotted and votes.gap_frags:
+                seg_pos_set.update(new_positions)
+            elif votes.gap_frags:
+                emitted_b_indices.update(range(lo_i, hi_i))
 
-            # Only consider insertions after non-deleted anchor positions; compare against
-            # covering fragments at this site so a deletion+insertion chimera cannot form.
-            if best_allele != "-" and idx in ins_frags:
-                icounts = ins_frags[idx]
-                best_ins = max(
-                    icounts.keys(),
-                    key=lambda s: (len(icounts[s]), -len(s), s),
-                )
-                ins_sup = len(icounts[best_ins])
-                # Covering fragments that carried a non-deletion base at idx and span past idx.
-                covering_at_idx = {
-                    fid
-                    for fid, _lo, hi, bmap, _imap, _gb, _ib in members
-                    if idx in bmap and bmap[idx][0] != "-" and hi > idx
-                }
-                all_ins_fids = set().union(*icounts.values())
-                no_ins_sup = len(covering_at_idx - all_ins_fids)
-                if (
-                    ins_sup >= min(min_allele_support, max(1, cluster_frags))
-                    and ins_sup > no_ins_sup
-                ):
-                    for ch in best_ins:
-                        seq_chars.append(ch)
-                        pos_list.append(None)
-                        support_list.append(ins_sup)
+        r_start = max(0, bisect_right(backbone.run_b_starts, seg_lo) - 1)
+        for r_idx in range(r_start, len(backbone.runs)):
+            run = backbone.runs[r_idx]
+            if run.b_start >= seg_hi:
+                break
+            s0 = seg_lo if seg_lo > run.b_start else run.b_start
+            s1 = seg_hi if seg_hi < run.b_end else run.b_end
+            if s0 >= s1:
+                continue
 
-        for pair, fids in gap_frags.items():
-            if pair[0] in seg_pos_set and pair[1] in seg_pos_set:
-                seg_gap_support[pair] = len(fids)
+            slice_codes = best_k[s0:s1]
+            del_rel = np.flatnonzero(slice_codes == CODE_DEL)
+            special_set: set[int] = set()
+            if del_rel.size:
+                special_set.update((s0 + int(x)) for x in del_rel)
+            if winning_insertions:
+                for ins_idx in winning_insertions:
+                    if s0 <= ins_idx < s1:
+                        special_set.add(ins_idx)
+            if extra_override:
+                for ext_idx in extra_override:
+                    if s0 <= ext_idx < s1:
+                        special_set.add(ext_idx)
 
-        if seq_chars:
+            if not special_set:
+                _emit_clean_run_slice(run, s0, s1)
+            else:
+                contig = run.contig
+                strand = run.strand
+                cursor = s0
+                for b_idx in sorted(special_set):
+                    if b_idx > cursor:
+                        _emit_clean_run_slice(run, cursor, b_idx)
+                    offset = b_idx - run.b_start
+                    base_coord = (run.low + offset) if strand == "+" else (run.high - 1 - offset)
+                    pos = (contig, base_coord, strand)
+                    ext = extra_override.get(b_idx)
+                    if ext is not None:
+                        ch, sup = ext
+                    else:
+                        code = int(best_k[b_idx])
+                        if code == CODE_DEL:
+                            deletion_support[pos] = int(counts[b_idx, CODE_DEL])
+                            cursor = b_idx + 1
+                            continue
+                        ch, sup = CODE_TO_ALLELE[code], int(best_c[b_idx])
+                    q_out = len(pos_list)
+                    seq_chunks.append(ch)
+                    pos_list.append(pos)
+                    support_list.append(sup)
+                    _append_out_run(
+                        out_runs, q_out, q_out + 1, contig, base_coord, base_coord + 1, strand
+                    )
+                    if backbone.slotted and votes.gap_frags:
+                        seg_pos_set.add(pos)
+                    elif votes.gap_frags:
+                        emitted_b_indices.add(b_idx)
+                    win_ins = winning_insertions.get(b_idx)
+                    if win_ins is not None:
+                        ins_seq, ins_sup = win_ins
+                        seq_chunks.append(ins_seq)
+                        ins_len = len(ins_seq)
+                        pos_list.extend([None] * ins_len)
+                        support_list.extend([ins_sup] * ins_len)
+                    cursor = b_idx + 1
+                if cursor < s1:
+                    _emit_clean_run_slice(run, cursor, s1)
+
+        seg_gap_support: dict[tuple[Position, Position], int] = {}
+        if votes.gap_frags:
+            if backbone.slotted:
+                for (idx_a, idx_b), fids in votes.gap_frags.items():
+                    pos_a = backbone.position_at(idx_a)
+                    pos_b = backbone.position_at(idx_b)
+                    if pos_a in seg_pos_set and pos_b in seg_pos_set:
+                        seg_gap_support[(pos_a, pos_b)] = len(fids)
+            else:
+                for (idx_a, idx_b), fids in votes.gap_frags.items():
+                    if idx_a in emitted_b_indices and idx_b in emitted_b_indices:
+                        seg_gap_support[
+                            (backbone.position_at(idx_a), backbone.position_at(idx_b))
+                        ] = len(fids)
+
+        if seq_chunks:
             results.append(
                 PolishedIsoformPath(
-                    sequence="".join(seq_chars),
-                    positions=tuple(pos_list),
+                    sequence="".join(seq_chunks),
+                    positions=PathPositions(pos_list, out_runs),
                     base_support=tuple(support_list),
                     deletion_support=deletion_support,
                     cluster_fragments=cluster_frags,
@@ -425,58 +1179,121 @@ def polish_haplotype_cluster(
     return results
 
 
+def shared_run_blocks(
+    query_positions: Sequence[Position | None],
+    candidate_index: CandidateMatchIndex,
+    *,
+    query_runs: Sequence[PositionRun] | None = None,
+) -> list[tuple[int, int, int, int]]:
+    """Intersect query and candidate placed runs in O(#exons) returning ``(oq0, oq1, cq0, cq1)``.
+
+    Falls back to per-base lookup only if the candidate contains repeated genomic
+    coordinates.
+    """
+    if candidate_index.has_duplicates and candidate_index.pos_map is not None:
+        pos_map = candidate_index.pos_map
+        blocks: list[tuple[int, int, int, int]] = []
+        for q, pos in enumerate(query_positions):
+            if pos is None:
+                continue
+            c_idx = pos_map.get(pos)
+            if c_idx is None:
+                continue
+            if blocks and blocks[-1][1] == q and blocks[-1][3] == c_idx:
+                prev = blocks[-1]
+                blocks[-1] = (prev[0], q + 1, prev[2], c_idx + 1)
+            else:
+                blocks.append((q, q + 1, c_idx, c_idx + 1))
+        return blocks
+
+    q_runs = position_runs(query_positions) if query_runs is None else query_runs
+    blocks = []
+    runs_by_cs = candidate_index.runs_by_cs
+    for q0, _q1, contig, q_low, q_high, strand in q_runs:
+        bucket = runs_by_cs.get((contig, strand))
+        if bucket is None:
+            continue
+        lows, max_highs, c_runs = bucket
+        start = bisect_right(max_highs, q_low)
+        end = bisect_left(lows, q_high)
+        if start >= end:
+            continue
+        if strand == "+":
+            for i in range(start, end):
+                c0, _c1, _cc, c_low, c_high, _cs = c_runs[i]
+                ov_lo = q_low if q_low > c_low else c_low
+                ov_hi = q_high if q_high < c_high else c_high
+                if ov_lo < ov_hi:
+                    span = ov_hi - ov_lo
+                    oq0 = q0 + (ov_lo - q_low)
+                    cq0 = c0 + (ov_lo - c_low)
+                    blocks.append((oq0, oq0 + span, cq0, cq0 + span))
+        else:
+            for i in range(end - 1, start - 1, -1):
+                c0, _c1, _cc, c_low, c_high, _cs = c_runs[i]
+                ov_lo = q_low if q_low > c_low else c_low
+                ov_hi = q_high if q_high < c_high else c_high
+                if ov_lo < ov_hi:
+                    span = ov_hi - ov_lo
+                    oq0 = q0 + (q_high - ov_hi)
+                    cq0 = c0 + (c_high - ov_hi)
+                    blocks.append((oq0, oq0 + span, cq0, cq0 + span))
+    return blocks
+
+
 def has_supported_difference(
     polished: PolishedIsoformPath,
     competitor_sequence: str,
     competitor_positions: Sequence[Position | None],
-    competitor_index: dict[Position, int],
+    competitor_match_index: CandidateMatchIndex,
     min_allele_support: int,
 ) -> bool:
     """Return True if at least one difference from ``competitor`` has >= ``min_allele_support`` fragments."""
-    shared_pairs: list[tuple[int, int]] = []
-    for pq, pos in enumerate(polished.positions):
-        if pos is None:
-            continue
-        cq = competitor_index.get(pos)
-        if cq is not None:
-            shared_pairs.append((pq, cq))
-    if not shared_pairs:
+    shared_blocks = shared_run_blocks(polished.positions, competitor_match_index)
+    if not shared_blocks:
         return True
 
-    first_pq = shared_pairs[0][0]
-    last_pq = shared_pairs[-1][0]
+    first_pq = shared_blocks[0][0]
+    last_pq_excl = shared_blocks[-1][1]
+    base_support = polished.base_support
     for q in range(first_pq):
-        if polished.base_support[q] >= min_allele_support:
+        if base_support[q] >= min_allele_support:
             return True
-    for q in range(last_pq + 1, len(polished.sequence)):
-        if polished.base_support[q] >= min_allele_support:
+    for q in range(last_pq_excl, len(polished.sequence)):
+        if base_support[q] >= min_allele_support:
             return True
 
-    for pq, cq in shared_pairs:
-        if polished.sequence[pq] != competitor_sequence[cq]:
-            if polished.base_support[pq] >= min_allele_support:
-                return True
+    p_seq = polished.sequence
+    for pq0, pq1, cq0, cq1 in shared_blocks:
+        if p_seq[pq0:pq1] == competitor_sequence[cq0:cq1]:
+            continue
+        for k in range(pq1 - pq0):
+            if p_seq[pq0 + k] != competitor_sequence[cq0 + k]:
+                if base_support[pq0 + k] >= min_allele_support:
+                    return True
 
-    for (pq_a, cq_a), (pq_b, cq_b) in zip(shared_pairs, shared_pairs[1:]):
-        p_between = polished.sequence[pq_a + 1 : pq_b]
-        c_between = competitor_sequence[cq_a + 1 : cq_b]
-        if p_between == c_between and (
-            tuple(polished.positions[pq_a + 1 : pq_b])
-            == tuple(competitor_positions[cq_a + 1 : cq_b])
+    p_pos = polished.positions
+    for (_pq0_a, pq1_a, _cq0_a, cq1_a), (pq0_b, _pq1_b, cq0_b, _cq1_b) in zip(
+        shared_blocks, shared_blocks[1:]
+    ):
+        if pq1_a == pq0_b and cq1_a == cq0_b:
+            continue
+        if p_seq[pq1_a:pq0_b] == competitor_sequence[cq1_a:cq0_b] and (
+            tuple(p_pos[pq1_a:pq0_b]) == tuple(competitor_positions[cq1_a:cq0_b])
         ):
             continue
-        for q in range(pq_a + 1, pq_b):
-            if polished.base_support[q] >= min_allele_support:
+        for q in range(pq1_a, pq0_b):
+            if base_support[q] >= min_allele_support:
                 return True
-        pos_a = polished.positions[pq_a]
-        pos_b = polished.positions[pq_b]
+        pos_a = p_pos[pq1_a - 1]
+        pos_b = p_pos[pq0_b]
         if (
             pos_a is not None
             and pos_b is not None
             and polished.gap_bridge_support.get((pos_a, pos_b), 0) >= min_allele_support
         ):
             return True
-        for c_pos in competitor_positions[cq_a + 1 : cq_b]:
+        for c_pos in competitor_positions[cq1_a:cq0_b]:
             if c_pos is not None and polished.deletion_support.get(c_pos, 0) >= min_allele_support:
                 return True
     return False
@@ -559,7 +1376,7 @@ def assemble_error_tolerant_isoforms(
         key=lambda item: (-len({o.identity[:2] for o in item[1]}), item[0]),
     )
 
-    polished_by_key: dict[tuple[str, tuple[Position | None, ...]], PolishedIsoformPath] = {}
+    polished_by_key: dict[tuple[str, PathPositions], PolishedIsoformPath] = {}
     for (_contig, strand, chain, _comp_idx), cluster_obs in ranked_clusters:
         if len(polished_by_key) >= max_paths:
             notes.add("path_limit")
@@ -567,11 +1384,12 @@ def assemble_error_tolerant_isoforms(
         distinct_frags = {o.identity[:2] for o in cluster_obs}
         if len(distinct_frags) == 1:
             longest = max(cluster_obs, key=lambda o: (len(o.sequence), o.sequence))
-            key = (longest.sequence, tuple(longest.positions))
+            longest_pos = ensure_path_positions(longest.positions)
+            key = (longest.sequence, longest_pos)
             if key not in polished_by_key:
                 polished_by_key[key] = PolishedIsoformPath(
                     sequence=longest.sequence,
-                    positions=tuple(longest.positions),
+                    positions=longest_pos,
                     base_support=(1,) * len(longest.sequence),
                     deletion_support={},
                     cluster_fragments=1,
@@ -579,84 +1397,97 @@ def assemble_error_tolerant_isoforms(
                 )
             continue
 
-        # Map fragment identities to compact ints to keep per-base sets small.
+        # Map fragment identities to compact ints for fast deduplication.
         frag_to_id: dict[tuple[str, str], int] = {}
         for obs in cluster_obs:
             frag = obs.identity[:2]
             if frag not in frag_to_id:
                 frag_to_id[frag] = len(frag_to_id)
 
-        backbone, backbone_index, slotted = build_cluster_backbone(
+        backbone = build_cluster_backbone(
             cluster_obs, chain, strand, min_intron_gap=min_intron_gap
         )
 
-        parsed = []
-        base_frags: dict[int, dict[str, set[int]]] = defaultdict(lambda: defaultdict(set))
-        ins_frags: dict[int, dict[str, set[int]]] = defaultdict(lambda: defaultdict(set))
+        projected: list[ProjectedObservation] = []
         for obs in cluster_obs:
-            lo, hi, bmap, imap, gbridges, ibridges = extract_observation_alleles(
-                obs, backbone_index, slotted=slotted, min_intron_gap=min_intron_gap
-            )
-            if hi < lo:
-                continue
             fid = frag_to_id[obs.identity[:2]]
-            parsed.append((fid, lo, hi, bmap, imap, gbridges, ibridges))
-            for idx, (allele, _w) in bmap.items():
-                base_frags[idx][allele].add(fid)
-            for idx, ins_seq in imap.items():
-                ins_frags[idx][ins_seq].add(fid)
+            proj = project_observation(obs, fid, backbone, min_intron_gap=min_intron_gap)
+            if proj is not None:
+                projected.append(proj)
 
-        # Find segregating sites (genuine polymorphisms / phased alleles) vs random errors.
+        if not projected:
+            continue
+
+        votes = accumulate_cluster_votes(
+            projected, backbone.length, need_bridges=True, need_gaps=True
+        )
         segregating_sites: list[tuple[str, int, set[str]]] = []
-        for idx, amap in sorted(base_frags.items()):
-            covering = set().union(*amap.values())
-            if len(covering) < 2 * min_allele_support:
-                continue
-            supported = {
-                a
-                for a, fset in amap.items()
-                if len(fset) >= min_allele_support
-                and len(fset) / len(covering) >= min_allele_fraction
-            }
-            if len(supported) >= 2:
-                segregating_sites.append(("base", idx, supported))
-        for idx, imap in sorted(ins_frags.items()):
-            # Sparse ins_frags holds only non-empty insertions; derive "" count from non-deleted covering depth.
-            covering_base: set[int] = set()
-            if idx in base_frags:
-                for allele, fset in base_frags[idx].items():
-                    if allele != "-":
-                        covering_base.update(fset)
-            inserted = set().union(*imap.values())
-            covering = covering_base | inserted
-            if len(covering) < 2 * min_allele_support:
-                continue
-            no_ins_count = len(covering - inserted)
-            supported = {
-                s
-                for s, fset in imap.items()
-                if len(fset) >= min_allele_support
-                and len(fset) / len(covering) >= min_allele_fraction
-            }
-            if no_ins_count >= min_allele_support and no_ins_count / len(covering) >= min_allele_fraction:
-                supported.add("")
-            if len(supported) >= 2:
-                segregating_sites.append(("ins", idx, supported))
+
+        # Vectorized segregating-site screen over (L, 5); only touch Python on candidates.
+        min_cov = 2 * min_allele_support
+        eligible = votes.covering >= min_cov
+        if np.any(eligible):
+            thresh = votes.covering[:, None] * min_allele_fraction - 1e-12
+            sup_mask = (votes.counts >= min_allele_support) & (votes.counts >= thresh)
+            cand_indices = set(
+                np.flatnonzero(eligible & (sup_mask.sum(axis=1) >= 2)).tolist()
+            )
+            if votes.extra_frags:
+                for idx in votes.extra_frags:
+                    if int(votes.covering[idx]) >= min_cov:
+                        cand_indices.add(idx)
+            for idx in sorted(cand_indices):
+                cov = int(votes.covering[idx])
+                supported: set[str] = set()
+                row_counts = votes.counts[idx]
+                for code in range(5):
+                    c_val = int(row_counts[code])
+                    if c_val >= min_allele_support and c_val / cov >= min_allele_fraction:
+                        supported.add(CODE_TO_ALLELE[code])
+                if idx in votes.extra_frags:
+                    for ch, fset in votes.extra_frags[idx].items():
+                        c_val = len(fset)
+                        if c_val >= min_allele_support and c_val / cov >= min_allele_fraction:
+                            supported.add(ch)
+                if len(supported) >= 2:
+                    segregating_sites.append(("base", idx, supported))
+
+        if votes.ins_frags:
+            for idx, imap in sorted(votes.ins_frags.items()):
+                inserted = set().union(*imap.values())
+                cov_non_del = int(votes.non_del_covering[idx])
+                # Every fragment inserting after idx had a placed non-deletion base at idx.
+                cov = cov_non_del if cov_non_del >= len(inserted) else len(inserted)
+                if cov < min_cov:
+                    continue
+                no_ins_count = cov - len(inserted)
+                supported = {
+                    s
+                    for s, fset in imap.items()
+                    if len(fset) >= min_allele_support and len(fset) / cov >= min_allele_fraction
+                }
+                if (
+                    no_ins_count >= min_allele_support
+                    and no_ins_count / cov >= min_allele_fraction
+                ):
+                    supported.add("")
+                if len(supported) >= 2:
+                    segregating_sites.append(("ins", idx, supported))
 
         if not segregating_sites:
-            haplotype_groups = [parsed]
+            haplotype_groups = [projected]
         else:
             sig_frags: dict[tuple[str | None, ...], set[int]] = defaultdict(set)
             read_sigs: list[tuple[str | None, ...]] = []
-            for fid, _lo, hi, bmap, imap, _gb, _ib in parsed:
+            for m in projected:
                 sig_parts: list[str | None] = []
                 for kind, idx, valid in segregating_sites:
                     if kind == "base":
-                        val = bmap[idx][0] if idx in bmap else None
+                        val = m.allele_at(idx)
                     else:
-                        if idx in imap:
-                            val = imap[idx]
-                        elif idx in bmap and hi > idx:
+                        if idx in m.insertions:
+                            val = m.insertions[idx]
+                        elif m.hi > idx and m.allele_at(idx) is not None:
                             val = ""
                         else:
                             val = None
@@ -664,7 +1495,7 @@ def assemble_error_tolerant_isoforms(
                 sig = tuple(sig_parts)
                 read_sigs.append(sig)
                 if None not in sig:
-                    sig_frags[sig].add(fid)
+                    sig_frags[sig].add(m.fid)
 
             haplotypes = sorted(
                 (sig for sig, fset in sig_frags.items() if len(fset) >= min_allele_support),
@@ -672,9 +1503,9 @@ def assemble_error_tolerant_isoforms(
             )
             if not haplotypes:
                 partial_frags: dict[tuple[str | None, ...], set[int]] = defaultdict(set)
-                for (fid, *_), sig in zip(parsed, read_sigs):
+                for m, sig in zip(projected, read_sigs):
                     if any(v is not None for v in sig):
-                        partial_frags[sig].add(fid)
+                        partial_frags[sig].add(m.fid)
                 haplotypes = sorted(
                     (
                         sig
@@ -684,10 +1515,12 @@ def assemble_error_tolerant_isoforms(
                     key=lambda s: (-len(partial_frags[s]), _haplotype_sig_sort_key(s)),
                 )
             if not haplotypes:
-                haplotype_groups = [parsed]
+                haplotype_groups = [projected]
             else:
-                buckets: dict[tuple[str | None, ...], list[Any]] = {h: [] for h in haplotypes}
-                for item, sig in zip(parsed, read_sigs):
+                buckets: dict[tuple[str | None, ...], list[ProjectedObservation]] = {
+                    h: [] for h in haplotypes
+                }
+                for m, sig in zip(projected, read_sigs):
                     scored = []
                     for h in haplotypes:
                         mismatches = 0
@@ -704,12 +1537,16 @@ def assemble_error_tolerant_isoforms(
                     best_mm, best_neg_m, _, _ = scored[0]
                     for mm, neg_m, _, h in scored:
                         if mm == best_mm and neg_m == best_neg_m:
-                            buckets[h].append(item)
+                            buckets[h].append(m)
                 haplotype_groups = [buckets[h] for h in haplotypes if buckets[h]]
 
         for group in haplotype_groups:
+            group_votes = votes if group is projected else None
             for polished in polish_haplotype_cluster(
-                group, backbone, min_allele_support=min_allele_support
+                group,
+                backbone,
+                min_allele_support=min_allele_support,
+                precomputed_votes=group_votes,
             ):
                 key = (polished.sequence, polished.positions)
                 if len(polished_by_key) >= max_paths and key not in polished_by_key:
@@ -724,19 +1561,19 @@ def assemble_error_tolerant_isoforms(
     # Index competitors by (contig, strand) so unrelated chromosomes are skipped.
     kept_paths = list(polished_by_key.keys())
     if float(max_error_rate) > 0.0 and kept_paths:
-        competitors_by_cs: dict[tuple[str, str], list[tuple[Any, ...]]] = defaultdict(list)
+        competitors_by_cs: dict[
+            tuple[str, str], list[tuple[str, PathPositions, CandidateMatchIndex, int | None]]
+        ] = defaultdict(list)
         for c_seq, c_pos in reference_paths:
-            cs = observation_contig_strand(c_pos)
+            c_path_pos = ensure_path_positions(c_pos)
+            cs = observation_contig_strand(c_path_pos)
             if cs is None:
                 continue
-            c_pos_tuple = tuple(c_pos)
-            c_spans = observation_intron_spans(c_pos_tuple, min_intron_gap=min_intron_gap)
             competitors_by_cs[cs].append(
                 (
                     c_seq,
-                    c_pos_tuple,
-                    {pos: i for i, pos in enumerate(c_pos_tuple) if pos is not None},
-                    c_spans,
+                    c_path_pos,
+                    CandidateMatchIndex.from_positions(c_path_pos, min_intron_gap=min_intron_gap),
                     None,
                 )
             )
@@ -746,25 +1583,23 @@ def assemble_error_tolerant_isoforms(
             cs = observation_contig_strand(p.positions)
             if cs is None:
                 continue
-            p_spans = observation_intron_spans(p.positions, min_intron_gap=min_intron_gap)
             competitors_by_cs[cs].append(
                 (
                     p.sequence,
                     p.positions,
-                    {pos: i for i, pos in enumerate(p.positions) if pos is not None},
-                    p_spans,
+                    CandidateMatchIndex.from_positions(p.positions, min_intron_gap=min_intron_gap),
                     p.cluster_fragments,
                 )
             )
         if competitors_by_cs:
-            filtered: list[tuple[str, tuple[Position | None, ...]]] = []
+            filtered: list[tuple[str, PathPositions]] = []
             for key in kept_paths:
                 polished = polished_by_key[key]
                 cs = observation_contig_strand(polished.positions)
                 cands = competitors_by_cs.get(cs, ()) if cs is not None else ()
                 q_spans = observation_intron_spans(polished.positions, min_intron_gap=min_intron_gap)
                 absorbed = False
-                for c_seq, c_pos, c_idx, c_spans, c_frags in cands:
+                for c_seq, c_pos, c_match_idx, c_frags in cands:
                     if c_seq == polished.sequence and c_pos == polished.positions:
                         continue
                     if c_frags is not None and c_frags <= polished.cluster_fragments:
@@ -776,14 +1611,13 @@ def assemble_error_tolerant_isoforms(
                         polished.positions,
                         max_error_rate=float(max_error_rate),
                         min_intron_gap=min_intron_gap,
-                        candidate_index=c_idx,
-                        candidate_intron_spans=c_spans,
+                        candidate_match_index=c_match_idx,
                         query_intron_spans=q_spans,
                     )
                     if match is None or not match[4] or match[2] == 0:
                         continue
                     if not has_supported_difference(
-                        polished, c_seq, c_pos, c_idx, min_allele_support
+                        polished, c_seq, c_pos, c_match_idx, min_allele_support
                     ):
                         absorbed = True
                         break
@@ -791,12 +1625,8 @@ def assemble_error_tolerant_isoforms(
                     filtered.append(key)
             kept_paths = filtered
 
-    # Retain maximal paths only, matching assemble_rna_paths semantics.
-    maximal = [
-        p
-        for p in kept_paths
-        if not any(len(q[0]) > len(p[0]) and path_contains(q, p) for q in kept_paths)
-    ]
+    # Retain maximal paths only, indexed by touched (contig, strand) pairs.
+    maximal = prune_contained_paths(kept_paths)
     return maximal, notes
 
 
@@ -812,6 +1642,7 @@ def error_tolerant_path_match(
     candidate_introns: set[tuple[Any, ...]] | None = None,
     candidate_intron_spans: Sequence[IntronSpan] | None = None,
     query_intron_spans: Sequence[IntronSpan] | None = None,
+    candidate_match_index: CandidateMatchIndex | None = None,
 ) -> tuple[int, int, int, int, bool] | None:
     """Compare a noisy RNA sequence path against a candidate isoform path.
 
@@ -825,61 +1656,68 @@ def error_tolerant_path_match(
     if max_error_rate < 0.0:
         raise ValueError("max_error_rate must be nonnegative")
 
-    pos_to_cand = (
-        {p: i for i, p in enumerate(candidate_positions) if p is not None}
-        if candidate_index is None
-        else candidate_index
+    cand_match = (
+        CandidateMatchIndex.from_positions(
+            candidate_positions,
+            min_intron_gap=min_intron_gap,
+            intron_spans=candidate_intron_spans,
+            introns=candidate_introns,
+            pos_map=candidate_index,
+        )
+        if candidate_match_index is None
+        else candidate_match_index
     )
 
-    shared_pairs: list[tuple[int, int]] = []  # (query_q, cand_q)
-    for q, pos in enumerate(query_positions):
-        if pos is None:
-            continue
-        c_idx = pos_to_cand.get(pos)
-        if c_idx is not None:
-            shared_pairs.append((q, c_idx))
-
-    if not shared_pairs:
-        return None
-
-    # Require collinear monotonicity along the candidate path.
-    cand_indices = [c for _, c in shared_pairs]
-    if any(b <= a for a, b in zip(cand_indices, cand_indices[1:])):
-        return None
-
-    first_obs_q, cand_lo = shared_pairs[0]
-    last_obs_q, cand_hi_incl = shared_pairs[-1]
-    cand_hi = cand_hi_incl + 1
-
-    # Reject structural divergence at left/right boundaries (e.g., intron retention
-    # extending into an intron while the candidate continues into the next exon).
-    left_overhang_placed = sum(1 for q in range(first_obs_q) if query_positions[q] is not None)
-    right_overhang_placed = sum(
-        1 for q in range(last_obs_q + 1, len(query_positions)) if query_positions[q] is not None
-    )
-    if left_overhang_placed > 0 and any(p is not None for p in candidate_positions[:cand_lo]):
-        return None
-    if right_overhang_placed > 0 and any(p is not None for p in candidate_positions[cand_hi:]):
-        return None
-
-    # Splice-junction compatibility within jointly covered genomic coordinates
-    # using precomputed intron spans (O(#introns) instead of O(L) rescanning).
+    # Fast O(#introns) splice-junction rejection before intersecting exon runs.
     q_spans = (
         observation_intron_spans(query_positions, min_intron_gap=min_intron_gap)
         if query_intron_spans is None
         else query_intron_spans
     )
-    c_spans = (
-        observation_intron_spans(candidate_positions, min_intron_gap=min_intron_gap)
-        if candidate_intron_spans is None
-        else candidate_intron_spans
-    )
-    obs_introns = {j for _qa, _qb, j in q_spans}
-    cand_all_introns = (
-        {j for _qa, _qb, j in c_spans} if candidate_introns is None else candidate_introns
-    )
-    if obs_introns - cand_all_introns:
+    cand_all_introns = cand_match.introns
+    if any(j not in cand_all_introns for _qa, _qb, j in q_spans):
         return None
+
+    q_runs = position_runs(query_positions)
+    if not q_runs:
+        return None
+    if not cand_match.has_duplicates and not any(
+        (r[2], r[5]) in cand_match.runs_by_cs for r in q_runs
+    ):
+        return None
+
+    shared_blocks = shared_run_blocks(query_positions, cand_match, query_runs=q_runs)
+    if not shared_blocks:
+        return None
+
+    # Require collinear monotonicity along the candidate path.
+    for prev_b, next_b in zip(shared_blocks, shared_blocks[1:]):
+        if next_b[2] < prev_b[3]:
+            return None
+
+    first_obs_q = shared_blocks[0][0]
+    cand_lo = shared_blocks[0][2]
+    last_obs_q = shared_blocks[-1][1] - 1
+    cand_hi = shared_blocks[-1][3]
+
+    # Reject structural divergence at left/right boundaries (e.g., intron retention
+    # extending into an intron while the candidate continues into the next exon).
+    left_overhang_placed = 0
+    right_overhang_placed = 0
+    last_obs_excl = last_obs_q + 1
+    for r0, r1, *_ in q_runs:
+        if r0 < first_obs_q:
+            left_overhang_placed += (r1 if r1 < first_obs_q else first_obs_q) - r0
+        if r1 > last_obs_excl:
+            right_overhang_placed += r1 - (r0 if r0 > last_obs_excl else last_obs_excl)
+    c_runs = cand_match.runs
+    if left_overhang_placed > 0 and c_runs and c_runs[0][0] < cand_lo:
+        return None
+    if right_overhang_placed > 0 and c_runs and c_runs[-1][1] > cand_hi:
+        return None
+
+    # Splice-junction compatibility within jointly covered genomic coordinates.
+    c_spans = cand_match.intron_spans
     obs_sub_introns = {
         j for qa, qb, j in q_spans if qa >= first_obs_q and qb <= last_obs_q
     }
@@ -889,22 +1727,24 @@ def error_tolerant_path_match(
     if obs_sub_introns != cand_sub_introns:
         return None
 
-    # Count substitutions at shared placed positions + indels/junction insertions between anchors.
-    edits = sum(1 for oq, cq in shared_pairs if query_sequence[oq] != candidate_sequence[cq])
-    shared_placed = len(shared_pairs)
+    # Count substitutions across shared exon blocks + indels/junction insertions between blocks.
+    edits = 0
+    shared_placed = 0
+    for oq0, oq1, cq0, cq1 in shared_blocks:
+        shared_placed += oq1 - oq0
+        edits += _count_mismatches(query_sequence[oq0:oq1], candidate_sequence[cq0:cq1])
+
     indel_bases = 0
-    for (oq_a, cq_a), (oq_b, cq_b) in zip(shared_pairs, shared_pairs[1:]):
-        obs_between = oq_b - oq_a - 1
-        cand_between = cq_b - cq_a - 1
+    for (_oq0_a, oq1_a, _cq0_a, cq1_a), (oq0_b, _oq1_b, cq0_b, _cq1_b) in zip(
+        shared_blocks, shared_blocks[1:]
+    ):
+        obs_between = oq0_b - oq1_a
+        cand_between = cq0_b - cq1_a
         if obs_between == 0 and cand_between == 0:
             continue
         if obs_between == cand_between:
-            edits += sum(
-                1
-                for a, b in zip(
-                    query_sequence[oq_a + 1 : oq_b], candidate_sequence[cq_a + 1 : cq_b]
-                )
-                if a != b
+            edits += _count_mismatches(
+                query_sequence[oq1_a:oq0_b], candidate_sequence[cq1_a:cq0_b]
             )
             shared_placed += obs_between
         else:
@@ -916,8 +1756,6 @@ def error_tolerant_path_match(
     unplaced_overhang = total_overhang - overhang_placed
     contained = overhang_placed == 0 and unplaced_overhang == 0
     if not contained:
-        # Allow tiny terminal unplaced/mismatched ends only if all placed overhangs are zero
-        # and total edits including unplaced ends stay within max_error_rate.
         if overhang_placed == 0 and unplaced_overhang <= max(
             2, int(len(query_sequence) * max_error_rate)
         ):
@@ -942,6 +1780,7 @@ def error_tolerant_observation_match(
     candidate_introns: set[tuple[Any, ...]] | None = None,
     candidate_intron_spans: Sequence[IntronSpan] | None = None,
     query_intron_spans: Sequence[IntronSpan] | None = None,
+    candidate_match_index: CandidateMatchIndex | None = None,
 ) -> tuple[int, int, int, int, bool] | None:
     """Compare a noisy ``RnaObservation`` against a candidate isoform path."""
     return error_tolerant_path_match(
@@ -955,4 +1794,5 @@ def error_tolerant_observation_match(
         candidate_introns=candidate_introns,
         candidate_intron_spans=candidate_intron_spans,
         query_intron_spans=query_intron_spans,
+        candidate_match_index=candidate_match_index,
     )

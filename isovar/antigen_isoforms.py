@@ -22,8 +22,14 @@ from .antigen_reference import IsoformTarget
 from .genetic_code import standard_genetic_code
 from .read_collector import ReadCollector
 from .rna_library import RnaLibraryIndex, original_library_context
-from .rna_path_geometry import PlacementIndex, position_runs
-from .rna_reconstruction import discover_rna_paths, path_contains, support_rna_paths
+from .rna_path_geometry import (
+    PathPositions,
+    PlacementIndex,
+    path_contains,
+    position_runs,
+    prune_contained_paths,
+)
+from .rna_reconstruction import discover_rna_paths, support_rna_paths
 from .transcript_path_frames import TranscriptPathModel
 from .variant_library_counts import VariantLibraryCounts
 
@@ -57,7 +63,7 @@ def _coding(sequence, positions, models):
 
 
 def _candidate(sequence, positions, targets, models, model_index, annotated=()):
-    positions = tuple(positions)
+    positions = positions if isinstance(positions, PathPositions) else PathPositions(positions)
     if annotated:
         genes = sorted({t.gene_id for t in targets if t.reference.transcript_id in annotated})
     else:
@@ -130,12 +136,7 @@ def _discover_gene_paths(
         paths.update((path, None) for path in found)
         searches.append(dict(gene_id=gene_id, paths=len(found), **discovery))
     # Cross-gene maximality pruning avoids order-dependent partial sequences when genes overlap.
-    all_paths = list(paths)
-    maximal_paths = [
-        p
-        for p in all_paths
-        if not any(len(q[0]) > len(p[0]) and path_contains(q, p) for q in all_paths)
-    ]
+    maximal_paths = prune_contained_paths(paths)
     # A segment can occur in several gene partitions. Keep those counts local;
     # the one subsequent support pass supplies unique panel fragment counts.
     summary = dict(scope='per_gene', genes=searches,
@@ -286,13 +287,13 @@ def reconstruct_antigen_isoforms(
     models = [TranscriptPathModel(t.reference) for t in targets]
     model_index = PlacementIndex({i: model.positions for i, model in enumerate(models)})
     reference_paths = tuple(
-        (target.reference.sequence, tuple(model.positions))
+        (target.reference.sequence, model.positions)
         for target, model in zip(targets, models)
     )
-    reference_paths_by_gene: dict[str, list[tuple[str, tuple[Any, ...]]]] = defaultdict(list)
+    reference_paths_by_gene: dict[str, list[tuple[str, PathPositions]]] = defaultdict(list)
     for target, model in zip(targets, models):
         reference_paths_by_gene[target.gene_id].append(
-            (target.reference.sequence, tuple(model.positions))
+            (target.reference.sequence, model.positions)
         )
     with TemporaryDirectory(dir=scratch_dir, prefix="isovar-isoforms-") as directory, original_library_context(
             bam, collector, directory, library_index=library_index,
@@ -329,7 +330,7 @@ def reconstruct_antigen_isoforms(
         candidates = {}
         for target, model in zip(targets, models):
             r = target.reference
-            key = r.sequence, tuple(model.positions)
+            key = r.sequence, model.positions
             if key in candidates:
                 candidates[key]["annotated_transcript_ids"].append(r.transcript_id)
                 candidates[key]["gene_ids"] = sorted(set(candidates[key]["gene_ids"]) | {target.gene_id})
