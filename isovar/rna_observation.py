@@ -182,7 +182,7 @@ def _record_placements(read, view, intern):
                 position = (read.reference_name, r + k, strand)
                 placements[original(q + k)] = intern.setdefault(position, position)
         if previous is not None and gap is not None:
-            kinds[tuple(sorted((original(previous), original(q))))] = _gap_kind(*gap)
+            kinds[tuple(sorted((original(previous), original(q))))] = "N" if gap[0] else "D"
         previous = q + n - 1
     return placements, kinds
 
@@ -257,7 +257,7 @@ def _single_record_geometry(read, view, clip_mode, intern, cache=None):
     for q, _, n, gap, _ in blocks:
         if previous is not None and gap is not None:
             pair = (last - 1 - q, last - 1 - previous) if read.is_reverse else (previous - first, q - first)
-            kinds[pair] = _gap_kind(*gap)
+            kinds[pair] = "N" if gap[0] else "D"
         previous = q + n - 1
     positions = PathPositions(positions, merged)
     breaks = tuple((a[1] - 1, b[0], kinds.get((a[1] - 1, b[0]), 'gap')) for a, b in zip(merged, merged[1:])
@@ -612,7 +612,11 @@ def build_segment_observations(
 
 
 def _gap_kind(spliced, length):
-    """A reference gap between aligned bases: N only for a plausible intron."""
+    """Plausibility-filtered gap kind for SV/ORF splice screening (STAR alignIntronMin).
+
+    Raw SAM CIGAR ``N`` vs ``D`` operations are preserved verbatim on
+    :attr:`RnaObservation.breaks` per SAM v1 §1.4 (#1128).
+    """
     return "N" if spliced and length >= _MIN_INTRON else "D"
 
 

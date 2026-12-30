@@ -52,7 +52,7 @@ _PlacementKey = TypeVar('_PlacementKey', bound=Hashable)
 
 
 class PathPositions(tuple):
-    """Immutable path placements with reusable hashing and collinear runs.
+    """Immutable path placements with reusable hashing, collinear runs, and break provenance.
 
     Parameters
     ----------
@@ -60,28 +60,41 @@ class PathPositions(tuple):
         Placements in query order; materialized as a tuple.
     runs : list of tuple, optional
         Precomputed position_runs(values). Supply only for this exact geometry.
+    breaks : sequence of tuple[int, int, str], optional
+        Explicit break kinds ``(prev_q_last, next_q_first, kind)`` (e.g. SAM
+        ``"N"`` vs ``"D"``) carried from observed alignments through consensus
+        polishing and support indexing (#1118).
 
     Notes
     -----
-    Cached runs describe geometry only and never substitute for an original read identity.
+    Cached runs and break kinds describe geometry/provenance only and never
+    substitute for an original read identity. Tuple equality and hashing
+    depend only on the sequence of coordinate placements.
     """
 
     hash_value: int
     runs: Any
+    breaks: tuple[tuple[int, int, str], ...]
 
-    def __new__(cls, values, runs=None):
+    def __new__(cls, values, runs=None, breaks=()):
+        if isinstance(values, PathPositions):
+            if runs is None:
+                runs = values.runs
+            if not breaks:
+                breaks = values.breaks
         result = super().__new__(cls, values)
         result.hash_value = tuple.__hash__(result)
         result.runs = runs
+        result.breaks = tuple(breaks) if breaks else ()
         return result
 
     def __hash__(self):
         return self.hash_value
 
     def __reduce__(self):
-        # Serialize only placements and reusable runs so unpickling in another
-        # Python process recomputes hash_value under the receiver's hash seed (#1120).
-        return (type(self), (tuple(self), self.runs))
+        # Serialize only placements, reusable runs, and break kinds so unpickling
+        # in another Python process recomputes hash_value under its hash seed (#1120).
+        return (type(self), (tuple(self), self.runs, self.breaks))
 
 
 def path_contains(first, second):
@@ -189,9 +202,16 @@ def reverse_path(sequence, positions):
         (n - b, n - a, contig, low, high, "-" if strand == "+" else "+")
         for a, b, contig, low, high, strand in reversed(position_runs(positions))
     ]
+    orig_breaks = positions.breaks if isinstance(positions, PathPositions) else ()
+    rev_breaks = (
+        tuple(sorted((n - 1 - j, n - 1 - i, kind) for i, j, kind in orig_breaks))
+        if orig_breaks
+        else ()
+    )
     rev_pos = PathPositions(
         (None if p is None else (p[0], p[1], "-" if p[2] == "+" else "+") for p in reversed(positions)),
         rev_runs,
+        rev_breaks,
     )
     return reverse_complement_dna(sequence), rev_pos
 
