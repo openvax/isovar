@@ -1083,3 +1083,27 @@ def test_ambiguous_gtf_metadata_never_acquires_an_invented_provider(tmp_path, ca
         assert gtf_annotation_identity(gtf, name="custom", version=3) == ("custom", 3)
         with pytest.raises(ValueError, match="--annotation-version"):
             gtf_annotation_identity(gtf)
+
+
+@pytest.mark.parametrize("description", [
+    "GENCODE version 47 or version 48",
+    "derived from Ensembl version 113",
+    "GENCODE version 47\n##description: GENCODE version 48",
+])
+def test_gtf_annotation_release_must_be_unambiguous(tmp_path, description):
+    from isovar import gtf_annotation_identity
+
+    gtf = tmp_path / "ambiguous.gtf"
+    gtf.write_text(f"##provider: GENCODE\n##description: {description}\n")
+    with pytest.raises(ValueError, match="--annotation-version"):
+        gtf_annotation_identity(gtf)
+    assert gtf_annotation_identity(gtf, version=47) == ("GENCODE", 47)
+
+
+def test_mouse_gencode_release_is_distinct_from_ensembl_release(tmp_path):
+    from isovar import gtf_annotation_identity
+
+    gtf = tmp_path / "mouse.gtf"
+    gtf.write_text("##description: evidence-based annotation of the mouse genome (GRCm39), "
+                   "version M36 (Ensembl 113)\n##provider: GENCODE\n")
+    assert gtf_annotation_identity(gtf) == ("GENCODE", "M36")

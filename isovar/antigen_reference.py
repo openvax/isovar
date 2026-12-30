@@ -48,6 +48,7 @@ def gtf_annotation_identity(gtf, *, name=None, version=None):
     """
     providers = set()
     releases = set()
+    ambiguous_release = False
     genebuild = False
     if name is None or version is None:
         path = Path(gtf).expanduser()
@@ -66,10 +67,16 @@ def gtf_annotation_identity(gtf, *, name=None, version=None):
                 elif key == "description":
                     if re.match(r"GENCODE\b", value, re.I):
                         providers.add("gencode")
-                    # GENCODE descriptions can also cite a different Ensembl release.
-                    match = re.search(r"\bversion\s+(M?\d+)(?=[\s,;)]|$)", value, re.I)
+                    # Only accept a release in a GENCODE description. A
+                    # separate Ensembl release can follow in parentheses.
+                    match = re.fullmatch(
+                        r"(?:GENCODE|(?:evidence-based annotation of the )?(?:human|mouse) genome"
+                        r"(?: \([^()]+\))?,)\s+version\s+(M?\d+)"
+                        r"(?:\s+\(Ensembl\s+(?:version\s+)?\d+\))?", value, re.I)
                     if match:
                         releases.add(match[1].upper())
+                    elif re.search(r"\bversion\b", value, re.I):
+                        ambiguous_release = True
                 elif line.startswith("#!genebuild-version "):
                     genebuild = True
     if name is None:
@@ -82,7 +89,8 @@ def gtf_annotation_identity(gtf, *, name=None, version=None):
             logging.getLogger(__name__).warning(
                 "No unambiguous provider in %s. Recording unknown. Set --annotation-name explicitly.", gtf)
     if version is None:
-        if name.casefold() != "gencode" or providers != {"gencode"} or len(releases) != 1:
+        if (name.casefold() != "gencode" or providers != {"gencode"}
+                or len(releases) != 1 or ambiguous_release):
             raise ValueError("Supply --annotation-version when the GTF has no unambiguous GENCODE release")
         version = releases.pop()
     return name, version
