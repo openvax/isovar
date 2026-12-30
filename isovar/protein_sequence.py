@@ -237,6 +237,23 @@ class ProteinSequence(TranslationKey):
             collections = (cached_reads,)
         else:
             collections = self._unique_translation_read_collections()
+        if collections:
+            first_col = collections[0]
+            summary = getattr(first_col, "identity_summary", None)
+            if summary is not None and not summary.has_legacy:
+                first_pool = first_col.pool
+                if all(
+                    getattr(col, "pool", None) is first_pool
+                    and getattr(col, "identity_summary", None) is not None
+                    for col in collections
+                ):
+                    combined_mask = 0
+                    for col in collections:
+                        combined_mask |= col.mask
+                    num_reads, num_frags = summary.counts_for_mask(combined_mask)
+                    self._num_supporting_reads_cache = num_reads
+                    self._num_supporting_fragments_cache = num_frags
+                    return
         identities = set()
         legacy_reads = None
         for reads in collections:

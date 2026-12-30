@@ -20,6 +20,7 @@ from collections.abc import Sequence
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack
 from copy import deepcopy
+from functools import lru_cache
 import multiprocessing
 import pickle
 from typing import Any
@@ -101,14 +102,23 @@ def annotation_label(genome) -> str:
     return str(ref_name) if ref_name else "unknown"
 
 
+@lru_cache(maxsize=64)
+def _cached_bam_contig_resolver(
+    references: tuple[str, ...],
+    reference_name: str | None,
+) -> ContigResolver:
+    return ContigResolver(references, reference_name=reference_name)
+
+
 def build_bam_contig_resolver(alignment_file, genome) -> ContigResolver | None:
     """Build a ``ContigResolver`` over ``alignment_file.references`` when available."""
     references = getattr(alignment_file, "references", None)
     if not references:
         return None
-    return ContigResolver(
-        [str(ref) for ref in references],
-        reference_name=getattr(genome, "reference_name", None),
+    ref_tuple = tuple(str(ref) for ref in references)
+    return _cached_bam_contig_resolver(
+        ref_tuple,
+        getattr(genome, "reference_name", None),
     )
 
 
