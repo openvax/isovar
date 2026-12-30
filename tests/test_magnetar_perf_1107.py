@@ -134,6 +134,31 @@ def test_read_pool_index_and_aligned_position_spans_match_frozenset_reads():
             assert vs_fresh._aligned_positions_cache is None
 
 
+def test_aligned_position_spans_handles_tied_int_and_none_insertion_spans():
+    """Tied (lo, hi) spans between an aligned int delta and a None insertion span must not raise TypeError (#1115)."""
+    # r_spliced emits span (4, 7, 2000) while r_ins emits span (4, 7, None) for the exact same (lo, hi).
+    r_spliced = AlleleRead(
+        prefix="ACGT", allele="T", suffix="GGCC", name="r_spliced",
+        reference_blocks=((0, 4, 1000, 1004), (4, 7, 2004, 2007), (7, 9, 1007, 1009)),
+    )
+    r_ins = AlleleRead(
+        prefix="ACGT", allele="T", suffix="GGCC", name="r_ins",
+        reference_blocks=((0, 4, 1000, 1004), (7, 9, 1007, 1009)),
+    )
+    vs = VariantSequence(prefix="ACGT", alt="T", suffix="GGCC", reads=[r_spliced, r_ins])
+    spans, has_disputes = vs.aligned_position_spans()
+    assert spans is None
+    assert has_disputes is True
+    positions = vs.aligned_positions()
+    assert positions[4] == (2004, None)
+    assert positions[5] == (2005, None)
+    assert positions[6] == (2006, None)
+    assert positions[0] == (1000,)
+    # Also exercise filter_to_consensus_alignment (exact entry path from #1115).
+    filtered = vs.filter_to_consensus_alignment(reverse=False)
+    assert filtered is not None
+
+
 def test_run_based_aligned_reference_prefix_matches_per_base_on_both_strands():
     """Canonical aligned_reference_prefix matches per-base extraction across both strands (#1107)."""
     # + strand 2-exon transcript: exon 1 = [100, 108) (8 bp), exon 2 = [200, 212) (12 bp)
