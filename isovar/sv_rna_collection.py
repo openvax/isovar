@@ -242,21 +242,24 @@ class SVBudgetExceeded(Exception):
     """Stop this event without promoting an incomplete reconstruction."""
 
 
-def _copy_acquisition_audit(audit: dict) -> dict:
-    """Return an independent deep copy of a ``collect_sv_records`` audit dict (#1107)."""
-    copied = {}
-    for key, value in audit.items():
-        if key in ("searched_regions", "breakpoint_windows"):
-            copied[key] = [list(item) for item in value]
-        elif key in ("region_queries", "hop_queries"):
-            copied[key] = [dict(row) for row in value]
-        elif isinstance(value, list):
-            copied[key] = list(value)
-        elif isinstance(value, dict):
-            copied[key] = deepcopy(value)
-        else:
-            copied[key] = value
-    return copied
+def clone_json_value(value):
+    """Return an independent deep copy of plain JSON-like dicts, lists, and tuples.
+
+    Recursively clones nested ``dict``, ``list``, and ``tuple`` containers while
+    returning immutable scalars as-is, falling back to ``deepcopy`` for any
+    other type. Avoids hardcoded key lists so future nested fields added to an
+    audit record can never silently share mutable state across cached searches.
+    """
+    value_type = type(value)
+    if value_type is dict:
+        return {key: clone_json_value(item) for key, item in value.items()}
+    if value_type is list:
+        return [clone_json_value(item) for item in value]
+    if value_type is tuple:
+        return tuple(clone_json_value(item) for item in value)
+    if value_type in (str, int, float, bool, type(None)):
+        return value
+    return deepcopy(value)
 
 
 @dataclass(slots=True)
@@ -582,7 +585,7 @@ def collect_sv_records(bam, regions, references, max_records=SV_MAX_RECORDS, max
         previous = budget.completed_search
         if plan_links is None and previous is not None and previous.bam is bam and previous.plan == plan:
             budget.check()
-            return list(previous.records.values()), _copy_acquisition_audit(previous.audit)
+            return list(previous.records.values()), clone_json_value(previous.audit)
         budget.completed_search = None
     records, hops, region_queries, requested, limitations = RecordDeduplicator(), [], [], set(), set()
     covered = defaultdict(list)
@@ -844,6 +847,6 @@ def collect_sv_records(bam, regions, references, max_records=SV_MAX_RECORDS, max
     if budget is not None and plan_links is None:
         record_objs = {id(read) for read in selected_list}
         budget.completed_search = CompletedSearch(
-            bam, plan, selected, _copy_acquisition_audit(audit), record_objs=record_objs,
+            bam, plan, selected, clone_json_value(audit), record_objs=record_objs,
         )
     return selected_list, audit

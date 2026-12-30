@@ -30,9 +30,9 @@ from isovar.reference_context import ReferenceContext
 from isovar.variant_helpers import base0_interval_for_variant
 from isovar.variant_orf_helpers import exon_5p_distance_for_context
 from isovar.variant_sequence import (
+    ReadPoolIndex,
     ReadSupportMask,
     VariantSequence,
-    build_read_pool_layout_masks,
 )
 
 from .testing_helpers import data_path
@@ -205,14 +205,14 @@ def test_aligned_reference_prefix_matches_naive_across_edge_cases(strand, contai
     assert ctx._exon_5p_dist_cache is not None
 
 
-def test_read_support_mask_layout_masks_and_consensus_cache_match_frozenset():
+def test_read_support_mask_pool_index_and_consensus_cache_match_frozenset():
     r1 = AlleleRead("ACGTACGT", "A", "TTGG", name="r1", reference_blocks=((0, 13, 100, 113),))
     r2 = AlleleRead("ACGTACGT", "A", "TTGG", name="r2", reference_blocks=((0, 13, 100, 113),))
     r3 = AlleleRead("GTACGT", "A", "TTGG", name="r3", reference_blocks=((0, 11, 102, 113),))
     r_conflict = AlleleRead("ACGTACGT", "A", "TTGG", name="r4", reference_blocks=((0, 13, 500, 513),))
 
     pool = (r1, r2, r3, r_conflict)
-    layout_masks = build_read_pool_layout_masks(pool)
+    pool_index = ReadPoolIndex.from_pool(pool)
 
     # Single-delta masked support (r1, r2, r3) matches frozenset support identically
     vs_fs = VariantSequence("ACGTACGT", "A", "TTGG", [r1, r2, r3])
@@ -220,7 +220,7 @@ def test_read_support_mask_layout_masks_and_consensus_cache_match_frozenset():
         "ACGTACGT",
         "A",
         "TTGG",
-        ReadSupportMask(pool, 0b0111, layout_masks),
+        ReadSupportMask(pool, 0b0111, pool_index),
         None,
     )
     assert vs_mask.aligned_positions() == vs_fs.aligned_positions()
@@ -233,7 +233,7 @@ def test_read_support_mask_layout_masks_and_consensus_cache_match_frozenset():
         "ACGTACGT",
         "A",
         "TTGG",
-        ReadSupportMask(pool, 0b1001, layout_masks),
+        ReadSupportMask(pool, 0b1001, pool_index),
         None,
     )
     vs_split_fs = VariantSequence("ACGTACGT", "A", "TTGG", [r1, r_conflict])

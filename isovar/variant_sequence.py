@@ -23,6 +23,8 @@ interior) or the entire sequence may be discarded (if a variant base falls
 below the threshold).
 """
 
+from __future__ import annotations
+
 from dataclasses import dataclass, field
 from itertools import compress
 
@@ -35,6 +37,21 @@ from .read_identity import alignment_constraints, observation_groups
 
 logger = get_logger(__name__)
 _EMPTY_PLACEMENT = object()
+
+
+def _append_span(existing: list[int] | None, lo: int, hi: int) -> list[int]:
+    """Append ``[lo, hi)`` to a flat ``[lo, hi, ...]`` span list, merging overlapping pairs."""
+    if existing is None:
+        return [lo, hi]
+    if len(existing) == 2 and lo <= existing[1] and hi >= existing[0]:
+        if lo < existing[0]:
+            existing[0] = lo
+        if hi > existing[1]:
+            existing[1] = hi
+        return existing
+    existing.append(lo)
+    existing.append(hi)
+    return existing
 
 
 def _iter_merged_spans(flat_spans):
@@ -56,28 +73,86 @@ def _iter_merged_spans(flat_spans):
     yield cur_lo, cur_hi
 
 
-def build_read_pool_layout_masks(pool):
-    """Group read indices in ``pool`` by ``(len(read.prefix), read.reference_blocks)``."""
-    by_layout = {}
-    for idx, read in enumerate(pool):
-        if read is None:
-            continue
-        key = (len(read.prefix), read.reference_blocks)
-        by_layout[key] = by_layout.get(key, 0) | (1 << idx)
-    return tuple((lmask, p_len, rb) for (p_len, rb), lmask in by_layout.items())
+@dataclass(frozen=True, slots=True)
+class ContiguousDeltaSpans:
+    """Span index for one locus-relative delta whose pooled blocks all share a point.
 
-
-def build_read_pool_delta_masks(pool):
-    """Index ``pool`` blocks by locus-relative delta for O(1) span queries (#1107).
-
-    Every aligned block ``(q0, q1, g0, g1)`` on a read with prefix length
-    ``p_len`` maps to invariant ``abs_delta = g0 - q0 + p_len`` and
-    variant-relative span ``[q0 - p_len, q1 - p_len)``. When all spans sharing
-    ``abs_delta`` intersect a common point (the standard single-exon case), the
-    union over any subset bitmask is ``[min_lo, max_hi)``, resolved by stopping
-    at the first matching bit in sorted endpoint tables.
+    Because every pooled block for ``genomic_delta`` overlaps a common
+    locus-relative position, the union over any non-empty read bitmask is a
+    single contiguous interval ``[min_start, max_end)`` found by stopping at
+    the first matching bit in ``starts_ascending`` and ``ends_descending``.
     """
-    by_delta = {}
+
+    genomic_delta: int | None
+    union_mask: int
+    starts_ascending: tuple[tuple[int, int], ...]
+    ends_descending: tuple[tuple[int, int], ...]
+
+    def spans_for_mask(
+        self, mask: int, prefix_len: int, sequence_length: int
+    ) -> list[int] | None:
+        """Return clipped ``[lo, hi]`` span for ``mask``, or ``None`` if empty."""
+        if not (mask & self.union_mask):
+            return None
+        min_rel_start = 0
+        for rel_start, bitmask in self.starts_ascending:
+            if mask & bitmask:
+                min_rel_start = rel_start
+                break
+        max_rel_end = 0
+        for rel_end, bitmask in self.ends_descending:
+            if mask & bitmask:
+                max_rel_end = rel_end
+                break
+        lo = prefix_len + min_rel_start
+        if lo < 0:
+            lo = 0
+        hi = prefix_len + max_rel_end
+        if hi > sequence_length:
+            hi = sequence_length
+        return [lo, hi] if lo < hi else None
+
+
+@dataclass(frozen=True, slots=True)
+class DisjointDeltaSpans:
+    """Span index for one locus-relative delta whose pooled blocks may be disjoint."""
+
+    genomic_delta: int | None
+    union_mask: int
+    relative_spans: tuple[tuple[int, int, int], ...]
+
+    def spans_for_mask(
+        self, mask: int, prefix_len: int, sequence_length: int
+    ) -> list[int] | None:
+        """Return clipped flat ``[lo, hi, ...]`` spans for ``mask``, or ``None`` if empty."""
+        if not (mask & self.union_mask):
+            return None
+        flat: list[int] | None = None
+        for bitmask, rel_start, rel_end in self.relative_spans:
+            if not (mask & bitmask):
+                continue
+            lo = prefix_len + rel_start
+            if lo < 0:
+                lo = 0
+            hi = prefix_len + rel_end
+            if hi > sequence_length:
+                hi = sequence_length
+            if lo < hi:
+                flat = _append_span(flat, lo, hi)
+        return flat
+
+
+def _build_delta_span_indexes(
+    pool,
+) -> tuple[ContiguousDeltaSpans | DisjointDeltaSpans, ...]:
+    """Index ``pool`` alignment blocks by locus-relative genomic delta.
+
+    Each aligned block ``(q0, q1, g0, g1)`` on a read with prefix length
+    ``p_len`` has invariant ``genomic_delta = g0 - q0 + p_len`` and
+    locus-relative interval ``[q0 - p_len, q1 - p_len)``. Insertion gaps
+    between blocks are indexed under ``genomic_delta = None``.
+    """
+    by_delta: dict[int | None, list[tuple[int, int, int]]] = {}
     for idx, read in enumerate(pool):
         if read is None:
             continue
@@ -86,19 +161,19 @@ def build_read_pool_delta_masks(pool):
         previous_end = None
         for q0, q1, g0, _ in read.reference_blocks:
             if previous_end is not None and previous_end < q0:
-                ins_lo = previous_end - p_len
-                ins_hi = q0 - p_len
-                by_delta.setdefault(None, []).append((bit, ins_lo, ins_hi))
+                by_delta.setdefault(None, []).append(
+                    (bit, previous_end - p_len, q0 - p_len)
+                )
             block_start = q0 if (previous_end is None or previous_end <= q0) else previous_end
             if block_start < q1:
-                abs_delta = g0 - q0 + p_len
-                by_delta.setdefault(abs_delta, []).append(
+                genomic_delta = g0 - q0 + p_len
+                by_delta.setdefault(genomic_delta, []).append(
                     (bit, block_start - p_len, q1 - p_len)
                 )
             previous_end = q1
 
-    entries = []
-    for abs_delta, items in by_delta.items():
+    entries: list[ContiguousDeltaSpans | DisjointDeltaSpans] = []
+    for genomic_delta, items in by_delta.items():
         union_mask = 0
         max_lo = items[0][1]
         min_hi = items[0][2]
@@ -109,118 +184,170 @@ def build_read_pool_delta_masks(pool):
             if rh < min_hi:
                 min_hi = rh
         if max_lo <= min_hi:
-            lo_masks = {}
-            hi_masks = {}
+            start_masks: dict[int, int] = {}
+            end_masks: dict[int, int] = {}
             for bit, rl, rh in items:
-                lo_masks[rl] = lo_masks.get(rl, 0) | bit
-                hi_masks[rh] = hi_masks.get(rh, 0) | bit
-            by_lo = tuple(sorted(lo_masks.items()))
-            by_hi = tuple(sorted(hi_masks.items(), reverse=True))
-            entries.append((abs_delta, union_mask, True, by_lo, by_hi))
+                start_masks[rl] = start_masks.get(rl, 0) | bit
+                end_masks[rh] = end_masks.get(rh, 0) | bit
+            entries.append(
+                ContiguousDeltaSpans(
+                    genomic_delta=genomic_delta,
+                    union_mask=union_mask,
+                    starts_ascending=tuple(sorted(start_masks.items())),
+                    ends_descending=tuple(sorted(end_masks.items(), reverse=True)),
+                )
+            )
         else:
-            span_masks = {}
+            span_masks: dict[tuple[int, int], int] = {}
             for bit, rl, rh in items:
                 key = (rl, rh)
                 span_masks[key] = span_masks.get(key, 0) | bit
-            grouped = tuple((bm, rl, rh) for (rl, rh), bm in span_masks.items())
-            entries.append((abs_delta, union_mask, False, grouped, ()))
+            entries.append(
+                DisjointDeltaSpans(
+                    genomic_delta=genomic_delta,
+                    union_mask=union_mask,
+                    relative_spans=tuple(
+                        (bm, rl, rh) for (rl, rh), bm in span_masks.items()
+                    ),
+                )
+            )
     return tuple(entries)
 
 
 @dataclass(frozen=True, slots=True)
-class ReadPoolIdentitySummary:
-    """Bitmask summary of segment and fragment identities across a locus read pool (#1107).
+class ReadPoolIdentityIndex:
+    """Bitmask index of segment and fragment identities across a locus read pool.
 
     Enables O(1) bitwise ``(num_supporting_reads, num_supporting_fragments)``
-    computation for any subset mask without unpacking dense ``ReadSupportMask``
+    computation for any subset bitmask without unpacking ``ReadSupportMask``
     collections back into individual ``AlleleRead`` objects.
     """
 
-    seg_weight_masks: tuple[tuple[int, int], ...]
-    shared_seg_masks: tuple[int, ...]
-    shared_seg_union: int
-    frag_weight_masks: tuple[tuple[int, int], ...]
-    shared_frag_masks: tuple[int, ...]
-    shared_frag_union: int
-    has_legacy: bool
+    segment_weight_masks: tuple[tuple[int, int], ...]
+    shared_segment_masks: tuple[int, ...]
+    shared_segment_union: int
+    fragment_weight_masks: tuple[tuple[int, int], ...]
+    shared_fragment_masks: tuple[int, ...]
+    shared_fragment_union: int
+    has_legacy_reads: bool
+
+    @classmethod
+    def from_pool(cls, pool) -> ReadPoolIdentityIndex:
+        """Build segment and fragment identity bitmask tables for ``pool``."""
+        seg_to_mask: dict[object, int] = {}
+        frag_to_mask: dict[object, int] = {}
+        seg_weight_to_mask: dict[int, int] = {}
+        frag_weight_to_mask: dict[int, int] = {}
+        for idx, read in enumerate(pool):
+            if read is None:
+                continue
+            try:
+                alignments = read.source_alignments
+            except AttributeError:
+                alignments = ()
+            if not alignments:
+                return cls((), (), 0, (), (), 0, True)
+            bit = 1 << idx
+            seg_keys = {key for key, _ in alignments}
+            frag_keys = {key[:2] for key in seg_keys}
+            sw = len(seg_keys)
+            seg_weight_to_mask[sw] = seg_weight_to_mask.get(sw, 0) | bit
+            fw = len(frag_keys)
+            frag_weight_to_mask[fw] = frag_weight_to_mask.get(fw, 0) | bit
+            for sk in seg_keys:
+                seg_to_mask[sk] = seg_to_mask.get(sk, 0) | bit
+            for fk in frag_keys:
+                frag_to_mask[fk] = frag_to_mask.get(fk, 0) | bit
+
+        shared_seg_masks = tuple(m for m in seg_to_mask.values() if m.bit_count() > 1)
+        shared_seg_union = 0
+        for m in shared_seg_masks:
+            shared_seg_union |= m
+        shared_frag_masks = tuple(m for m in frag_to_mask.values() if m.bit_count() > 1)
+        shared_frag_union = 0
+        for m in shared_frag_masks:
+            shared_frag_union |= m
+        return cls(
+            segment_weight_masks=tuple(sorted(seg_weight_to_mask.items())),
+            shared_segment_masks=shared_seg_masks,
+            shared_segment_union=shared_seg_union,
+            fragment_weight_masks=tuple(sorted(frag_weight_to_mask.items())),
+            shared_fragment_masks=shared_frag_masks,
+            shared_fragment_union=shared_frag_union,
+            has_legacy_reads=False,
+        )
 
     def counts_for_mask(self, mask: int) -> tuple[int, int]:
         """Return exact ``(num_reads, num_fragments)`` for bitmask ``mask``."""
         if not mask:
             return 0, 0
         num_reads = 0
-        for weight, wmask in self.seg_weight_masks:
+        for weight, wmask in self.segment_weight_masks:
             count = (mask & wmask).bit_count()
             if count:
                 num_reads += weight * count
-        if mask & self.shared_seg_union:
-            for sm in self.shared_seg_masks:
+        if mask & self.shared_segment_union:
+            for sm in self.shared_segment_masks:
                 c = (mask & sm).bit_count()
                 if c > 1:
                     num_reads -= c - 1
 
         num_frags = 0
-        for weight, wmask in self.frag_weight_masks:
+        for weight, wmask in self.fragment_weight_masks:
             count = (mask & wmask).bit_count()
             if count:
                 num_frags += weight * count
-        if mask & self.shared_frag_union:
-            for fm in self.shared_frag_masks:
+        if mask & self.shared_fragment_union:
+            for fm in self.shared_fragment_masks:
                 c = (mask & fm).bit_count()
                 if c > 1:
                     num_frags -= c - 1
         return num_reads, num_frags
 
 
-def build_read_pool_identity_summary(pool) -> ReadPoolIdentitySummary:
-    """Precompute segment/fragment bitmask identity tables once per locus pool (#1107)."""
-    seg_to_mask: dict[object, int] = {}
-    frag_to_mask: dict[object, int] = {}
-    seg_weight_to_mask: dict[int, int] = {}
-    frag_weight_to_mask: dict[int, int] = {}
-    has_legacy = False
-    for idx, read in enumerate(pool):
-        if read is None:
-            continue
-        try:
-            alignments = read.source_alignments
-        except AttributeError:
-            alignments = ()
-        if not alignments:
-            has_legacy = True
-            break
-        bit = 1 << idx
-        seg_keys = {key for key, _ in alignments}
-        frag_keys = {key[:2] for key in seg_keys}
-        sw = len(seg_keys)
-        seg_weight_to_mask[sw] = seg_weight_to_mask.get(sw, 0) | bit
-        fw = len(frag_keys)
-        frag_weight_to_mask[fw] = frag_weight_to_mask.get(fw, 0) | bit
-        for sk in seg_keys:
-            seg_to_mask[sk] = seg_to_mask.get(sk, 0) | bit
-        for fk in frag_keys:
-            frag_to_mask[fk] = frag_to_mask.get(fk, 0) | bit
+@dataclass(frozen=True, slots=True)
+class ReadPoolIndex:
+    """Locus-owned precomputed identity and genomic-span index for a read pool.
 
-    if has_legacy:
-        return ReadPoolIdentitySummary((), (), 0, (), (), 0, True)
+    Built once per locus pool and shared across every ``ReadSupportMask`` (and
+    transcript-retagged mask derived via ``ReadSupportMask.with_pool``) so
+    support counts and aligned genomic spans resolve in O(1) bitwise operations.
+    """
 
-    shared_seg_masks = tuple(m for m in seg_to_mask.values() if m.bit_count() > 1)
-    shared_seg_union = 0
-    for m in shared_seg_masks:
-        shared_seg_union |= m
-    shared_frag_masks = tuple(m for m in frag_to_mask.values() if m.bit_count() > 1)
-    shared_frag_union = 0
-    for m in shared_frag_masks:
-        shared_frag_union |= m
-    return ReadPoolIdentitySummary(
-        seg_weight_masks=tuple(sorted(seg_weight_to_mask.items())),
-        shared_seg_masks=shared_seg_masks,
-        shared_seg_union=shared_seg_union,
-        frag_weight_masks=tuple(sorted(frag_weight_to_mask.items())),
-        shared_frag_masks=shared_frag_masks,
-        shared_frag_union=shared_frag_union,
-        has_legacy=False,
-    )
+    identity: ReadPoolIdentityIndex
+    delta_spans: tuple[ContiguousDeltaSpans | DisjointDeltaSpans, ...]
+
+    @classmethod
+    def from_pool(cls, pool) -> ReadPoolIndex:
+        """Precompute identity and delta-span indexes for ``pool``."""
+        return cls(
+            identity=ReadPoolIdentityIndex.from_pool(pool),
+            delta_spans=_build_delta_span_indexes(pool),
+        )
+
+    def counts_for_mask(self, mask: int) -> tuple[int, int] | None:
+        """Return ``(num_reads, num_fragments)`` for ``mask``, or ``None`` if legacy."""
+        if self.identity.has_legacy_reads:
+            return None
+        return self.identity.counts_for_mask(mask)
+
+    def spans_for_mask(
+        self, mask: int, prefix_len: int, sequence_length: int
+    ) -> dict[int | None, list[int]]:
+        """Return clipped ``{delta: flat_spans}`` for reads selected by ``mask``."""
+        spans_by_delta: dict[int | None, list[int]] = {}
+        for entry in self.delta_spans:
+            if not (mask & entry.union_mask):
+                continue
+            flat = entry.spans_for_mask(mask, prefix_len, sequence_length)
+            if flat is not None:
+                delta = (
+                    None
+                    if entry.genomic_delta is None
+                    else entry.genomic_delta - prefix_len
+                )
+                spans_by_delta[delta] = flat
+        return spans_by_delta
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,22 +359,39 @@ class ReadSupportMask:
     pool : tuple
         Reads in the order used to assign bits for this allele.
     mask : int
-        Membership bits for this sequence, with bit zero selecting pool[0].
-    layout_masks : tuple of (int, int, tuple), optional
-        Precomputed ``(bitmask, len(read.prefix), read.reference_blocks)``
-        entries for ``pool`` so ``aligned_positions`` avoids unpacking dense
-        bitmasks per sequence (#1100).
-    identity_summary : ReadPoolIdentitySummary or None, optional
-        Precomputed segment/fragment bitmask tables for O(1) support counts (#1107).
+        Membership bits for this sequence, with bit zero selecting ``pool[0]``.
+    pool_index : ReadPoolIndex or None, optional
+        Precomputed locus-pool identity and genomic-span index shared across
+        all masks derived from this locus pool.
     """
 
     pool: tuple
     mask: int
-    layout_masks: tuple = field(default=(), repr=False, compare=False)
-    identity_summary: ReadPoolIdentitySummary | None = field(
+    pool_index: ReadPoolIndex | None = field(
         default=None, repr=False, compare=False
     )
-    delta_masks: tuple = field(default=(), repr=False, compare=False)
+
+    def with_pool(self, new_pool: tuple) -> ReadSupportMask:
+        """Return a mask with the same membership bits and index over a retagged pool."""
+        return ReadSupportMask(new_pool, self.mask, self.pool_index)
+
+    @staticmethod
+    def combined_support_counts(collections) -> tuple[int, int] | None:
+        """Return ``(num_reads, num_fragments)`` if all collections share one indexed pool."""
+        if not collections:
+            return None
+        first = collections[0]
+        if not isinstance(first, ReadSupportMask) or first.pool_index is None:
+            return None
+        pool_index = first.pool_index
+        if pool_index.identity.has_legacy_reads:
+            return None
+        combined_mask = 0
+        for col in collections:
+            if not isinstance(col, ReadSupportMask) or col.pool_index is not pool_index:
+                return None
+            combined_mask |= col.mask
+        return pool_index.counts_for_mask(combined_mask)
 
     def __len__(self):
         return self.mask.bit_count()
@@ -634,74 +778,18 @@ class VariantSequence(ValueObject):
         seq_len = len(self)
         prefix_len = len(self.prefix)
         support = self._read_support
-        if isinstance(support, ReadSupportMask) and support.delta_masks:
-            mask = support.mask
-            spans_by_delta = {}
-            for abs_delta, union_mask, is_contiguous, part_a, part_b in support.delta_masks:
-                if not (mask & union_mask):
-                    continue
-                delta = None if abs_delta is None else abs_delta - prefix_len
-                if is_contiguous:
-                    min_lo = 0
-                    for rl, bm in part_a:
-                        if mask & bm:
-                            min_lo = rl
-                            break
-                    max_hi = 0
-                    for rh, bm in part_b:
-                        if mask & bm:
-                            max_hi = rh
-                            break
-                    lo = prefix_len + min_lo
-                    if lo < 0:
-                        lo = 0
-                    hi = prefix_len + max_hi
-                    if hi > seq_len:
-                        hi = seq_len
-                    if lo < hi:
-                        spans_by_delta[delta] = [lo, hi]
-                else:
-                    flat = None
-                    for bm, rl, rh in part_a:
-                        if not (mask & bm):
-                            continue
-                        lo = prefix_len + rl
-                        if lo < 0:
-                            lo = 0
-                        hi = prefix_len + rh
-                        if hi > seq_len:
-                            hi = seq_len
-                        if lo < hi:
-                            if flat is None:
-                                flat = [lo, hi]
-                            elif len(flat) == 2 and lo <= flat[1] and hi >= flat[0]:
-                                if lo < flat[0]:
-                                    flat[0] = lo
-                                if hi > flat[1]:
-                                    flat[1] = hi
-                            else:
-                                flat.append(lo)
-                                flat.append(hi)
-                    if flat is not None:
-                        spans_by_delta[delta] = flat
-            return spans_by_delta
-        if isinstance(support, ReadSupportMask) and support.layout_masks:
-            mask = support.mask
-            unique_layouts = [
-                (p_len, rb)
-                for lmask, p_len, rb in support.layout_masks
-                if mask & lmask
-            ]
-        else:
-            seen_ids = set()
-            unique_layouts = set()
-            for read in support:
-                rb = read.reference_blocks
-                p_len = len(read.prefix)
-                id_key = (p_len, id(rb))
-                if id_key not in seen_ids:
-                    seen_ids.add(id_key)
-                    unique_layouts.add((p_len, rb))
+        if isinstance(support, ReadSupportMask) and support.pool_index is not None:
+            return support.pool_index.spans_for_mask(support.mask, prefix_len, seq_len)
+
+        seen_ids = set()
+        unique_layouts = set()
+        for read in support:
+            rb = read.reference_blocks
+            p_len = len(read.prefix)
+            id_key = (p_len, id(rb))
+            if id_key not in seen_ids:
+                seen_ids.add(id_key)
+                unique_layouts.add((p_len, rb))
 
         if len(unique_layouts) == 1:
             read_prefix_len, ref_blocks = next(iter(unique_layouts))
@@ -716,11 +804,9 @@ class VariantSequence(ValueObject):
                 blk_hi = q1 + shift
                 if blk_hi > seq_len:
                     blk_hi = seq_len
-                if blk_lo < blk_hi:
-                    return {g0 - q0 - shift: [blk_lo, blk_hi]}
-                return {}
+                return {g0 - q0 - shift: [blk_lo, blk_hi]} if blk_lo < blk_hi else {}
 
-        spans_by_delta = {}
+        spans_by_delta: dict[int | None, list[int]] = {}
         for read_prefix_len, ref_blocks in unique_layouts:
             shift = prefix_len - read_prefix_len
             previous_end = None
@@ -734,17 +820,9 @@ class VariantSequence(ValueObject):
                     if ins_hi > seq_len:
                         ins_hi = seq_len
                     if ins_lo < ins_hi:
-                        existing = spans_by_delta.get(None)
-                        if existing is None:
-                            spans_by_delta[None] = [ins_lo, ins_hi]
-                        elif len(existing) == 2 and ins_lo <= existing[1] and ins_hi >= existing[0]:
-                            if ins_lo < existing[0]:
-                                existing[0] = ins_lo
-                            if ins_hi > existing[1]:
-                                existing[1] = ins_hi
-                        else:
-                            existing.append(ins_lo)
-                            existing.append(ins_hi)
+                        spans_by_delta[None] = _append_span(
+                            spans_by_delta.get(None), ins_lo, ins_hi
+                        )
                 if q0 + shift >= seq_len:
                     break
                 if q1 + shift <= 0:
@@ -759,17 +837,9 @@ class VariantSequence(ValueObject):
                     blk_hi = seq_len
                 if blk_lo < blk_hi:
                     delta = g0 - q0 - shift
-                    existing = spans_by_delta.get(delta)
-                    if existing is None:
-                        spans_by_delta[delta] = [blk_lo, blk_hi]
-                    elif len(existing) == 2 and blk_lo <= existing[1] and blk_hi >= existing[0]:
-                        if blk_lo < existing[0]:
-                            existing[0] = blk_lo
-                        if blk_hi > existing[1]:
-                            existing[1] = blk_hi
-                    else:
-                        existing.append(blk_lo)
-                        existing.append(blk_hi)
+                    spans_by_delta[delta] = _append_span(
+                        spans_by_delta.get(delta), blk_lo, blk_hi
+                    )
                 previous_end = q1
         return spans_by_delta
 

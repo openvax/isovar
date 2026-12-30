@@ -5,8 +5,8 @@ parts of the pipeline:
 
 | Control | Scope | What it parallelizes | What it does **not** parallelize |
 | --- | --- | --- | --- |
-| `decompression_threads` / `--num-rna-decompression-threads` | Single process (htslib) | BGZF / CRAM block decompression during BAM/CRAM I/O | Python read filtering, mate merging, cDNA assembly, translation, varcode effects, and phasing |
-| `num_workers` / `--num-workers` (default `1`, opt-in) | Bounded `ProcessPoolExecutor` | Phase 1 per-variant read collection, assembly, translation, ncORF assessment, and filtering across contig-aware chunks | Phase 2 global germline evidence, cross-variant phasing, and SV reconstruction (kept global so output is identical across worker counts) |
+| `decompression_threads` / `--num-rna-decompression-threads` | Single process (htslib) | BGZF / CRAM block decompression during BAM/CRAM I/O | Python read filtering, mate merging, cDNA assembly, translation, [Varcode](https://github.com/openvax/varcode) effects, and phasing |
+| `num_workers` / `--num-workers` (default `1`, opt-in) | Bounded `ProcessPoolExecutor` | Phase 1 per-variant read collection, assembly, translation, ncORF assessment, and filtering across contig-aware chunks, plus multi-event structural variant RNA reconstruction | Global germline evidence, cross-variant phasing, and final result assembly (kept global so output is identical across worker counts) |
 
 ## Exact semantics under worker parallelism
 
@@ -34,28 +34,52 @@ When `num_workers > 1`:
 
 ## High-depth repeated-work optimizations
 
-Before relying on worker processes, `isovar 1.111.0` eliminates three major
-single-process hotspots measured at high depth (`#89`):
+Isovar avoids repeated per-read and per-sequence work across both small-variant
+and structural-variant stages before reaching for multi-process parallelism:
 
-1. **Per-read CIGAR/sequence hoisting in windowed BAM fetches**
-   (`ReadCollector._collect_windowed_variant_batch`): filters, CIGAR blocks,
-   splice junctions, insertions, sequence, base qualities, and
-   `source_alignments` are decoded once per fetched BAM record instead of once
-   per `(read, variant)` pair.
-2. **Layout deduplication in `VariantSequence.aligned_positions()`**: identical
-   `(len(read.prefix), read.reference_blocks)` layouts are deduplicated before
-   expanding per-base genomic placements.
-3. **Fast-pathing uncontested fragments in `phasing_support()`**: fragments
-   observed at only one variant are skipped before building placement tables,
-   and shared fragments where every segment has a single unique placement skip
-   pairwise conflict checks while conflicting placements continue through
-   `compatible_phasing_alignments()`.
+1. **Per-read CIGAR/sequence hoisting in windowed BAM fetches**:
+   `ReadCollector._collect_windowed_variant_batch` decodes filters, CIGAR
+   blocks, splice junctions, insertions, sequence, base qualities, and
+   `source_alignments` once per fetched BAM record instead of once per
+   `(read, variant)` pair, with lazy transcript/splice-clip lookup deferred
+   until a locus actually has terminal soft clips.
+2. **Typed locus read-pool indexing**: dense support sets at a locus share one
+   immutable `ReadPoolIndex` on `ReadSupportMask`, holding
+   `ReadPoolIdentityIndex` (bitwise segment and fragment counting in O(1)) and
+   locus-relative `ContiguousDeltaSpans` / `DisjointDeltaSpans` tables (O(1)
+   genomic placement spans without per-base tuple expansion). Retagging reads
+   for transcript groups via `ReadSupportMask.with_pool` preserves the shared
+   index so `ProteinSequence` computes exact support counts through
+   `ReadSupportMask.combined_support_counts` without unpacking individual reads.
+3. **Run-based aligned reading-frame matching**: `aligned_reference_prefix()`
+   normalizes both span-based and custom placement inputs into contiguous
+   `PrefixAlignment` (`AlignedPrefixRun`) segments and projects them through
+   `SplicedCoordinates.overlap_genomic_run()` so positive- and negative-strand
+   transcripts share one frame-checking loop.
+4. **Single-pass sorted mate merging and pigeonhole adapter prefiltering**:
+   `merge_locus_read_pair()` merges overlapping primary mates in O(N + M) via
+   one two-pointer pass, and `prepare_adapter_entries()` precomputes typed
+   `PreparedAdapter`, `AdapterOverlapBand`, and `AdapterSeedChunk` seed tables
+   to skip unnecessary fuzzy alignments on biological soft clips.
+5. **Structural-variant handle reuse, pre-screening, and cached transcript
+   geometry**: SV RNA collection reuses open `pysam.AlignmentFile` handles and
+   cached BAM `ContigResolver` instances, deduplicates records structurally
+   before computing SHA-256 provenance IDs, screens candidate alignments on
+   their aligned cores (`can_extend_alignment`), and stores splice junctions
+   directly on `FusionReference.junctions` alongside zero-revalidation
+   `FusionReference.with_contig()` contig adaptation.
+6. **Fast-pathing uncontested fragments during phasing**: `phasing_support()`
+   skips fragments observed at only one variant before building placement
+   tables, and shared fragments where every segment has a single unique
+   placement skip pairwise conflict checks while conflicting placements
+   continue through `compatible_phasing_alignments()`.
 
 ## Reproducible stage benchmarks (`isovar 1.111.0`)
 
-Measured on Apple Silicon (macOS, Python 3.12.6, `pyensembl 2.45.0`,
-`varcode 14.7.13`, Ensembl GRCh37 release 75) with `nc_orf_catalog=False`,
-separating wall time (un-traced) from `tracemalloc` peak memory:
+Historical single-process vs worker-pool scaling measurements from
+`isovar 1.111.0` (Apple Silicon, macOS, Python 3.12.6, `pyensembl 2.45.0`,
+`varcode 14.7.13`, Ensembl GRCh37 release 75, `nc_orf_catalog=False`),
+illustrating why worker startup overhead dominates small variant sets:
 
 ### Regime A: High-depth single exon (20 SNVs @ 3,000× depth, 60,000 read-variant overlaps)
 

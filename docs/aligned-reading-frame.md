@@ -22,6 +22,11 @@ to equal lengths and comparing them would hide that shift
 - If the sequence includes an annotated start codon, that codon must still be
   aligned and intact.
 
+Internally, `aligned_reference_prefix()` normalizes observed read placements
+into contiguous `PrefixAlignment` runs (`AlignedPrefixRun`) and projects them
+onto each candidate transcript through `SplicedCoordinates.overlap_genomic_run()`
+so positive- and negative-strand transcripts share one frame-checking loop.
+
 Reads you build by hand as `AlleleRead` objects without alignment metadata are
 matched by sequence alone. Supply alignment metadata to get the indel-aware
 behavior.

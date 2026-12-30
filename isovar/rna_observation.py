@@ -669,6 +669,43 @@ def _runs_agree(path_runs, oriented_blocks, offset):
     return True
 
 
+def _single_window_overlap_offsets(
+    oriented, strand: str, w_start: int, w_contig: str, w_low: int, w_high: int, start: int
+):
+    """Return distinct candidate offsets against a single window run without set allocation."""
+    if not oriented:
+        return ()
+    is_plus = strand == "+"
+    if is_plus:
+        if oriented[0][2] != w_contig or oriented[-1][4] <= w_low or oriented[0][3] >= w_high:
+            return ()
+    else:
+        if oriented[0][2] != w_contig or oriented[0][4] <= w_low or oriented[-1][3] >= w_high:
+            return ()
+    first_offset = None
+    more_offsets = None
+    for other, _, other_contig, other_low, other_high, other_strand in oriented:
+        if other_strand != strand or other_contig != w_contig or other_low >= w_high or w_low >= other_high:
+            continue
+        if is_plus:
+            shared = w_low if w_low > other_low else other_low
+            offset = start + (w_start + shared - w_low) - (other + shared - other_low)
+        else:
+            shared = (w_high if w_high < other_high else other_high) - 1
+            offset = start + (w_start + w_high - 1 - shared) - (other + other_high - 1 - shared)
+        if first_offset is None:
+            first_offset = offset
+        elif offset == first_offset:
+            continue
+        elif more_offsets is None:
+            more_offsets = [first_offset, offset]
+        elif offset not in more_offsets:
+            more_offsets.append(offset)
+    if first_offset is None:
+        return ()
+    return (first_offset,) if more_offsets is None else more_offsets
+
+
 def can_extend_alignment(
     read,
     sequence,
@@ -719,7 +756,8 @@ def can_extend_alignment(
         strands = {run[-1] for run in window_runs}
 
     for strand in strands:
-        if strand == "+":
+        is_plus = strand == "+"
+        if is_plus:
             oriented = blocks
             core_lo, core_hi = aligned_start, aligned_end
         else:
@@ -741,70 +779,12 @@ def can_extend_alignment(
             min_obs_lo, max_obs_hi = 0, length
         seq_lo, seq_hi = (0, length) if check_full_untrimmed else (core_lo, core_hi)
 
-        if single_window_run:
-            # Fast single-run path avoids allocating a set in overlap_offsets (~100k+ calls).
-            if not oriented:
-                continue
-            is_plus = strand == "+"
-            if is_plus:
-                if oriented[0][2] != w_contig or oriented[-1][4] <= w_low or oriented[0][3] >= w_high:
-                    continue
-            else:
-                if oriented[0][2] != w_contig or oriented[0][4] <= w_low or oriented[-1][3] >= w_high:
-                    continue
-            seen_first = None
-            seen_more = None
-            for other, _, other_contig, other_low, other_high, other_strand in oriented:
-                if other_strand != strand or other_contig != w_contig or other_low >= w_high or w_low >= other_high:
-                    continue
-                if is_plus:
-                    shared = w_low if w_low > other_low else other_low
-                    offset = start + (w_start + shared - w_low) - (other + shared - other_low)
-                else:
-                    shared = (w_high if w_high < other_high else other_high) - 1
-                    offset = start + (w_start + w_high - 1 - shared) - (other + other_high - 1 - shared)
-                if seen_first is None:
-                    seen_first = offset
-                elif offset == seen_first:
-                    continue
-                else:
-                    if seen_more is None:
-                        seen_more = {seen_first, offset}
-                    elif offset in seen_more:
-                        continue
-                    else:
-                        seen_more.add(offset)
-                if offset + min_obs_lo > start or n_seq - offset >= max_obs_hi:
-                    continue
-                if not _runs_agree(path_runs, oriented, offset):
-                    continue
-                ov_lo = offset + seq_lo
-                if ov_lo < 0:
-                    ov_lo = 0
-                ov_hi = offset + seq_hi
-                if ov_hi > n_seq:
-                    ov_hi = n_seq
-                if ov_lo >= ov_hi:
-                    return True
-                if is_plus:
-                    if bases[ov_lo - offset:ov_hi - offset] == sequence[ov_lo:ov_hi]:
-                        return True
-                else:
-                    win_lo = start if start > ov_lo else ov_lo
-                    if win_lo < ov_hi:
-                        r_lo = length - (ov_hi - offset)
-                        r_hi = length - (win_lo - offset)
-                        if reverse_complement_dna(bases[r_lo:r_hi]) != sequence[win_lo:ov_hi]:
-                            continue
-                    if ov_lo < win_lo:
-                        r_lo = length - (win_lo - offset)
-                        r_hi = length - (ov_lo - offset)
-                        if reverse_complement_dna(bases[r_lo:r_hi]) != sequence[ov_lo:win_lo]:
-                            continue
-                    return True
-            continue
-
-        for _, offset in overlap_offsets(window_runs, start, None, oriented):
+        candidate_offsets = (
+            _single_window_overlap_offsets(oriented, strand, w_start, w_contig, w_low, w_high, start)
+            if single_window_run
+            else (offset for _, offset in overlap_offsets(window_runs, start, None, oriented))
+        )
+        for offset in candidate_offsets:
             if offset + min_obs_lo > start or n_seq - offset >= max_obs_hi:
                 continue
             if not _runs_agree(path_runs, oriented, offset):
@@ -817,7 +797,7 @@ def can_extend_alignment(
                 ov_hi = n_seq
             if ov_lo >= ov_hi:
                 return True
-            if strand == "+":
+            if is_plus:
                 if bases[ov_lo - offset:ov_hi - offset] == sequence[ov_lo:ov_hi]:
                     return True
             else:
