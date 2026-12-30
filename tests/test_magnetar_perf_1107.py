@@ -425,3 +425,75 @@ def test_prepare_adapter_entries_returns_typed_dataclasses():
         for b in entry.overlap_bands
         for c in b.seed_chunks
     )
+
+
+def test_aligned_position_spans_handles_tied_int_and_none_deltas_1115():
+    """Regression test for #1115: tied (lo, hi) between int and None deltas must not crash sort."""
+    # Read A aligns bases [0, 3) to [1000, 1003), inserts bases [3, 6) (delta=None), and
+    # aligns bases [6, 11) to [1003, 1008).
+    # Read B aligns bases [0, 3) to [1000, 1003), aligns bases [3, 6) across a splice/shift
+    # to [2003, 2006) (delta=2000), and aligns bases [6, 11) to [1003, 1008).
+    # Both produce an exact tied span (lo=3, hi=6) with deltas None vs 2000!
+    read_ins = AlleleRead(
+        prefix="ACGT",
+        allele="A",
+        suffix="GCTTAG",
+        name="r_ins",
+        reference_blocks=((0, 3, 1000, 1003), (6, 11, 1003, 1008)),
+    )
+    read_shift = AlleleRead(
+        prefix="ACGT",
+        allele="A",
+        suffix="GCTTAG",
+        name="r_shift",
+        reference_blocks=((0, 3, 1000, 1003), (3, 6, 2003, 2006), (6, 11, 1003, 1008)),
+    )
+    # Include 6 reads agreeing with read_ins (6/7 = 85.7% >= default 17/20 consensus threshold)
+    # so filter_to_consensus_alignment resolves cleanly to the insertion consensus.
+    ins_reads = tuple(
+        AlleleRead(
+            prefix="ACGT",
+            allele="A",
+            suffix="GCTTAG",
+            name=f"r_ins_{i}",
+            reference_blocks=((0, 3, 1000, 1003), (6, 11, 1003, 1008)),
+        )
+        for i in range(6)
+    )
+    pool = ins_reads + (read_shift,)
+    pool_index = ReadPoolIndex.from_pool(pool)
+    full_mask = (1 << len(pool)) - 1
+
+    vs_direct = VariantSequence(prefix="ACGT", alt="A", suffix="GCTTAG", reads=pool)
+    vs_masked = VariantSequence._from_validated(
+        prefix="ACGT",
+        alt="A",
+        suffix="GCTTAG",
+        reads=ReadSupportMask(pool, full_mask, pool_index),
+        compatible_transcript_ids=None,
+    )
+
+    for vs in (vs_direct, vs_masked):
+        assert vs.aligned_position_spans() == (None, True)
+        positions = vs.aligned_positions()
+        assert positions[3:6] == ((2003, None), (2004, None), (2005, None))
+        for reverse in (False, True):
+            filtered = vs.filter_to_consensus_alignment(reverse=reverse)
+            assert filtered is not None
+            assert filtered.sequence == vs.sequence
+            assert filtered.aligned_position_spans() == (
+                ((0, 3, 1000), (3, 6, None), (6, 11, 997)),
+                False,
+            )
+
+    # Ambiguous 1-vs-1 dispute returns None cleanly from filter_to_consensus_alignment without crashing.
+    vs_ambig = VariantSequence(prefix="ACGT", alt="A", suffix="GCTTAG", reads=[read_ins, read_shift])
+    assert vs_ambig.aligned_position_spans() == (None, True)
+    assert vs_ambig.filter_to_consensus_alignment(reverse=False) is None
+
+    # Non-overlapping insertion (delta=None) and flanking reference blocks (int deltas) stay undisputed.
+    vs_clean = VariantSequence(prefix="ACGT", alt="A", suffix="GCTTAG", reads=[read_ins])
+    assert vs_clean.aligned_position_spans() == (
+        ((0, 3, 1000), (3, 6, None), (6, 11, 997)),
+        False,
+    )
