@@ -109,10 +109,11 @@ def test_compute_worker_budget_handles_memory_pressure_swap_and_cpu_load():
     assert d_crit.allowed == 1
     assert d_crit.reasons == ("memory_pressure=critical",)
 
-    # Swap pressure: small swap (< 2 GiB even at high ratio) does not throttle;
+    # Swap pressure on Linux (fixed swap partition ratio):
+    # small swap (< 2 GiB even at high ratio) does not throttle;
     # moderate swap halves; heavy swap forces 1.
     tiny_swap = SystemStrainSnapshot(
-        platform="darwin",
+        platform="linux",
         cpu_count=10,
         load_1m=1.0,
         available_memory_bytes=33 * GIB,
@@ -121,30 +122,87 @@ def test_compute_worker_budget_handles_memory_pressure_swap_and_cpu_load():
     )
     assert compute_worker_budget(6, tiny_swap).allowed == 6
 
-    elevated_swap = SystemStrainSnapshot(
-        platform="darwin",
+    elevated_swap_linux = SystemStrainSnapshot(
+        platform="linux",
         cpu_count=10,
         load_1m=1.0,
         available_memory_bytes=33 * GIB,
         swap_used_bytes=3 * GIB,
         swap_total_bytes=4 * GIB,
     )
-    d_elev = compute_worker_budget(6, elevated_swap)
+    d_elev = compute_worker_budget(6, elevated_swap_linux)
     assert d_elev.allowed == 3
     assert d_elev.reasons == ("swap_elevated",)
     assert "swap=3.0/4.0 GiB" in d_elev.describe_reduction()
 
-    critical_swap = SystemStrainSnapshot(
-        platform="darwin",
+    critical_swap_linux = SystemStrainSnapshot(
+        platform="linux",
         cpu_count=10,
         load_1m=1.0,
         available_memory_bytes=33 * GIB,
         swap_used_bytes=15 * GIB,
         swap_total_bytes=16 * GIB,
     )
-    d_swap_crit = compute_worker_budget(6, critical_swap)
+    d_swap_crit = compute_worker_budget(6, critical_swap_linux)
     assert d_swap_crit.allowed == 1
     assert d_swap_crit.reasons == ("swap_critical",)
+
+    # Swap pressure on macOS (#1096): macOS grows swap dynamically in 1 GiB steps
+    # so cold swap like 4.05/5.00 GiB (81% of dynamic file) with normal pressure
+    # and abundant RAM must NOT falsely halve workers.
+    calm_macos_cold_swap = SystemStrainSnapshot(
+        platform="darwin",
+        cpu_count=10,
+        load_1m=1.37,
+        available_memory_bytes=17 * GIB,
+        memory_pressure="normal",
+        swap_used_bytes=int(4.05 * GIB),
+        swap_total_bytes=5 * GIB,
+    )
+    d_mac_calm = compute_worker_budget(4, calm_macos_cold_swap)
+    assert d_mac_calm.allowed == 4
+    assert d_mac_calm.reasons == ()
+
+    # macOS with heavy absolute swap (>= 8 GiB elevated, >= 12 GiB critical)
+    # or non-normal pressure + swap (>= 2 GiB elevated, >= 4 GiB critical) DOES throttle.
+    mac_elevated_swap = SystemStrainSnapshot(
+        platform="darwin",
+        cpu_count=10,
+        load_1m=1.0,
+        available_memory_bytes=33 * GIB,
+        memory_pressure="normal",
+        swap_used_bytes=9 * GIB,
+        swap_total_bytes=10 * GIB,
+    )
+    d_mac_elev = compute_worker_budget(6, mac_elevated_swap)
+    assert d_mac_elev.allowed == 3
+    assert d_mac_elev.reasons == ("swap_elevated",)
+
+    mac_warn_swap = SystemStrainSnapshot(
+        platform="darwin",
+        cpu_count=10,
+        load_1m=1.0,
+        available_memory_bytes=33 * GIB,
+        memory_pressure="warn",
+        swap_used_bytes=4 * GIB,
+        swap_total_bytes=5 * GIB,
+    )
+    d_mac_warn = compute_worker_budget(6, mac_warn_swap)
+    assert d_mac_warn.allowed == 1
+    assert "swap_critical" in d_mac_warn.reasons
+
+    mac_critical_swap = SystemStrainSnapshot(
+        platform="darwin",
+        cpu_count=10,
+        load_1m=1.0,
+        available_memory_bytes=33 * GIB,
+        memory_pressure="normal",
+        swap_used_bytes=13 * GIB,
+        swap_total_bytes=14 * GIB,
+    )
+    d_mac_crit = compute_worker_budget(6, mac_critical_swap)
+    assert d_mac_crit.allowed == 1
+    assert d_mac_crit.reasons == ("swap_critical",)
 
     # CPU load headroom: calm <= 50% cores untouched; >50% smoothly bounded; >= cores -> 1.
     half_load = SystemStrainSnapshot(
@@ -447,3 +505,16 @@ def test_test_sh_scales_workers_down_under_macos_strain_and_up_when_calm(tmp_pat
     )
     assert "load_cap=3" in busy_log
     assert "workers=3 " in busy_log
+
+    # 4. #1096: Calm Mac with 15.5 GiB free RAM, normal pressure, low load, and
+    #    4.05/5.00 GiB dynamic cold swap (81% ratio) must stay at mem_cap=4, not halve to 2.
+    cold_swap_log = run_with_fake_probes(
+        cpus=10,
+        mp_pct=48,
+        free_pages=1015808,  # ~15.5 GiB
+        pressure=1,
+        load_1m="1.37",
+        swap="total = 5120.00M  used = 4147.20M  free = 972.80M  (encrypted)",
+    )
+    assert "swap=4.05/5.00GB(ok)" in cold_swap_log
+    assert "workers=4 " in cold_swap_log

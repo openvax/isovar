@@ -20,7 +20,10 @@ from varcode.mutant_transcript import TranscriptEdit
 
 from .dna import reverse_complement_dna
 from .transcript_assembly_edit import TranscriptAssemblyEdit
-from .variant_helpers import interbase_range_affected_by_variant_on_transcript
+from .variant_helpers import (
+    interbase_range_affected_by_variant_on_transcript,
+    same_biological_allele,
+)
 
 
 def transcript_edit_from_variant(variant, transcript):
@@ -173,7 +176,7 @@ def _supplied_edits(transcript, known_variants, focal_variant):
     start, end = getattr(transcript, "start", 0), getattr(transcript, "end", float("inf"))
     edits = []
     for variant in known_variants.overlapping(contig, start, end):
-        if variant == focal_variant:
+        if same_biological_allele(variant, focal_variant):
             continue
         try:
             edit = transcript_edit_from_variant(variant, transcript)
