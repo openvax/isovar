@@ -19,8 +19,11 @@ def _integer(value, name):
         raise ValueError("%s must be a nonnegative integer" % name)
 
 
+_DNA_SET = frozenset("ACGT")
+
+
 def _dna(sequence):
-    if not isinstance(sequence, str) or not sequence or set(sequence) - set("ACGT"):
+    if not isinstance(sequence, str) or not sequence or not _DNA_SET.issuperset(sequence):
         raise ValueError("Fusion sequences must contain explicit uppercase A/C/G/T bases")
 
 

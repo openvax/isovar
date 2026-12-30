@@ -65,7 +65,10 @@ if TYPE_CHECKING:
     from varcode import Variant
     from .allele_read import AlleleRead
     from .protein_sequence import ProteinSequence
-from .variant_orf_helpers import match_variant_sequence_to_reference_context
+from .variant_orf_helpers import (
+    exon_5p_distance_for_context,
+    match_variant_sequence_to_reference_context,
+)
 from .variant_helpers import require_literal_variant
 
 from .logging import get_logger
@@ -486,7 +489,9 @@ class ProteinSequenceCreator:
                 key = (id(support.pool), group_tx_ids)
                 if key not in tagged_pools:
                     tagged_pools[key] = tuple(map(clone_map.get, support.pool))
-                tagged_fs = ReadSupportMask(tagged_pools[key], support.mask)
+                tagged_fs = ReadSupportMask(
+                    tagged_pools[key], support.mask, support.layout_masks
+                )
             else:
                 cache_key = (id(support), group_tx_ids)
                 tagged_fs = retagged_reads_cache.get(cache_key)
@@ -604,8 +609,37 @@ class ProteinSequenceCreator:
             "Full mutant cDNA sequence: %s (len=%d)",
             variant_sequence.sequence,
             len(variant_sequence))
+        reverse = reference_context.strand == "-"
+        variant_prefix_len = len(
+            variant_sequence.suffix if reverse else variant_sequence.prefix
+        )
+        if variant_prefix_len < self.min_transcript_prefix_length:
+            # filter_to_consensus_alignment never extends prefix/suffix, so a
+            # sequence that already cannot satisfy the prefix or exon-boundary
+            # anchor check can reject before computing aligned_positions (#1100).
+            shared_prefix_len = min(
+                variant_prefix_len,
+                len(reference_context.sequence_before_variant_locus),
+            )
+            variant_suffix_len = len(
+                variant_sequence.prefix if reverse else variant_sequence.suffix
+            )
+            shared_suffix_len = min(
+                variant_suffix_len,
+                len(reference_context.sequence_after_variant_locus),
+            )
+            exon_5p_dist = exon_5p_distance_for_context(reference_context)
+            min_combined_anchor = max(2 * self.min_transcript_prefix_length, 20)
+            if not (
+                exon_5p_dist is not None
+                and 0 < exon_5p_dist < self.min_transcript_prefix_length
+                and shared_prefix_len >= exon_5p_dist
+                and shared_prefix_len + shared_suffix_len >= min_combined_anchor
+            ):
+                return None
+
         filtered_sequence = variant_sequence.filter_to_consensus_alignment(
-            reverse=(reference_context.strand == "-"),
+            reverse=reverse,
             min_coverage=self.min_variant_sequence_coverage,
         )
         if filtered_sequence is None:

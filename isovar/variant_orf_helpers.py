@@ -19,35 +19,45 @@ from .variant_orf import VariantORF
 logger = get_logger(__name__)
 
 
-def _exon_5p_distance_for_context(reference_context):
+def exon_5p_distance_for_context(reference_context):
     """Return distance (nt) from the variant to its enclosing exon's 5' boundary.
 
     Returns ``None`` if no annotated transcript exon encloses the variant or
     if transcript exon metadata is unavailable.
     """
+    cached = getattr(reference_context, "_exon_5p_dist_cache", None)
+    if isinstance(cached, tuple):
+        return cached[0]
     transcripts = getattr(reference_context, "transcripts", None)
     variant = getattr(reference_context, "variant", None)
-    if not transcripts or variant is None:
-        return None
+    dist_result = None
+    if transcripts and variant is not None:
+        try:
+            g_start, g_end = base0_interval_for_variant(variant)
+        except Exception:
+            g_start = g_end = None
+        if g_start is not None and g_end is not None:
+            reverse = reference_context.strand == "-"
+            distances = []
+            for transcript in transcripts:
+                exon_intervals = getattr(transcript, "exon_intervals", None)
+                if not exon_intervals:
+                    continue
+                for start_1, end_1 in exon_intervals:
+                    ex_start = start_1 - 1
+                    ex_end = end_1
+                    if ex_start <= g_start and g_end <= ex_end:
+                        dist = (ex_end - g_end) if reverse else (g_start - ex_start)
+                        if dist >= 0:
+                            distances.append(dist)
+                        break
+            if distances:
+                dist_result = min(distances)
     try:
-        g_start, g_end = base0_interval_for_variant(variant)
-    except Exception:
-        return None
-    reverse = reference_context.strand == "-"
-    distances = []
-    for transcript in transcripts:
-        exon_intervals = getattr(transcript, "exon_intervals", None)
-        if not exon_intervals:
-            continue
-        for start_1, end_1 in exon_intervals:
-            ex_start = start_1 - 1
-            ex_end = end_1
-            if ex_start <= g_start and g_end <= ex_end:
-                dist = (ex_end - g_end) if reverse else (g_start - ex_start)
-                if dist >= 0:
-                    distances.append(dist)
-                break
-    return min(distances) if distances else None
+        reference_context._exon_5p_dist_cache = (dist_result,)
+    except AttributeError:
+        pass
+    return dist_result
 
 
 def match_variant_sequence_to_reference_context(
@@ -92,7 +102,7 @@ def match_variant_sequence_to_reference_context(
 
     Returns VariantORF or None
     """
-    exon_5p_dist = _exon_5p_distance_for_context(reference_context)
+    exon_5p_dist = exon_5p_distance_for_context(reference_context)
     min_combined_anchor = max(2 * min_transcript_prefix_length, 20)
 
     # if we can't get the variant sequence to match this reference

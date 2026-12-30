@@ -17,7 +17,7 @@ from typing import Any, Literal, NamedTuple
 
 from .fusion import FusionReference
 from .genetic_code import standard_genetic_code
-from .rna_path_geometry import Position, next_position, position_runs, reverse_position
+from .rna_path_geometry import Position, position_runs
 
 PathPositions = Sequence[Position | None]
 FocalCoverage = Literal[
@@ -104,10 +104,13 @@ class TranscriptPathModel:
 
     def junctions(self) -> set[tuple[Position, Position]]:
         """Return annotated exon joins in both path orientations."""
-        pairs = set()
-        for left, right in zip(self.positions, self.positions[1:]):
-            if right != next_position(left):
-                pairs.update({(left, right), (reverse_position(right), reverse_position(left))})
+        ref = self.reference
+        contig, exons = ref.contig, ref.exons
+        pairs: set[tuple[Position, Position]] = set()
+        for (_, end), (start, _) in zip(exons, exons[1:]):
+            if start > end:
+                pairs.add(((contig, end - 1, "+"), (contig, start, "+")))
+                pairs.add(((contig, start, "-"), (contig, end - 1, "-")))
         return pairs
 
 

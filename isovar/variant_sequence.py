@@ -23,7 +23,7 @@ interior) or the entire sequence may be discarded (if a variant base falls
 below the threshold).
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import compress
 
 import numpy as np
@@ -56,6 +56,17 @@ def _iter_merged_spans(flat_spans):
     yield cur_lo, cur_hi
 
 
+def build_read_pool_layout_masks(pool):
+    """Group read indices in ``pool`` by ``(len(read.prefix), read.reference_blocks)``."""
+    by_layout = {}
+    for idx, read in enumerate(pool):
+        if read is None:
+            continue
+        key = (len(read.prefix), read.reference_blocks)
+        by_layout[key] = by_layout.get(key, 0) | (1 << idx)
+    return tuple((lmask, p_len, rb) for (p_len, rb), lmask in by_layout.items())
+
+
 @dataclass(frozen=True, slots=True)
 class ReadSupportMask:
     """Exact support using one bit per read in a shared, locus-local pool.
@@ -66,10 +77,15 @@ class ReadSupportMask:
         Reads in the order used to assign bits for this allele.
     mask : int
         Membership bits for this sequence, with bit zero selecting pool[0].
+    layout_masks : tuple of (int, int, tuple), optional
+        Precomputed ``(bitmask, len(read.prefix), read.reference_blocks)``
+        entries for ``pool`` so ``aligned_positions`` avoids unpacking dense
+        bitmasks per sequence (#1100).
     """
 
     pool: tuple
     mask: int
+    layout_masks: tuple = field(default=(), repr=False, compare=False)
 
     def __len__(self):
         return self.mask.bit_count()
@@ -103,6 +119,7 @@ class VariantSequence(ValueObject):
         "_consensus_cache",
         "_aligned_positions_cache",
         "_aligned_position_counts_cache",
+        "_prefix_mapping_cache",
         "_source_alignments_cache",
         "_hash_cache",
     ]
@@ -124,8 +141,10 @@ class VariantSequence(ValueObject):
                     compatible_ids = compatible_ids.intersection(ids)
         self.compatible_transcript_ids = compatible_ids
         self._coverage_cache = None
+        self._consensus_cache = None
         self._aligned_positions_cache = None
         self._aligned_position_counts_cache = None
+        self._prefix_mapping_cache = None
         self._hash_cache = None
 
     @classmethod
@@ -151,8 +170,10 @@ class VariantSequence(ValueObject):
         instance.compatible_transcript_ids = compatible_transcript_ids
         instance._source_alignments_cache = source_alignments
         instance._coverage_cache = coverage_cache
+        instance._consensus_cache = None
         instance._aligned_positions_cache = None
         instance._aligned_position_counts_cache = None
+        instance._prefix_mapping_cache = None
         instance._hash_cache = None
         return instance
 
@@ -465,15 +486,47 @@ class VariantSequence(ValueObject):
             # deep loci avoid repeatedly hashing 40+ CIGAR blocks), then
             # collapse all blocks sharing the same genomic-to-sequence offset
             # delta ``g0 - q0 - shift`` into merged spans before filling offsets.
-            seen_ids = set()
-            unique_layouts = set()
-            for read in self._read_support:
-                rb = read.reference_blocks
-                p_len = len(read.prefix)
-                id_key = (p_len, id(rb))
-                if id_key not in seen_ids:
-                    seen_ids.add(id_key)
-                    unique_layouts.add((p_len, rb))
+            support = self._read_support
+            if isinstance(support, ReadSupportMask) and support.layout_masks:
+                mask = support.mask
+                unique_layouts = [
+                    (p_len, rb)
+                    for lmask, p_len, rb in support.layout_masks
+                    if mask & lmask
+                ]
+            else:
+                seen_ids = set()
+                unique_layouts = set()
+                for read in support:
+                    rb = read.reference_blocks
+                    p_len = len(read.prefix)
+                    id_key = (p_len, id(rb))
+                    if id_key not in seen_ids:
+                        seen_ids.add(id_key)
+                        unique_layouts.add((p_len, rb))
+            if len(unique_layouts) == 1:
+                read_prefix_len, ref_blocks = next(iter(unique_layouts))
+                if not ref_blocks:
+                    self._aligned_positions_cache = ((),) * seq_len
+                    return self._aligned_positions_cache
+                if len(ref_blocks) == 1:
+                    shift = prefix_len - read_prefix_len
+                    (q0, q1, g0, _), = ref_blocks
+                    blk_lo = q0 + shift
+                    if blk_lo < 0:
+                        blk_lo = 0
+                    blk_hi = q1 + shift
+                    if blk_hi > seq_len:
+                        blk_hi = seq_len
+                    if blk_lo < blk_hi:
+                        delta = g0 - q0 - shift
+                        self._aligned_positions_cache = tuple(
+                            () if offset < blk_lo or offset >= blk_hi else (offset + delta,)
+                            for offset in range(seq_len)
+                        )
+                    else:
+                        self._aligned_positions_cache = ((),) * seq_len
+                    return self._aligned_positions_cache
             spans_by_delta = {}
             for read_prefix_len, ref_blocks in unique_layouts:
                 shift = prefix_len - read_prefix_len
@@ -525,6 +578,16 @@ class VariantSequence(ValueObject):
                             existing.append(blk_lo)
                             existing.append(blk_hi)
                     previous_end = q1
+
+            if len(spans_by_delta) == 1:
+                delta, flat_spans = next(iter(spans_by_delta.items()))
+                if delta is not None and len(flat_spans) == 2:
+                    lo, hi = flat_spans
+                    self._aligned_positions_cache = tuple(
+                        () if offset < lo or offset >= hi else (offset + delta,)
+                        for offset in range(seq_len)
+                    )
+                    return self._aligned_positions_cache
 
             first = [_EMPTY_PLACEMENT] * seq_len
             multi = None
@@ -685,7 +748,6 @@ class VariantSequence(ValueObject):
         cached = getattr(self, "_consensus_cache", None)
         if cached is not None and cached[0] == policy:
             return cached[1]
-        placements = self.aligned_positions()
         seq_len = len(self)
         if reverse:
             upstream_start = seq_len - len(self.suffix)
@@ -694,12 +756,18 @@ class VariantSequence(ValueObject):
             upstream_start = 0
             upstream_end = len(self.prefix)
 
+        if upstream_start >= upstream_end:
+            self._consensus_cache = (policy, self)
+            return self
+        placements = self.aligned_positions()
+
         disputed = [
             offset
             for offset in range(upstream_start, upstream_end)
             if len(placements[offset]) > 1
         ]
         if not disputed:
+            self._consensus_cache = (policy, self)
             return self
 
         position_counts = self.aligned_position_counts()
@@ -707,6 +775,7 @@ class VariantSequence(ValueObject):
         for offset in disputed:
             counts = position_counts.get(offset)
             if not counts:
+                self._consensus_cache = (policy, None)
                 return None
             total = sum(counts.values())
             best_g = None
@@ -723,6 +792,7 @@ class VariantSequence(ValueObject):
                 best_count == second_count
                 or best_count * min_consensus_denominator < total * min_consensus_numerator
             ):
+                self._consensus_cache = (policy, None)
                 return None
             consensus[offset] = best_g
 
@@ -768,8 +838,10 @@ class VariantSequence(ValueObject):
                 kept_reads.append(read)
 
         if not kept_reads:
+            self._consensus_cache = (policy, None)
             return None
         if len(kept_reads) == len(self._read_support):
+            self._consensus_cache = (policy, self)
             return self
         filtered = VariantSequence._from_validated(
             prefix=self.prefix,
