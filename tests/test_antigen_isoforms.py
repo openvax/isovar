@@ -531,7 +531,11 @@ def _noisy_read(name, seq, positions, *, sub_positions=(), del_pos=None, flag=0,
     if del_pos is not None:
         del s[del_pos]
         del p[del_pos]
-    return aligned(name, "".join(s), p, flag=flag, group=group)
+    reads = aligned(name, "".join(s), p, flag=flag, group=group)
+    if del_pos is not None:
+        for r in reads:
+            r.cigarstring = r.cigarstring.replace("1N", "1D")
+    return reads
 
 
 @pytest.mark.parametrize("strand", ["+", "-"])
@@ -979,6 +983,8 @@ def test_long_read_consensus_audit_regressions_1060(tmp_path):
     del_seq = t1_seq[:100] + t1_seq[115:]
     del_pos = t1_pos[:100] + t1_pos[115:]
     del_reads = [r for i in range(6) for r in aligned(f"egfr_del_{i}", del_seq, del_pos)]
+    for r in del_reads:
+        r.cigarstring = r.cigarstring.replace("15N", "15D")
     res_del = reconstruct(tmp_path / "clonal_del", del_reads, targets, max_error_rate=0.05)
     novel_del = [r for r in res_del["isoforms"] if r["origin"] == "observed_assembly"]
     assert len(novel_del) == 1
