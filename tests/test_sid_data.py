@@ -70,6 +70,25 @@ def test_resolving_a_path_checks_the_same_bundle_once(members, monkeypatch):
     assert calls == [None]
 
 
+def test_cached_paths_share_only_verified_read_only_files(members, monkeypatch):
+    from unittest.mock import Mock
+
+    fetch = Mock(wraps=sid_data.bundle)
+    export = Mock(wraps=sid_data._file)
+    monkeypatch.setattr(sid_data, "bundle", fetch)
+    monkeypatch.setattr(sid_data, "_file", export)
+    resolve = sid_data.cached_paths()
+    first, second = [name for name in members if name.endswith(".bam") and "#" not in name][:2]
+    for name in (first, second, first):
+        assert resolve(name).is_file()
+    with pytest.raises(KeyError):
+        resolve("missing.bam")
+    with pytest.raises(KeyError):
+        resolve(first + "#read")
+    fetch.assert_called_once()
+    assert export.call_count == 2
+
+
 def test_every_read_file_is_exported_in_its_original_format(members):
     files = [name for name in members if "#" not in name]
     assert len(files) == 124

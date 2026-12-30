@@ -4,20 +4,25 @@ import pytest
 
 
 @pytest.fixture(scope="session")
-def osteosarc_bams(tmp_path_factory):
+def sid_read_path():
+    from tests import sid_data
+
+    return sid_data.cached_paths()
+
+
+@pytest.fixture(scope="session")
+def osteosarc_bams(tmp_path_factory, sid_read_path):
     """Sort and index each immutable fixture once per worker, sharing paths only."""
     import json
     from pathlib import Path
 
     import pysam
 
-    from tests import sid_data
-
     manifest = Path(__file__).parent / "data" / "osteosarc" / "manifest.json"
     directory = tmp_path_factory.mktemp("osteosarc")
     result = {}
     for name, data in json.loads(manifest.read_text())["datasets"].items():
-        sam = sid_data.path("osteosarc/" + data["file"])
+        sam = sid_read_path("osteosarc/" + data["file"])
         bam = directory / (name + ".bam")
         pysam.sort("--no-PG", "-o", str(bam), str(sam))
         pysam.index(str(bam))

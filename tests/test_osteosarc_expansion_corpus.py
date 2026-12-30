@@ -2,7 +2,6 @@
 
 from collections import Counter
 from copy import deepcopy
-from functools import cache
 import json
 from pathlib import Path
 from unittest.mock import patch
@@ -15,18 +14,16 @@ from tests.data.osteosarc.expansion.references import apply_variant, load_refere
 from tests.data.osteosarc.expansion.runner import audit_mode, independent_counts, PRIMARY_EXCLUDE_FLAGS
 from tests.real_rna_helpers import record_digest
 from tests.test_shared_support_index import patch_exhaustive_trim
-from tests import sid_data
 
 
 CORPUS = Path(__file__).parent / "data/osteosarc/expansion/corpus"
 
 
 @pytest.fixture(scope="module")
-def corpus_bam():
-    """Resolve each immutable BAM once. Each test still opens its own handle."""
-    @cache
+def corpus_bam(sid_read_path):
+    """Each test opens its own handle to a shared read-only file."""
     def resolve(name):
-        return sid_data.path("osteosarc/expansion/corpus/" + name)
+        return sid_read_path("osteosarc/expansion/corpus/" + name)
 
     return resolve
 

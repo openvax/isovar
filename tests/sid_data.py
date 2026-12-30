@@ -135,9 +135,25 @@ def path(name, cache=None):
         If ``name`` is not one of Isovar's read files. Selections inside files
         (names with ``#``) are exported with `export` instead.
     """
+    return _path(name, cache)
+
+
+def cached_paths(cache=None):
+    """Resolve read-only files from one verified bundle for a single test session."""
+    folder = bundle(cache=cache)
+
+    @lru_cache(maxsize=None)
+    def resolve(name):
+        return _path(name, cache, folder)
+
+    return resolve
+
+
+def _path(name, cache, folder=None):
     if "#" in name:
         raise KeyError("%s selects reads inside a file; use sid_data.export" % name)
-    folder = bundle(cache=cache)
+    if folder is None:
+        folder = bundle(cache=cache)
     if PREFIX + name not in _verified(folder)["members"]:
         raise KeyError("%s is not one of Isovar's Sid read files" % name)
     return _file(folder, name, _format(name), cache)
