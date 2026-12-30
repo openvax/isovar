@@ -256,11 +256,12 @@ def discover_rna_paths(groups, regions, collector, max_discovery_reads, max_path
                 # for the original parent when enforcing placement choices.
                 chosen.setdefault(o.key, o)
     if error_tolerant:
-        from .long_read_isoforms import assemble_error_tolerant_isoforms
+        from .rna_consensus import assemble_consensus_rna_paths
 
-        maximal, notes = assemble_error_tolerant_isoforms(
+        maximal, notes = assemble_consensus_rna_paths(
             list(chosen.values()),
             max_paths=max_paths,
+            min_overlap=min_overlap,
             min_allele_support=min_allele_support,
             min_allele_fraction=min_allele_fraction,
             reference_paths=reference_paths,
@@ -347,9 +348,9 @@ def support_rna_paths(groups, candidates, regions, collector, header, sample_id,
     placements = {c["id"]: PathPositions(c["placements"]) for c in candidates}
     candidate_index = PlacementIndex({i: c['placements'] for i, c in enumerate(candidates)})
     if err_rate > 0.0:
-        from .long_read_isoforms import (
+        from .rna_consensus import (
             CandidateMatchIndex,
-            error_tolerant_observation_match,
+            consensus_observation_match,
             observation_intron_spans,
         )
 
@@ -358,7 +359,7 @@ def support_rna_paths(groups, candidates, regions, collector, header, sample_id,
             for c in candidates
         }
     else:
-        error_tolerant_observation_match = None
+        consensus_observation_match = None
         observation_intron_spans = None
         cand_match_indices = {}
     supporters, whole, assignments = defaultdict(set), defaultdict(set), Counter()
@@ -425,10 +426,12 @@ def support_rna_paths(groups, candidates, regions, collector, header, sample_id,
             if (
                 err_rate > 0.0
                 and not compatible
-                and error_tolerant_observation_match is not None
+                and consensus_observation_match is not None
                 and observation_intron_spans is not None
             ):
-                obs_spans = [observation_intron_spans(o.positions) for o in observed]
+                obs_spans = [
+                    observation_intron_spans(o.positions, breaks=o.breaks) for o in observed
+                ]
                 best_edits: int | None = None
                 tolerant_hits: list[tuple[str, int, int, int, bool]] = []
                 for i in relevant:
@@ -436,7 +439,7 @@ def support_rna_paths(groups, candidates, regions, collector, header, sample_id,
                     cid = candidate["id"]
                     best_for_cand: tuple[int, int, int, bool] | None = None
                     for o, q_spans in zip(observed, obs_spans):
-                        match = error_tolerant_observation_match(
+                        match = consensus_observation_match(
                             candidate["sequence"],
                             placements[cid],
                             o,

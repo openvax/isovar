@@ -14,7 +14,7 @@
 
 from importlib import import_module
 
-__version__ = "2.39.17"
+__version__ = "2.39.18"
 
 # Lazily resolved top-level public API so importing ``isovar`` (or its CLI)
 # stays fast and avoids loading heavy runtime dependencies until needed.
@@ -292,16 +292,24 @@ _LAZY_EXPORTS = {
     "write_viral_proteins": (".viral_coding", "write_viral_proteins"),
     "quantify_antigen_isoforms": (".isoform_quantification", "quantify_antigen_isoforms"),
     "quantify_long_read_isoforms": (".isoform_quantification", "quantify_long_read_isoforms"),
+    "CandidateMatchIndex": (".rna_consensus", "CandidateMatchIndex"),
+    "PolishedIsoformPath": (".rna_consensus", "PolishedIsoformPath"),
+    "SpliceComponent": (".rna_consensus", "SpliceComponent"),
+    "TiledSpliceGroup": (".rna_consensus", "TiledSpliceGroup"),
+    "tile_splice_components": (".rna_consensus", "tile_splice_components"),
+    "assemble_consensus_rna_paths": (".rna_consensus", "assemble_consensus_rna_paths"),
+    "consensus_path_match": (".rna_consensus", "consensus_path_match"),
+    "consensus_observation_match": (".rna_consensus", "consensus_observation_match"),
     "assemble_error_tolerant_isoforms": (
-        ".long_read_isoforms",
+        ".rna_consensus",
         "assemble_error_tolerant_isoforms",
     ),
     "error_tolerant_path_match": (
-        ".long_read_isoforms",
+        ".rna_consensus",
         "error_tolerant_path_match",
     ),
     "error_tolerant_observation_match": (
-        ".long_read_isoforms",
+        ".rna_consensus",
         "error_tolerant_observation_match",
     ),
     "add_isoform_abundances": (".isoform_quantification", "add_isoform_abundances"),

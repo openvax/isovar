@@ -22,7 +22,7 @@ import pysam
 import pytest
 
 from isovar.fusion import FusionReference
-from isovar.long_read_isoforms import (
+from isovar.rna_consensus import (
     CandidateMatchIndex,
     assemble_error_tolerant_isoforms,
     error_tolerant_observation_match,
