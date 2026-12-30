@@ -41,7 +41,7 @@ def test_dna_categories_are_available_without_rna_support(tmp_path, contig, star
         row, = [json.loads(line) for line in stream]
     assert row['status'] == 'assessed'
     assert row['category'] == category
-    variant = _literal(nomination, EnsemblRelease(87))
+    variant = _literal(nomination, EnsemblRelease.cached(87))
     assert row['annotation'] == variant_effect_summary(variant, variant.effects())
     assert row['protein_hypotheses']['events'][0]['protein_hypotheses'] == []
     with pysam.AlignmentFile(bam) as alignment:
@@ -52,7 +52,7 @@ def test_dna_categories_are_available_without_rna_support(tmp_path, contig, star
 
 @pytest.mark.parametrize('source_contig', ['M', 'MT', 'chrM', 'chrMT'])
 def test_mitochondrial_nomination_uses_annotation_alias_and_preserves_source(source_contig):
-    variant = _literal(dict(contig=source_contig, start=12994, ref='G', alt='A'), EnsemblRelease(87))
+    variant = _literal(dict(contig=source_contig, start=12994, ref='G', alt='A'), EnsemblRelease.cached(87))
     assert variant.contig == 'MT'
     assert variant.original_contig == source_contig
     assert variant.effects().top_priority_effect().gene_name == 'MT-ND5'
@@ -69,7 +69,7 @@ def test_contig_conversion_preserves_accession_versions_and_unknown_names(source
 
 
 def test_reference_declaration_recognizes_alias_but_rejects_different_build():
-    genome = EnsemblRelease(87)
+    genome = EnsemblRelease.cached(87)
     matched = _reference_declaration({'reference_name': 'hg38'}, genome)
     assert matched['status'] == 'assembly_declaration_matches'
     assert matched['sequence_equivalence'] == 'not_established_by_assembly_name'

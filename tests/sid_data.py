@@ -105,9 +105,9 @@ def _format(name):
     return next((fmt for suffix, fmt in _FORMATS if name.endswith(suffix)), None)
 
 
-def _file(name, fmt, cache):
+def _file(folder, name, fmt, cache):
     from osteosarc import bundle_file
-    return Path(bundle_file(bundle(cache=cache), PREFIX + name, format=fmt, cache=cache))
+    return Path(bundle_file(folder, PREFIX + name, format=fmt, cache=cache))
 
 
 def path(name, cache=None):
@@ -137,9 +137,10 @@ def path(name, cache=None):
     """
     if "#" in name:
         raise KeyError("%s selects reads inside a file; use sid_data.export" % name)
-    if name not in members(cache=cache):
+    folder = bundle(cache=cache)
+    if PREFIX + name not in _verified(folder)["members"]:
         raise KeyError("%s is not one of Isovar's Sid read files" % name)
-    return _file(name, _format(name), cache)
+    return _file(folder, name, _format(name), cache)
 
 
 def export(name, output, cache=None):
@@ -166,13 +167,14 @@ def export(name, output, cache=None):
         raise ValueError("Export to a .bam, .sam or .sam.gz file, not %s" % output.name)
     if not output.parent.is_dir():
         raise FileNotFoundError(output.parent)
-    if name not in members(cache=cache):
+    folder = bundle(cache=cache)
+    if PREFIX + name not in _verified(folder)["members"]:
         raise KeyError("%s is not one of Isovar's Sid test read members" % name)
     targets = [output] + ([Path(str(output) + ".bai")] if fmt == "bam" else [])
     for target in targets:
         if target.exists():
             raise FileExistsError(target)
-    source = _file(name, fmt, cache)
+    source = _file(folder, name, fmt, cache)
     for suffix, target in zip(("", ".bai"), targets):
         # "x" never replaces a file, even one created meanwhile.
         with open(str(source) + suffix, "rb") as reader, open(target, "xb") as writer:
@@ -313,9 +315,10 @@ def records(name, cache=None):
     """
     from osteosarc.records import read_records
 
-    manifest = _verified(bundle(cache=cache))
+    folder = bundle(cache=cache)
+    manifest = _verified(folder)
     member = manifest["members"][PREFIX + name]
-    rows = list(read_records(_file(name, "bam", cache)))
+    rows = list(read_records(_file(folder, name, "bam", cache)))
     # The bundle uses lossless BAM identities, which are deliberately distinct
     # from the SAM-text digests used by the JSON fixtures.
     counts = Counter(row.digest for row in rows)

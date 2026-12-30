@@ -2,6 +2,7 @@
 
 from collections import Counter
 from copy import deepcopy
+from functools import cache
 import json
 from pathlib import Path
 from unittest.mock import patch
@@ -20,9 +21,16 @@ from tests import sid_data
 CORPUS = Path(__file__).parent / "data/osteosarc/expansion/corpus"
 
 
-def corpus_bam(name):
-    """A corpus BAM, exported from Isovar's packaged Sid reads."""
-    return sid_data.path("osteosarc/expansion/corpus/" + name)
+@pytest.fixture(scope="module")
+def corpus_bam():
+    """Resolve each immutable BAM once. Each test still opens its own handle."""
+    @cache
+    def resolve(name):
+        return sid_data.path("osteosarc/expansion/corpus/" + name)
+
+    return resolve
+
+
 MANIFEST = json.loads((CORPUS / "manifest.json").read_text())
 CASES = MANIFEST["cases"]
 
@@ -48,7 +56,7 @@ def canonical_result(value):
 
 
 @pytest.mark.parametrize("case", CASES, ids=lambda c: c["case_id"])
-def test_original_records_and_primary_derivative_are_unchanged(case):
+def test_original_records_and_primary_derivative_are_unchanged(case, corpus_bam):
     # openvax-v1 exports coordinate-sorted files, so compare the records, not their order.
     with pysam.AlignmentFile(corpus_bam(case["bam"])) as bam:
         selected = list(bam)
@@ -60,7 +68,7 @@ def test_original_records_and_primary_derivative_are_unchanged(case):
 
 
 @pytest.mark.parametrize("case", CASES, ids=lambda c: c["case_id"])
-def test_independent_exact_cigar_and_quality_counts(case):
+def test_independent_exact_cigar_and_quality_counts(case, corpus_bam):
     record = case["variant"]
     with pysam.AlignmentFile(corpus_bam(case["bam"])) as bam:
         canonical = record["chrom"].removeprefix("chr")
@@ -73,7 +81,7 @@ def test_independent_exact_cigar_and_quality_counts(case):
 
 @pytest.mark.parametrize("case", CASES, ids=lambda c: c["case_id"])
 @pytest.mark.parametrize("mode", ["defaults", "primary_only"])
-def test_public_read_to_ranked_protein_pipeline(case, mode, cohort_references):
+def test_public_read_to_ranked_protein_pipeline(case, mode, cohort_references, corpus_bam):
     manifest, models, genome = cohort_references[case["reference"]]
     record = case["variant"]
     contig = "MT" if record["chrom"] == "chrM" else record["chrom"].removeprefix("chr")
@@ -89,7 +97,7 @@ def test_public_read_to_ranked_protein_pipeline(case, mode, cohort_references):
 
 
 @pytest.mark.parametrize("case", CASES, ids=lambda c: c["case_id"])
-def test_uncapped_ranking_capture_preserves_exact_public_default(case, cohort_references):
+def test_uncapped_ranking_capture_preserves_exact_public_default(case, cohort_references, corpus_bam):
     manifest, models, genome = cohort_references[case["reference"]]
     record = case["variant"]
     contig = "MT" if record["chrom"] == "chrM" else record["chrom"].removeprefix("chr")
@@ -108,7 +116,7 @@ def test_uncapped_ranking_capture_preserves_exact_public_default(case, cohort_re
 
 @pytest.mark.parametrize("case", CASES, ids=lambda c: c["case_id"])
 @pytest.mark.parametrize("mode", ["defaults", "primary_only"])
-def test_all_original_read_rankings_match_exhaustive_support(case, mode, cohort_references):
+def test_all_original_read_rankings_match_exhaustive_support(case, mode, cohort_references, corpus_bam):
     """Compare EVERY ranked window, not just the one returned by default."""
     manifest, models, genome = cohort_references[case["reference"]]
     record = case["variant"]

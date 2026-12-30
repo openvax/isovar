@@ -55,6 +55,21 @@ def _records(path):
         return handle.header, [r.to_string() for r in handle]
 
 
+def test_resolving_a_path_checks_the_same_bundle_once(members, monkeypatch):
+    # A second fetch rehashes the entire manifest for a small alignment.
+    calls = []
+    fetch = sid_data.bundle
+
+    def counted(cache=None):
+        calls.append(cache)
+        return fetch(cache=cache)
+
+    monkeypatch.setattr(sid_data, "bundle", counted)
+    name = next(name for name in members if name.endswith(".bam") and "#" not in name)
+    assert sid_data.path(name).is_file()
+    assert calls == [None]
+
+
 def test_every_read_file_is_exported_in_its_original_format(members):
     files = [name for name in members if "#" not in name]
     assert len(files) == 124
@@ -312,7 +327,7 @@ def test_record_lookup_rejects_changed_cached_bam(tmp_path, monkeypatch):
     name = "chimeric/osteosarc-ont.sam"
     cached_bundle = sid_data.bundle()
     monkeypatch.setattr(sid_data, "bundle", lambda cache=None: cached_bundle)
-    source = sid_data._file(name, "bam", str(tmp_path))
+    source = sid_data._file(cached_bundle, name, "bam", str(tmp_path))
     changed = tmp_path / "changed.bam"
     with pysam.AlignmentFile(source) as reader, pysam.AlignmentFile(changed, "wb", template=reader) as writer:
         for read in reader:

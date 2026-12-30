@@ -192,7 +192,7 @@ def test_unresolved_chromosomes_keep_unmeasured_counts_and_do_not_enter_depth_bi
             {"SN": "chr1", "LN": 1000}, {"SN": "CHR1", "LN": 1000}]}):
         pass
     pysam.index(str(path))
-    genome = EnsemblRelease(87)
+    genome = EnsemblRelease.cached(87)
     variants = [Variant(name, 100 + i, "A", "G", genome, convert_ucsc_contig_names=True)
                 for i, name in enumerate(("chr1", "1", "2"))]
     with pysam.AlignmentFile(path) as bam:

@@ -189,7 +189,7 @@ def test_missing_or_ambiguous_reference_keeps_negative_comparison_open(tmp_path)
 
 def test_ordinary_znf141_splice_in_public_star_reads(tmp_path, monkeypatch):
     # Nominate an intronic span for this control. No CPX is asserted in NA12878.
-    variant = StructuralVariant("4", 340000, "CPX", end=340010, genome=EnsemblRelease(87))
+    variant = StructuralVariant("4", 340000, "CPX", end=340010, genome=EnsemblRelease.cached(87))
     monkeypatch.setattr(SequenceData, "load_or_create_fasta_dictionary",
                         lambda *a, **kw: pytest.fail("loaded the entire transcriptome"))
     source = Path(__file__).parent / "data/real_rna/illumina_star.sam.gz"
@@ -253,7 +253,7 @@ def test_sparse_lookup_agrees_with_transcript_sequence(tmp_path, monkeypatch):
     other.write_text(">ENST5.3\nGTGT\n>NM_1.2\nCTCT\n")
     data = SequenceData([coding, other])
     monkeypatch.setattr(EnsemblRelease, "transcript_sequences", data)
-    genome = EnsemblRelease(87)
+    genome = EnsemblRelease.cached(87)
     models = [fasta_model(genome, tid, version) for tid, version in [
         ("ENST1", 2), ("ENST2", 4), ("ENST3.7", None), ("ENST4_PAR_Y", 5),
         ("ENST4", None), ("ENST5.2", None), ("ENST5", None), ("NM_1", None),
@@ -270,7 +270,7 @@ def test_prefetched_model_is_separate_and_file_changes_invalidate_selection(tmp_
     fasta = tmp_path / "cdna.fa"
     fasta.write_text(">ENST1.1\nAAAA\n>ENST2.1\nCCCC\n")
     monkeypatch.setattr(EnsemblRelease, "transcript_sequences", SequenceData([fasta]))
-    genome = EnsemblRelease(87)
+    genome = EnsemblRelease.cached(87)
     first, second = [fasta_model(genome, tid) for tid in ("ENST1", "ENST2")]
     budget = SVSearchBudget(100)
     assert cpx_cdna([first], budget, iter(["ENST2"])) == {"ENST1": "AAAA"}
@@ -289,7 +289,7 @@ def test_timeout_during_fasta_scan_keeps_reverse_path_and_allows_retry(tmp_path,
     fasta = tmp_path / "cdna.fa"
     fasta.write_text(">ENST1.1\n" + transcript("ENST1", "-").sequence + "\n")
     monkeypatch.setattr(EnsemblRelease, "transcript_sequences", SequenceData([fasta]))
-    model = fasta_model(EnsemblRelease(87), "ENST1", 1, "-")
+    model = fasta_model(EnsemblRelease.cached(87), "ENST1", 1, "-")
     variant = call(models=[model])
     read = record("ordinary", "1", 122, "18M360N18M", A+B)
     now = 0
@@ -383,7 +383,7 @@ def test_cpx_protein_table_keeps_stop_and_source_path(tmp_path, monkeypatch):
 def test_synthetic_change_after_real_znf141_start(tmp_path, monkeypatch):
     # The last three bases of the left anchor are the real ATG. Insert an
     # alanine codon into synthetic reads at the following splice junction.
-    genome = EnsemblRelease(87)
+    genome = EnsemblRelease.cached(87)
     variant = StructuralVariant("4", 340000, "CPX", end=340010, genome=genome)
     monkeypatch.setattr(SequenceData, "load_or_create_fasta_dictionary",
                         lambda *a, **kw: pytest.fail("translation loaded the entire transcriptome"))
@@ -408,7 +408,7 @@ def test_cpx_egfr_del_inv_trans_contig_and_intragenic_dup(monkeypatch):
     from isovar.sv_rna_collection import SVSearchBudget
     from isovar import sv_rna_reconciliation
 
-    genome = EnsemblRelease(87)
+    genome = EnsemblRelease.cached(87)
     tx = genome.transcript_by_id("ENST00000275493")  # GRCh38 EGFR-001 (chr7, + strand)
     cdna = tx.sequence
     cdna_by_id = {tx.id: cdna}

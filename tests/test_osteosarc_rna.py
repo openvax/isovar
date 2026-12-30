@@ -7,7 +7,6 @@ immunogenicity. The reads are openvax-v1 members packaged with Isovar
 
 from collections import Counter
 import csv
-import gzip
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,7 +18,6 @@ from isovar.allele_read import AlleleRead
 from isovar.read_collector import ReadCollector
 from isovar.variant_helpers import base0_interval_for_variant
 from isovar.variant_sequence_creator import VariantSequenceCreator
-from tests import sid_data
 
 from .real_rna_helpers import cigar_observation, record_digest
 
@@ -44,24 +42,10 @@ def primary_observations(record):
     return [o for o in record["observations"] if not o["flag"] & (256 | 1024 | 2048)]
 
 
-@pytest.fixture(scope="module")
-def alignments(tmp_path_factory):
-    directory = tmp_path_factory.mktemp("osteosarc")
-    result = {}
-    for name, data in DATASETS.items():
-        sam = directory / (name + ".sam")
-        sam.write_bytes(gzip.decompress(sid_data.path("osteosarc/" + data["file"]).read_bytes()))
-        bam = directory / (name + ".bam")
-        pysam.sort("--no-PG", "-o", str(bam), str(sam))
-        pysam.index(str(bam))
-        result[name] = bam
-    return result
-
-
 @pytest.mark.parametrize("name", DATASETS)
-def test_osteosarc_original_records_and_selection_are_preserved(name, alignments):
+def test_osteosarc_original_records_and_selection_are_preserved(name, osteosarc_bams):
     data = DATASETS[name]
-    with pysam.AlignmentFile(alignments[name]) as bam:
+    with pysam.AlignmentFile(osteosarc_bams[name]) as bam:
         reads = list(bam)
     assert len(reads) == data["fixture_records"]
     # Do not turn original duplicate SAM records into unique observations.
@@ -76,13 +60,13 @@ def test_osteosarc_original_records_and_selection_are_preserved(name, alignments
 
 @pytest.mark.parametrize("name,record", CASES)
 @pytest.mark.parametrize("secondary", [False, True])
-def test_osteosarc_direct_cigar_alleles_and_original_quality_indices(name, record, secondary, alignments):
+def test_osteosarc_direct_cigar_alleles_and_original_quality_indices(name, record, secondary, osteosarc_bams):
     start, end = base0_interval_for_variant(variant_object(record))
     expected = {o["record"]: o for o in record["observations"]}
     collector = ReadCollector(min_mapping_quality=0, use_secondary_alignments=secondary,
                               soft_clips="raw", trim_adapters=False, trim_poly_a=False)
     tested = 0
-    with pysam.AlignmentFile(alignments[name]) as bam:
+    with pysam.AlignmentFile(osteosarc_bams[name]) as bam:
         for read in bam:
             observation = expected.get(record_digest(read))
             if observation is None or read.is_duplicate or (read.is_secondary and not secondary):
@@ -101,10 +85,10 @@ def test_osteosarc_direct_cigar_alleles_and_original_quality_indices(name, recor
 
 @pytest.mark.parametrize("name,record", SNPS)
 @pytest.mark.parametrize("min_mapq", [0, 1, 4, 20, 60])
-def test_osteosarc_snp_partition_matches_independent_evidence(name, record, min_mapq, alignments):
+def test_osteosarc_snp_partition_matches_independent_evidence(name, record, min_mapq, osteosarc_bams):
     expected = Counter((o["name"], o["allele"]) for o in record["observations"]
                        if not o["flag"] & (256 | 1024) and o["mapq"] >= min_mapq)
-    with pysam.AlignmentFile(alignments[name]) as bam:
+    with pysam.AlignmentFile(osteosarc_bams[name]) as bam:
         evidence = ReadCollector(min_mapping_quality=min_mapq, use_secondary_alignments=False,
                                  merge_overlapping_fragments=False).read_evidence_for_variant(
             variant_object(record), bam)
@@ -116,12 +100,12 @@ def test_osteosarc_snp_partition_matches_independent_evidence(name, record, min_
     ("bulk_star_t0", "H1-2"), ("bulk_star_t0", "GTF3C5"),
     ("ont_t1", "H1-2"), ("ont_t1", "GTF3C5"), ("ont_t1", "PIP5K1A"),
 ])
-def test_osteosarc_cancer_deletion_support_reaches_sequence_creation(name, gene, alignments):
+def test_osteosarc_cancer_deletion_support_reaches_sequence_creation(name, gene, osteosarc_bams):
     record = next(v for v in DATASETS[name]["variants"] if v["gene"] == gene)
     direct_alt_names = {o["name"] for o in primary_observations(record) if o["allele"] == ""}
     assert len(direct_alt_names) >= 2
     variant = variant_object(record)
-    with pysam.AlignmentFile(alignments[name]) as bam:
+    with pysam.AlignmentFile(osteosarc_bams[name]) as bam:
         evidence = ReadCollector(use_secondary_alignments=False).read_evidence_for_variant(variant, bam)
     assert direct_alt_names <= {r.name for r in evidence.alt_reads}
     sequences = VariantSequenceCreator(min_variant_sequence_coverage=1,
@@ -132,7 +116,7 @@ def test_osteosarc_cancer_deletion_support_reaches_sequence_creation(name, gene,
 
 
 @pytest.mark.parametrize("name", DATASETS)
-def test_map2_dna_report_does_not_create_rna_deletion_support(name, alignments):
+def test_map2_dna_report_does_not_create_rna_deletion_support(name, osteosarc_bams):
     record = next(v for v in DATASETS[name]["variants"] if v["gene"] == "MAP2")
     with (DATA / "source_variant_counts.tsv").open() as handle:
         rows = list(csv.DictReader(handle, delimiter="\t"))
@@ -141,14 +125,14 @@ def test_map2_dna_report_does_not_create_rna_deletion_support(name, alignments):
     assert int(dna[0]["alt_reads"]) == 135  # Source report, not our RNA oracle.
     observations = primary_observations(record)
     assert observations and all(o["allele"] != "" for o in observations)
-    with pysam.AlignmentFile(alignments[name]) as bam:
+    with pysam.AlignmentFile(osteosarc_bams[name]) as bam:
         evidence = ReadCollector(use_secondary_alignments=False).read_evidence_for_variant(variant_object(record), bam)
     assert not evidence.alt_reads
     # This sparse/soft-clipped RNA alignment is NOT proof of absent expression.
 
 
-def test_osteosarc_star_missing_md_and_mapping_conventions(alignments):
-    with pysam.AlignmentFile(alignments["bulk_star_t0"]) as bam:
+def test_osteosarc_star_missing_md_and_mapping_conventions(osteosarc_bams):
+    with pysam.AlignmentFile(osteosarc_bams["bulk_star_t0"]) as bam:
         reads = list(bam)
         assert any(p.get("PN") == "STAR" and p.get("VN") == "2.7.11b"
                    for p in bam.header.to_dict()["PG"])
@@ -158,8 +142,8 @@ def test_osteosarc_star_missing_md_and_mapping_conventions(alignments):
     assert any(n > 1 for n in Counter(r.query_name for r in reads).values())
 
 
-def test_osteosarc_ont_cell_umi_tags_are_preserved_not_reinterpreted(alignments):
-    with pysam.AlignmentFile(alignments["ont_t1"]) as bam:
+def test_osteosarc_ont_cell_umi_tags_are_preserved_not_reinterpreted(osteosarc_bams):
+    with pysam.AlignmentFile(osteosarc_bams["ont_t1"]) as bam:
         reads = list(bam)
         assert any(p.get("PN") == "minimap2" and p.get("VN") == "2.24-r1122"
                    for p in bam.header.to_dict()["PG"])
@@ -182,9 +166,9 @@ def test_osteosarc_stress_subset_keeps_low_quality_cancer_alleles(name, record):
     assert all(o["mapq"] >= 60 for o in alternate)
 
 
-def test_osteosarc_cigar_oracle_requires_the_same_chromosome(alignments):
+def test_osteosarc_cigar_oracle_requires_the_same_chromosome(osteosarc_bams):
     record = next(v for v in DATASETS["ont_t1"]["variants"] if v["gene"] == "EXOC4")
-    with pysam.AlignmentFile(alignments["ont_t1"]) as bam:
+    with pysam.AlignmentFile(osteosarc_bams["ont_t1"]) as bam:
         read = next(r for r in bam if cigar_observation(r, record) is not None)
     assert cigar_observation(read, dict(record, chrom="chr8")) is None
 

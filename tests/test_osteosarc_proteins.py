@@ -1,7 +1,6 @@
 """Original tumor RNA -> transcript matching -> ranked mutant protein windows."""
 
 import copy
-import gzip
 import json
 from pathlib import Path
 
@@ -11,7 +10,6 @@ from varcode import Variant
 
 from isovar.protein_sequence_creator import ProteinSequenceCreator
 from isovar.read_collector import ReadCollector
-from tests import sid_data
 
 from .data.osteosarc import audit
 from .osteosarc_protein_helpers import (
@@ -24,23 +22,13 @@ SELECTION = json.loads((DATA / "selection.json").read_text())
 MANIFEST = json.loads((DATA / "manifest.json").read_text())
 
 
-def _sorted_bam(directory, name, metadata):
-    sam = directory / (name + ".sam")
-    sam.write_bytes(gzip.decompress(sid_data.path("osteosarc/" + metadata["file"]).read_bytes()))
-    bam_path = directory / (name + ".bam")
-    pysam.sort("--no-PG", "-o", str(bam_path), str(sam))
-    pysam.index(str(bam_path))
-    return bam_path
-
-
 @pytest.fixture(scope="module")
-def protein_cases(tmp_path_factory):
+def protein_cases(tmp_path_factory, osteosarc_bams):
     directory = tmp_path_factory.mktemp("osteosarc_proteins")
     genome = reference_genome(directory / "reference")
     references = load_references()
     cases = {}
-    for name, metadata in MANIFEST["datasets"].items():
-        bam_path = _sorted_bam(directory, name, metadata)
+    for name, bam_path in osteosarc_bams.items():
         for record in SELECTION["variants"]:
             variant = Variant(record["chrom"].removeprefix("chr"), int(record["pos"]),
                               record["ref"], record["alt"], genome=genome)
@@ -294,7 +282,7 @@ def test_full_region_adaptive_sweep_records_both_support_metrics():
 
 
 @pytest.fixture(scope="module")
-def isovar_results(tmp_path_factory):
+def isovar_results(tmp_path_factory, osteosarc_bams):
     from varcode import VariantCollection
     from isovar import run_isovar
 
@@ -305,8 +293,8 @@ def isovar_results(tmp_path_factory):
         for r in SELECTION["variants"]])
     genes = {(r["chrom"].removeprefix("chr"), int(r["pos"])): r["gene"] for r in SELECTION["variants"]}
     return {(name, genes[result.variant.original_contig.removeprefix("chr"), result.variant.original_start]): result
-            for name, metadata in MANIFEST["datasets"].items()
-            for result in run_isovar(variants, str(_sorted_bam(directory, name, metadata)))}
+            for name, bam_path in osteosarc_bams.items()
+            for result in run_isovar(variants, str(bam_path))}
 
 
 @pytest.mark.parametrize("sample, gene", [
