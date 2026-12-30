@@ -898,8 +898,8 @@ def accumulate_cluster_votes(
                 seen[d_idx - f_lo, CODE_DEL] = True
                 quals[d_idx, CODE_DEL] += 10
         counts[f_lo:f_hi] += seen
-        any_cov = seen.any(axis=1)
-        any_non_del = seen[:, 1:5].any(axis=1)
+        any_cov = np.asarray(seen.any(axis=1), dtype=np.bool_)
+        any_non_del = np.asarray(seen[:, 1:5].any(axis=1), dtype=np.bool_)
         if seen_extra:
             for b_pos in seen_extra:
                 any_cov[b_pos - f_lo] = True
