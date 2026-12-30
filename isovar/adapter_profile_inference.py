@@ -424,15 +424,19 @@ def calibrate_library_from_reads(
 
     if len(edit_rates) >= max(3, min_reads // 2):
         edit_rates.sort()
+        p50_idx = len(edit_rates) // 2
         p75_idx = min(len(edit_rates) - 1, int(len(edit_rates) * 0.75))
         empirical_err = round(min(0.18, max(0.02, edit_rates[p75_idx])), 4)
+        aligned_base_err: float | None = round(min(0.25, max(0.0005, edit_rates[p50_idx])), 5)
         err_source: CalibrationErrorRateSource = source_counts.most_common(1)[0][0]
     elif aligned_q50 is not None:
-        phred_err = (10.0 ** (-aligned_q50 / 10.0)) * 2.0
-        empirical_err = round(min(0.18, max(0.02, phred_err)), 4)
+        raw_phred_err = 10.0 ** (-aligned_q50 / 10.0)
+        empirical_err = round(min(0.18, max(0.02, raw_phred_err * 2.0)), 4)
+        aligned_base_err = round(min(0.25, max(0.0005, raw_phred_err)), 5)
         err_source = "base_quality"
     else:
         empirical_err = DEFAULT_CALIBRATED_ERROR_RATE
+        aligned_base_err = None
         err_source = "default"
 
     adapter_max_err = round(min(0.22, max(0.12, 0.10 + empirical_err)), 4)
@@ -465,6 +469,7 @@ def calibrate_library_from_reads(
         trim_dark_cycle_poly_g=trim_dark_cycle_poly_g,
         sampled_reads=n_reads,
         error_rate_source=err_source,
+        aligned_base_error_rate=aligned_base_err,
     )
 
 
