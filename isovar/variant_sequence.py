@@ -511,7 +511,7 @@ class VariantSequence(ValueObject):
                     return self._aligned_positions_cache
                 if len(ref_blocks) == 1:
                     shift = prefix_len - read_prefix_len
-                    q0, q1, g0, _ = ref_blocks[0]
+                    (q0, q1, g0, _), = ref_blocks
                     blk_lo = q0 + shift
                     if blk_lo < 0:
                         blk_lo = 0
