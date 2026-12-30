@@ -10,6 +10,7 @@ include examples/benchmark_viral_sequences.py
 include examples/wlos0001_tp53.py
 recursive-include docs *.md *.css
 include tests/__init__.py
+include tests/conftest.py
 include tests/osteosarc_protein_helpers.py
 include tests/reference_identity.py
 include tests/sid_data.py
