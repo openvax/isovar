@@ -44,6 +44,7 @@ from .variant_helpers import (
     literal_indel_for_junction,
     precise_deletion_interval,
     require_literal_variant,
+    variant_allele_key,
 )
 
 logger = get_logger(__name__)
@@ -340,6 +341,11 @@ class VariantNomination:
     def has_dual_routes(self) -> bool:
         """Whether both local assembly and breakpoint-window reconstruction apply."""
         return self.supports_local_assembly and self.supports_junction_reconstruction
+
+    @property
+    def allele_key(self):
+        """Canonical representation-independent allele key via ``varcode.allele_key``."""
+        return variant_allele_key(self.variant)
 
     def resolve_local_variant(self, genome, resolver: ContigResolver) -> Variant | None:
         """Return the bounded local ``Variant`` for this nomination, or ``None``."""

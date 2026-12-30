@@ -23,11 +23,13 @@ from itertools import chain
 
 from functools import cached_property
 
+from varcode import as_literal_variant
 from varcode.effects import Failure
 from varcode.errors import InvalidContigError
 
 from .common import safediv
 from .alignment_score import alignment_score
+from .default_parameters import SV_BREAKPOINT_WINDOW
 from .effect_prediction import effect_outcomes, effect_protein_comparisons, has_mutant_protein_sequence
 from .protein_differences import (
     format_protein_differences,
@@ -35,7 +37,11 @@ from .protein_differences import (
 )
 from .protein_sequence_helpers import distinct_reading_frame_protein_sequences
 from .read_identity import count_reads, fragment_ids
-from .variant_helpers import interbase_range_affected_by_variant_on_transcript
+from .variant_helpers import (
+    interbase_range_affected_by_variant_on_transcript,
+    same_biological_allele,
+    variant_allele_key,
+)
 from .variant_initiation import INITIATION_COLUMNS, initiation_columns, protein_initiation
 
 
@@ -341,6 +347,11 @@ class IsovarResult:
         if self._predicted_effect is not None or self._has_deferred_predicted_effect:
             return "dna"
         return None
+
+    @property
+    def allele_key(self):
+        """Representation-independent canonical allele key for ``self.variant``, or ``None``."""
+        return variant_allele_key(self.variant)
 
     @property
     def fields(self):
@@ -860,6 +871,21 @@ class IsovarResult:
             return 0
         return self.top_protein_sequence.num_cdna_sequences
 
+    def _literal_variant_for_offset(self, variant):
+        """Return a literal ``Variant`` for cDNA offset calculations, or ``None``."""
+        if not getattr(variant, "is_structural", False):
+            return variant
+        if same_biological_allele(variant, self.variant) and self.top_protein_sequence is not None:
+            for translation in getattr(self.top_protein_sequence, "translations", ()):
+                context = getattr(translation, "reference_context", None)
+                candidate = getattr(context, "variant", None)
+                if candidate is not None and not getattr(candidate, "is_structural", False):
+                    return candidate
+        try:
+            return as_literal_variant(variant, max_ref_bases=SV_BREAKPOINT_WINDOW)
+        except Exception:
+            return None
+
     def _genomic_variant_aa_offset(self, effect):
         """Return ``self.variant``'s 0-based coding codon index on ``effect.transcript``.
 
@@ -874,9 +900,12 @@ class IsovarResult:
         cds_start = getattr(transcript, "first_start_codon_spliced_offset", None)
         if cds_start is None:
             return None
+        literal_self = self._literal_variant_for_offset(self.variant)
+        if literal_self is None:
+            return None
         try:
             ref_cdna_start, _ = interbase_range_affected_by_variant_on_transcript(
-                self.variant, transcript)
+                literal_self, transcript)
         except Exception:
             return None
         if ref_cdna_start < cds_start:
@@ -902,24 +931,36 @@ class IsovarResult:
         cds_start = getattr(transcript, "first_start_codon_spliced_offset", None)
         if cds_start is None:
             return None
+        literal_self = self._literal_variant_for_offset(self.variant)
+        if literal_self is None:
+            return None
         try:
             ref_cdna_start, _ = interbase_range_affected_by_variant_on_transcript(
-                self.variant, transcript)
+                literal_self, transcript)
         except Exception:
             return None
         if ref_cdna_start < cds_start:
             return None
         upstream_delta = 0
+        seen_partner_keys = set()
         for partner in haplotype_variants:
-            if partner == self.variant:
+            if same_biological_allele(partner, self.variant):
                 continue
+            partner_key = variant_allele_key(partner)
+            if partner_key is not None:
+                if partner_key in seen_partner_keys:
+                    continue
+                seen_partner_keys.add(partner_key)
+            literal_partner = self._literal_variant_for_offset(partner)
+            if literal_partner is None:
+                return None
             try:
                 _, partner_end = interbase_range_affected_by_variant_on_transcript(
-                    partner, transcript)
+                    literal_partner, transcript)
             except Exception:
                 return None
             if partner_end <= ref_cdna_start:
-                upstream_delta += len(partner.alt) - len(partner.ref)
+                upstream_delta += len(literal_partner.alt) - len(literal_partner.ref)
         mut_cdna_start = ref_cdna_start + upstream_delta
         if mut_cdna_start < cds_start:
             return None
@@ -1130,7 +1171,8 @@ class IsovarResult:
             return set()
         edits = self.top_protein_sequence._transcript_assembly_edits_by_category()[category]
         return {edit.source_variant for edit in edits
-                if edit.source_variant is not None and edit.source_variant != self.variant}
+                if edit.source_variant is not None
+                and not same_biological_allele(edit.source_variant, self.variant)}
 
     @property
     def co_somatic_variants_in_top_protein_sequence(self):

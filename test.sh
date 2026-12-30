@@ -325,8 +325,16 @@ if [[ -z "${CI:-}" && -z "${GITHUB_ACTIONS:-}" && "$TEST_SH_IGNORE_STRAIN" != "1
     if [[ -n "$swap_info" ]]; then
         SWAP_USED_GB="${swap_info%% *}"
         SWAP_TOTAL_GB="${swap_info##* }"
-        SWAP_TIER=$(awk -v u="$SWAP_USED_GB" -v t="$SWAP_TOTAL_GB" 'BEGIN {
+        SWAP_TIER=$(awk -v u="$SWAP_USED_GB" -v t="$SWAP_TOTAL_GB" -v os="$OS" -v p="$PRESSURE" 'BEGIN {
             if (t <= 0) { print "ok"; exit }
+            if (os == "macos") {
+                # macOS grows dynamic swap in 1 GB increments and keeps cold pages
+                # swapped out even with abundant free RAM and normal pressure (#1096).
+                if (u >= 12.0 || (p != "normal" && u >= 4.0)) print "critical"
+                else if (u >= 8.0 || (p != "normal" && u >= 2.0)) print "elevated"
+                else print "ok"
+                exit
+            }
             r = u / t
             if ((u >= 4.0 && r >= 0.75) || (u >= 8.0 && r >= 0.50)) print "critical"
             else if (u >= 2.0 && r >= 0.50) print "elevated"

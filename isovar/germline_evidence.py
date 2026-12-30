@@ -26,7 +26,11 @@ import re
 from .contig_resolution import require_resolved_contig
 from .read_evidence import ReadEvidence
 from .read_identity import fragment_ids, segment_identity, source_alignments_from_pysam
-from .variant_helpers import base0_interval_for_variant
+from .variant_helpers import (
+    base0_interval_for_variant,
+    base0_interval_for_variant_fields,
+    variant_allele_key,
+)
 
 _CIGAR = re.compile(r"(\d+)([MIDNSHP=X])")
 
@@ -57,8 +61,31 @@ def _source_belongs_to_library(source, library_id):
 _MATE_FETCH_WINDOW_GAP = 4096
 
 
+def _result_locus_base0_interval(result):
+    """Return ``(start, end)`` 0-based reference span for literal or literal-assembled results."""
+    if not getattr(result.variant, "is_structural", False):
+        return base0_interval_for_variant(result.variant)
+    evidence = getattr(result, "read_evidence", None)
+    if evidence is None:
+        return None
+    trimmed_ref = getattr(evidence, "trimmed_ref", None)
+    trimmed_alt = getattr(evidence, "trimmed_alt", None)
+    trimmed_start = getattr(evidence, "trimmed_base1_start", None)
+    if (
+        not isinstance(trimmed_ref, str)
+        or not isinstance(trimmed_alt, str)
+        or type(trimmed_start) is not int
+        or any(c in trimmed_ref or c in trimmed_alt for c in "<>[]*.")
+    ):
+        return None
+    return base0_interval_for_variant_fields(trimmed_start, trimmed_ref, trimmed_alt)
+
+
 def _mate_reference_blocks(result, alignment_file, *, library_id=None, by_reference=None):
     """Aligned blocks of primary mates not already represented in ``result.read_evidence.alt_reads``."""
+    interval = _result_locus_base0_interval(result)
+    if interval is None:
+        return
     present_merged_segments = set()
     present_placements = set()
     paired_sources = set()
@@ -67,7 +94,10 @@ def _mate_reference_blocks(result, alignment_file, *, library_id=None, by_refere
         read_mate_sources = [
             source
             for source in getattr(read, "source_alignments", ())
-            if source[0][2] in (0x40, 0x80) and _source_belongs_to_library(source, library_id)
+            if source[0][2] in (0x40, 0x80)
+            and _source_belongs_to_library(source, library_id)
+            and isinstance(source[1], tuple)
+            and len(source[1]) == 4
         ]
         if not read_mate_sources:
             continue
@@ -91,7 +121,7 @@ def _mate_reference_blocks(result, alignment_file, *, library_id=None, by_refere
     }
     if not sources:
         return
-    start, end = base0_interval_for_variant(result.variant)
+    start, end = interval
     # Materialize the source records before fetching mates: another fetch on
     # this handle must not move the iterator that is discovering the sources.
     records = [
@@ -235,7 +265,16 @@ def discover_covered_germline_variants(results, germline_variants, alignment_fil
     from .sample_manifest import PooledAlignmentFiles
 
     in_run = {result.variant for result in results}
-    germline_variants = [v for v in germline_variants if v not in in_run]
+    in_run_keys = {
+        key for result in results
+        if (key := variant_allele_key(result.variant)) is not None
+    }
+    germline_variants = [
+        v for v in germline_variants
+        if v not in in_run and (
+            (g_key := variant_allele_key(v)) is None or g_key not in in_run_keys
+        )
+    ]
     if not germline_variants:
         return [[] for _ in results], [set() for _ in results], {}
     if isinstance(alignment_file, PooledAlignmentFiles):
@@ -267,7 +306,10 @@ def discover_covered_germline_variants(results, germline_variants, alignment_fil
                 for source in getattr(read, "source_alignments", ()):
                     if not _source_belongs_to_library(source, lib_id):
                         continue
-                    _, (reference_id, start, cigar, _) = source
+                    placement = source[1]
+                    if not (isinstance(placement, tuple) and len(placement) == 4):
+                        continue
+                    reference_id, start, cigar, _ = placement
                     ref_name = references[reference_id]
                     if ref_name not in by_reference:
                         continue

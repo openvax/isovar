@@ -26,6 +26,7 @@ from .default_parameters import (
 from .phase_group import PhaseGroup
 from .read_identity import alignment_constraints, fragment_ids
 from .transcript_edit_helpers import transcript_assembly_edit_sort_key
+from .variant_helpers import same_biological_allele
 
 
 def _binomial_tail(count, trials, rate):
@@ -521,6 +522,7 @@ def _phase_annotations(
     phased_neighbors = {
         variant: {other for other, ids in support[variant].items()
                   if len(ids) >= min_shared_fragments_for_phasing
+                  and not same_biological_allele(variant, other)
                   and (in_cis is None or in_cis(variant, other))}
         for variant in variant_to_reads
     }
@@ -679,6 +681,8 @@ def annotate_phased_variants(
     calls = {}
 
     def in_cis(v1, v2):
+        if same_biological_allele(v1, v2):
+            return False
         key = frozenset((v1, v2))
         if key not in calls:
             calls[key] = assess_four_gamete(

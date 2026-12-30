@@ -22,7 +22,16 @@ import os
 import pickle
 
 from pysam import AlignmentFile
-from varcode import DNAAnnotation, GermlineContext, StructuralVariant, Variant, VariantCollection, load_vcf
+from varcode import (
+    ContigResolver,
+    DNAAnnotation,
+    GermlineContext,
+    StructuralVariant,
+    Variant,
+    VariantCollection,
+    as_literal_variant,
+    load_vcf,
+)
 from varcode import DEFAULT_GERMLINE_OVERLAP, DEFAULT_GERMLINE_WINDOW_BP, DEFAULT_ONLY_PASSING, DEFAULT_RAISE_ON_ERROR
 from varcode.germline import detect_germline_overlap
 
@@ -46,6 +55,7 @@ from .default_parameters import (
     MIN_SHARED_FRAGMENTS_FOR_PHASING,
     NUM_RNA_DECOMPRESSION_THREADS,
     PHASING_ERROR_RATE,
+    SV_BREAKPOINT_WINDOW,
 )
 from .dna_annotation import (
     DNAAnnotationOptions,
@@ -72,7 +82,11 @@ from .germline_evidence import (
 from .isovar_result import IsovarResult
 from .known_variants import KnownVariants
 from .logging import get_logger
-from .ncorf_catalog import assess_variant_nc_orfs, resolve_nc_orf_catalog
+from .ncorf_catalog import (
+    assess_variant_nc_orfs,
+    is_nc_orf_catalog_disabled,
+    resolve_nc_orf_catalog,
+)
 from .phasing import (
     annotate_phased_variants,
     validate_locus_error_rates,
@@ -84,7 +98,12 @@ from .read_collector import (
     WINDOWED_FETCH_MAX_BATCH,
     WINDOWED_FETCH_MAX_GAP_BP,
 )
-from .variant_helpers import rebind_unpickled_genome, require_literal_variant
+from .variant_helpers import (
+    rebind_unpickled_genome,
+    require_literal_variant,
+    same_biological_allele,
+    variant_allele_key,
+)
 from .variant_nomination import nominate_sv_inputs, nominate_variants
 from .worker_budget import (
     adaptive_worker_budget as adaptive_worker_budget,
@@ -316,6 +335,96 @@ def partition_variant_batches(
     return [batch for _, batch in batches]
 
 
+def _assess_nc_orf_for_run(
+    variant,
+    read_evidence,
+    resolved_nc_catalog,
+    resolved_nc_index,
+    protein_sequence_creator,
+    *,
+    sample_id,
+    source,
+    known_variants,
+    library_counts,
+):
+    """Run ncORF assessment and attach library-normalized support counts when provided."""
+    nc_orf_result = assess_variant_nc_orfs(
+        variant,
+        read_evidence,
+        resolved_nc_catalog,
+        resolved_nc_index,
+        protein_sequence_creator,
+        sample_id=sample_id,
+        source=source,
+        known_variants=known_variants,
+    )
+    if library_counts is not None and isinstance(nc_orf_result, dict):
+        nc_inner = nc_orf_result.get("result")
+        if isinstance(nc_inner, dict):
+            nc_inner = dict(nc_inner)
+            nc_inner["library_counts"] = library_counts.to_dict()
+            enriched_cands = []
+            for cand in nc_inner.get("protein_candidates", ()):
+                cand_copy = dict(cand)
+                sup = cand_copy.get("rna_support") or {}
+                cand_copy.update(
+                    library_counts.normalize_counts(
+                        reads=sup.get("reads"), fragments=sup.get("fragments")
+                    )
+                )
+                enriched_cands.append(cand_copy)
+            nc_inner["protein_candidates"] = enriched_cands
+            nc_orf_result = dict(nc_orf_result, result=nc_inner)
+    return nc_orf_result
+
+
+def _has_literal_read_evidence(read_evidence) -> bool:
+    """Return True when ``read_evidence`` carries concrete literal nucleotide alleles."""
+    if read_evidence is None:
+        return False
+    ref = getattr(read_evidence, "trimmed_ref", None)
+    alt = getattr(read_evidence, "trimmed_alt", None)
+    return (
+        isinstance(ref, str)
+        and isinstance(alt, str)
+        and not any(c in ref or c in alt for c in "<>[]*.")
+    )
+
+
+def _literal_variant_for_sv_result(result, nomination, genome, resolver):
+    """Resolve the equivalent literal ``Variant`` for a literal-assembled SV result, or ``None``."""
+    if not getattr(result.variant, "is_structural", False):
+        return result.variant
+    for protein in result.sorted_protein_sequences:
+        for translation in getattr(protein, "translations", ()):
+            context = getattr(translation, "reference_context", None)
+            candidate = getattr(context, "variant", None)
+            if candidate is not None and not getattr(candidate, "is_structural", False):
+                return candidate
+    if nomination is not None and genome is not None and resolver is not None:
+        candidate = nomination.resolve_local_variant(genome, resolver)
+        if candidate is not None:
+            return candidate
+    try:
+        return as_literal_variant(result.variant, max_ref_bases=SV_BREAKPOINT_WINDOW)
+    except Exception:
+        return None
+
+
+def _apply_filters_preserving_sv_budget(result, *, filter_thresholds, filter_flags):
+    """Re-evaluate standard filters while retaining ``sv_rna_within_budget`` on SV results."""
+    filtered = apply_filters(
+        result,
+        filter_thresholds=filter_thresholds,
+        filter_flags=filter_flags,
+    )
+    if result.sv_rna_result is None:
+        return filtered
+    filter_values = OrderedDict(filtered.filter_values.items())
+    filter_values["sv_rna_within_budget"] = not (result.sv_rna_result or {}).get("budget_exceeded")
+    return filtered.clone_with_updates(filter_values=filter_values)
+
+
 def _run_phase1_for_variants(
     indexed_variants,
     alignment_file,
@@ -395,7 +504,7 @@ def _run_phase1_for_variants(
         if not retain_rna_assessment:
             assessment = None
         protein_sequences = [p.with_known_variants(known_variants) for p in protein_sequences]
-        nc_orf_result = assess_variant_nc_orfs(
+        nc_orf_result = _assess_nc_orf_for_run(
             variant,
             read_evidence,
             resolved_nc_catalog,
@@ -404,24 +513,8 @@ def _run_phase1_for_variants(
             sample_id=effective_sample_id,
             source=rna_source_name,
             known_variants=known_variants,
+            library_counts=library_counts,
         )
-        if library_counts is not None and isinstance(nc_orf_result, dict):
-            nc_inner = nc_orf_result.get("result")
-            if isinstance(nc_inner, dict):
-                nc_inner = dict(nc_inner)
-                nc_inner["library_counts"] = library_counts.to_dict()
-                enriched_cands = []
-                for cand in nc_inner.get("protein_candidates", ()):
-                    cand_copy = dict(cand)
-                    sup = cand_copy.get("rna_support") or {}
-                    cand_copy.update(
-                        library_counts.normalize_counts(
-                            reads=sup.get("reads"), fragments=sup.get("fragments")
-                        )
-                    )
-                    enriched_cands.append(cand_copy)
-                nc_inner["protein_candidates"] = enriched_cands
-                nc_orf_result = dict(nc_orf_result, result=nc_inner)
         predicted_effect_loader = None
         retained_effects = None
         if defer_dna_effects:
@@ -1181,13 +1274,21 @@ def execute_isovar_run(
         germline_variants, all_primary_variants, genome,
         window_bp=germline_window_bp, overlap_policy=germline_overlap)
     # Varcode can annotate exact overlap. The RNA edit index requires one
-    # origin per allele, and a variant cannot be phased against itself.
+    # origin per allele, and a variant cannot be phased against itself —
+    # including across literal and structural representations (#1092).
     shared = set()
     if germline_context:
-        for v in small_variants:
-            for normal in germline_context.variants_in_window(v.contig, v.start, v.start):
-                if detect_germline_overlap(v, (normal,)):
-                    shared.add(normal)
+        for v in tuple(n.variant for n in nominations):
+            if getattr(v, "is_structural", False):
+                for normal in germline_context.variants_in_window(
+                    v.contig, max(1, v.start - 1), v.start + 1
+                ):
+                    if same_biological_allele(v, normal):
+                        shared.add(normal)
+            else:
+                for normal in germline_context.variants_in_window(v.contig, v.start, v.start):
+                    if detect_germline_overlap(v, (normal,)):
+                        shared.add(normal)
     germline_variants = tuple(
         v for v in (germline_context or ())
         if not getattr(v, "is_structural", False) and v not in shared
@@ -1319,6 +1420,9 @@ def execute_isovar_run(
         refined_effects = {}
         post_pool_done = False
         pool_sv_payload = None
+        resolved_nc_catalog = None
+        resolved_nc_index = None
+        nc_catalog_resolved = False
         if (
             num_workers > 1
             and len(small_variants) > 1
@@ -1688,6 +1792,7 @@ def execute_isovar_run(
                                     local_evidence={
                                         v: r.read_evidence for v, r in pool_local_for_junctions.items()
                                     },
+                                    germline=germline_context,
                                     precomputed_effects=precomputed_dna_effects,
                                     dna_annotation_options=dna_opts,
                                     retain_varcode_effects=retain_varcode_effects,
@@ -1702,6 +1807,7 @@ def execute_isovar_run(
         if results is None:
             resolved_nc_catalog, resolved_nc_index = resolve_nc_orf_catalog(
                 nc_orf_catalog, genome=genome)
+            nc_catalog_resolved = True
             ordered_pairs = _run_phase1_for_variants(
                 list(enumerate(small_variants)),
                 alignment_file,
@@ -1755,17 +1861,6 @@ def execute_isovar_run(
                     if result.variant in refined_effects else result
                     for result in results
                 ]
-        if output_phase_refined_effects is not None or (
-            capture_dna_annotation and refined_effects
-        ):
-            phase_refined_annotation = annotate_phase_refined_dna_effects(
-                all_dna_variants,
-                results,
-                options=dna_opts,
-                germline=germline_context,
-                nc_orf_catalog=nc_orf_catalog,
-                output_effects_json=output_phase_refined_effects,
-            )
         nomination_info = {n.variant: n.vcf_info for n in nominations if n.vcf_info}
         if pool_sv_payload is not None:
             sv_results, local_for_junctions = pool_sv_payload
@@ -1809,6 +1904,7 @@ def execute_isovar_run(
                     source=rna_source_name,
                     sv_options=sv_options,
                     local_evidence={v: r.read_evidence for v, r in local_for_junctions.items()},
+                    germline=germline_context,
                     precomputed_effects=precomputed_dna_effects,
                     dna_annotation_options=dna_opts,
                     retain_varcode_effects=retain_varcode_effects,
@@ -1817,44 +1913,210 @@ def execute_isovar_run(
                     reference_filename=effective_reference_filename,
                 )
         if has_sv_results:
-            if (
-                resolved_sample_id is not None
-                or resolved_library_ids is not None
-                or library_counts is not None
-            ):
-                updated_sv_results = []
-                for r in sv_results:
-                    sv_raw = r.sv_rna_result
-                    if library_counts is not None and isinstance(sv_raw, dict):
-                        sv_raw = dict(sv_raw)
-                        sv_raw["library_counts"] = library_counts.to_dict()
-                    updated_sv_results.append(
-                        r.clone_with_updates(
-                            sample_id=resolved_sample_id if resolved_sample_id is not None else r.sample_id,
-                            library_ids=resolved_library_ids if resolved_library_ids is not None else r.library_ids,
-                            library_counts=library_counts,
-                            sv_rna_result=sv_raw,
-                        )
+            run_phasing_settings = dict(
+                min_shared_fragments_for_phasing=min_shared_fragments_for_phasing,
+                phasing_error_rate=phasing_error_rate,
+                max_p_value_for_phasing=max_p_value_for_phasing,
+                phasing_error_rates=phasing_error_rates,
+            )
+            updated_sv_results = []
+            for r in sv_results:
+                sv_raw = r.sv_rna_result
+                if library_counts is not None and isinstance(sv_raw, dict):
+                    sv_raw = dict(sv_raw)
+                    sv_raw["library_counts"] = library_counts.to_dict()
+                updated_sv_results.append(
+                    r.clone_with_updates(
+                        sample_id=resolved_sample_id if resolved_sample_id is not None else r.sample_id,
+                        library_ids=resolved_library_ids if resolved_library_ids is not None else r.library_ids,
+                        library_counts=library_counts,
+                        sv_rna_result=sv_raw,
+                        phasing_settings=(
+                            r.phasing_settings
+                            if r.phasing_settings is not None
+                            else run_phasing_settings
+                        ),
                     )
-                sv_results = updated_sv_results
+                )
+            sv_results = updated_sv_results
             # Each nomination contributes one result. A successful junction
             # replaces its local attempt in place, never summing evidence.
             positions = {r.variant: i for i, r in enumerate(results) if r.variant in local_for_junctions}
+            nomination_by_variant = {n.variant: n for n in nominations}
+            nomination_by_key = {
+                key: n for n in nominations if (key := n.allele_key) is not None
+            }
+            sv_resolver = (
+                ContigResolver(
+                    sv_effective_genome.contigs(),
+                    reference_name=sv_effective_genome.reference_name,
+                )
+                if sv_effective_genome is not None
+                else None
+            )
+            literal_sv_entries = []
             for result in sv_results:
                 previous = local_for_junctions.get(result.variant)
                 if previous is None:
+                    result_idx = len(results)
                     results.append(result)
-                    continue
-                if result.read_evidence is previous.read_evidence and not result.sorted_protein_sequences:
-                    # No new evidence. Preserve the phased local assessment,
-                    # including any noncanonical ORFs, and the junction audit.
-                    result = previous.clone_with_updates(sv_rna_result=result.sv_rna_result)
-                elif not (result.sv_rna_result or {}).get("budget_exceeded"):
-                    result = result.clone_with_updates(
-                        nc_orf_result=previous.nc_orf_result,
-                        germline_read_evidence=previous.germline_read_evidence,
+                    evidence_updated = True
+                else:
+                    result_idx = positions[result.variant]
+                    if result.read_evidence is previous.read_evidence and not result.sorted_protein_sequences:
+                        # No new evidence. Preserve the phased local assessment,
+                        # including any noncanonical ORFs, and the junction audit.
+                        result = previous.clone_with_updates(sv_rna_result=result.sv_rna_result)
+                        evidence_updated = False
+                    elif not (result.sv_rna_result or {}).get("budget_exceeded"):
+                        result = result.clone_with_updates(
+                            nc_orf_result=previous.nc_orf_result,
+                            germline_read_evidence=previous.germline_read_evidence,
+                        )
+                        evidence_updated = result.read_evidence is not previous.read_evidence
+                    else:
+                        evidence_updated = False
+                    results[result_idx] = result
+
+                if evidence_updated and _has_literal_read_evidence(result.read_evidence):
+                    nom = nomination_by_variant.get(result.variant)
+                    if nom is None and (r_key := result.allele_key) is not None:
+                        nom = nomination_by_key.get(r_key)
+                    literal_var = _literal_variant_for_sv_result(
+                        result, nom, sv_effective_genome, sv_resolver
                     )
-                results[positions[result.variant]] = result
+                    if literal_var is not None:
+                        literal_sv_entries.append((result_idx, literal_var))
+
+            # Bring literal-assembled SV results (e.g. sequence-resolved <INS>
+            # or bounded <DEL>) through the exact same known_variants, ncORF,
+            # germline-evidence, phasing, and effect-refinement pipeline (#1092).
+            if literal_sv_entries:
+                germline_keys = {
+                    key for g in germline_variants
+                    if (key := variant_allele_key(g)) is not None
+                }
+                known_somatic_keys = {
+                    key for v in known_variants.somatic
+                    if (key := variant_allele_key(v)) is not None
+                }
+                extra_somatic = []
+                for _idx, literal_var in literal_sv_entries:
+                    l_key = variant_allele_key(literal_var)
+                    if l_key is not None and (l_key in germline_keys or l_key in known_somatic_keys):
+                        continue
+                    if literal_var in known_variants.somatic or literal_var in germline_variants:
+                        continue
+                    extra_somatic.append(literal_var)
+                    if l_key is not None:
+                        known_somatic_keys.add(l_key)
+                effective_known_variants = (
+                    KnownVariants(
+                        somatic=(*known_variants.somatic, *extra_somatic),
+                        germline=known_variants.germline,
+                    )
+                    if extra_somatic
+                    else known_variants
+                )
+                phaseable_indices = [
+                    i for i, r in enumerate(results)
+                    if not getattr(r.variant, "is_structural", False)
+                    or _has_literal_read_evidence(r.read_evidence)
+                ]
+                rebind_indices = (
+                    phaseable_indices
+                    if effective_known_variants != known_variants
+                    else [idx for idx, _ in literal_sv_entries]
+                )
+                for idx in rebind_indices:
+                    res = results[idx]
+                    if res.sorted_protein_sequences:
+                        results[idx] = res.clone_with_updates(
+                            sorted_protein_sequences=[
+                                p.with_known_variants(effective_known_variants)
+                                for p in res.sorted_protein_sequences
+                            ]
+                        )
+
+                if not is_nc_orf_catalog_disabled(nc_orf_catalog):
+                    if not nc_catalog_resolved:
+                        resolved_nc_catalog, resolved_nc_index = resolve_nc_orf_catalog(
+                            nc_orf_catalog,
+                            genome=sv_effective_genome if sv_effective_genome is not None else genome,
+                        )
+                        nc_catalog_resolved = True
+                    for idx, literal_var in literal_sv_entries:
+                        res = results[idx]
+                        nc_orf = _assess_nc_orf_for_run(
+                            literal_var,
+                            res.read_evidence,
+                            resolved_nc_catalog,
+                            resolved_nc_index,
+                            protein_sequence_creator,
+                            sample_id=effective_sample_id,
+                            source=rna_source_name,
+                            known_variants=effective_known_variants,
+                            library_counts=library_counts,
+                        )
+                        results[idx] = res.clone_with_updates(nc_orf_result=nc_orf)
+
+                if germline_variants:
+                    literal_sv_results = [results[idx] for idx, _ in literal_sv_entries]
+                    collected_sv_germline = germline_read_evidence(
+                        literal_sv_results,
+                        germline_variants,
+                        alignment_file,
+                        read_collector,
+                    )
+                    for (idx, _), evidence in zip(literal_sv_entries, collected_sv_germline):
+                        results[idx] = results[idx].clone_with_updates(
+                            germline_read_evidence=evidence
+                        )
+
+                phased_subset = annotate_phased_variants(
+                    [results[i] for i in phaseable_indices],
+                    min_shared_fragments_for_phasing,
+                    phasing_error_rate=phasing_error_rate,
+                    max_p_value_for_phasing=max_p_value_for_phasing,
+                    phasing_error_rates=phasing_error_rates,
+                )
+                for idx, phased_res in zip(phaseable_indices, phased_subset):
+                    results[idx] = phased_res
+
+                sv_refined = refine_predicted_effects_with_phasing(
+                    [results[i] for i in phaseable_indices],
+                    transcript_id_whitelist=transcript_id_whitelist,
+                    germline=germline_context,
+                    extra_orfs=dna_opts.extra_orfs,
+                    annotator=dna_opts.annotator,
+                    raise_on_error=dna_opts.raise_on_error,
+                )
+                if sv_refined:
+                    for idx in phaseable_indices:
+                        res = results[idx]
+                        if res.variant not in sv_refined:
+                            continue
+                        new_effect = sv_refined[res.variant]
+                        results[idx] = _apply_filters_preserving_sv_budget(
+                            res.clone_with_updates(
+                                predicted_effect=new_effect,
+                                dna_predicted_effect=res.original_dna_predicted_effect,
+                            ),
+                            filter_thresholds=filter_thresholds,
+                            filter_flags=filter_flags,
+                        )
+                        refined_effects[res.variant] = new_effect
+        if output_phase_refined_effects is not None or (
+            capture_dna_annotation and refined_effects
+        ):
+            phase_refined_annotation = annotate_phase_refined_dna_effects(
+                all_dna_variants,
+                results,
+                options=dna_opts,
+                germline=germline_context,
+                nc_orf_catalog=nc_orf_catalog,
+                output_effects_json=output_phase_refined_effects,
+            )
         if normal_alignment is not None:
             from .normal_rna import NormalRNAEvidence
 
