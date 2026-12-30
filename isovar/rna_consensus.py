@@ -169,6 +169,40 @@ def resolve_observation_calibration(
     return default_calibration
 
 
+def parse_max_error_rate(value: float | str | None) -> float | None:
+    """Validate and normalize ``max_error_rate`` to ``None`` (auto) or a float in ``[0.0, 0.5)``.
+
+    - ``0.0`` selects strict exact mode (zero error collapsing; exact support).
+    - ``"auto"`` or ``None`` selects per-read-group calibrated consensus and
+      edit-bounded support attribution.
+    - A float in ``(0.0, 0.5)`` selects explicit error-tolerant consensus and
+      support matching up to that edit rate.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError("max_error_rate must be 'auto', None, or a float in [0.0, 0.5)")
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text == "auto":
+            return None
+        try:
+            numeric = float(text)
+        except ValueError as exc:
+            raise ValueError(
+                f"max_error_rate must be 'auto' or a float in [0.0, 0.5), got {value!r}"
+            ) from exc
+    elif isinstance(value, (int, float)):
+        numeric = float(value)
+    else:
+        raise ValueError(
+            f"max_error_rate must be 'auto', None, or a float in [0.0, 0.5), got {value!r}"
+        )
+    if not 0.0 <= numeric < 0.5:
+        raise ValueError(f"max_error_rate must be in [0.0, 0.5), got {numeric!r}")
+    return numeric
+
+
 def calibrated_max_error_rate(
     calibration: LibraryCalibration | None,
     *,
@@ -389,7 +423,9 @@ class ClusterBackbone:
 class ProjectedObservation:
     """Compact run-projected observation mapped onto a :class:`ClusterBackbone`."""
 
+    obs_key: str
     fid: int
+    read_group: str | None
     lo: int
     hi: int
     run_slices: tuple[tuple[int, int, int, int], ...]  # (q0, q1, b0, b1)
@@ -404,6 +440,8 @@ class ProjectedObservation:
     gap_bridges: tuple[tuple[int, int], ...]
     cross_bridges: tuple[tuple[int, int], ...]
     sequence: str
+    left_clip: str = ""
+    right_clip: str = ""
 
     def allele_at(self, b_idx: int) -> str | None:
         """Return observed allele (base or ``"-"``) at backbone offset ``b_idx``, else ``None``."""
@@ -526,6 +564,7 @@ class SpliceComponent:
     g_hi: int
     exon_intervals: tuple[tuple[int, int], ...]
     placed_length: int
+    sole_segment_id: tuple[Any, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -550,6 +589,7 @@ class PolishedIsoformPath:
     deletion_support: dict[Position, int]
     cluster_fragments: int
     gap_bridge_support: dict[tuple[Position, Position], int] = field(default_factory=dict)
+    read_groups: frozenset[str | None] = frozenset()
 
 
 def observation_intron_spans(
@@ -651,13 +691,24 @@ def observation_contig_strand(positions: Sequence[Position | None]) -> tuple[str
     return runs[0][2], runs[0][5]
 
 
+def _same_segment_alt_placement(obs_a: RnaObservation, obs_b: RnaObservation) -> bool:
+    """Return True if two observations are distinct placements of the exact same segment."""
+    return obs_a.identity == obs_b.identity and obs_a.key[:-1] != obs_b.key[:-1]
+
+
 def split_overlapping_components(
     cluster_obs: Sequence[RnaObservation],
+    *,
+    min_overlap: int = 1,
+    notes: set[str] | None = None,
 ) -> list[list[RnaObservation]]:
-    """Partition observations sharing a splice chain into coordinate-overlapping components.
+    """Partition observations sharing a splice chain into overlap-connected components.
 
-    Uses an O(#runs log #runs) interval sweep over cached ``position_runs`` so
-    disjoint read piles never bridge across uncovered zero-depth gaps.
+    Enforces ``min_overlap`` (clipped by the shorter observation's placed length)
+    so incidental 1–3 bp overlaps never bridge unrelated piles when a stricter
+    overlap is requested, and never merges distinct alternative placements of
+    the same segment directly with each other (recording
+    ``"incompatible_segment_placements_retained_as_alternatives"`` in ``notes``).
     """
     n = len(cluster_obs)
     if n <= 1:
@@ -679,24 +730,132 @@ def split_overlapping_components(
             else:
                 parent[ra] = rb
 
-    by_cs: dict[tuple[str, str], list[tuple[int, int, int]]] = defaultdict(list)
-    for idx, obs in enumerate(cluster_obs):
-        for _q0, _q1, contig, low, high, strand in position_runs(obs.positions):
-            by_cs[(contig, strand)].append((low, high, idx))
+    obs_exons_by_cs: list[dict[tuple[str, str], tuple[tuple[int, int], ...]]] = []
+    obs_placed_len: list[int] = []
+    collinear_all = True
+    single_cs: tuple[str, str] | None = None
 
-    for intervals in by_cs.values():
-        intervals.sort()
-        active_high = -1
-        active_owner = -1
-        for low, high, idx in intervals:
-            if low < active_high:
-                union(active_owner, idx)
-                if high > active_high:
-                    active_high = high
-                    active_owner = idx
+    for obs in cluster_obs:
+        by_cs_raw: dict[tuple[str, str], list[tuple[int, int]]] = defaultdict(list)
+        for _q0, _q1, contig, low, high, strand in position_runs(obs.positions):
+            by_cs_raw[(contig, strand)].append((low, high))
+        merged_map = {cs: tuple(merge_intervals(iv)) for cs, iv in by_cs_raw.items()}
+        obs_exons_by_cs.append(merged_map)
+        obs_placed_len.append(
+            sum(hi - lo for ivs in merged_map.values() for lo, hi in ivs)
+        )
+        if len(merged_map) != 1:
+            collinear_all = False
+        else:
+            cs_only = next(iter(merged_map))
+            if single_cs is None:
+                single_cs = cs_only
+            elif single_cs != cs_only:
+                collinear_all = False
+
+    if collinear_all and single_cs is not None:
+        # Collinear fast path: O(n log n) sweep keeping at most 2 distinct-segment
+        # max-g_hi representatives per active component root so deep piles stay linear.
+        exons_list = [m[single_cs] for m in obs_exons_by_cs]
+        g_bounds = [(ivs[0][0], ivs[-1][1]) for ivs in exons_list]
+        order = sorted(range(n), key=lambda idx: (g_bounds[idx][0], g_bounds[idx][1], idx))
+        # root -> list of up to 2 representative indices (distinct obs.identity) sorted by -g_hi
+        active_reps: dict[int, list[int]] = {}
+        active_max_hi: dict[int, int] = {}
+
+        def _merge_reps(reps_a: Sequence[int], reps_b: Sequence[int]) -> list[int]:
+            combined = sorted(set(reps_a) | set(reps_b), key=lambda idx: (-g_bounds[idx][1], idx))
+            kept: list[int] = []
+            seen_seg: set[tuple[Any, ...]] = set()
+            for idx in combined:
+                seg = cluster_obs[idx].identity
+                if seg in seen_seg:
+                    continue
+                seen_seg.add(seg)
+                kept.append(idx)
+                if len(kept) == 2:
+                    break
+            return kept
+
+        for cur in order:
+            cur_lo, cur_hi = g_bounds[cur]
+            cur_exons = exons_list[cur]
+            cur_len = obs_placed_len[cur]
+            cur_obs = cluster_obs[cur]
+
+            expired = [r for r, max_hi in active_max_hi.items() if max_hi <= cur_lo]
+            for r in expired:
+                del active_reps[r]
+                del active_max_hi[r]
+
+            matched_roots: list[int] = []
+            for r, reps in list(active_reps.items()):
+                for rep in reps:
+                    if g_bounds[rep][1] <= cur_lo:
+                        continue
+                    need = max(1, min(min_overlap, cur_len, obs_placed_len[rep]))
+                    if (min(g_bounds[rep][1], cur_hi) - cur_lo) < need:
+                        continue
+                    if shared_interval_bases(cur_exons, exons_list[rep]) < need:
+                        continue
+                    if _same_segment_alt_placement(cur_obs, cluster_obs[rep]):
+                        if notes is not None:
+                            notes.add("incompatible_segment_placements_retained_as_alternatives")
+                        continue
+                    matched_roots.append(r)
+                    break
+
+            if not matched_roots:
+                active_reps[cur] = [cur]
+                active_max_hi[cur] = cur_hi
             else:
-                active_high = high
-                active_owner = idx
+                target = matched_roots[0]
+                merged_rep_list: list[int] = [cur]
+                for r in matched_roots:
+                    merged_rep_list.extend(active_reps.pop(r))
+                    active_max_hi.pop(r, None)
+                    union(target, r)
+                union(target, cur)
+                new_root = find(cur)
+                reps_final = _merge_reps(merged_rep_list, ())
+                active_reps[new_root] = reps_final
+                active_max_hi[new_root] = g_bounds[reps_final[0]][1]
+    else:
+        # Multi-contig / chimeric fallback: pair any observations overlapping on a shared (contig, strand).
+        by_cs: dict[tuple[str, str], list[tuple[int, int, int]]] = defaultdict(list)
+        for idx, merged_map in enumerate(obs_exons_by_cs):
+            for cs, ivs in merged_map.items():
+                by_cs[cs].append((ivs[0][0], ivs[-1][1], idx))
+        candidate_pairs: set[tuple[int, int]] = set()
+        for intervals in by_cs.values():
+            intervals.sort()
+            active_list: list[tuple[int, int]] = []  # (high, idx)
+            for low, high, idx in intervals:
+                active_list = [(h, i) for h, i in active_list if h > low]
+                for _h, other in active_list:
+                    a, b = (other, idx) if other < idx else (idx, other)
+                    candidate_pairs.add((a, b))
+                active_list.append((high, idx))
+        for a, b in candidate_pairs:
+            if find(a) == find(b):
+                continue
+            need = max(1, min(min_overlap, obs_placed_len[a], obs_placed_len[b]))
+            shared = 0
+            map_a = obs_exons_by_cs[a]
+            map_b = obs_exons_by_cs[b]
+            for cs, ivs_a in map_a.items():
+                ivs_b = map_b.get(cs)
+                if ivs_b is not None:
+                    shared += shared_interval_bases(ivs_a, ivs_b)
+                    if shared >= need:
+                        break
+            if shared < need:
+                continue
+            if _same_segment_alt_placement(cluster_obs[a], cluster_obs[b]):
+                if notes is not None:
+                    notes.add("incompatible_segment_placements_retained_as_alternatives")
+                continue
+            union(a, b)
 
     grouped: dict[int, list[RnaObservation]] = defaultdict(list)
     for idx, obs in enumerate(cluster_obs):
@@ -773,7 +932,8 @@ def tile_splice_components(
         Ranked maximal splice-compatible observation groups ready for
         consensus polishing and haplotype phasing.
     """
-    by_chain: dict[tuple[Any, ...], list[RnaObservation]] = defaultdict(list)
+    obs_records: list[tuple[RnaObservation, str, str, tuple[tuple[Any, ...], ...], bool]] = []
+    locus_introns_raw: dict[tuple[str, str], set[tuple[Any, ...]]] = defaultdict(set)
     for obs in observations:
         cs = observation_contig_strand(obs.positions)
         if cs is None:
@@ -781,16 +941,60 @@ def tile_splice_components(
         chain = observation_splice_chain(
             obs.positions, breaks=obs.breaks, min_intron_gap=min_intron_gap
         )
-        by_chain[(cs[0], cs[1], chain)].append(obs)
+        collinear = not any(j and j[0] in _NON_COLLINEAR_TAGS for j in chain)
+        obs_records.append((obs, cs[0], cs[1], chain, collinear))
+        if collinear and chain:
+            locus_introns_raw[cs].update(chain)
+
+    # Index observed introns per (contig, strand) so exon reads strictly outside
+    # an intron stay in separate splice-graph nodes from intron-retaining reads
+    # that physically span across that splice junction.
+    locus_intron_index: dict[
+        tuple[str, str], tuple[tuple[int, ...], tuple[int, ...], tuple[tuple[Any, ...], ...]]
+    ] = {}
+    for cs, iset in locus_introns_raw.items():
+        ordered = tuple(sorted(iset, key=lambda j: (j[1], j[2])))
+        los: list[int] = []
+        max_his: list[int] = []
+        cur_max = -1
+        for j in ordered:
+            los.append(j[1])
+            if j[2] > cur_max:
+                cur_max = j[2]
+            max_his.append(cur_max)
+        locus_intron_index[cs] = (tuple(los), tuple(max_his), ordered)
+
+    by_chain: dict[tuple[Any, ...], list[RnaObservation]] = defaultdict(list)
+    for obs, contig, strand, chain, collinear in obs_records:
+        crossed: tuple[tuple[Any, ...], ...] = ()
+        if collinear:
+            idx_entry = locus_intron_index.get((contig, strand))
+            if idx_entry is not None:
+                obs_runs = position_runs(obs.positions)
+                g_lo = min(r[3] for r in obs_runs)
+                g_hi = max(r[4] for r in obs_runs)
+                idx_los, idx_max_his, ordered_introns = idx_entry
+                start = bisect_right(idx_max_his, g_lo)
+                end = bisect_left(idx_los, g_hi)
+                if start < end:
+                    obs_intron_set = frozenset(chain)
+                    crossed = tuple(
+                        j
+                        for j in ordered_introns[start:end]
+                        if j not in obs_intron_set and j[1] < g_hi and j[2] > g_lo
+                    )
+        by_chain[(contig, strand, chain, crossed)].append(obs)
 
     collinear_by_cs: dict[tuple[str, str], list[SpliceComponent]] = defaultdict(list)
     standalone_groups: list[TiledSpliceGroup] = []
     comp_id_counter = 0
 
-    for (contig, strand, chain), chain_obs in by_chain.items():
+    for (contig, strand, chain, _crossed), chain_obs in by_chain.items():
         collinear = not any(j and j[0] in _NON_COLLINEAR_TAGS for j in chain)
         intron_set = frozenset(chain)
-        for comp_idx, comp_obs in enumerate(split_overlapping_components(chain_obs)):
+        for comp_idx, comp_obs in enumerate(
+            split_overlapping_components(chain_obs, min_overlap=min_overlap, notes=notes)
+        ):
             distinct_frags = len({o.identity[:2] for o in comp_obs})
             if not collinear:
                 standalone_groups.append(
@@ -814,6 +1018,8 @@ def tile_splice_components(
             g_lo = exons[0][0]
             g_hi = exons[-1][1]
             placed_len = sum(hi - lo for lo, hi in exons)
+            seg_ids = {o.identity for o in comp_obs}
+            sole_seg = next(iter(seg_ids)) if len(seg_ids) == 1 else None
             collinear_by_cs[(contig, strand)].append(
                 SpliceComponent(
                     comp_id=comp_id_counter,
@@ -828,6 +1034,7 @@ def tile_splice_components(
                     g_hi=g_hi,
                     exon_intervals=exons,
                     placed_length=placed_len,
+                    sole_segment_id=sole_seg,
                 )
             )
             comp_id_counter += 1
@@ -880,6 +1087,10 @@ def tile_splice_components(
                     continue
                 need = max(1, min(min_overlap, u.placed_length, v.placed_length))
                 if shared_interval_bases(u.exon_intervals, v.exon_intervals) >= need:
+                    if u.sole_segment_id is not None and u.sole_segment_id == v.sole_segment_id:
+                        if notes is not None:
+                            notes.add("incompatible_segment_placements_retained_as_alternatives")
+                        continue
                     adj[i].append(j)
 
         # Lossless transitive reduction: if u -> w and w -> v, then u -> v is
@@ -1013,6 +1224,10 @@ def tile_splice_components(
         #   remain standalone so shared-exon reads stay ambiguous in support and
         #   unlinked partial alleles are never cloned onto multiple isoforms.
         recruited_nodes: list[set[int]] = [set(s[5]) for s in maximal_structs]
+        struct_sole_seg: list[tuple[Any, ...] | None] = []
+        for s in maximal_structs:
+            s_segs = {o.identity for nid in s[5] for o in comps[nid].observations}
+            struct_sole_seg.append(next(iter(s_segs)) if len(s_segs) == 1 else None)
         ambiguous_partials: list[int] = []
 
         for cid_idx, comp in enumerate(comps):
@@ -1021,6 +1236,7 @@ def tile_splice_components(
             ]
             if core_targets:
                 continue
+            need_recruit = max(1, min(min_overlap, comp.placed_length))
             compat_targets = [
                 m_idx
                 for m_idx, (m_chain, m_introns, m_lo, m_hi, m_exons, _m_nodes) in enumerate(
@@ -1028,11 +1244,15 @@ def tile_splice_components(
                 )
                 if m_lo < comp.g_hi
                 and comp.g_lo < m_hi
+                and not (
+                    comp.sole_segment_id is not None
+                    and comp.sole_segment_id == struct_sole_seg[m_idx]
+                )
                 and are_splice_compatible(
                     comp.chain, comp.intron_set, comp.g_lo, comp.g_hi,
                     m_chain, m_introns, m_lo, m_hi,
                 )
-                and shared_interval_bases(comp.exon_intervals, m_exons) >= 1
+                and shared_interval_bases(comp.exon_intervals, m_exons) >= need_recruit
             ]
             if len(compat_targets) == 1:
                 recruited_nodes[compat_targets[0]].add(cid_idx)
@@ -1354,8 +1574,23 @@ def project_observation(
                 for sub_lo, sub_hi in _subtract_intervals(idx_a + 1, idx_b, covered_sorted):
                     del_spans.append((sub_lo, sub_hi, del_llr, del_alt_err))
 
+    first_q0 = projected[0][0]
+    last_q1 = projected[-1][1]
+    left_clip = (
+        seq[:first_q0]
+        if first_q0 > 0 and all(p is None for p in obs.positions[:first_q0])
+        else ""
+    )
+    right_clip = (
+        seq[last_q1:]
+        if last_q1 < seq_len and all(p is None for p in obs.positions[last_q1:])
+        else ""
+    )
+
     return ProjectedObservation(
+        obs_key=obs.key,
         fid=fid,
+        read_group=observation_read_group(obs),
         lo=min_idx,
         hi=max_idx,
         run_slices=tuple(run_slices),
@@ -1370,6 +1605,8 @@ def project_observation(
         gap_bridges=tuple(gap_bridges),
         cross_bridges=tuple(cross_bridges),
         sequence=seq,
+        left_clip=left_clip,
+        right_clip=right_clip,
     )
 
 
@@ -1766,6 +2003,10 @@ def partition_phased_haplotypes(
         for kind, idx, valid in segregating_sites:
             if kind == "base":
                 val = m.allele_at(idx)
+            elif kind == "left_clip":
+                val = m.left_clip if m.lo == idx else None
+            elif kind == "right_clip":
+                val = m.right_clip if m.hi == idx else None
             else:
                 if idx in m.insertions:
                     val = m.insertions[idx][0]
@@ -2057,6 +2298,43 @@ def polish_haplotype_cluster(
                         ] = len(fids)
 
         if seq_chunks:
+            # Preserve eligible terminal soft-clipped bases (when soft_clips != "none")
+            # supported by members anchored at seg_lo / seg_hi - 1 without inventing coordinates (#1133).
+            min_clip_req = min(min_allele_support, max(1, cluster_frags))
+            left_by_clip: dict[str, set[int]] = defaultdict(set)
+            right_by_clip: dict[str, set[int]] = defaultdict(set)
+            for m in members:
+                if m.lo == seg_lo:
+                    left_by_clip[m.left_clip].add(m.fid)
+                if m.hi == seg_hi - 1:
+                    right_by_clip[m.right_clip].add(m.fid)
+
+            left_nonempty = {c: fids for c, fids in left_by_clip.items() if c}
+            if left_nonempty:
+                best_lc = max(left_nonempty, key=lambda c: (len(left_nonempty[c]), len(c), c))
+                lc_sup = len(left_nonempty[best_lc])
+                no_lc_sup = len(left_by_clip.get("", set()) - left_nonempty[best_lc])
+                if lc_sup >= min_clip_req and lc_sup > no_lc_sup:
+                    lc_len = len(best_lc)
+                    seq_chunks.insert(0, best_lc)
+                    pos_list[:0] = [None] * lc_len
+                    support_list[:0] = [lc_sup] * lc_len
+                    out_runs = [
+                        (q0 + lc_len, q1 + lc_len, c, lo_r, hi_r, s)
+                        for q0, q1, c, lo_r, hi_r, s in out_runs
+                    ]
+
+            right_nonempty = {c: fids for c, fids in right_by_clip.items() if c}
+            if right_nonempty:
+                best_rc = max(right_nonempty, key=lambda c: (len(right_nonempty[c]), len(c), c))
+                rc_sup = len(right_nonempty[best_rc])
+                no_rc_sup = len(right_by_clip.get("", set()) - right_nonempty[best_rc])
+                if rc_sup >= min_clip_req and rc_sup > no_rc_sup:
+                    rc_len = len(best_rc)
+                    seq_chunks.append(best_rc)
+                    pos_list.extend([None] * rc_len)
+                    support_list.extend([rc_sup] * rc_len)
+
             results.append(
                 PolishedIsoformPath(
                     sequence="".join(seq_chunks),
@@ -2065,6 +2343,7 @@ def polish_haplotype_cluster(
                     deletion_support=deletion_support,
                     cluster_fragments=cluster_frags,
                     gap_bridge_support=seg_gap_support,
+                    read_groups=frozenset(m.read_group for m in members),
                 )
             )
     return results
@@ -2076,26 +2355,105 @@ def shared_run_blocks(
     *,
     query_runs: Sequence[PositionRun] | None = None,
 ) -> list[tuple[int, int, int, int]]:
-    """Intersect query and candidate placed runs in O(#exons) returning ``(oq0, oq1, cq0, cq1)``."""
-    if candidate_index.has_duplicates and candidate_index.pos_map is not None:
-        pos_map = candidate_index.pos_map
-        blocks: list[tuple[int, int, int, int]] = []
-        for q, pos in enumerate(query_positions):
-            if pos is None:
-                continue
-            c_idx = pos_map.get(pos)
-            if c_idx is None:
-                continue
-            if blocks and blocks[-1][1] == q and blocks[-1][3] == c_idx:
-                prev = blocks[-1]
-                blocks[-1] = (prev[0], q + 1, prev[2], c_idx + 1)
-            else:
-                blocks.append((q, q + 1, c_idx, c_idx + 1))
-        return blocks
+    """Intersect query and candidate placed runs in O(#exons) returning ``(oq0, oq1, cq0, cq1)``.
 
+    For tandem-duplicated candidates (``candidate_index.has_duplicates``), finds
+    the highest-coverage strictly monotonic chain of run overlaps across copies
+    so both single-copy and repeat-boundary-spanning queries resolve cleanly (#1131).
+    """
     q_runs = position_runs(query_positions) if query_runs is None else query_runs
-    blocks = []
     runs_by_cs = candidate_index.runs_by_cs
+
+    if candidate_index.has_duplicates:
+        raw_hits: list[tuple[int, int, int, int]] = []
+        for q0, _q1, contig, q_low, q_high, strand in q_runs:
+            bucket = runs_by_cs.get((contig, strand))
+            if bucket is None:
+                continue
+            lows, max_highs, c_runs = bucket
+            start = bisect_right(max_highs, q_low)
+            end = bisect_left(lows, q_high)
+            for i in range(start, end):
+                c0, _c1, _cc, c_low, c_high, _cs = c_runs[i]
+                ov_lo = q_low if q_low > c_low else c_low
+                ov_hi = q_high if q_high < c_high else c_high
+                if ov_lo < ov_hi:
+                    span = ov_hi - ov_lo
+                    if strand == "+":
+                        oq0 = q0 + (ov_lo - q_low)
+                        cq0 = c0 + (ov_lo - c_low)
+                    else:
+                        oq0 = q0 + (q_high - ov_hi)
+                        cq0 = c0 + (c_high - ov_hi)
+                    raw_hits.append((oq0, oq0 + span, cq0, cq0 + span))
+        if not raw_hits:
+            return []
+        raw_hits.sort(key=lambda b: (b[0], b[2], -(b[1] - b[0])))
+        n_hits = len(raw_hits)
+        # DP for maximum-coverage monotonic chain (breaking ties by later copy offset
+        # to keep single-copy tie-breaking deterministic).
+        dp_cov = [b[1] - b[0] for b in raw_hits]
+        dp_neg_gaps = [0] * n_hits
+        dp_last_c = [b[2] for b in raw_hits]
+        parent = [-1] * n_hits
+        for i in range(n_hits):
+            oq0_i, oq1_i, cq0_i, _cq1_i = raw_hits[i]
+            span_i = oq1_i - oq0_i
+            best_score = (dp_cov[i], dp_neg_gaps[i], dp_last_c[i])
+            best_prev = -1
+            for j in range(i):
+                _oq0_j, oq1_j, _cq0_j, cq1_j = raw_hits[j]
+                if oq1_j <= oq0_i and cq1_j <= cq0_i:
+                    gap_pen = abs((oq0_i - oq1_j) - (cq0_i - cq1_j))
+                    cand_score = (
+                        dp_cov[j] + span_i,
+                        dp_neg_gaps[j] - gap_pen,
+                        cq0_i,
+                    )
+                    if cand_score > best_score:
+                        best_score = cand_score
+                        best_prev = j
+            dp_cov[i], dp_neg_gaps[i], dp_last_c[i] = best_score
+            parent[i] = best_prev
+        best_end = max(range(n_hits), key=lambda i: (dp_cov[i], dp_neg_gaps[i], dp_last_c[i]))
+        chain: list[tuple[int, int, int, int]] = []
+        cur = best_end
+        while cur >= 0:
+            chain.append(raw_hits[cur])
+            cur = parent[cur]
+        chain.reverse()
+        # Reject if an intermediate query run was dropped between matched endpoints
+        # due to out-of-order placement.
+        first_q = chain[0][0]
+        last_q = chain[-1][1]
+        matched_q = sum(b[1] - b[0] for b in chain)
+        placed_between = 0
+        for r0, r1, *_ in q_runs:
+            lo_r = r0 if r0 > first_q else first_q
+            hi_r = r1 if r1 < last_q else last_q
+            if lo_r < hi_r:
+                placed_between += hi_r - lo_r
+        if matched_q < placed_between:
+            # Verify whether unmatched placed bases are genuinely absent from candidate
+            # (allowed) vs present out-of-order (rejected by emitting raw non-monotonic order).
+            unmatched_in_cand = False
+            matched_intervals = [(b[0], b[1]) for b in chain]
+            for r0, r1, contig, q_low, q_high, strand in q_runs:
+                if r1 <= first_q or r0 >= last_q:
+                    continue
+                if shared_interval_bases([(max(r0, first_q), min(r1, last_q))], matched_intervals) < (
+                    min(r1, last_q) - max(r0, first_q)
+                ):
+                    if (contig, strand) in runs_by_cs:
+                        lows, max_highs, _c_runs = runs_by_cs[(contig, strand)]
+                        if bisect_right(max_highs, q_low) < bisect_left(lows, q_high):
+                            unmatched_in_cand = True
+                            break
+            if unmatched_in_cand:
+                return []
+        return chain
+
+    blocks: list[tuple[int, int, int, int]] = []
     for q0, _q1, contig, q_low, q_high, strand in q_runs:
         bucket = runs_by_cs.get((contig, strand))
         if bucket is None:
@@ -2186,6 +2544,80 @@ def has_supported_difference(
     return False
 
 
+def _expand_segment_placement_choices(
+    group: TiledSpliceGroup,
+    *,
+    min_overlap: int,
+    max_choices: int,
+    notes: set[str],
+) -> list[TiledSpliceGroup]:
+    """Enforce at most one placement choice per original segment across a group (#1124).
+
+    When a group contains an original segment with multiple distinct placements
+    (for example, primary and secondary alignments bridged through an independent
+    central read), branches into consistent single-placement sub-groups and
+    re-splits by ``min_overlap`` so one segment can never extend itself across
+    incompatible placements.
+    """
+    by_seg: dict[tuple[Any, ...], dict[str, list[RnaObservation]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    for obs in group.observations:
+        by_seg[obs.identity][obs.key[:-1]].append(obs)
+
+    multi_segs = [
+        (seg_id, sorted(placements.items()))
+        for seg_id, placements in sorted(by_seg.items())
+        if len(placements) > 1
+    ]
+    if not multi_segs:
+        return [group]
+
+    notes.add("incompatible_segment_placements_retained_as_alternatives")
+    fixed_obs = [
+        obs
+        for seg_id, placements in by_seg.items()
+        if len(placements) == 1
+        for obs_list in placements.values()
+        for obs in obs_list
+    ]
+
+    combos: list[list[RnaObservation]] = [fixed_obs]
+    for _seg_id, placement_items in multi_segs:
+        next_combos: list[list[RnaObservation]] = []
+        for base_list in combos:
+            for _pkey, p_obs in placement_items:
+                if len(next_combos) >= max_choices:
+                    notes.add("path_limit")
+                    break
+                next_combos.append(base_list + p_obs)
+            if len(next_combos) >= max_choices:
+                break
+        combos = next_combos
+
+    expanded: list[TiledSpliceGroup] = []
+    seen_obs_keys: set[frozenset[str]] = set()
+    for c_idx, obs_choice in enumerate(combos):
+        for comp_idx, comp_obs in enumerate(
+            split_overlapping_components(obs_choice, min_overlap=min_overlap, notes=notes)
+        ):
+            key_set = frozenset(o.key for o in comp_obs)
+            if key_set in seen_obs_keys:
+                continue
+            seen_obs_keys.add(key_set)
+            expanded.append(
+                TiledSpliceGroup(
+                    contig=group.contig,
+                    strand=group.strand,
+                    chain=group.chain,
+                    observations=tuple(comp_obs),
+                    distinct_fragments=len({o.identity[:2] for o in comp_obs}),
+                    sort_key=(group.sort_key, c_idx, comp_idx),
+                )
+            )
+    return expanded
+
+
 def assemble_consensus_rna_paths(
     observations: Sequence[RnaObservation],
     *,
@@ -2195,10 +2627,11 @@ def assemble_consensus_rna_paths(
     min_allele_fraction: float = 0.20,
     min_intron_gap: int = MIN_INTRON_GAP,
     reference_paths: Sequence[tuple[str, Sequence[Position | None]]] = (),
-    max_error_rate: float | None = 0.05,
+    max_error_rate: float | str | None = 0.05,
     calibration_by_read_group: Mapping[str, LibraryCalibration] | None = None,
     default_calibration: LibraryCalibration | None = None,
     rare_allele_phred_threshold: float | None = DEFAULT_RARE_ALLELE_PHRED_THRESHOLD,
+    seed_observations: Sequence[RnaObservation] | None = None,
 ) -> tuple[list[tuple[str, PathPositions]], set[str]]:
     """Assemble maximal splice-compatible RNA paths with calibrated quality-aware consensus.
 
@@ -2261,16 +2694,11 @@ def assemble_consensus_rna_paths(
         raise ValueError("min_allele_support must be a positive integer")
     if not 0.0 < min_allele_fraction <= 0.5:
         raise ValueError("min_allele_fraction must be in (0, 0.5]")
-    if max_error_rate is None:
+    parsed_rate = parse_max_error_rate(max_error_rate)
+    if parsed_rate is None:
         effective_max_error_rate = calibrated_max_error_rate(default_calibration)
     else:
-        if (
-            isinstance(max_error_rate, bool)
-            or not isinstance(max_error_rate, (int, float))
-            or not 0.0 <= float(max_error_rate) < 0.5
-        ):
-            raise ValueError("max_error_rate must be None or in [0.0, 0.5)")
-        effective_max_error_rate = float(max_error_rate)
+        effective_max_error_rate = parsed_rate
     if rare_allele_phred_threshold is not None and (
         isinstance(rare_allele_phred_threshold, bool)
         or not isinstance(rare_allele_phred_threshold, (int, float))
@@ -2279,9 +2707,21 @@ def assemble_consensus_rna_paths(
         raise ValueError("rare_allele_phred_threshold must be None or positive")
     exact_preservation = effective_max_error_rate == 0.0
 
+    seed_keys: frozenset[str] | None = None
+    if seed_observations is not None:
+        if not seed_observations:
+            return [], set()
+        seed_keys = frozenset(o.key for o in seed_observations)
+        merged_obs: dict[str, RnaObservation] = {o.key: o for o in observations}
+        for s_obs in seed_observations:
+            merged_obs.setdefault(s_obs.key, s_obs)
+        effective_observations: Sequence[RnaObservation] = tuple(merged_obs.values())
+    else:
+        effective_observations = observations
+
     notes: set[str] = set()
     tiled_groups = tile_splice_components(
-        observations,
+        effective_observations,
         min_overlap=min_overlap,
         min_intron_gap=min_intron_gap,
         max_tiled_groups=max(max_paths * 4, 256),
@@ -2303,23 +2743,37 @@ def assemble_consensus_rna_paths(
         return cached
 
     polished_by_key: dict[tuple[str, PathPositions], PolishedIsoformPath] = {}
-    for group in tiled_groups:
+    expanded_groups: list[TiledSpliceGroup] = []
+    for raw_group in tiled_groups:
+        expanded_groups.extend(
+            _expand_segment_placement_choices(
+                raw_group,
+                min_overlap=min_overlap,
+                max_choices=max(max_paths * 2, 64),
+                notes=notes,
+            )
+        )
+
+    for group in expanded_groups:
+        cluster_obs = group.observations
+        if seed_keys is not None and not any(o.key in seed_keys for o in cluster_obs):
+            continue
         if len(polished_by_key) >= max_paths:
             notes.add("path_limit")
             break
-        cluster_obs = group.observations
-        if group.distinct_fragments == 1:
-            longest = max(cluster_obs, key=lambda o: (len(o.sequence), o.sequence))
-            longest_pos = ensure_path_positions(longest.positions)
-            key = (longest.sequence, longest_pos)
+        if len(cluster_obs) == 1:
+            sole = cluster_obs[0]
+            sole_pos = ensure_path_positions(sole.positions)
+            key = (sole.sequence, sole_pos)
             if key not in polished_by_key:
                 polished_by_key[key] = PolishedIsoformPath(
-                    sequence=longest.sequence,
-                    positions=longest_pos,
-                    base_support=(1,) * len(longest.sequence),
+                    sequence=sole.sequence,
+                    positions=sole_pos,
+                    base_support=(1,) * len(sole.sequence),
                     deletion_support={},
                     cluster_fragments=1,
                     gap_bridge_support={},
+                    read_groups=frozenset((observation_read_group(sole),)),
                 )
             continue
 
@@ -2443,6 +2897,23 @@ def assemble_consensus_rna_paths(
                 if len(supported) >= 2:
                     segregating_sites.append(("ins", idx, supported))
 
+        if exact_preservation:
+            left_clips_by_idx: dict[int, set[str]] = defaultdict(set)
+            right_clips_by_idx: dict[int, set[str]] = defaultdict(set)
+            for m in projected:
+                if m.left_clip:
+                    left_clips_by_idx[m.lo].add(m.left_clip)
+                if m.right_clip:
+                    right_clips_by_idx[m.hi].add(m.right_clip)
+            for idx, clips in sorted(left_clips_by_idx.items()):
+                all_at_lo = {m.left_clip for m in projected if m.lo == idx}
+                if len(all_at_lo) >= 2:
+                    segregating_sites.append(("left_clip", idx, all_at_lo))
+            for idx, clips in sorted(right_clips_by_idx.items()):
+                all_at_hi = {m.right_clip for m in projected if m.hi == idx}
+                if len(all_at_hi) >= 2:
+                    segregating_sites.append(("right_clip", idx, all_at_hi))
+
         if not segregating_sites:
             haplotype_groups: list[list[ProjectedObservation]] = [projected]
         else:
@@ -2451,6 +2922,8 @@ def assemble_consensus_rna_paths(
             )
 
         for hap_group in haplotype_groups:
+            if seed_keys is not None and not any(m.obs_key in seed_keys for m in hap_group):
+                continue
             group_votes = votes if hap_group is projected else None
             for polished in polish_haplotype_cluster(
                 hap_group,
@@ -2502,6 +2975,23 @@ def assemble_consensus_rna_paths(
             filtered: list[tuple[str, PathPositions]] = []
             for key in kept_paths:
                 polished = polished_by_key[key]
+                # For auto calibration (#1119), only absorb a path if EVERY supporting
+                # read group's own calibrated tolerance can account for it during support.
+                if parsed_rate is None:
+                    rg_tols = [
+                        calibrated_max_error_rate(
+                            calibration_by_read_group.get(rg, default_calibration)
+                            if (calibration_by_read_group and rg is not None)
+                            else default_calibration
+                        )
+                        for rg in (polished.read_groups or (None,))
+                    ]
+                    path_err_rate = min(rg_tols)
+                else:
+                    path_err_rate = effective_max_error_rate
+                if path_err_rate <= 0.0:
+                    filtered.append(key)
+                    continue
                 cs = observation_contig_strand(polished.positions)
                 cands = competitors_by_cs.get(cs, ()) if cs is not None else ()
                 q_spans = observation_intron_spans(
@@ -2518,7 +3008,7 @@ def assemble_consensus_rna_paths(
                         c_pos,
                         polished.sequence,
                         polished.positions,
-                        max_error_rate=effective_max_error_rate,
+                        max_error_rate=path_err_rate,
                         min_intron_gap=min_intron_gap,
                         candidate_match_index=c_match_idx,
                         query_intron_spans=q_spans,
@@ -2729,9 +3219,3 @@ def consensus_observation_match(
         query_intron_spans=query_intron_spans,
         candidate_match_index=candidate_match_index,
     )
-
-
-# Top-level compatibility names retained on isovar.__init__.
-assemble_error_tolerant_isoforms = assemble_consensus_rna_paths
-error_tolerant_path_match = consensus_path_match
-error_tolerant_observation_match = consensus_observation_match

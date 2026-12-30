@@ -199,24 +199,32 @@ for the complete six-stage vocabulary.
 
 ## Consensus tiling and long-read quantification
 
-For noisy RNA reads of any length (short reads, 5′-truncated ONT direct-RNA,
-3′-truncated ONT cDNA, PacBio Iso-Seq / Kinnex, or hybrid short+long pools),
-pass `--error-tolerant` (`error_tolerant=True` in
-`reconstruct_antigen_isoforms`) to tile splice-compatible overlapping
-observations into maximal splice chains (never bridging uncovered zero-depth
-gaps and keeping `whole_path_segments` distinct from tiled coverage). Consensus
-separates three evidence layers: independent fragment counts (`--min-allele-support`),
-per-read-group empirical calibration (`LibraryCalibration.aligned_base_error_rate`,
-without double-counting Phred scores when inferred from base qualities), and
-per-base Phred log-likelihood weights with explicit handling of missing
-qualities and indels. Credible low-frequency alleles supported by
-`>= --min-allele-support` high-quality independent fragments remain preserved
-even below `--min-allele-fraction`, setting `--max-error-rate 0.0` retains
-exact sequence differences without collapsing, and `--max-error-rate auto`
-(`max_error_rate=None`) scales edit tolerance per read group from empirical
-calibration. Explicit SAM `CIGAR N` vs `D` breaks are honored, unlinked
-segregating sites remain unphased, and competing-paralog / shared-exon ties
-stay preserved. Exact and error-tolerant compatible fragment counts remain
+Antigen isoform, viral RNA, and literal-allele RNA discovery all share one
+read-length-agnostic splice-graph consensus engine (`assemble_consensus_rna_paths`),
+controlled by a single `--max-error-rate` knob (`max_error_rate` in Python):
+
+- `--max-error-rate 0.0` (default): strict exact mode retaining every observed
+  base difference verbatim without error collapsing.
+- `--max-error-rate auto` (`max_error_rate="auto"` or `None`): calibrated
+  consensus mode deriving per-read-group tolerances automatically from
+  `LibraryCalibration.aligned_base_error_rate` (auto-calibrating from the open
+  BAM when no `--read-end-profile` was supplied).
+- `--max-error-rate 0.05` (any float in `(0, 0.5)`): explicit error-tolerant
+  consensus and support matching up to that edit rate.
+
+Across short reads, 5′-truncated ONT direct-RNA, 3′-truncated ONT cDNA, PacBio
+Iso-Seq / Kinnex, and hybrid short+long pools, the engine tiles splice-compatible
+overlapping observations into maximal splice chains (never bridging uncovered
+zero-depth gaps and keeping `whole_path_segments` distinct from tiled coverage).
+Consensus separates three evidence layers: independent fragment counts
+(`--min-allele-support`), per-read-group empirical calibration (without
+double-counting Phred scores when inferred from base qualities), and per-base
+Phred log-likelihood weights with explicit handling of missing qualities and
+indels. Credible low-frequency alleles supported by `>= --min-allele-support`
+high-quality independent fragments remain preserved even below
+`--min-allele-fraction`. Explicit SAM `CIGAR N` vs `D` breaks are honored,
+unlinked segregating sites remain unphased, and competing-paralog / shared-exon
+ties stay preserved. Exact and error-tolerant compatible fragment counts remain
 reported separately.
 
 While discovery and support attribution handle hybrid short+long libraries
@@ -228,7 +236,7 @@ sampling processes, fragment-length distributions, and library denominators.
 ```sh
 isovar isoforms reconstruct \
     --bam tumor-ont.bam --sample-id tumor-1 \
-    --gene-set oncoref-cta --error-tolerant --library-cpm \
+    --gene-set oncoref-cta --max-error-rate auto --library-cpm \
     --genome-fasta GRCh38.d1.vd1.fa \
     --gtf gencode.v50.primary_assembly.annotation.gtf.gz \
     --annotation-version 50 \
@@ -281,13 +289,14 @@ inventing an ORF; ambiguous reference bases make that transcript unavailable.
 
 ## Current boundaries
 
-By default (`error_tolerant=False`), `reconstruct_antigen_isoforms` uses exact
-coordinate-anchored overlaps and preserves every observed base difference
-verbatim. Enable `error_tolerant=True` (`--error-tolerant`) for noisy ONT and
-PacBio reads to separate random sequencing errors from well-supported phased
-alleles. Overlap assembly is not end-to-end phasing across uncovered gaps, and
-reaching annotated ends does not prove a physical RNA molecule's transcription
-start or polyadenylation site.
+By default (`max_error_rate=0.0`), `reconstruct_antigen_isoforms` preserves
+every observed base difference verbatim without collapsing errors. Pass
+`--max-error-rate auto` (`max_error_rate="auto"` or `None`) or an explicit
+nonzero rate (for example `0.05`) for noisy ONT, PacBio, or hybrid reads to
+separate random sequencing errors from well-supported phased alleles. Overlap
+assembly is not end-to-end phasing across uncovered gaps, and reaching annotated
+ends does not prove a physical RNA molecule's transcription start or
+polyadenylation site.
 
 [`isovar viral-rna`](viral-sequences.md) recovers observed viral nucleotide paths
 from GDC alignments without a GTF. GENCODE does not annotate those viral

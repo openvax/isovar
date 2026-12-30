@@ -1414,3 +1414,40 @@ def infer_adapter_profiles_from_alignment(
         distinct_contigs_sampled=n_contigs,
         **inference_kwargs,
     )
+
+
+def calibrate_alignment_by_read_group(
+    alignment_file: str | os.PathLike[str] | pysam.AlignmentFile,
+    *,
+    max_reads: int = 200,
+    max_inspected_records: int = 2000,
+    regions: Sequence[str] | None = None,
+    reference_filename: str | os.PathLike[str] | None = None,
+) -> tuple[dict[str, LibraryCalibration], LibraryCalibration | None]:
+    """Infer lightweight per-read-group :class:`LibraryCalibration` values from ``alignment_file``.
+
+    Samples a bounded read subset (preserving the caller's stream position on open
+    handles) and returns ``(calibration_by_read_group, default_calibration)`` for
+    automatic ``max_error_rate="auto"`` RNA consensus without requiring full adapter
+    discovery.
+    """
+    sampled, _scope, _inspected, _n_contigs = sample_reads_for_adapter_inference(
+        alignment_file,
+        max_reads=max_reads,
+        max_inspected_records=max_inspected_records,
+        regions=regions,
+        reference_filename=reference_filename,
+    )
+    if not sampled:
+        return {}, None
+    default_cal = calibrate_library_from_reads(sampled)
+    by_rg_reads: dict[str, list[SampledRead]] = defaultdict(list)
+    for item in sampled:
+        by_rg_reads[item.read_group].append(item)
+    by_rg: dict[str, LibraryCalibration] = {}
+    for rg, greads in by_rg_reads.items():
+        if not rg:
+            continue
+        rg_cal = calibrate_library_from_reads(greads)
+        by_rg[rg] = rg_cal if rg_cal.sampled_reads >= 5 else default_cal
+    return by_rg, default_cal

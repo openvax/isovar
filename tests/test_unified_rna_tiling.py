@@ -93,7 +93,7 @@ def test_overlapping_ab_and_bc_tile_into_abc_without_fabricating_whole_path_witn
     # Also verify minimal 2-read exact A-B + B-C tiling (1 read each) matches exact mode length (450 bp).
     two_reads = aligned("ab_only", ab_seq, ab_pos) + aligned("bc_only", bc_seq, bc_pos)
     res_two = reconstruct(
-        tmp_path / "two", two_reads, targets, error_tolerant=True, max_error_rate=0.05
+        tmp_path / "two", two_reads, targets, max_error_rate=0.05
     )
     t1_two = next(r for r in res_two["isoforms"] if "T1" in r["annotated_transcript_ids"])
     assert res_two["partial_sequences"] == []
@@ -105,7 +105,7 @@ def test_overlapping_ab_and_bc_tile_into_abc_without_fabricating_whole_path_witn
 
     # Noisy 6-read A-B + B-C mixture polishes into A-B-C and still records zero whole-path witnesses.
     res_noisy = reconstruct(
-        tmp_path / "noisy", reads, targets, error_tolerant=True, max_error_rate=0.05
+        tmp_path / "noisy", reads, targets, max_error_rate=0.05
     )
     t1_noisy = next(r for r in res_noisy["isoforms"] if "T1" in r["annotated_transcript_ids"])
     assert res_noisy["partial_sequences"] == []
@@ -132,7 +132,7 @@ def test_5prime_and_3prime_truncated_reads_recruit_into_full_length_isoform(tmp_
     for i in range(3):
         reads.extend(aligned(f"trunc3_{i}", _mutate(t1_seq[:270], 12 + i * 20), t1_pos[:270]))
 
-    res = reconstruct(tmp_path, reads, targets, error_tolerant=True, max_error_rate=0.05)
+    res = reconstruct(tmp_path, reads, targets, max_error_rate=0.05)
     # Truncated sub-chains must NOT spawn spurious partial isoforms.
     assert res["partial_sequences"] == []
     t1_row = next(r for r in res["isoforms"] if "T1" in r["annotated_transcript_ids"])
@@ -160,7 +160,7 @@ def test_shared_exon_reads_stay_ambiguous_and_unlinked_partial_snp_never_clones(
     for i in range(3):
         reads.extend(aligned(f"e1snp_{i}", snp_partial, t1_pos[:120]))
 
-    res = reconstruct(tmp_path, reads, targets, error_tolerant=True, max_error_rate=0.05)
+    res = reconstruct(tmp_path, reads, targets, max_error_rate=0.05)
     # Must NOT fabricate novel full-length T1+SNP or T2+SNP isoforms without any spanning read!
     novel_full = [r for r in res["isoforms"] if r["origin"] == "observed_assembly"]
     assert novel_full == []
@@ -204,7 +204,7 @@ def test_y_fork_short_read_tiling_assembles_both_branches_and_keeps_stem_ambiguo
         reads.extend(aligned(f"bc_{i}", e_b + e_c, pos_b + pos_c))
         reads.extend(aligned(f"bd_{i}", e_b + e_d, pos_b + pos_d))
 
-    res = reconstruct(tmp_path, reads, targets, error_tolerant=True, max_error_rate=0.05)
+    res = reconstruct(tmp_path, reads, targets, max_error_rate=0.05)
     by_tx = {r["annotated_transcript_ids"][0]: r for r in res["isoforms"]}
     assert by_tx["ABC"]["sequence_status"] == "fully_covered_hypothesis"
     assert by_tx["ABD"]["sequence_status"] == "fully_covered_hypothesis"
@@ -272,7 +272,6 @@ def test_explicit_sam_cigar_n_vs_d_evidence_via_observation_breaks(tmp_path):
             sample_id="sample",
             source="library",
             scratch_dir=tmp_path,
-            error_tolerant=True,
             max_error_rate=0.05,
         )
     # Both WT T1 and polished 30D deletion isoform are recovered with 4 unique fragments each!

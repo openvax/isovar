@@ -563,13 +563,12 @@ def test_error_tolerant_polishes_noisy_long_reads_while_preserving_phased_allele
     exact_res = reconstruct(tmp_path / "exact", reads, targets)
     assert len(exact_res["isoforms"]) > 3
 
-    # Error-tolerant mode polishes random errors cleanly into T1, phased hap2, and T2
+    # Consensus mode polishes random errors cleanly into T1, phased hap2, and T2
     et_res = reconstruct(
         tmp_path / "tolerant",
         reads,
         targets,
         discovery_partition="gene" if strand == "-" else "panel",
-        error_tolerant=True,
         max_error_rate=0.05,
         min_allele_support=2,
         min_allele_fraction=0.20,
@@ -609,7 +608,6 @@ def test_error_tolerant_preserves_paralog_and_shared_exon_ambiguity(tmp_path):
         tmp_path,
         paralog_reads + shared_reads + t2_reads,
         [t1, t2, paralog],
-        error_tolerant=True,
         max_error_rate=0.05,
     )
     by_tx = {r["annotated_transcript_ids"][0]: r for r in res["isoforms"] if r["annotated_transcript_ids"]}
@@ -637,7 +635,7 @@ def test_quantify_long_read_isoforms_em_mixture_and_cli(tmp_path):
     for i in range(10):
         reads.extend(_noisy_read(f"sh_{i}", t1_seq[:120], paths[0][:120], sub_positions=(10 + i * 10,)))
 
-    res = reconstruct(tmp_path / "rec", reads, targets, error_tolerant=True, max_error_rate=0.05)
+    res = reconstruct(tmp_path / "rec", reads, targets, max_error_rate=0.05)
     by_tx = {r["annotated_transcript_ids"][0]: r for r in res["isoforms"]}
     t1_id, t2_id = by_tx["T1"]["id"], by_tx["T2"]["id"]
 
@@ -666,7 +664,7 @@ def test_quantify_long_read_isoforms_em_mixture_and_cli(tmp_path):
     assert q_lib["estimates"][t2_id]["transcript_tpm"] == pytest.approx(60.0, abs=2.0)
 
     # 3. Indistinguishable / shared-only reads must never assert a dominant isoform
-    ambig_res = reconstruct(tmp_path / "ambig", reads[-10:], targets, error_tolerant=True, max_error_rate=0.05)
+    ambig_res = reconstruct(tmp_path / "ambig", reads[-10:], targets, max_error_rate=0.05)
     quantify_long_read_isoforms(ambig_res)
     assert ambig_res["quantification"]["genes"][0]["dominant_isoform_id"] is None
     assert ambig_res["quantification"]["genes"][0]["dominance"] == "unresolved"
@@ -705,7 +703,6 @@ def test_error_tolerant_keeps_novel_splice_singleton_and_rejects_intron_retentio
         tmp_path,
         novel_reads + intron_reads,
         targets,
-        error_tolerant=True,
         max_error_rate=0.05,
     )
     novel_rows = [r for r in res["isoforms"] if r["origin"] == "observed_assembly"]
@@ -746,7 +743,7 @@ def test_cli_isoforms_error_tolerant_and_library_cpm_quantify_long_reads(tmp_pat
         "--annotation-version", "test",
         "--alignment-reference", "custom",
         "--reference-cache", str(tmp_path / "cli-et-cache"),
-        "--error-tolerant",
+        "--max-error-rate", "0.05",
         "--library-cpm",
         "--output-dir", str(rec_dir),
     ])
@@ -772,7 +769,7 @@ def test_cli_isoforms_error_tolerant_and_library_cpm_quantify_long_reads(tmp_pat
     # Genuine 2-read shared SNP is preserved as observed_assembly (unlike depth-2 single-read errors)
     snp_seq = _mutate_base(t2_seq, 70)
     snp_reads = aligned("snp_a", snp_seq, paths[1]) + aligned("snp_b", snp_seq, paths[1])
-    snp_res = reconstruct(tmp_path / "shared_snp", snp_reads, targets, error_tolerant=True)
+    snp_res = reconstruct(tmp_path / "shared_snp", snp_reads, targets, max_error_rate=0.05)
     observed_snps = [r for r in snp_res["isoforms"] if r["origin"] == "observed_assembly"]
     assert len(observed_snps) == 1
     assert observed_snps[0]["sequence"] == snp_seq
@@ -962,7 +959,7 @@ def test_write_isoform_fastas_rejects_aliased_destinations_1059(tmp_path):
 
 def test_long_read_consensus_audit_regressions_1060(tmp_path):
     """#1060: Zero-depth gap separation, clonal small deletion retention, partial-phasing ties, chimeras, empty quals."""
-    from isovar import assemble_error_tolerant_isoforms, error_tolerant_path_match
+    from isovar import assemble_consensus_rna_paths, consensus_path_match
     from isovar.rna_observation import RnaObservation
 
     targets, paths = target_models("+")
@@ -973,7 +970,7 @@ def test_long_read_consensus_audit_regressions_1060(tmp_path):
     for i in range(3):
         disjoint_reads.extend(aligned(f"e1_{i}", t1_seq[:80], t1_pos[:80]))
         disjoint_reads.extend(aligned(f"e3_{i}", t1_seq[-80:], t1_pos[-80:]))
-    res_disjoint = reconstruct(tmp_path / "disjoint", disjoint_reads, targets, error_tolerant=True)
+    res_disjoint = reconstruct(tmp_path / "disjoint", disjoint_reads, targets, max_error_rate=0.05)
     # Neither full-length novel phantom fusion nor bridged 160-bp partial should exist
     assert all(len(p["sequence"]) == 80 for p in res_disjoint["partial_sequences"])
     assert not any(r["origin"] == "observed_assembly" for r in res_disjoint["isoforms"])
@@ -982,7 +979,7 @@ def test_long_read_consensus_audit_regressions_1060(tmp_path):
     del_seq = t1_seq[:100] + t1_seq[115:]
     del_pos = t1_pos[:100] + t1_pos[115:]
     del_reads = [r for i in range(6) for r in aligned(f"egfr_del_{i}", del_seq, del_pos)]
-    res_del = reconstruct(tmp_path / "clonal_del", del_reads, targets, error_tolerant=True)
+    res_del = reconstruct(tmp_path / "clonal_del", del_reads, targets, max_error_rate=0.05)
     novel_del = [r for r in res_del["isoforms"] if r["origin"] == "observed_assembly"]
     assert len(novel_del) == 1
     assert novel_del[0]["sequence"] == del_seq
@@ -1017,28 +1014,28 @@ def test_long_read_consensus_audit_regressions_1060(tmp_path):
         obs_partial.append(_obs(f"rb{i}", s_c, pos_all[15:]))
     # Middle read covering neither segregating site -> sig=(None, None) ties all partial haplotypes
     obs_partial.append(_obs("mid", base_seq[10:25], pos_all[10:25]))
-    polished_paths, _ = assemble_error_tolerant_isoforms(obs_partial)
+    polished_paths, _ = assemble_consensus_rna_paths(obs_partial)
     assert polished_paths
 
     # 4. Chimeric/inverted reads preserve segment order and strand orientation instead of scrambling
     chim_pos = tuple([("2", 10, "+"), ("2", 11, "+"), ("1", 51, "-"), ("1", 50, "-")])
     chim_obs = [_obs(f"c{i}", "ACGT", chim_pos) for i in range(3)]
-    chim_paths, _ = assemble_error_tolerant_isoforms(chim_obs)
+    chim_paths, _ = assemble_consensus_rna_paths(chim_obs)
     assert chim_paths == [("ACGT", chim_pos)]
 
-    # 5. Mismatched junction insertion is properly penalized in error_tolerant_path_match
+    # 5. Mismatched junction insertion is properly penalized in consensus_path_match
     e1_p = [("1", p, "+") for p in range(100, 200)]
     e2_p = [("1", p, "+") for p in range(500, 600)]
     cand_seq = "G" * 100 + "A" * 15 + "T" * 100
     cand_pos = tuple(e1_p + [None] * 15 + e2_p)
     bad_q_seq = "G" * 100 + "C" * 14 + "T" * 100
     bad_q_pos = tuple(e1_p + [None] * 14 + e2_p)
-    assert error_tolerant_path_match(cand_seq, cand_pos, bad_q_seq, bad_q_pos, max_error_rate=0.05) is None
+    assert consensus_path_match(cand_seq, cand_pos, bad_q_seq, bad_q_pos, max_error_rate=0.05) is None
 
     # 6. Complex indel (deletion + insertion at same site) preserved without fabricating a WT+ins chimera
     pos_cx = [("1", p, "+") for p in range(200, 220)]
     cx_del_ins_seq = "A" * 8 + "TT" + "A" * 9  # delete pos 208..210, insert TT after pos 207
     cx_del_ins_pos = tuple(pos_cx[:8] + [None, None] + pos_cx[11:])
     cx_obs = [_obs(f"cx{i}", cx_del_ins_seq, cx_del_ins_pos) for i in range(4)]
-    cx_paths, _ = assemble_error_tolerant_isoforms(cx_obs)
+    cx_paths, _ = assemble_consensus_rna_paths(cx_obs)
     assert cx_paths == [(cx_del_ins_seq, cx_del_ins_pos)]

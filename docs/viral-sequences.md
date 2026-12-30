@@ -58,7 +58,11 @@ The canonical sequence orientation supports overlap assembly but does not infer
 RNA strand from an unstranded library. `rna_strand` and
 `transcript_completeness` remain `unknown`. A complete read witness and complete
 coverage of a reconstructed path are reported independently of transcript ends.
-Noisy reads can remain unassigned or create extra exact-sequence hypotheses.
+By default (`--max-error-rate 0.0`), exact differences are retained verbatim and
+noisy reads can remain unassigned; pass `--max-error-rate auto` (or a float in
+`(0, 0.5)`) on noisy ONT, PacBio, or hybrid alignments to enable calibrated
+consensus polishing and edit-bounded support attribution through the same shared
+engine used by `isovar isoforms reconstruct`.
 
 ## Counts and resource limits
 

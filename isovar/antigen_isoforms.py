@@ -101,11 +101,12 @@ def _discover_gene_paths(
     max_paths,
     min_overlap,
     *,
-    error_tolerant=False,
     min_allele_support=2,
     min_allele_fraction=0.20,
     reference_paths_by_gene=None,
-    max_error_rate=0.05,
+    max_error_rate: float | str | None = 0.0,
+    calibration_by_read_group=None,
+    default_calibration=None,
 ):
     """Budget each gene independently, then reconcile/support the combined paths."""
     by_gene = defaultdict(lambda: defaultdict(set))
@@ -127,11 +128,12 @@ def _discover_gene_paths(
             max_discovery_reads,
             max_paths,
             min_overlap,
-            error_tolerant=error_tolerant,
             min_allele_support=min_allele_support,
             min_allele_fraction=min_allele_fraction,
             reference_paths=gene_refs,
             max_error_rate=max_error_rate,
+            calibration_by_read_group=calibration_by_read_group,
+            default_calibration=default_calibration,
         )
         paths.update((path, None) for path in found)
         searches.append(dict(gene_id=gene_id, paths=len(found), **discovery))
@@ -142,7 +144,8 @@ def _discover_gene_paths(
     summary = dict(scope='per_gene', genes=searches,
                    max_discovery_reads=max_discovery_reads, max_paths=max_paths,
                    min_overlap=min_overlap, truncated=any(row['truncated'] for row in searches))
-    if error_tolerant:
+    use_consensus = max_error_rate is None or float(max_error_rate) > 0.0
+    if use_consensus:
         summary["consensus_mode"] = "error_tolerant"
         summary["min_allele_support"] = min_allele_support
         summary["min_allele_fraction"] = min_allele_fraction
@@ -178,8 +181,7 @@ def reconstruct_antigen_isoforms(
         scratch_dir: str | Path | None = None, read_collector: ReadCollector | None = None,
         library_index: RnaLibraryIndex | None = None, read_filter_identity: str | None = None,
         library_counts: VariantLibraryCounts | None = None,
-        error_tolerant: bool = False,
-        max_error_rate: float | None = 0.05,
+        max_error_rate: float | str | None = 0.0,
         min_allele_support: int = 2,
         min_allele_fraction: float = 0.20) -> dict[str, Any]:
     """Reconstruct targeted RNA without a nominated mutation.
@@ -220,25 +222,27 @@ def reconstruct_antigen_isoforms(
         ``reads_per_million`` / ``fragments_per_million`` (and ``aligned_*``
         rates) to isoforms, partial sequences, and protein groups without
         rescanning the BAM/CRAM.
-    error_tolerant : bool, optional
-        Enable error-tolerant long-read splice-chain consensus, phased allele
-        separation, and edit-bounded support attribution (default False).
-    max_error_rate : float, optional
-        Maximum alignment edit rate for error-tolerant support attribution
-        when ``error_tolerant=True`` (default 0.05).
+    max_error_rate : float, ``"auto"``, or None, optional
+        Alignment edit-rate tolerance controlling consensus polishing and
+        support attribution: ``0.0`` (default) runs strict exact preservation;
+        ``"auto"`` or ``None`` calibrates per-read-group tolerances from
+        :class:`LibraryCalibration` (auto-calibrating from ``bam`` when no
+        ``read_end_profile`` was supplied); a float in ``(0, 0.5)`` sets an
+        explicit edit-rate tolerance.
     min_allele_support : int, optional
-        Minimum distinct fragments required to call a segregating allele
-        during ``error_tolerant=True`` phasing (default 2).
+        Minimum distinct fragments required to call a segregating allele when
+        ``max_error_rate`` enables consensus polishing (default 2).
     min_allele_fraction : float, optional
         Minimum covering-fragment fraction required to treat an allele as
-        segregating during ``error_tolerant=True`` phasing (default 0.20).
+        segregating via the fraction gate (default 0.20).
 
     Returns
     -------
     dict
         Versioned sequence/evidence result. Compatible fragments are not TPM or
-        independent molecules. Exact mode leaves noisy reads unassigned unless
-        ``error_tolerant=True`` is enabled.
+        independent molecules. Exact mode (``max_error_rate=0.0``) leaves noisy
+        reads unassigned unless calibrated (``"auto"``) or nonzero tolerance is
+        requested.
     """
     targets = tuple(targets)
     if discovery_partition not in {'panel', 'gene'}:
@@ -261,16 +265,13 @@ def reconstruct_antigen_isoforms(
         raise ValueError("The BAM declares multiple samples; reconstruct each sample separately")
     if len({t.reference.reference_name for t in targets}) != 1:
         raise ValueError("Targets must share one alignment assembly")
+    from .rna_consensus import parse_max_error_rate
+
     for name, value in (("max_discovery_reads", max_discovery_reads), ("max_paths", max_paths), ("min_overlap", min_overlap), ("min_allele_support", min_allele_support)):
         if type(value) is not int or value < 1:
             raise ValueError("%s must be a positive integer" % name)
-    if max_error_rate is not None and (
-        isinstance(max_error_rate, bool)
-        or not isinstance(max_error_rate, (int, float))
-        or not 0.0 <= float(max_error_rate) < 0.5
-    ):
-        raise ValueError("max_error_rate must be None or in [0.0, 0.5)")
-    resolved_max_error_rate = None if max_error_rate is None else float(max_error_rate)
+    resolved_max_error_rate = parse_max_error_rate(max_error_rate)
+    use_consensus = resolved_max_error_rate is None or resolved_max_error_rate > 0.0
     if isinstance(min_allele_fraction, bool) or not isinstance(min_allele_fraction, (int, float)) or not 0.0 < float(min_allele_fraction) <= 0.5:
         raise ValueError("min_allele_fraction must be in (0.0, 0.5]")
     names = [t.reference.transcript_id for t in targets]
@@ -285,6 +286,11 @@ def reconstruct_antigen_isoforms(
     collector = collector.resolve_for_alignment(bam)
     if not collector.merge_overlapping_fragments:
         raise ValueError('merge_overlapping_fragments is not a control for original RNA paths')
+    cal_by_rg, default_cal = collector.calibrations_by_read_group()
+    if resolved_max_error_rate is None and not cal_by_rg and default_cal is None:
+        from .adapter_profile_inference import calibrate_alignment_by_read_group
+
+        cal_by_rg, default_cal = calibrate_alignment_by_read_group(bam)
     regions = defaultdict(set)
     for t in targets:
         r = t.reference
@@ -312,11 +318,12 @@ def reconstruct_antigen_isoforms(
                 max_discovery_reads,
                 max_paths,
                 min_overlap,
-                error_tolerant=error_tolerant,
                 min_allele_support=min_allele_support,
                 min_allele_fraction=min_allele_fraction,
                 reference_paths_by_gene=reference_paths_by_gene,
                 max_error_rate=resolved_max_error_rate,
+                calibration_by_read_group=cal_by_rg,
+                default_calibration=default_cal,
             )
         else:
             paths, discovery = discover_rna_paths(
@@ -326,11 +333,12 @@ def reconstruct_antigen_isoforms(
                 max_discovery_reads,
                 max_paths,
                 min_overlap,
-                error_tolerant=error_tolerant,
                 min_allele_support=min_allele_support,
                 min_allele_fraction=min_allele_fraction,
                 reference_paths=reference_paths,
                 max_error_rate=resolved_max_error_rate,
+                calibration_by_read_group=cal_by_rg,
+                default_calibration=default_cal,
             )
         candidates = {}
         for target, model in zip(targets, models):
@@ -392,7 +400,9 @@ def reconstruct_antigen_isoforms(
             bam.header.to_dict(),
             sample_id,
             source,
-            max_error_rate=resolved_max_error_rate if error_tolerant else 0.0,
+            max_error_rate=resolved_max_error_rate,
+            calibration_by_read_group=cal_by_rg,
+            default_calibration=default_cal,
         )
         full_ids = {c["id"] for c in candidates}
         support["fragments_without_full_transcript_assignment"] = sum(
@@ -429,7 +439,7 @@ def reconstruct_antigen_isoforms(
                 "aligned_fragments_per_million"
             ]
     limitations = [
-        "error_tolerant_consensus_reconstruction" if error_tolerant else "exact_overlap_reconstruction",
+        "error_tolerant_consensus_reconstruction" if use_consensus else "exact_overlap_reconstruction",
         "RNA_does_not_establish_translation",
         "fragment_counts_are_not_molecule_counts",
         "unreported_alignments_not_recovered",

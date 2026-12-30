@@ -7,7 +7,12 @@ from ..logging import configure_cli_logging, get_logger
 from .help import HelpArgumentParser
 from .input_args import add_genome_fasta_arg, add_sample_id_arg, add_scratch_dir_arg
 from .output_args import add_force_arg, add_log_level_arg, add_output_dir_arg
-from .rna_args import add_rna_path_args, cram_reference_from_args, rna_path_context
+from .rna_args import (
+    add_rna_consensus_args,
+    add_rna_path_args,
+    cram_reference_from_args,
+    rna_path_context,
+)
 from .validation import check_outputs, input_error
 
 logger = get_logger(__name__)
@@ -46,6 +51,7 @@ def make_parser(prog="isovar viral-rna"):
         help="Compute whole-library N_total and N_aligned denominators via fast "
              "htslib flagstat and attach RPM/FPM rates to viral.json.",
     )
+    add_rna_consensus_args(parser)
     add_log_level_arg(parser)
     return parser
 
@@ -108,7 +114,10 @@ def run(args=None, prog=None):
                 max_discovery_reads=options.max_discovery_reads, max_paths=options.max_paths,
                 min_overlap=options.min_overlap, scratch_dir=options.scratch_dir,
                 reference_cache=options.reference_cache, read_collector=collector, library_index=library,
-                library_counts=lib_counts)
+                library_counts=lib_counts,
+                max_error_rate=options.max_error_rate,
+                min_allele_support=options.min_allele_support,
+                min_allele_fraction=options.min_allele_fraction)
         result["input"]["sha256"] = digest(bam_path)
         output.mkdir(parents=True, exist_ok=options.force)
         publish_json(output / "viral.json", result, force=options.force)
