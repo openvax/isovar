@@ -69,7 +69,7 @@ def _tp53_exon_fixture():
 
 def _make_custom_nc_orf_catalog(exon_start: int, exon_end: int, exon_seq: str) -> ORFCatalog:
     """Build a synthetic GRCh38 +strand ncORF catalog overlapping the TP53 exon fixture."""
-    from Bio.Seq import Seq
+    from isovar.genetic_code import translate_cdna
 
     # Pick an in-frame coding block starting at ATG with no premature stop codons
     # that spans the insertion (7674220) and SNV (7674229) sites.
@@ -78,14 +78,8 @@ def _make_custom_nc_orf_catalog(exon_start: int, exon_end: int, exon_seq: str) -
     cds_start = exon_start + atg_offset
     raw_cdna = exon_seq[atg_offset:]
     raw_cdna = raw_cdna[: (len(raw_cdna) // 3) * 3]
-    aa_with_stops = str(Seq(raw_cdna).translate())
-    stop_idx = aa_with_stops.find("*")
-    if stop_idx >= 0:
-        aa_full = aa_with_stops[:stop_idx]
-        cds_len = 3 * (stop_idx + 1)
-    else:
-        aa_full = aa_with_stops
-        cds_len = 3 * len(aa_full)
+    aa_full, ended_with_stop = translate_cdna(raw_cdna, first_codon_is_start=True)
+    cds_len = 3 * (len(aa_full) + int(ended_with_stop))
     cds_end = cds_start + cds_len - 1
     assert cds_start <= 7674220 <= cds_end
     record = ORFRecord(
