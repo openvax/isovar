@@ -24,9 +24,9 @@ import pytest
 from isovar.fusion import FusionReference
 from isovar.rna_consensus import (
     CandidateMatchIndex,
-    assemble_error_tolerant_isoforms,
-    error_tolerant_observation_match,
-    error_tolerant_path_match,
+    assemble_consensus_rna_paths,
+    consensus_observation_match,
+    consensus_path_match,
     observation_intron_spans,
     split_overlapping_components,
 )
@@ -137,7 +137,7 @@ def test_columnar_consensus_deduplicates_overlapping_mates_and_handles_non_acgt(
         _make_obs("wt1", wt, positions, qualities=[20] * 30),
         _make_obs("wt2", wt, positions, qualities=[20] * 30),
     ]
-    paths, _ = assemble_error_tolerant_isoforms(obs, min_allele_support=2, min_allele_fraction=0.20)
+    paths, _ = assemble_consensus_rna_paths(obs, min_allele_support=2, min_allele_fraction=0.20)
     assert len(paths) == 1
     seq, pos = paths[0]
     assert seq == wt
@@ -145,7 +145,7 @@ def test_columnar_consensus_deduplicates_overlapping_mates_and_handles_non_acgt(
 
     # Non-ACGT consensus base ("N") supported by all 3 reads is preserved cleanly.
     n_obs = [_make_obs(f"n{i}", n_seq, positions, qualities=[25] * 30) for i in range(3)]
-    n_paths, _ = assemble_error_tolerant_isoforms(n_obs)
+    n_paths, _ = assemble_consensus_rna_paths(n_obs)
     assert len(n_paths) == 1
     assert n_paths[0][0] == n_seq
     assert isinstance(n_paths[0][1], PathPositions) and n_paths[0][1].runs is not None
@@ -160,10 +160,10 @@ def test_candidate_match_index_handles_duplicate_positions_and_negative_strand()
     noisy_q = "T" + cand_seq[1:60] + "C" + cand_seq[61:]
     match_idx = CandidateMatchIndex.from_positions(cand_pos)
     assert not match_idx.has_duplicates
-    m_indexed = error_tolerant_path_match(
+    m_indexed = consensus_path_match(
         cand_seq, cand_pos, noisy_q, cand_pos, max_error_rate=0.05, candidate_match_index=match_idx
     )
-    m_direct = error_tolerant_path_match(
+    m_direct = consensus_path_match(
         cand_seq, cand_pos, noisy_q, cand_pos, max_error_rate=0.05
     )
     assert m_indexed == m_direct == (0, 100, 2, 100, True)
@@ -177,7 +177,7 @@ def test_candidate_match_index_handles_duplicate_positions_and_negative_strand()
     assert dup_idx.pos_map is not None
     q_pos = PathPositions(dup_block)
     q_seq = "ACGT" * 5
-    m_dup = error_tolerant_path_match(
+    m_dup = consensus_path_match(
         dup_seq, dup_pos, q_seq, q_pos, max_error_rate=0.05, candidate_match_index=dup_idx
     )
     assert m_dup == (20, 40, 0, 20, True)
@@ -230,7 +230,7 @@ def test_deep_competing_isoforms_and_real_ont_pacbio_preserve_path_positions():
             del p[del_i]
             del q[del_i]
             obs.append(_make_obs(f"{tag}_{i}", "".join(s), p, qualities=q))
-    paths, _ = assemble_error_tolerant_isoforms(obs)
+    paths, _ = assemble_consensus_rna_paths(obs)
     assert {s for s, _ in paths} == {t1_seq, hap2_seq, t2_seq}
     assert all(isinstance(pos, PathPositions) and pos.runs is not None for _, pos in paths)
 
@@ -254,13 +254,13 @@ def test_deep_competing_isoforms_and_real_ont_pacbio_preserve_path_positions():
                 real_obs.extend(
                     build_segment_observations(ident, recs, collector, reasons, intern, cache)
                 )
-        real_paths, _ = assemble_error_tolerant_isoforms(real_obs)
+        real_paths, _ = assemble_consensus_rna_paths(real_obs)
         assert real_paths
         assert all(isinstance(pos, PathPositions) and pos.runs is not None for _, pos in real_paths)
         sample_cand_seq, sample_cand_pos = real_paths[0]
         cm = CandidateMatchIndex.from_positions(sample_cand_pos)
         matched = sum(
-            error_tolerant_observation_match(
+            consensus_observation_match(
                 sample_cand_seq,
                 sample_cand_pos,
                 o,

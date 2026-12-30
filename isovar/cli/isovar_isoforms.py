@@ -15,7 +15,12 @@ from .input_args import (
     add_scratch_dir_arg,
 )
 from .output_args import add_force_arg, add_log_level_arg, add_output_dir_arg
-from .rna_args import add_rna_path_args, cram_reference_from_args, rna_path_context
+from .rna_args import (
+    add_rna_consensus_args,
+    add_rna_path_args,
+    cram_reference_from_args,
+    rna_path_context,
+)
 from .validation import check_outputs, input_error
 
 logger = get_logger(__name__)
@@ -49,13 +54,6 @@ def _warn_sample_id_mismatch(bam, sample_id):
             sample_id,
             next(iter(bam_samples)),
         )
-
-
-def _parse_max_error_rate(value: str) -> float | None:
-    """Parse ``--max-error-rate`` as either ``"auto"`` (per-RG calibration) or a float."""
-    if str(value).strip().lower() == "auto":
-        return None
-    return float(value)
 
 
 def make_parser(prog="isovar isoforms"):
@@ -104,35 +102,7 @@ def make_parser(prog="isovar isoforms"):
         help="Compute whole-library N_total and N_aligned denominators via fast "
              "htslib flagstat and attach RPM/FPM rates to isoforms.json.",
     )
-    reconstruct.add_argument(
-        "--error-tolerant",
-        action="store_true",
-        default=False,
-        help="Enable error-tolerant long-read splice-chain consensus, true-allele "
-             "phasing, and edit-bounded support attribution (default: off).",
-    )
-    reconstruct.add_argument(
-        "--max-error-rate",
-        type=_parse_max_error_rate,
-        default=0.05,
-        help="Maximum alignment edit rate for error-tolerant support attribution when "
-             "--error-tolerant is set, or 'auto' to derive per-read-group tolerances from "
-             "LibraryCalibration (default: %(default)s).",
-    )
-    reconstruct.add_argument(
-        "--min-allele-support",
-        type=int,
-        default=2,
-        help="Minimum distinct fragments required to retain a segregating allele "
-             "during --error-tolerant consensus phasing (default: %(default)s).",
-    )
-    reconstruct.add_argument(
-        "--min-allele-fraction",
-        type=float,
-        default=0.20,
-        help="Minimum covering-fragment fraction required to treat an allele as "
-             "segregating during --error-tolerant consensus phasing (default: %(default)s).",
-    )
+    add_rna_consensus_args(reconstruct)
     quantify = actions.add_parser("quantify", help="Run installed Salmon against the complete competing transcriptome")
     add_input_arg(quantify, required=True, help="Reconstruction isoforms.json")
     quantify.add_argument("--transcriptome", required=True, help="Full matching background transcript FASTA")
@@ -279,7 +249,6 @@ def run(args=None, prog=None):
                 discovery_partition=options.discovery_partition,
                 read_collector=collector, library_index=library,
                 library_counts=lib_counts,
-                error_tolerant=options.error_tolerant,
                 max_error_rate=options.max_error_rate,
                 min_allele_support=options.min_allele_support,
                 min_allele_fraction=options.min_allele_fraction)

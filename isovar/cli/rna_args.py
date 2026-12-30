@@ -48,6 +48,44 @@ def read_end_profile_argument(filename):
         raise ArgumentTypeError(str(error)) from error
 
 
+def max_error_rate_argument(value):
+    """Parse ``--max-error-rate`` as ``0.0`` (exact), ``"auto"`` (calibrated), or float in ``[0, 0.5)``."""
+    from ..rna_consensus import parse_max_error_rate
+
+    try:
+        return parse_max_error_rate(value)
+    except ValueError as error:
+        raise ArgumentTypeError(str(error)) from error
+
+
+def add_rna_consensus_args(parser):
+    """Add unified RNA consensus tolerance and allele-phasing arguments."""
+    parser.add_argument(
+        "--max-error-rate",
+        type=max_error_rate_argument,
+        default=0.0,
+        metavar="RATE",
+        help="Alignment edit-rate tolerance for consensus polishing and support attribution: "
+             "0.0 (default) keeps exact observed differences verbatim, 'auto' calibrates "
+             "per-read-group tolerances from LibraryCalibration, or supply a float in (0, 0.5) "
+             "(e.g. 0.05).",
+    )
+    parser.add_argument(
+        "--min-allele-support",
+        type=int,
+        default=2,
+        help="Minimum distinct fragments required to retain a segregating allele when "
+             "--max-error-rate enables consensus polishing (default: %(default)s).",
+    )
+    parser.add_argument(
+        "--min-allele-fraction",
+        type=float,
+        default=0.20,
+        help="Minimum covering-fragment fraction required to treat an allele as segregating "
+             "via the fraction gate (default: %(default)s).",
+    )
+
+
 class BamPathAction(Action):
     """Record ``--bam`` once on single-library parsers, or repeatedly when enabled."""
 

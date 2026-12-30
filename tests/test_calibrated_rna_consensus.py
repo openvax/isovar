@@ -29,9 +29,12 @@ from isovar import (
     calibrated_max_error_rate,
     infer_adapter_profiles_from_alignment,
     is_calibrated_rare_allele,
+    parse_max_error_rate,
     reconstruct_antigen_isoforms,
+    reconstruct_viral_sequences,
 )
 from isovar.cli.isovar_isoforms import make_parser as make_isoforms_parser
+from isovar.cli.isovar_viral import make_parser as make_viral_parser
 from isovar.rna_observation import RnaObservation
 from isovar.rna_path_geometry import PathPositions
 from tests.test_antigen_isoforms import reconstruct, target_models
@@ -84,8 +87,8 @@ def test_rare_high_quality_allele_preserved_while_noisy_errors_collapse(tmp_path
             r.query_qualities = pysam.qualitystring_to_array("D" * len(r.query_sequence))  # Q35
             reads.append(r)
 
-    # Exact mode: 18 ref, 2 alt
-    res_exact = reconstruct(tmp_path / "exact", reads, targets, error_tolerant=False)
+    # Exact mode (default max_error_rate=0.0): 18 ref, 2 alt
+    res_exact = reconstruct(tmp_path / "exact", reads, targets, max_error_rate=0.0)
     by_seq_exact = {r["sequence"]: r for r in res_exact["isoforms"]}
     assert by_seq_exact[t1_seq]["unique_fragments"] == 18
     assert by_seq_exact[alt_seq]["unique_fragments"] == 2
@@ -95,7 +98,6 @@ def test_rare_high_quality_allele_preserved_while_noisy_errors_collapse(tmp_path
         tmp_path / "cons",
         reads,
         targets,
-        error_tolerant=True,
         max_error_rate=0.05,
         min_allele_support=2,
         min_allele_fraction=0.20,
@@ -111,7 +113,6 @@ def test_rare_high_quality_allele_preserved_while_noisy_errors_collapse(tmp_path
         tmp_path / "zero",
         one_alt_reads,
         targets,
-        error_tolerant=True,
         max_error_rate=0.0,
         min_allele_support=2,
         min_allele_fraction=0.20,
@@ -377,8 +378,7 @@ def test_hybrid_short_and_long_read_library_end_to_end_preserves_rare_somatic_al
             source="hybrid_pool",
             scratch_dir=tmp_path,
             read_collector=collector,
-            error_tolerant=True,
-            max_error_rate=None,  # per-RG calibrated support tolerance!
+            max_error_rate="auto",  # per-RG calibrated support tolerance!
             min_allele_support=2,
             min_allele_fraction=0.20,
         )
@@ -423,12 +423,36 @@ def test_auto_read_end_profile_per_rg_calibration_and_cli_auto_max_error_rate(tm
         "112",
         "--output-dir",
         str(tmp_path / "out"),
-        "--error-tolerant",
     ]
+    default_args = parser.parse_args(base_cli)
+    assert default_args.max_error_rate == 0.0
     auto_args = parser.parse_args(base_cli + ["--max-error-rate", "auto"])
     assert auto_args.max_error_rate is None
     zero_args = parser.parse_args(base_cli + ["--max-error-rate", "0.0"])
     assert zero_args.max_error_rate == 0.0
+
+    viral_parser = make_viral_parser()
+    viral_args = viral_parser.parse_args(
+        [
+            "--bam",
+            "dummy.bam",
+            "--genome-fasta",
+            "g.fa",
+            "--sample-id",
+            "s1",
+            "--output-dir",
+            str(tmp_path / "vout"),
+            "--max-error-rate",
+            "auto",
+        ]
+    )
+    assert viral_args.max_error_rate is None
+    assert parse_max_error_rate("auto") is None
+    assert parse_max_error_rate(0.0) == 0.0
+    assert parse_max_error_rate("0.05") == 0.05
+    for bad in (True, -0.01, 0.5, "bogus"):
+        with pytest.raises(ValueError):
+            parse_max_error_rate(bad)
 
     # End-to-end auto calibration on a two-RG hybrid BAM (>=10 reads per RG so each RG calibrates independently).
     targets, paths = target_models("+")
@@ -481,8 +505,7 @@ def test_auto_read_end_profile_per_rg_calibration_and_cli_auto_max_error_rate(tm
             source="auto_hybrid",
             scratch_dir=tmp_path,
             read_collector=collector,
-            error_tolerant=True,
-            max_error_rate=None,
+            max_error_rate="auto",
             min_allele_support=2,
             min_allele_fraction=0.20,
         )
@@ -493,3 +516,419 @@ def test_auto_read_end_profile_per_rg_calibration_and_cli_auto_max_error_rate(tm
     # Somatic allele (2/24 = 8.3% VAF) is preserved even under read_end_profile="auto"!
     all_emitted = set(by_seq.keys()) | {r["sequence"] for r in res["partial_sequences"]}
     assert any(s.startswith(somatic_t1_seq[:240]) for s in all_emitted)
+
+    # Also verify max_error_rate="auto" works WITHOUT read_end_profile="auto" (auto-calibrating
+    # directly from the open BAM in reconstruct_antigen_isoforms)!
+    with pysam.AlignmentFile(bam_path) as bam:
+        res_noprof = reconstruct_antigen_isoforms(
+            bam,
+            targets=targets,
+            sample_id="tumor",
+            source="auto_hybrid_noprof",
+            scratch_dir=tmp_path,
+            max_error_rate="auto",
+            min_allele_support=2,
+            min_allele_fraction=0.20,
+        )
+    assert res_noprof["support"]["target_fragments"] == 24
+    assert res_noprof["support"]["unassigned_target_fragments"] == 0
+
+
+def test_unified_viral_consensus_polishes_noisy_long_reads_and_respects_min_overlap(tmp_path):
+    """reconstruct_viral_sequences uses the same unified engine (0.0 exact vs 'auto' calibrated)."""
+    import gzip
+
+    # 1. Noisy ONT-like viral reads polish cleanly under max_error_rate="auto" without needing read_end_profile.
+    viral_seq = ("ATG" + "GCTACGTTAGCC" * 30 + "TAA")[:360]
+    fasta = tmp_path / "viral.fa"
+    fasta.write_text(f">HPV16\n{viral_seq}\n")
+    header = pysam.AlignmentHeader.from_dict(
+        {"SQ": [{"SN": "HPV16", "LN": len(viral_seq)}], "RG": [{"ID": "ont", "SM": "tumor"}]}
+    )
+    reads = []
+    for i in range(8):
+        chars = list(viral_seq)
+        for k in range(10 + i * 11, len(chars), 60):
+            chars[k] = "G" if chars[k] != "G" else "T"
+        r = pysam.AlignedSegment(header)
+        r.query_name = f"ont_v_{i}"
+        r.query_sequence = "".join(chars)
+        r.query_qualities = pysam.qualitystring_to_array("0" * len(chars))  # Q15
+        r.reference_id = 0
+        r.reference_start = 0
+        r.cigarstring = f"{len(chars)}M"
+        r.flag = 0
+        r.mapping_quality = 60
+        r.set_tag("RG", "ont")
+        r.set_tag("NM", 6)
+        reads.append(r)
+
+    bam_path = write_bam(tmp_path / "viral_ont.bam", reads, header)
+    with pysam.AlignmentFile(bam_path) as bam:
+        res_exact = reconstruct_viral_sequences(
+            bam,
+            genome_fasta=fasta,
+            sample_id="tumor",
+            source="viral_ont",
+            contigs=["HPV16"],
+            reference_profile=None,
+            scratch_dir=tmp_path,
+            reference_cache=tmp_path / "vcache",
+            max_error_rate=0.0,
+        )
+        res_auto = reconstruct_viral_sequences(
+            bam,
+            genome_fasta=fasta,
+            sample_id="tumor",
+            source="viral_ont",
+            contigs=["HPV16"],
+            reference_profile=None,
+            scratch_dir=tmp_path,
+            reference_cache=tmp_path / "vcache",
+            max_error_rate="auto",
+        )
+    assert len(res_exact["sequences"]) == 8
+    assert [row["sequence"] for row in res_auto["sequences"]] == [viral_seq]
+    assert res_auto["sequences"][0]["unique_fragments"] == 8
+    assert res_auto["support"]["unassigned_target_fragments"] == 0
+
+    # 2. Real SiHa HPV16 slice: max_error_rate=0.0 matches all 7 exact paths; "auto" polishes the
+    # single-read low-Q error into 5 clean viral sequences while preserving the target E7 transcript.
+    import json
+
+    siha_dir = Path(__file__).parent / "data/viral/siha"
+    siha_manifest = json.loads((siha_dir / "manifest.json").read_text())
+    siha_fasta = tmp_path / "siha.fa"
+    siha_fasta.write_bytes(
+        gzip.decompress((siha_dir / siha_manifest["reference_fasta"]["path"]).read_bytes())
+    )
+    with pysam.AlignmentFile(siha_dir / "original-rna.bam") as bam:
+        siha_exact = reconstruct_viral_sequences(
+            bam,
+            genome_fasta=siha_fasta,
+            sample_id="SiHa-1",
+            source="siha",
+            contigs=["HPV16"],
+            reference_profile=None,
+            max_discovery_reads=500,
+            max_paths=32,
+            scratch_dir=tmp_path,
+            reference_cache=tmp_path / "scache",
+            max_error_rate=0.0,
+        )
+        siha_auto = reconstruct_viral_sequences(
+            bam,
+            genome_fasta=siha_fasta,
+            sample_id="SiHa-1",
+            source="siha",
+            contigs=["HPV16"],
+            reference_profile=None,
+            max_discovery_reads=500,
+            max_paths=32,
+            scratch_dir=tmp_path,
+            reference_cache=tmp_path / "scache",
+            max_error_rate="auto",
+        )
+    assert len(siha_exact["sequences"]) == 7
+    assert len(siha_auto["sequences"]) == 5
+    # Target E7 transcript is preserved identically across both exact and calibrated auto modes.
+    e7_exact = next(r for r in siha_exact["sequences"] if len(r["sequence"]) == 344)
+    e7_auto = next(r for r in siha_auto["sequences"] if len(r["sequence"]) == 344)
+    assert e7_exact["sequence"] == e7_auto["sequence"]
+
+    # 3. Single-fragment overlapping paired-end mates tile cleanly into one path.
+    pos = [("chr1", p, "+") for p in range(100, 180)]
+    seq = "ACGT" * 20
+    mate_obs = [
+        _obs("pair1", seq[:50], pos[:50], qualities=[35] * 50, mate=64),
+        _obs("pair1", seq[30:], pos[30:], qualities=[35] * 50, mate=128),
+    ]
+    mate_paths, _ = assemble_consensus_rna_paths(mate_obs, min_overlap=15, max_error_rate=0.0)
+    assert [s for s, _ in mate_paths] == [seq]
+
+
+def test_path_positions_cross_process_pickle_recomputes_hash_1120():
+    """#1120: Unpickling PathPositions under a different PYTHONHASHSEED matches tuple & fresh PathPositions."""
+    import os
+    import subprocess
+    import sys
+
+    env1 = dict(os.environ, PYTHONHASHSEED="1")
+    env2 = dict(os.environ, PYTHONHASHSEED="2")
+    dumped = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import pickle, sys; from isovar.rna_path_geometry import PathPositions, position_runs; "
+            "coords = [('1', 100, '+'), ('1', 101, '+'), ('1', 200, '+')]; "
+            "sys.stdout.buffer.write(pickle.dumps(PathPositions(coords, position_runs(coords))))",
+        ],
+        capture_output=True,
+        check=True,
+        env=env1,
+    ).stdout
+    checked = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import pickle, sys; from isovar.rna_path_geometry import PathPositions; "
+            "p = pickle.loads(sys.stdin.buffer.read()); "
+            "t = tuple(p); fresh = PathPositions(t); "
+            "assert p == t and p == fresh; "
+            "assert hash(p) == hash(t) == hash(fresh); "
+            "assert {p: 'hit'}.get(t) == 'hit' and {p: 'hit'}.get(fresh) == 'hit'; "
+            "assert p.runs == [(0, 2, '1', 100, 102, '+'), (2, 3, '1', 200, 201, '+')]; "
+            "print('OK')",
+        ],
+        input=dumped,
+        capture_output=True,
+        check=True,
+        env=env2,
+    )
+    assert checked.stdout.decode().strip() == "OK"
+
+
+def test_tandem_duplicate_candidate_match_index_matches_self_and_rejects_out_of_order_1131():
+    """#1131: CandidateMatchIndex matches exact, noisy, boundary-spanning, and single-copy tandem duplicates."""
+    from isovar import CandidateMatchIndex, consensus_path_match
+
+    for strand in ("+", "-"):
+        coords = (
+            [("1", i, "+") for i in range(100, 150)]
+            if strand == "+"
+            else [("1", i, "-") for i in range(149, 99, -1)]
+        )
+        p = coords * 2
+        s = "A" * 100
+        idx = CandidateMatchIndex.from_positions(p)
+        assert idx.has_duplicates
+        # Exact & noisy self-match across the repeat boundary
+        assert consensus_path_match(s, p, s, p, candidate_match_index=idx) == (0, 100, 0, 100, True)
+        assert consensus_path_match(s, p, "C" + s[1:], p, candidate_match_index=idx) == (
+            0,
+            100,
+            1,
+            100,
+            True,
+        )
+        # Boundary-spanning sub-query crossing copy1->copy2 junction
+        assert consensus_path_match(s, p, s[30:70], p[30:70], candidate_match_index=idx) == (
+            30,
+            70,
+            0,
+            40,
+            True,
+        )
+        # Single-copy query succeeds
+        assert consensus_path_match(s, p, s[:50], coords, candidate_match_index=idx) is not None
+        # 3-copy query overhanging a 2-copy candidate is never falsely marked contained
+        m_over = consensus_path_match(s, p, "A" * 150, coords * 3, candidate_match_index=idx)
+        assert m_over is None or m_over[4] is False
+        # Genuinely out-of-order query (jumping backward mid-copy, not at the repeat boundary) is rejected
+        out_of_order_pos = coords[20:40] + coords[10:30]
+        assert consensus_path_match(s, p, "A" * 40, out_of_order_pos, candidate_match_index=idx) is None
+
+
+def test_per_rg_auto_calibration_matches_discovery_and_support_and_cli_auto_calibrates_1119_1130(tmp_path):
+    """#1119 & #1130: Single profile vs per-RG map match identically; --max-error-rate auto calibrates without --read-end-profile."""
+    from isovar import IsoformTarget
+    from isovar.cli.rna_args import read_collector_from_args
+    from isovar.fusion import FusionReference
+    from tests.test_sv_rna import record
+
+    # 1. #1119: Single profile vs explicit {"a": profile} mapping must produce identical results.
+    ref = FusionReference("T1", "test", "test:1", "1", "+", ((100, 200),), "A" * 100, None, None)
+    profile = ReadEndProfile(
+        name="rg",
+        calibration=LibraryCalibration(aligned_base_error_rate=0.001, error_rate_source="nm_tag"),
+    )
+    results = []
+    for i, setting in enumerate([profile, {"a": profile}]):
+        collector = ReadCollector.for_rna_paths({"read_end_profile": setting})
+        r = reconstruct(
+            tmp_path / f"rg_{i}",
+            [record("r", "1", 100, "100M", "CCC" + "A" * 97, group="a")],
+            [IsoformTarget("G", "CTA", ref)],
+            max_error_rate="auto",
+            read_collector=collector,
+        )
+        results.append((len(r["isoforms"]), r["support"]["unassigned_target_fragments"]))
+    assert results == [(2, 0), (2, 0)]
+
+    # 2. #1130: CLI --max-error-rate auto calibrates from BAM even without --read-end-profile auto.
+    s180 = target_models()[0][0].reference.sequence[:180]
+    ref180 = FusionReference("T1", "test", "test:1", "1", "+", ((100, 280),), s180, None, None)
+    reads = []
+    for i in range(11):
+        r = record(f"wt_{i}", "1", 100, "180M", s180, group="a")
+        r.query_qualities = pysam.qualitystring_to_array("?" * 180)
+        r.set_tag("NM", 0)
+        reads.append(r)
+    alt180 = (
+        s180[:50]
+        + "".join("C" if c == "A" else "A" for c in s180[50:53])
+        + s180[53:]
+    )
+    r_mut = record("mut", "1", 100, "180M", alt180, group="a")
+    r_mut.query_qualities = pysam.qualitystring_to_array("?" * 180)
+    r_mut.set_tag("NM", 3)
+    reads.append(r_mut)
+    bam_path = write_bam(tmp_path / "auto1130.bam", reads)
+
+    parser = make_isoforms_parser()
+    base_cli = [
+        "reconstruct",
+        "--bam", str(bam_path),
+        "--gene", "CTA",
+        "--sample-id", "sample",
+        "--genome-fasta", "g.fa",
+        "--gtf", "g.gtf",
+        "--annotation-version", "112",
+        "--output-dir", str(tmp_path / "out"),
+        "--max-error-rate", "auto",
+    ]
+    args_default = parser.parse_args(base_cli)
+    args_profile = parser.parse_args(base_cli + ["--read-end-profile", "auto"])
+    with pysam.AlignmentFile(bam_path) as bam:
+        res_default = reconstruct_antigen_isoforms(
+            bam,
+            targets=[IsoformTarget("G", "CTA", ref180)],
+            sample_id="sample",
+            source="default_cli",
+            scratch_dir=tmp_path,
+            read_collector=read_collector_from_args(args_default),
+            max_error_rate=args_default.max_error_rate,
+        )
+        res_profile = reconstruct_antigen_isoforms(
+            bam,
+            targets=[IsoformTarget("G", "CTA", ref180)],
+            sample_id="sample",
+            source="profile_cli",
+            scratch_dir=tmp_path,
+            read_collector=read_collector_from_args(args_profile),
+            max_error_rate=args_profile.max_error_rate,
+        )
+    # Both default collector and --read-end-profile auto resolve RG 'a' to ~0.0005 -> 1% tolerance
+    # (so the 3/180 = 1.67% read stays its own observed sequence rather than collapsing at 5% fallback).
+    assert res_default["discovery"]["calibrated_error_rates"]["by_read_group"]["a"] == pytest.approx(0.01)
+    assert res_default["discovery"]["calibrated_error_rates"]["fallback_used"] is False
+    t1_def = next(x for x in res_default["isoforms"] if x["origin"] == "reference_model")
+    t1_pro = next(x for x in res_profile["isoforms"] if x["origin"] == "reference_model")
+    assert t1_def["compatible_fragments"] == t1_pro["compatible_fragments"] == 11
+
+
+def test_secondary_placement_cannot_extend_via_central_read_and_min_overlap_enforced_1124_1132(tmp_path):
+    """#1124: One placement choice per segment even via central read. #1132: min_overlap enforced within chain."""
+    from isovar import IsoformTarget
+    from isovar.fusion import FusionReference
+    from tests.test_sv_rna import record
+
+    # 1. #1124: alt primary [100..200) + alt secondary [160..260) + central shared [160..200)
+    ref = FusionReference("T1", "test", "test:1", "1", "+", ((100, 260),), "ACGT" * 39 + "CCCC", None, None)
+    reads_self = [
+        record("alt", "1", 100, "100M", "ACGT" * 25),
+        record("alt", "1", 160, "100M", "ACGT" * 25, flag=256),
+        record("shared", "1", 160, "40M", "ACGT" * 10),
+    ]
+    res_self = reconstruct(
+        tmp_path / "self_ext", reads_self, [IsoformTarget("G", "CTA", ref)], max_error_rate=0.0
+    )
+    assert [x for x in res_self["isoforms"] if x["origin"] == "observed_assembly"] == []
+    assert sorted(len(x["sequence"]) for x in res_self["partial_sequences"]) == [100, 100]
+    assert "incompatible_segment_placements_retained_as_alternatives" in res_self["discovery"]["limitations"]
+
+    # Positive control: right-hand read is a genuinely independent fragment -> 160 bp full path!
+    reads_indep = [
+        record("alt", "1", 100, "100M", "ACGT" * 25),
+        record("alt2", "1", 160, "100M", "ACGT" * 25),
+        record("shared", "1", 160, "40M", "ACGT" * 10),
+    ]
+    res_indep = reconstruct(
+        tmp_path / "indep_ext", reads_indep, [IsoformTarget("G", "CTA", ref)], max_error_rate=0.0
+    )
+    novel_indep = [x for x in res_indep["isoforms"] if x["origin"] == "observed_assembly"]
+    assert len(novel_indep) == 1 and len(novel_indep[0]["sequence"]) == 160
+
+    # 2. #1132: overlaps of 0, 1, 29, and 30 bases under default min_overlap=30.
+    s = target_models()[0][0].reference.sequence[:180]
+    ref180 = FusionReference("T1", "test", "test:1", "1", "+", ((100, 280),), s, None, None)
+    left = s[:52] + ("C" if s[52] == "A" else "A") + s[53:100]
+    for ov in (0, 1, 29, 30):
+        r_start = 200 - ov
+        r_seq = s[100 - ov :]
+        pair_reads = [
+            record("left", "1", 100, "100M", left),
+            record("right", "1", r_start, f"{len(r_seq)}M", r_seq),
+        ]
+        r_out = reconstruct(
+            tmp_path / f"ov_{ov}",
+            pair_reads,
+            [IsoformTarget("G", "CTA", ref180)],
+            max_error_rate=0.0,
+            min_overlap=30,
+        )
+        novel = [x for x in r_out["isoforms"] if x["origin"] == "observed_assembly"]
+        if ov < 30:
+            assert novel == []
+            assert len(r_out["partial_sequences"]) >= 1
+        else:
+            assert len(novel) == 1 and len(novel[0]["sequence"]) == 180
+
+
+def test_concordant_overlapping_mates_and_raw_soft_clips_preserved_at_zero_tolerance_1125_1133(tmp_path):
+    """#1125: Concordant overlapping pair preserves shorter mate SNP. #1133: Multi-fragment raw clips retained."""
+    from isovar import IsoformTarget
+    from isovar.fusion import FusionReference
+    from tests.test_sv_rna import record
+
+    # 1. #1125: Both mate orders preserve the 180-base alternate with 1 unique fragment, 0 unassigned, empty whole_path_segments.
+    s = target_models()[0][0].reference.sequence[:180]
+    ref = FusionReference("T1", "test", "test:1", "1", "+", ((100, 280),), s, None, None)
+    alt = s[:50] + ("C" if s[50] == "A" else "A") + s[51:]
+    for order_idx, flags in enumerate(((65, 129), (129, 65))):
+        reads = [
+            record("pair", "1", 100, "100M", alt[:100], flag=flags[0]),
+            record("pair", "1", 160, "120M", s[60:], flag=flags[1]),
+        ]
+        r = reconstruct(
+            tmp_path / f"mate_{order_idx}",
+            reads,
+            [IsoformTarget("G", "CTA", ref)],
+            max_error_rate=0.0,
+        )
+        assert r["support"]["unassigned_target_fragments"] == 0
+        novel = [x for x in r["isoforms"] if x["origin"] == "observed_assembly"]
+        assert len(novel) == 1
+        assert novel[0]["sequence"] == alt
+        assert novel[0]["unique_fragments"] == 1
+        assert novel[0]["whole_path_segments"] == []
+
+    # 2. #1133: 1, 2, and 3 identical soft-clipped fragments preserve 5' and 3' terminal clips at max_error_rate=0.0.
+    targets, _ = target_models("+")
+    t1 = targets[0].reference.sequence
+    for end_name, cigar, seq in (
+        ("5p", "5S180M120N90M110N180M", "GTCAC" + t1),
+        ("3p", "180M120N90M110N180M5S", t1 + "TGACT"),
+    ):
+        for n in (1, 2, 3):
+            reads = [record(f"r{i}", "1", 100, cigar, seq) for i in range(n)]
+            r = reconstruct(
+                tmp_path / f"clip_{end_name}_{n}",
+                reads,
+                targets[:1],
+                read_collector=ReadCollector.for_rna_paths({"soft_clips": "raw"}),
+                max_error_rate=0.0,
+            )
+            assert [len(x["sequence"]) for x in r["partial_sequences"]] == [len(seq)]
+            assert r["support"]["unassigned_target_fragments"] == 0
+            assert r["partial_sequences"][0]["unique_fragments"] == n
+            # Default soft_clips="none" remains unaffected (clips stripped -> matches reference)
+            if n == 2 and end_name == "5p":
+                r_def = reconstruct(
+                    tmp_path / "clip_default",
+                    reads,
+                    targets[:1],
+                    max_error_rate=0.0,
+                )
+                assert r_def["partial_sequences"] == []
+                assert r_def["isoforms"][0]["compatible_fragments"] == 2

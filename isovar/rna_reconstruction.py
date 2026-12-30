@@ -1,11 +1,10 @@
-"""Shared exact RNA path discovery and complete-input original-fragment support.
+"""Shared RNA path discovery and complete-input original-fragment support.
 
 Regions are contig -> (zero-based start, exclusive end, orientation) intervals.
 Reference transcript models and coding interpretation belong to callers.
 """
 
 from collections import Counter, defaultdict
-from dataclasses import replace
 
 from .cell_umi import CellUmiEvidence
 from .chimeric_alignment import (
@@ -16,13 +15,20 @@ from .chimeric_alignment import (
 from .read_identity import sam_record_id, segment_identity
 from .read_lineage import ReadLineage
 from .read_metadata import record_evidence
+from .rna_consensus import (
+    CandidateMatchIndex,
+    assemble_consensus_rna_paths,
+    calibrated_max_error_rate,
+    consensus_observation_match,
+    observation_intron_spans,
+    parse_max_error_rate,
+    resolve_observation_calibration,
+)
 from .rna_observation import (
     ObservationGeometryCache,
-    ObservationIndex,
     RnaObservation,
     build_segment_observations,
 )
-from .rna_path_assembly import extend_path_both_directions
 from .rna_path_geometry import (
     PathPositions,
     PlacementIndex,
@@ -30,8 +36,6 @@ from .rna_path_geometry import (
     merge_intervals,
     overlap_offsets,
     position_runs,
-    prune_contained_paths,
-    reverse_path,
 )
 from .rna_path_linkage import OriginalPathMatch, template_path_linkage
 
@@ -112,93 +116,15 @@ def original_template_observations(template, collector, reasons, regions, cache)
                              if _target_orientation(o, regions)]
 
 
-def _seed_choices(observations, candidates=None):
-    """Share geometric seeds only when an unambiguous original can seed them.
-
-    All observations remain in the overlap index. An unambiguous parent has no
-    other placement that could extend its own seed, so its identical geometric
-    copies are interchangeable here. Ambiguous parents retain their separate
-    seed constraints. Reciprocal orientation views are one placement choice.
-    """
-    placements, geometries = defaultdict(set), defaultdict(list)
-    for observation in observations:
-        placements[observation.identity].add(observation.key[:-1])
-    for observation in observations if candidates is None else candidates:
-        geometries[observation.comparison_key].append(observation)
-    seeds = []
-    for members in geometries.values():
-        unambiguous = [o for o in members if len(placements[o.identity]) == 1]
-        seeds.extend([min(unambiguous, key=lambda o: o.key)] if unambiguous else members)
-    return sorted(seeds, key=lambda o: (-len(o.sequence), o.sequence, repr(o.positions), o.key))
-
-
-def assemble_rna_paths(chosen, max_paths, min_overlap, *, seed_observations: tuple[RnaObservation, ...] | None = None):
-    """Assemble maximal exact paths from original observation alternatives.
-
-    Parameters
-    ----------
-    chosen : mapping
-        Original observation keys to RnaObservation objects.
-    max_paths : int
-        Bound on retained discovered paths; reaching it is reported.
-    min_overlap : int
-        Minimum exact overlap for extension.
-    seed_observations : tuple of RnaObservation, optional
-        Explicit event-adapter seeds. Their original placement constraints
-        remain attached through both extension directions.
-
-    Returns
-    -------
-    tuple[list, set[str]]
-        Maximal (sequence, placement_tuple) paths and limit/ambiguity notes.
-
-    Notes
-    -----
-    This is discovery, not quantification. Identical geometry can share work,
-    but alternative placements of one parent cannot be independent witnesses.
-    """
-    observations = {o.key: o for o in chosen.values()}
-    if seed_observations is not None:
-        observations.update((o.key, o) for o in seed_observations)
-    originals = tuple(observations.values())
-    # extend_path_both_directions mirrors the path to extend its 5' end. The index needs the
-    # same mirror views, retaining the original segment/fragment identity.
-    for o in originals:
-        sequence, positions = reverse_path(o.sequence, o.positions)
-        key = o.key[:-1] + ("-" if o.key.endswith("+") else "+")
-        n = len(o.sequence)
-        observations.setdefault(key, replace(
-            o, key=key, sequence=sequence, positions=positions,
-            breaks=tuple(sorted((n - 1 - j, n - 1 - i, kind) for i, j, kind in o.breaks)),
-            reverse_complement=not o.reverse_complement, qualities=o.qualities[::-1]))
-    index = ObservationIndex(list(observations.values()))
-    paths, notes = {}, set()
-    for seed in _seed_choices(originals, seed_observations):
-        seed_pos = seed.positions if isinstance(seed.positions, PathPositions) else PathPositions(seed.positions)
-        key = seed.sequence, seed_pos
-        if len(paths) >= max_paths:
-            notes.add("path_limit")
-            break
-        for sequence, positions, _, _ in extend_path_both_directions(
-                *key, index, min_overlap, (0, 0, 0), max_paths - len(paths), [], notes,
-                seed_observation=seed):
-            pos_val = positions if isinstance(positions, PathPositions) else PathPositions(positions)
-            paths[sequence, pos_val] = None
-            if len(paths) >= max_paths:
-                notes.add("path_limit")
-                break
-    maximal = prune_contained_paths(paths)
-    return maximal, notes
-
-
 def discover_rna_paths(groups, regions, collector, max_discovery_reads, max_paths, min_overlap, *,
               seed_observations: tuple[RnaObservation, ...] | None = None,
-              error_tolerant: bool = False,
               min_allele_support: int = 2,
               min_allele_fraction: float = 0.20,
               reference_paths=(),
-              max_error_rate: float | None = 0.05):
-    """Discover bounded observed RNA paths from an original-library index.
+              max_error_rate: float | str | None = 0.0,
+              calibration_by_read_group=None,
+              default_calibration=None):
+    """Discover bounded observed RNA paths through the unified splice-graph engine.
 
     Parameters
     ----------
@@ -214,19 +140,29 @@ def discover_rna_paths(groups, regions, collector, max_discovery_reads, max_path
     max_paths : int
         Bound on distinct discovered paths.
     min_overlap : int
-        Minimum exact overlap used by assemble_rna_paths.
+        Minimum shared exonic bases required to connect overlapping reads or
+        splice components.
     seed_observations : tuple of RnaObservation, optional
-        Adapter-selected original seeds, retaining their placement constraints.
-    error_tolerant : bool, optional
-        When True, cluster long-read observations by splice chain, separate
-        well-supported phased alleles, and polish single-read sequencing errors
-        by majority vote strictly over observed coordinates (default False).
+        Adapter-selected original seeds restricting emitted paths to groups
+        containing at least one seed observation.
     min_allele_support : int, optional
-        Minimum distinct fragments required to phase a segregating allele in
-        ``error_tolerant=True`` mode (default 2).
+        Minimum distinct fragments required to phase a segregating allele when
+        ``max_error_rate`` enables consensus polishing (default 2).
     min_allele_fraction : float, optional
-        Minimum covering-fragment fraction required to phase a segregating
-        allele in ``error_tolerant=True`` mode (default 0.20).
+        Minimum covering-fragment fraction required to treat an allele as
+        segregating via the fraction gate (default 0.20).
+    reference_paths : sequence of (sequence, positions), optional
+        Known reference paths used to filter uncorroborated single-read error
+        hypotheses when ``max_error_rate`` enables consensus polishing.
+    max_error_rate : float, ``"auto"``, or None, optional
+        ``0.0`` (default) runs strict exact preservation; ``"auto"`` or ``None``
+        derives per-read-group calibrated tolerances; a float in ``(0, 0.5)``
+        sets an explicit error tolerance.
+    calibration_by_read_group : mapping, optional
+        Optional per-read-group :class:`LibraryCalibration` override; defaults
+        to ``collector.calibrations_by_read_group()``.
+    default_calibration : LibraryCalibration, optional
+        Optional fallback calibration when a read group has no dedicated entry.
 
     Returns
     -------
@@ -239,6 +175,8 @@ def discover_rna_paths(groups, regions, collector, max_discovery_reads, max_path
     The caller owns the open library index. A truncated search does not prove
     absence of another path, nor identify a dominant isoform.
     """
+    resolved_rate = parse_max_error_rate(max_error_rate)
+    use_consensus = resolved_rate is None or resolved_rate > 0.0
     chosen, reasons, cache = {}, Counter(), ObservationGeometryCache()
     considered, eligible, selected = 0, 0, 0
     for template in groups.templates([(contig, start, end) for contig, spans in regions.items()
@@ -255,23 +193,23 @@ def discover_rna_paths(groups, regions, collector, max_discovery_reads, max_path
                 # Geometry can share matching work, but it cannot substitute
                 # for the original parent when enforcing placement choices.
                 chosen.setdefault(o.key, o)
-    if error_tolerant:
-        from .rna_consensus import assemble_consensus_rna_paths
-
-        cal_by_rg, default_cal = collector.calibrations_by_read_group()
-        maximal, notes = assemble_consensus_rna_paths(
-            list(chosen.values()),
-            max_paths=max_paths,
-            min_overlap=min_overlap,
-            min_allele_support=min_allele_support,
-            min_allele_fraction=min_allele_fraction,
-            reference_paths=reference_paths,
-            max_error_rate=max_error_rate,
-            calibration_by_read_group=cal_by_rg,
-            default_calibration=default_cal,
-        )
-    else:
-        maximal, notes = assemble_rna_paths(chosen, max_paths, min_overlap, seed_observations=seed_observations)
+    cal_by_rg, default_cal = collector.calibrations_by_read_group()
+    if calibration_by_read_group is not None:
+        cal_by_rg = calibration_by_read_group
+    if default_calibration is not None:
+        default_cal = default_calibration
+    maximal, notes = assemble_consensus_rna_paths(
+        list(chosen.values()),
+        max_paths=max_paths,
+        min_overlap=min_overlap,
+        min_allele_support=min_allele_support,
+        min_allele_fraction=min_allele_fraction,
+        reference_paths=reference_paths if use_consensus else (),
+        max_error_rate=resolved_rate,
+        calibration_by_read_group=cal_by_rg,
+        default_calibration=default_cal,
+        seed_observations=seed_observations,
+    )
     summary = dict(template_order="read_group_query_name", target_segments=considered,
                    eligible_observed_segments=eligible, selected_segments=selected,
                    distinct_observations=len({o.comparison_key for o in chosen.values()}),
@@ -281,15 +219,25 @@ def discover_rna_paths(groups, regions, collector, max_discovery_reads, max_path
                    # (e.g. retained alternative placements) are limitations only.
                    truncated=eligible > selected or "path_limit" in notes, limitations=sorted(notes),
                    observation_rejections=dict(reasons))
-    if error_tolerant:
+    if use_consensus:
         summary["consensus_mode"] = "error_tolerant"
         summary["min_allele_support"] = min_allele_support
         summary["min_allele_fraction"] = min_allele_fraction
+        if resolved_rate is None:
+            summary["calibrated_error_rates"] = {
+                "by_read_group": {
+                    rg: calibrated_max_error_rate(cal)
+                    for rg, cal in sorted(cal_by_rg.items())
+                },
+                "default": calibrated_max_error_rate(default_cal),
+                "fallback_used": default_cal is None and not cal_by_rg,
+            }
     return maximal, summary
 
 
 def support_rna_paths(groups, candidates, regions, collector, header, sample_id, source, *, label="isoform",
-                      max_path_matches=0, max_error_rate: float | None = 0.0):
+                      max_path_matches=0, max_error_rate: float | str | None = 0.0,
+                      calibration_by_read_group=None, default_calibration=None):
     """Measure fixed candidate paths against the complete declared original input.
 
     Parameters
@@ -339,14 +287,9 @@ def support_rna_paths(groups, candidates, regions, collector, header, sample_id,
     """
     if type(max_path_matches) is not int or max_path_matches < 0:
         raise ValueError("max_path_matches must be a nonnegative integer")
-    if max_error_rate is not None and (
-        isinstance(max_error_rate, bool)
-        or not isinstance(max_error_rate, (int, float))
-        or not 0.0 <= float(max_error_rate) < 0.5
-    ):
-        raise ValueError("max_error_rate must be None or in [0.0, 0.5)")
-    auto_error_rate = max_error_rate is None
-    err_rate = 0.0 if auto_error_rate else float(max_error_rate)
+    resolved_rate = parse_max_error_rate(max_error_rate)
+    auto_error_rate = resolved_rate is None
+    err_rate = 0.0 if auto_error_rate else resolved_rate
     compatible_key, overlapping_key = "compatible_" + label + "s", "overlapping_" + label + "s"
     ids_key = label + "_ids"
     cov_diff = {c["id"]: [0] * (len(c["sequence"]) + 1) for c in candidates}
@@ -357,25 +300,17 @@ def support_rna_paths(groups, candidates, regions, collector, header, sample_id,
     candidate_index = PlacementIndex({i: c['placements'] for i, c in enumerate(candidates)})
     use_tolerant_support = auto_error_rate or err_rate > 0.0
     if use_tolerant_support:
-        from .rna_consensus import (
-            CandidateMatchIndex,
-            calibrated_max_error_rate,
-            consensus_observation_match,
-            observation_intron_spans,
-            resolve_observation_calibration,
-        )
-
         cal_by_rg, default_cal = collector.calibrations_by_read_group()
+        if calibration_by_read_group is not None:
+            cal_by_rg = calibration_by_read_group
+        if default_calibration is not None:
+            default_cal = default_calibration
         default_err_rate = calibrated_max_error_rate(default_cal) if auto_error_rate else err_rate
         cand_match_indices = {
             c["id"]: CandidateMatchIndex.from_positions(placements[c["id"]])
             for c in candidates
         }
     else:
-        calibrated_max_error_rate = None
-        consensus_observation_match = None
-        observation_intron_spans = None
-        resolve_observation_calibration = None
         cal_by_rg, default_cal = {}, None
         default_err_rate = 0.0
         cand_match_indices = {}

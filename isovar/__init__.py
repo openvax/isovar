@@ -14,7 +14,7 @@
 
 from importlib import import_module
 
-__version__ = "2.39.20"
+__version__ = "2.40.0"
 
 # Lazily resolved top-level public API so importing ``isovar`` (or its CLI)
 # stays fast and avoids loading heavy runtime dependencies until needed.
@@ -299,22 +299,12 @@ _LAZY_EXPORTS = {
     "tile_splice_components": (".rna_consensus", "tile_splice_components"),
     "calibrated_base_error_rates": (".rna_consensus", "calibrated_base_error_rates"),
     "calibrated_max_error_rate": (".rna_consensus", "calibrated_max_error_rate"),
+    "parse_max_error_rate": (".rna_consensus", "parse_max_error_rate"),
+    "calibrate_alignment_by_read_group": (".adapter_profile_inference", "calibrate_alignment_by_read_group"),
     "is_calibrated_rare_allele": (".rna_consensus", "is_calibrated_rare_allele"),
     "assemble_consensus_rna_paths": (".rna_consensus", "assemble_consensus_rna_paths"),
     "consensus_path_match": (".rna_consensus", "consensus_path_match"),
     "consensus_observation_match": (".rna_consensus", "consensus_observation_match"),
-    "assemble_error_tolerant_isoforms": (
-        ".rna_consensus",
-        "assemble_error_tolerant_isoforms",
-    ),
-    "error_tolerant_path_match": (
-        ".rna_consensus",
-        "error_tolerant_path_match",
-    ),
-    "error_tolerant_observation_match": (
-        ".rna_consensus",
-        "error_tolerant_observation_match",
-    ),
     "add_isoform_abundances": (".isoform_quantification", "add_isoform_abundances"),
     "write_isoform_fastas": (".isoform_quantification", "write_isoform_fastas"),
     "annotate_sv_uorf_evidence": (".uorf_annotation", "annotate_sv_uorf_evidence"),

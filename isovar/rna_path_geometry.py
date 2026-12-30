@@ -78,6 +78,11 @@ class PathPositions(tuple):
     def __hash__(self):
         return self.hash_value
 
+    def __reduce__(self):
+        # Serialize only placements and reusable runs so unpickling in another
+        # Python process recomputes hash_value under the receiver's hash seed (#1120).
+        return (type(self), (tuple(self), self.runs))
+
 
 def path_contains(first, second):
     """Check exact sequence and placement containment of two RNA paths.

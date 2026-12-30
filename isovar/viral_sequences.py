@@ -27,13 +27,37 @@ from .variant_library_counts import VariantLibraryCounts
 from .viral_coding import viral_coding_predictions, viral_coding_references
 
 
-def _discover_viruses(groups, regions, collector, max_discovery_reads, max_paths, min_overlap):
+def _discover_viruses(
+    groups,
+    regions,
+    collector,
+    max_discovery_reads,
+    max_paths,
+    min_overlap,
+    *,
+    max_error_rate: float | str | None = 0.0,
+    min_allele_support: int = 2,
+    min_allele_fraction: float = 0.20,
+    calibration_by_read_group=None,
+    default_calibration=None,
+):
     # The shared placement index selects complete templates per contig without
     # rescanning the original library or depending on its physical record order.
     candidates, discovery, reasons = {}, [], Counter()
     for contig in sorted(regions):
-        paths, counts = discover_rna_paths(groups, {contig: regions[contig]}, collector,
-                                   max_discovery_reads, max_paths, min_overlap)
+        paths, counts = discover_rna_paths(
+            groups,
+            {contig: regions[contig]},
+            collector,
+            max_discovery_reads,
+            max_paths,
+            min_overlap,
+            max_error_rate=max_error_rate,
+            min_allele_support=min_allele_support,
+            min_allele_fraction=min_allele_fraction,
+            calibration_by_read_group=calibration_by_read_group,
+            default_calibration=default_calibration,
+        )
         reasons.update(counts['observation_rejections'])
         discovery.append(dict(contig=contig, paths=len(paths), **{
             key: counts[key] for key in ('target_segments', 'eligible_observed_segments',
@@ -94,7 +118,10 @@ def reconstruct_viral_sequences(
         scratch_dir: str | Path | None = None, reference_cache: str | Path | None = None,
         read_collector: ReadCollector | None = None, library_index: RnaLibraryIndex | None = None,
         read_filter_identity: str | None = None,
-        library_counts: VariantLibraryCounts | None = None) -> dict[str, Any]:
+        library_counts: VariantLibraryCounts | None = None,
+        max_error_rate: float | str | None = 0.0,
+        min_allele_support: int = 2,
+        min_allele_fraction: float = 0.20) -> dict[str, Any]:
     """Recover viral-associated nucleotide paths from the complete declared input.
 
     Parameters
@@ -161,9 +188,15 @@ def reconstruct_viral_sequences(
     samples = {r["SM"] for r in bam.header.to_dict().get("RG", []) if r.get("SM")}
     if len(samples) > 1:
         raise ValueError("The BAM declares multiple samples; reconstruct each sample separately")
-    for name, value in (("max_discovery_reads", max_discovery_reads), ("max_paths", max_paths), ("min_overlap", min_overlap)):
+    from .rna_consensus import parse_max_error_rate
+
+    for name, value in (("max_discovery_reads", max_discovery_reads), ("max_paths", max_paths), ("min_overlap", min_overlap), ("min_allele_support", min_allele_support)):
         if type(value) is not int or value < 1:
             raise ValueError("%s must be a positive integer" % name)
+    resolved_max_error_rate = parse_max_error_rate(max_error_rate)
+    use_consensus = resolved_max_error_rate is None or resolved_max_error_rate > 0.0
+    if isinstance(min_allele_fraction, bool) or not isinstance(min_allele_fraction, (int, float)) or not 0.0 < float(min_allele_fraction) <= 0.5:
+        raise ValueError("min_allele_fraction must be in (0.0, 0.5]")
     panel = gdc_viral_panel() if reference_profile == GDC_REFERENCE else None
     if reference_profile not in (None, GDC_REFERENCE):
         raise ValueError("Unknown alignment reference profile")
@@ -210,12 +243,28 @@ def reconstruct_viral_sequences(
     collector = collector.resolve_for_alignment(bam)
     if not collector.merge_overlapping_fragments:
         raise ValueError('merge_overlapping_fragments is not a control for original RNA paths')
+    cal_by_rg, default_cal = collector.calibrations_by_read_group()
+    if resolved_max_error_rate is None and not cal_by_rg and default_cal is None:
+        from .adapter_profile_inference import calibrate_alignment_by_read_group
+
+        cal_by_rg, default_cal = calibrate_alignment_by_read_group(bam)
     with TemporaryDirectory(dir=scratch_dir, prefix="isovar-viral-") as directory, original_library_context(
             bam, collector, directory, library_index=library_index,
             reference_name=effective_reference, read_filter_identity=read_filter_identity) as groups:
         statistics = groups.statistics
         candidates, discovery = _discover_viruses(
-            groups, regions, collector, max_discovery_reads, max_paths, min_overlap)
+            groups,
+            regions,
+            collector,
+            max_discovery_reads,
+            max_paths,
+            min_overlap,
+            max_error_rate=resolved_max_error_rate,
+            min_allele_support=min_allele_support,
+            min_allele_fraction=min_allele_fraction,
+            calibration_by_read_group=cal_by_rg,
+            default_calibration=default_cal,
+        )
         covered_contigs = {r.transcript.contig for r in coding_models}
         for candidate in candidates:
             candidate["coding"] = viral_coding_predictions(
@@ -224,8 +273,19 @@ def reconstruct_viral_sequences(
                 "reference_anchored_prediction" if candidate["coding"] else
                 "no_coding_overlap" if set(candidate["viral_contigs"]).intersection(covered_contigs)
                 else "unavailable_reference")
-        support = support_rna_paths(groups, candidates, regions, collector, bam.header.to_dict(),
-                           sample_id, source, label="sequence")
+        support = support_rna_paths(
+            groups,
+            candidates,
+            regions,
+            collector,
+            bam.header.to_dict(),
+            sample_id,
+            source,
+            label="sequence",
+            max_error_rate=resolved_max_error_rate,
+            calibration_by_read_group=cal_by_rg,
+            default_calibration=default_cal,
+        )
         counts = _contig_support(contigs, candidates, support, discovery)
     for row in candidates:
         row["mapping"] = [list(run) for run in position_runs(row.pop("placements"))]
@@ -260,7 +320,8 @@ def reconstruct_viral_sequences(
                 input=dict(records=statistics['records_scanned'], unique_records=statistics['unique_records'],
                            eligible_segments=statistics['eligible_segments'], excluded_records=statistics['excluded_records'], header=bam.header.to_dict()),
                 discovery=discovery, sequences=candidates, contigs=counts, support=support,
-                limitations=["exact_overlap_reconstruction", "RNA_strand_and_transcript_ends_unknown",
+                limitations=["error_tolerant_consensus_reconstruction" if use_consensus else "exact_overlap_reconstruction",
+                             "RNA_strand_and_transcript_ends_unknown",
                              "coding_reference_is_a_source_CDS_subset", "protein_predictions_are_not_expression_evidence",
                              "no_viral_absence_or_tumor_origin_claim",
                              "fragment_counts_are_not_molecule_counts", "unreported_alignments_not_recovered",

@@ -327,7 +327,7 @@ def test_viral_discover_dedups_reciprocal_chimeras_and_rescue_validates_threads_
         distinct_observations=1, truncated=False, limitations=[], observation_rejections={},
     )
 
-    def fake_discover(_groups, regions, *_args):
+    def fake_discover(_groups, regions, *_args, **_kwargs):
         contig = next(iter(regions))
         return ([(seq_a, pos_a)] if contig == "V1" else [(seq_b, tuple(pos_b))]), empty_counts
 
