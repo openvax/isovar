@@ -874,7 +874,9 @@ class VariantSequence(ValueObject):
                 for delta, flat_spans in spans_by_delta.items()
                 for lo, hi in _iter_merged_spans(flat_spans)
             ]
-            all_spans.sort()
+            all_spans.sort(
+                key=lambda span: (span[0], span[1], span[2] is None, 0 if span[2] is None else span[2])
+            )
             has_disputes = False
             for idx in range(1, len(all_spans)):
                 if all_spans[idx][0] < all_spans[idx - 1][1]:
