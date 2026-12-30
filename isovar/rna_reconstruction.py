@@ -20,7 +20,6 @@ from .rna_consensus import (
     ConsensusPathMatch,
     assemble_consensus_rna_paths,
     calibrated_max_error_rate,
-    ensure_path_positions,
     intervals_contained,
     match_consensus_observation,
     observation_intron_spans,
@@ -33,6 +32,7 @@ from .rna_observation import (
     build_segment_observations,
 )
 from .rna_path_geometry import (
+    PathPositions,
     PlacementIndex,
     exact_overlap_agrees,
     merge_intervals,
@@ -326,7 +326,7 @@ def support_rna_paths(groups, candidates, regions, collector, header, sample_id,
     by_id = {c['id']: c for c in candidates}
     # Reuse each immutable candidate's collinear blocks and break provenance
     # across the entire original-input recount. Raw output placements remain unchanged.
-    placements = {c["id"]: ensure_path_positions(c["placements"]) for c in candidates}
+    placements = {c["id"]: PathPositions(c["placements"]) for c in candidates}
     candidate_index = PlacementIndex({i: c['placements'] for i, c in enumerate(candidates)})
     use_tolerant_support = auto_error_rate or err_rate > 0.0
     if use_tolerant_support:
