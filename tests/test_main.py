@@ -198,16 +198,16 @@ def test_run_isovar_closes_self_opened_alignment_file_and_keeps_caller_handle_op
 
     # 3. Exception after opening: self-opened handle closes; caller-owned handle stays open.
     def boom(*args, **kwargs):
-        raise RuntimeError("synthetic catalog failure")
+        raise RuntimeError("synthetic post-open failure")
 
     monkeypatch.setattr(main_mod, "AlignmentFile", fake_open)
-    monkeypatch.setattr(main_mod, "resolve_nc_orf_catalog", boom)
+    monkeypatch.setattr(main_mod, "ProteinSequenceCreator", boom)
 
-    with pytest.raises(RuntimeError, match="synthetic catalog failure"):
+    with pytest.raises(RuntimeError, match="synthetic post-open failure"):
         run_isovar([], "fake-err.bam")
     assert len(opened) == 3 and opened[-1].entered and opened[-1].exited and opened[-1].closed
 
     caller_err_handle = FakeAlignmentHandle("caller-err.bam")
-    with pytest.raises(RuntimeError, match="synthetic catalog failure"):
+    with pytest.raises(RuntimeError, match="synthetic post-open failure"):
         run_isovar([], caller_err_handle)
     assert not caller_err_handle.entered and not caller_err_handle.exited and not caller_err_handle.closed

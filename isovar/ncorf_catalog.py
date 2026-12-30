@@ -132,6 +132,54 @@ def bind_nc_orf_record(record, genome):
     )
 
 
+def variant_nc_orf_overlap_keys(index, variant) -> tuple[str, ...]:
+    """Return catalog record keys whose coding blocks overlap ``variant``."""
+    orig_ref = getattr(variant, "original_ref", None)
+    orig_alt = getattr(variant, "original_alt", None)
+    if (
+        orig_ref is not None
+        and orig_alt is not None
+        and orig_ref != orig_alt
+        and (orig_ref or orig_alt)
+    ):
+        begin, end, _ = changed_reference_interval(
+            variant.original_start, orig_ref, orig_alt
+        )
+        overlap_begin, overlap_end = begin - 1, end
+    else:
+        start = int(variant.start)
+        end = int(getattr(variant, "end", start))
+        overlap_begin = max(0, start - 1)
+        overlap_end = max(start, end)
+    return tuple(overlapping_catalog_orfs(index, variant.contig, overlap_begin, overlap_end))
+
+
+def subset_nc_orf_catalog_for_variants(catalog, index, variants):
+    """Return a minimal ``ORFCatalog`` restricted to records overlapping ``variants``, or ``None``.
+
+    Used before spawning multiprocessing workers so each worker does not
+    independently re-parse all ~7,000 bundled JSON ORF records when only a
+    small handful (or zero) overlap the run's somatic variants (#1100).
+    """
+    if catalog is None or index is None or not variants:
+        return None
+    matched_keys = []
+    seen = set()
+    for variant in variants:
+        for key in variant_nc_orf_overlap_keys(index, variant):
+            if key not in seen:
+                seen.add(key)
+                matched_keys.append(key)
+    if not matched_keys:
+        return None
+    if len(matched_keys) >= len(catalog.records):
+        return catalog
+    from orfdata import ORFCatalog
+
+    records = [catalog.get(key) for key in matched_keys]
+    return ORFCatalog(records, catalog.metadata)
+
+
 def assess_variant_nc_orfs(
     variant,
     read_evidence,
@@ -151,26 +199,7 @@ def assess_variant_nc_orfs(
     """
     if catalog is None or index is None:
         return None
-    orig_ref = getattr(variant, "original_ref", None)
-    orig_alt = getattr(variant, "original_alt", None)
-    if (
-        orig_ref is not None
-        and orig_alt is not None
-        and orig_ref != orig_alt
-        and (orig_ref or orig_alt)
-    ):
-        begin, end, _ = changed_reference_interval(
-            variant.original_start, orig_ref, orig_alt
-        )
-        overlap_begin, overlap_end = begin - 1, end
-    else:
-        start = int(variant.start)
-        end = int(getattr(variant, "end", start))
-        overlap_begin = max(0, start - 1)
-        overlap_end = max(start, end)
-    overlapping_ids = overlapping_catalog_orfs(
-        index, variant.contig, overlap_begin, overlap_end
-    )
+    overlapping_ids = variant_nc_orf_overlap_keys(index, variant)
     if not overlapping_ids:
         return None
     records = [catalog.get(key) for key in overlapping_ids]

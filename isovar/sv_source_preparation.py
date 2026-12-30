@@ -3,6 +3,7 @@
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from typing import Any
+from weakref import WeakKeyDictionary
 
 from pyensembl import Genome
 from varcode import ContigResolver
@@ -261,30 +262,72 @@ def breakend_to_fusion_breakpoint(end: Breakend, donor: bool) -> FusionBreakpoin
                             ('+' if left else '-') if donor else ('-' if left else '+'))
 
 
+_REFERENCE_MODEL_CACHE_MAX_PER_GENOME = 16384
+_REFERENCE_MODEL_CACHE: WeakKeyDictionary[Any, dict[tuple[str, str, str, str], tuple[FusionReference | None, str | None]]] = WeakKeyDictionary()
+
+
 def _reference_model(transcript: Any, source_contig: str, reference_name: str,
-                     annotation: str) -> tuple[FusionReference | None, str | None]:
-    sequence = transcript.sequence
-    if not sequence or set(sequence.upper()) - set('ACGT'):
-        return None, transcript.id + ': missing_or_ambiguous_cdna'
-    upper_sequence = sequence.upper()
-    exons = tuple(sorted((exon.start - 1, exon.end) for exon in transcript.exons))
-    complete = (transcript.contains_start_codon and transcript.contains_stop_codon
-                and transcript.start_codon_complete and transcript.stop_codon_complete)
-    if complete:
+                     annotation: str, *, genome: Any = None) -> tuple[FusionReference | None, str | None]:
+    cache: dict[tuple[str, str, str, str], tuple[FusionReference | None, str | None]] | None = None
+    cache_key: tuple[str, str, str, str] | None = None
+    tx_id = getattr(transcript, "id", None)
+    if genome is not None and isinstance(tx_id, str):
         try:
-            return FusionReference(
-                transcript_id=transcript.id, reference_name=reference_name, annotation=annotation,
-                contig=source_contig, strand=transcript.strand, exons=exons, sequence=upper_sequence,
-                cds_start=transcript.first_start_codon_spliced_offset,
-                cds_end=transcript.last_stop_codon_spliced_offset + 1), None
-        except ValueError as error:
-            return FusionReference(
-                transcript_id=transcript.id, reference_name=reference_name, annotation=annotation,
-                contig=source_contig, strand=transcript.strand, exons=exons, sequence=upper_sequence,
-            ), transcript.id + ': CDS validation: ' + str(error)
-    return FusionReference(
-        transcript_id=transcript.id, reference_name=reference_name, annotation=annotation,
-        contig=source_contig, strand=transcript.strand, exons=exons, sequence=upper_sequence), None
+            cache = _REFERENCE_MODEL_CACHE.get(genome)
+            if cache is None:
+                cache = {}
+                _REFERENCE_MODEL_CACHE[genome] = cache
+            cache_key = (tx_id, source_contig, reference_name, annotation)
+            cached = cache.get(cache_key)
+            if cached is not None:
+                return cached
+        except TypeError:
+            cache = None
+            cache_key = None
+
+    sequence = transcript.sequence
+    upper_sequence = sequence.upper() if sequence else ""
+    if not upper_sequence or not _DNA_BASES.issuperset(upper_sequence):
+        result: tuple[FusionReference | None, str | None] = (
+            None,
+            transcript.id + ': missing_or_ambiguous_cdna',
+        )
+    else:
+        raw_intervals = getattr(transcript, "exon_intervals", None)
+        if raw_intervals is not None:
+            exons = tuple(sorted((start - 1, end) for start, end in raw_intervals))
+        else:
+            exons = tuple(sorted((exon.start - 1, exon.end) for exon in transcript.exons))
+        complete = (transcript.contains_start_codon and transcript.contains_stop_codon
+                    and transcript.start_codon_complete and transcript.stop_codon_complete)
+        if complete:
+            try:
+                result = (
+                    FusionReference(
+                        transcript_id=transcript.id, reference_name=reference_name, annotation=annotation,
+                        contig=source_contig, strand=transcript.strand, exons=exons, sequence=upper_sequence,
+                        cds_start=transcript.first_start_codon_spliced_offset,
+                        cds_end=transcript.last_stop_codon_spliced_offset + 1),
+                    None,
+                )
+            except ValueError as error:
+                result = (
+                    FusionReference(
+                        transcript_id=transcript.id, reference_name=reference_name, annotation=annotation,
+                        contig=source_contig, strand=transcript.strand, exons=exons, sequence=upper_sequence,
+                    ),
+                    transcript.id + ': CDS validation: ' + str(error),
+                )
+        else:
+            result = (
+                FusionReference(
+                    transcript_id=transcript.id, reference_name=reference_name, annotation=annotation,
+                    contig=source_contig, strand=transcript.strand, exons=exons, sequence=upper_sequence),
+                None,
+            )
+    if cache is not None and cache_key is not None and len(cache) < _REFERENCE_MODEL_CACHE_MAX_PER_GENOME:
+        cache[cache_key] = result
+    return result
 
 
 def prepare_sv_source_record(record: SVSourceRecord, genome: Genome,
@@ -351,18 +394,37 @@ def prepare_sv_source_record(record: SVSourceRecord, genome: Genome,
         contig = resolved[end.contig].resolved_name
         if contig is None:
             continue
-        for gene in genome.genes_at_locus(contig, max(1, end.position - annotation_flank),
-                                         end.position + annotation_flank):
+        window_genes = genome.genes_at_locus(
+            contig, max(1, end.position - annotation_flank), end.position + annotation_flank
+        )
+        point_start = max(1, end.position - 1)
+        point_end = end.position + 1
+        need_point_query = annotation_flank < 1
+        for gene in window_genes:
             for transcript in gene.transcripts:
                 if transcript.id in transcripts and transcripts[transcript.id][1] != end.contig:
                     raise ValueError('One annotation transcript maps to conflicting source contig aliases')
                 transcripts[transcript.id] = (transcript, end.contig)
-        gene_names.update(gene.name for gene in genome.genes_at_locus(
-            contig, max(1, end.position - 1), end.position + 1) if gene.name)
+            if not need_point_query and gene.name:
+                g_start = getattr(gene, "start", None)
+                g_end = getattr(gene, "end", None)
+                if isinstance(g_start, int) and isinstance(g_end, int):
+                    if g_start <= point_end and g_end >= point_start:
+                        gene_names.add(gene.name)
+                else:
+                    need_point_query = True
+        if need_point_query:
+            gene_names.update(
+                gene.name
+                for gene in genome.genes_at_locus(contig, point_start, point_end)
+                if gene.name
+            )
     references = []
     for identifier in sorted(transcripts):
         transcript, source_contig = transcripts[identifier]
-        model, limitation = _reference_model(transcript, source_contig, genome.reference_name, annotation)
+        model, limitation = _reference_model(
+            transcript, source_contig, genome.reference_name, annotation, genome=genome
+        )
         if model is not None:
             references.append(model)
         if limitation is not None:

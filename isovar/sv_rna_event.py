@@ -582,6 +582,7 @@ class SvObservationStore(RnaObservationStore):
         self.deferred = set()
         self.adjacency_segments = set()
         self.ranked_windows = {}
+        self._subset_windows = {}
         self._record_id_cache: dict[int, str] = {}
         self._gaps_cache: dict[int, list] = {}
         self._screen_info_cache: dict[int, tuple] = {}
@@ -647,6 +648,9 @@ class SvObservationStore(RnaObservationStore):
                 or self.track_insertions):
             return super().grouped_overlapping(positions, lo, hi)
         window = positions[lo:hi]
+        cached_full = self.windows.get(window)
+        if cached_full is not None:
+            return [(o, lo + offset, members) for o, offset, members in cached_full]
         if window not in self.ranked_windows:
             runs = position_runs(window)
             self.ranked_windows[window] = runs, self.overlap_candidates(runs)
@@ -660,29 +664,44 @@ class SvObservationStore(RnaObservationStore):
         path_runs = None
         # Branches can share this terminal window but differ upstream. Only the
         # ranking is reusable. Always retest a deferred record on a new branch.
+        built = self.built
+        groups_by_id = self.groups
+        adj = self.adjacency_segments
         possible = []
+        any_deferred = False
         for identity in candidates:
-            records = self.groups[identity]
-            if len(records) == 1 and identity not in self.built and identity not in self.adjacency_segments:
-                self.budget.check()
-                if path_runs is None:
-                    path_runs = position_runs(positions)
-                read = records[0]
-                if not can_extend_alignment(
-                    read,
-                    sequence,
-                    positions,
-                    runs,
-                    lo,
-                    clip_mode=clip_mode,
-                    clip_trim_active=clip_trim_active,
-                    path_runs=path_runs,
-                    read_screen_info=self._screen_info(read),
-                ):
-                    self.deferred.add(identity)
-                    continue
+            if identity not in built and identity not in adj:
+                records = groups_by_id[identity]
+                if len(records) == 1:
+                    self.budget.check()
+                    if path_runs is None:
+                        path_runs = position_runs(positions)
+                    read = records[0]
+                    if not can_extend_alignment(
+                        read,
+                        sequence,
+                        positions,
+                        runs,
+                        lo,
+                        clip_mode=clip_mode,
+                        clip_trim_active=clip_trim_active,
+                        path_runs=path_runs,
+                        read_screen_info=self._screen_info(read),
+                    ):
+                        self.deferred.add(identity)
+                        any_deferred = True
+                        continue
             possible.append(identity)
-        return [(o, lo + offset, members) for o, offset, members in self.build_overlap_groups(runs, possible)]
+        if not any_deferred:
+            grouped = self.build_overlap_groups(runs, possible)
+            self.windows[window] = grouped
+        else:
+            subset_key = (window, tuple(possible))
+            grouped = self._subset_windows.get(subset_key)
+            if grouped is None:
+                grouped = self.build_overlap_groups(runs, possible)
+                self._subset_windows[subset_key] = grouped
+        return [(o, lo + offset, members) for o, offset, members in grouped]
 
     def build(self, identity):
         if self.budget is None or identity in self.built:

@@ -36,7 +36,12 @@ class ReferenceContext(ReferenceCodingSequenceKey):
     """
 
     # additional fields on top of slots for ReferenceCodingSequenceKey
-    __slots__ = ["variant", "transcripts"]
+    __slots__ = [
+        "variant",
+        "transcripts",
+        "_exon_5p_dist_cache",
+        "_spliced_coords_cache",
+    ]
 
     def __init__(
             self,
@@ -78,6 +83,8 @@ class ReferenceContext(ReferenceCodingSequenceKey):
             translation_table=translation_table)
         self.variant = variant
         self.transcripts = tuple(transcripts)
+        self._exon_5p_dist_cache = None
+        self._spliced_coords_cache = None
 
     @classmethod
     def from_reference_coding_sequence_key(cls, key, variant, transcripts):
@@ -121,4 +128,10 @@ class ReferenceContext(ReferenceCodingSequenceKey):
         genome?
         """
         return self.variant.contig.lower() in {"chrm", "m", "chrmt", "mt"}
+
+
+# Private cache slots are derived from transcripts/variant, not value identity.
+ReferenceContext._fields = tuple(
+    f for f in ReferenceContext._fields if not f.startswith("_")
+)
 

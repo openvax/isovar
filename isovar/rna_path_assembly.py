@@ -147,14 +147,20 @@ def _refine_unplaced(positions, extenders):
 def _choose_voters(used, groups, rejected):
     """Preserve the original smallest-key tie-break between alternate observations."""
     choices = {}
-    for _, _, members in groups:
-        if rejected and not members.keys().isdisjoint(rejected):
-            members = ObservationChoices((k, o) for k, o in members.items() if k not in rejected)
-        incoming = members.choices
-        common = choices.keys() & incoming.keys()
-        first = {identity: min(choices[identity], incoming[identity]) for identity in common}
-        choices.update(incoming)
-        choices.update(first)
+    if not rejected:
+        for _, _, members in groups:
+            for identity, key in members.choices.items():
+                prev = choices.get(identity)
+                if prev is None or key < prev:
+                    choices[identity] = key
+    else:
+        for _, _, members in groups:
+            if not members.keys().isdisjoint(rejected):
+                members = ObservationChoices((k, o) for k, o in members.items() if k not in rejected)
+            for identity, key in members.choices.items():
+                prev = choices.get(identity)
+                if prev is None or key < prev:
+                    choices[identity] = key
     choices.update(used)  # A previously selected placement cannot switch.
     return choices
 
@@ -163,11 +169,20 @@ def _carry_votes(groups, used):
     allowed = set(used.values())
     carried = []
     for o, offset, members in groups:
-        keys = members.keys() & allowed
-        keys.update(k for k in members.keys() - keys if members[k].identity not in used)
-        if keys:
-            carried.append((o, offset, members if len(keys) == len(members) else
-                            ObservationChoices((k, members[k]) for k in keys)))
+        if len(members) == 1:
+            k, obs = next(iter(members.items()))
+            if k in allowed or obs.identity not in used:
+                carried.append((o, offset, members))
+            continue
+        if all(k in allowed for k in members):
+            carried.append((o, offset, members))
+            continue
+        kept = ObservationChoices(
+            (k, obs) for k, obs in members.items()
+            if k in allowed or obs.identity not in used
+        )
+        if kept:
+            carried.append((o, offset, members if len(kept) == len(members) else kept))
     return carried
 
 
@@ -272,7 +287,47 @@ def _extend(sequence, positions, index, min_overlap, thresholds, budget, pruned,
                     added.extend(rem_pos)
                     placed.update(non_none)
                     break
-            votes = _votes(active, n + len(added))
+            t = n + len(added)
+            # Fast path when every continuing extender agrees on one placed
+            # (base, position): avoids allocating a defaultdict and new list
+            # at every unanimous step.
+            unanimous = True
+            first_base = None
+            first_pos = None
+            continuing_count = 0
+            all_continued = True
+            for obs, offset, members in active:
+                idx = t - offset
+                if idx < len(obs.sequence):
+                    pos = obs.positions[idx]
+                    if pos is None:
+                        unanimous = False
+                        break
+                    base_ch = obs.sequence[idx]
+                    if first_base is None:
+                        first_base = base_ch
+                        first_pos = pos
+                    elif base_ch != first_base or pos != first_pos:
+                        unanimous = False
+                        break
+                    continuing_count += len(members)
+                else:
+                    all_continued = False
+            if unanimous:
+                if first_base is None or (added and 2 * continuing_count < extender_count):
+                    break
+                if first_pos in placed:
+                    notes.add("repeated_genomic_position")
+                    stopped = True
+                    break
+                placed.add(first_pos)
+                bases.append(first_base)
+                added.append(first_pos)
+                if not all_continued:
+                    active = [item for item in active if t - item[1] < len(item[0].sequence)]
+                continue
+
+            votes = _votes(active, t)
             if not votes or (added and (len(votes) > 1 or
                                        2 * sum(len(g[2]) for v in votes.values() for g in v) < extender_count)):
                 # Reads ending within this step leave fewer voters: decide a

@@ -86,6 +86,7 @@ from .ncorf_catalog import (
     assess_variant_nc_orfs,
     is_nc_orf_catalog_disabled,
     resolve_nc_orf_catalog,
+    subset_nc_orf_catalog_for_variants,
 )
 from .phasing import (
     annotate_phased_variants,
@@ -1478,6 +1479,19 @@ def execute_isovar_run(
                     if (worker_precomputed_dna_effects is not None or dna_opts.annotator is not None)
                     else None
                 )
+                # Resolve ncORF catalog once in the parent and forward only the
+                # tiny subset of ORF records overlapping ``small_variants`` so
+                # spawn workers never re-parse ~7,000 bundled JSON records each (#1100).
+                if not is_nc_orf_catalog_disabled(nc_orf_catalog):
+                    resolved_nc_catalog, resolved_nc_index = resolve_nc_orf_catalog(
+                        nc_orf_catalog, genome=genome
+                    )
+                    nc_catalog_resolved = True
+                    worker_nc_orf_catalog = subset_nc_orf_catalog_for_variants(
+                        resolved_nc_catalog, resolved_nc_index, small_variants
+                    )
+                else:
+                    worker_nc_orf_catalog = None
                 worker_config = (
                     worker_alignment_spec,
                     effective_reference_filename,
@@ -1489,7 +1503,7 @@ def execute_isovar_run(
                     filter_flags,
                     known_variants,
                     germline_context,
-                    nc_orf_catalog,
+                    worker_nc_orf_catalog,
                     resolved_sample_id,
                     resolved_library_ids,
                     rna_source_name,
@@ -1805,31 +1819,44 @@ def execute_isovar_run(
                                 pool_sv_payload = (pool_sv_results, pool_local_for_junctions)
 
         if results is None:
-            resolved_nc_catalog, resolved_nc_index = resolve_nc_orf_catalog(
-                nc_orf_catalog, genome=genome)
-            nc_catalog_resolved = True
-            ordered_pairs = _run_phase1_for_variants(
-                list(enumerate(small_variants)),
-                alignment_file,
-                transcript_id_whitelist=transcript_id_whitelist,
-                read_collector=read_collector,
-                protein_sequence_creator=protein_sequence_creator,
-                filter_thresholds=filter_thresholds,
-                filter_flags=filter_flags,
-                known_variants=known_variants,
-                germline_context=germline_context,
-                resolved_nc_catalog=resolved_nc_catalog,
-                resolved_nc_index=resolved_nc_index,
-                resolved_sample_id=resolved_sample_id,
-                resolved_library_ids=resolved_library_ids,
-                rna_source_name=rna_source_name,
-                library_counts=library_counts,
-                retain_rna_assessment=retain_rna_assessment,
-                dna_annotation_options=dna_opts,
-                precomputed_effects=precomputed_dna_effects,
-                retain_varcode_effects=retain_varcode_effects,
-            )
-            results = [res for _, res in ordered_pairs]
+            if small_variants:
+                if not nc_catalog_resolved:
+                    resolved_nc_catalog, resolved_nc_index = resolve_nc_orf_catalog(
+                        nc_orf_catalog, genome=genome)
+                    nc_catalog_resolved = True
+                ordered_pairs = _run_phase1_for_variants(
+                    list(enumerate(small_variants)),
+                    alignment_file,
+                    transcript_id_whitelist=transcript_id_whitelist,
+                    read_collector=read_collector,
+                    protein_sequence_creator=protein_sequence_creator,
+                    filter_thresholds=filter_thresholds,
+                    filter_flags=filter_flags,
+                    known_variants=known_variants,
+                    germline_context=germline_context,
+                    resolved_nc_catalog=resolved_nc_catalog,
+                    resolved_nc_index=resolved_nc_index,
+                    resolved_sample_id=resolved_sample_id,
+                    resolved_library_ids=resolved_library_ids,
+                    rna_source_name=rna_source_name,
+                    library_counts=library_counts,
+                    retain_rna_assessment=retain_rna_assessment,
+                    dna_annotation_options=dna_opts,
+                    precomputed_effects=precomputed_dna_effects,
+                    retain_varcode_effects=retain_varcode_effects,
+                )
+                results = [res for _, res in ordered_pairs]
+            else:
+                if (
+                    not nc_catalog_resolved
+                    and not is_nc_orf_catalog_disabled(nc_orf_catalog)
+                    and nc_orf_catalog not in ("bundled", True)
+                ):
+                    resolved_nc_catalog, resolved_nc_index = resolve_nc_orf_catalog(
+                        nc_orf_catalog, genome=genome
+                    )
+                    nc_catalog_resolved = True
+                results = []
         if results and not post_pool_done:
             if germline_variants:
                 results = [

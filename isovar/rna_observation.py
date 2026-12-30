@@ -1072,11 +1072,107 @@ class RnaObservationStore:
 
     def build_overlap_groups(self, runs, candidates):
         """Group surviving observations by sequence, placement and window-relative offset."""
-        found = set()
+        built = self.built
+        runs_by_key = self.runs
+        groups = {}
+        offsets_by_runs_id: dict[int, tuple[int, ...]] = {}
+        single_query_run = len(runs) == 1
+        if single_query_run:
+            q_start, _, q_contig, q_low, q_high, q_strand = runs[0]
+            q_is_plus = q_strand == "+"
+        else:
+            q_start = q_low = q_high = 0
+            q_contig = q_strand = ""
+            q_is_plus = False
+
         for identity in candidates:
-            for o in self.build(identity):
-                found |= overlap_offsets(runs, 0, o.key, self.observation_runs(o))
-        return group_observation_choices((self.observations[key], offset) for key, offset in found)
+            obs_tuple = built.get(identity)
+            if obs_tuple is None:
+                obs_tuple = self.build(identity)
+            for o in obs_tuple:
+                o_runs = runs_by_key.get(o.key)
+                if o_runs is None:
+                    o_runs = self.observation_runs(o)
+                runs_id = id(o_runs)
+                offsets = offsets_by_runs_id.get(runs_id)
+                if offsets is None:
+                    if single_query_run:
+                        found_offsets = None
+                        first_offset = None
+                        for other_start, _, other_contig, other_low, other_high, other_strand in o_runs:
+                            if (
+                                other_strand != q_strand
+                                or other_contig != q_contig
+                                or other_low >= q_high
+                                or q_low >= other_high
+                            ):
+                                continue
+                            if q_is_plus:
+                                shared = q_low if q_low > other_low else other_low
+                                offset = (q_start + shared - q_low) - (other_start + shared - other_low)
+                            else:
+                                shared = (q_high if q_high < other_high else other_high) - 1
+                                offset = (q_start + q_high - 1 - shared) - (other_start + other_high - 1 - shared)
+                            if first_offset is None:
+                                first_offset = offset
+                            elif offset != first_offset:
+                                if found_offsets is None:
+                                    found_offsets = {first_offset, offset}
+                                else:
+                                    found_offsets.add(offset)
+                        if first_offset is None:
+                            offsets = ()
+                        elif found_offsets is None:
+                            offsets = (first_offset,)
+                        else:
+                            offsets = tuple(found_offsets)
+                    else:
+                        found_offsets = None
+                        first_offset = None
+                        for q_s, _, q_c, q_l, q_h, q_st in runs:
+                            q_p = q_st == "+"
+                            for other_start, _, other_contig, other_low, other_high, other_strand in o_runs:
+                                if (
+                                    other_strand != q_st
+                                    or other_contig != q_c
+                                    or other_low >= q_h
+                                    or q_l >= other_high
+                                ):
+                                    continue
+                                if q_p:
+                                    shared = q_l if q_l > other_low else other_low
+                                    offset = (q_s + shared - q_l) - (other_start + shared - other_low)
+                                else:
+                                    shared = (q_h if q_h < other_high else other_high) - 1
+                                    offset = (q_s + q_h - 1 - shared) - (other_start + other_high - 1 - shared)
+                                if first_offset is None:
+                                    first_offset = offset
+                                elif offset != first_offset:
+                                    if found_offsets is None:
+                                        found_offsets = {first_offset, offset}
+                                    else:
+                                        found_offsets.add(offset)
+                        if first_offset is None:
+                            offsets = ()
+                        elif found_offsets is None:
+                            offsets = (first_offset,)
+                        else:
+                            offsets = tuple(found_offsets)
+                    offsets_by_runs_id[runs_id] = offsets
+                if not offsets:
+                    continue
+                comp_key = o.comparison_key
+                o_key = o.key
+                for offset in offsets:
+                    gkey = (comp_key, offset)
+                    entry = groups.get(gkey)
+                    if entry is None:
+                        members = ObservationChoices()
+                        members[o_key] = o
+                        groups[gkey] = (o, offset, members)
+                    else:
+                        entry[2][o_key] = o
+        return list(groups.values())
 
     def overlap_candidates(self, runs):
         """Rank original segments by placed overlap and reach before any sequence checks."""
