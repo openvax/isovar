@@ -197,7 +197,7 @@ def discover_rna_paths(groups, regions, collector, max_discovery_reads, max_path
               min_allele_support: int = 2,
               min_allele_fraction: float = 0.20,
               reference_paths=(),
-              max_error_rate: float = 0.05):
+              max_error_rate: float | None = 0.05):
     """Discover bounded observed RNA paths from an original-library index.
 
     Parameters
@@ -258,6 +258,7 @@ def discover_rna_paths(groups, regions, collector, max_discovery_reads, max_path
     if error_tolerant:
         from .rna_consensus import assemble_consensus_rna_paths
 
+        cal_by_rg, default_cal = collector.calibrations_by_read_group()
         maximal, notes = assemble_consensus_rna_paths(
             list(chosen.values()),
             max_paths=max_paths,
@@ -266,6 +267,8 @@ def discover_rna_paths(groups, regions, collector, max_discovery_reads, max_path
             min_allele_fraction=min_allele_fraction,
             reference_paths=reference_paths,
             max_error_rate=max_error_rate,
+            calibration_by_read_group=cal_by_rg,
+            default_calibration=default_cal,
         )
     else:
         maximal, notes = assemble_rna_paths(chosen, max_paths, min_overlap, seed_observations=seed_observations)
@@ -286,7 +289,7 @@ def discover_rna_paths(groups, regions, collector, max_discovery_reads, max_path
 
 
 def support_rna_paths(groups, candidates, regions, collector, header, sample_id, source, *, label="isoform",
-                      max_path_matches=0, max_error_rate: float = 0.0):
+                      max_path_matches=0, max_error_rate: float | None = 0.0):
     """Measure fixed candidate paths against the complete declared original input.
 
     Parameters
@@ -336,9 +339,14 @@ def support_rna_paths(groups, candidates, regions, collector, header, sample_id,
     """
     if type(max_path_matches) is not int or max_path_matches < 0:
         raise ValueError("max_path_matches must be a nonnegative integer")
-    if isinstance(max_error_rate, bool) or not isinstance(max_error_rate, (int, float)) or not 0.0 <= float(max_error_rate) < 0.5:
-        raise ValueError("max_error_rate must be in [0.0, 0.5)")
-    err_rate = float(max_error_rate)
+    if max_error_rate is not None and (
+        isinstance(max_error_rate, bool)
+        or not isinstance(max_error_rate, (int, float))
+        or not 0.0 <= float(max_error_rate) < 0.5
+    ):
+        raise ValueError("max_error_rate must be None or in [0.0, 0.5)")
+    auto_error_rate = max_error_rate is None
+    err_rate = 0.0 if auto_error_rate else float(max_error_rate)
     compatible_key, overlapping_key = "compatible_" + label + "s", "overlapping_" + label + "s"
     ids_key = label + "_ids"
     cov_diff = {c["id"]: [0] * (len(c["sequence"]) + 1) for c in candidates}
@@ -347,20 +355,29 @@ def support_rna_paths(groups, candidates, regions, collector, header, sample_id,
     # original-input recount. Raw output placements remain unchanged.
     placements = {c["id"]: PathPositions(c["placements"]) for c in candidates}
     candidate_index = PlacementIndex({i: c['placements'] for i, c in enumerate(candidates)})
-    if err_rate > 0.0:
+    use_tolerant_support = auto_error_rate or err_rate > 0.0
+    if use_tolerant_support:
         from .rna_consensus import (
             CandidateMatchIndex,
+            calibrated_max_error_rate,
             consensus_observation_match,
             observation_intron_spans,
+            resolve_observation_calibration,
         )
 
+        cal_by_rg, default_cal = collector.calibrations_by_read_group()
+        default_err_rate = calibrated_max_error_rate(default_cal) if auto_error_rate else err_rate
         cand_match_indices = {
             c["id"]: CandidateMatchIndex.from_positions(placements[c["id"]])
             for c in candidates
         }
     else:
+        calibrated_max_error_rate = None
         consensus_observation_match = None
         observation_intron_spans = None
+        resolve_observation_calibration = None
+        cal_by_rg, default_cal = {}, None
+        default_err_rate = 0.0
         cand_match_indices = {}
     supporters, whole, assignments = defaultdict(set), defaultdict(set), Counter()
     exact_assignments, tolerant_assignments = Counter(), Counter()
@@ -421,10 +438,10 @@ def support_rna_paths(groups, candidates, regions, collector, header, sample_id,
                 if full:
                     whole[cid].add(identity)
 
-            # Error-tolerant fallback for noisy long reads lacking an exact contained match.
+            # Error-tolerant fallback for noisy reads lacking an exact contained match.
             seg_match_mode = "exact"
             if (
-                err_rate > 0.0
+                use_tolerant_support
                 and not compatible
                 and consensus_observation_match is not None
                 and observation_intron_spans is not None
@@ -432,18 +449,28 @@ def support_rna_paths(groups, candidates, regions, collector, header, sample_id,
                 obs_spans = [
                     observation_intron_spans(o.positions, breaks=o.breaks) for o in observed
                 ]
+                obs_err_rates = [
+                    calibrated_max_error_rate(
+                        resolve_observation_calibration(o, cal_by_rg, default_cal)
+                    )
+                    if (auto_error_rate and calibrated_max_error_rate is not None and resolve_observation_calibration is not None)
+                    else default_err_rate
+                    for o in observed
+                ]
                 best_edits: int | None = None
                 tolerant_hits: list[tuple[str, int, int, int, bool]] = []
                 for i in relevant:
                     candidate = candidates[i]
                     cid = candidate["id"]
                     best_for_cand: tuple[int, int, int, bool] | None = None
-                    for o, q_spans in zip(observed, obs_spans):
+                    for o, q_spans, obs_err in zip(observed, obs_spans, obs_err_rates):
+                        if obs_err <= 0.0:
+                            continue
                         match = consensus_observation_match(
                             candidate["sequence"],
                             placements[cid],
                             o,
-                            max_error_rate=err_rate,
+                            max_error_rate=obs_err,
                             candidate_match_index=cand_match_indices[cid],
                             query_intron_spans=q_spans,
                         )
@@ -508,7 +535,7 @@ def support_rna_paths(groups, candidates, regions, collector, header, sample_id,
                 lineage=lineage.segment(identity),
                 cell_umi=labels.segment(identity),
             )
-            if err_rate > 0.0:
+            if use_tolerant_support:
                 seg_row["match_mode"] = seg_match_mode
             segment_rows.append(seg_row)
         ids = tuple(sorted(fragment_matches or ()))
@@ -527,7 +554,7 @@ def support_rna_paths(groups, candidates, regions, collector, header, sample_id,
                 linkage[cid].append(dict(fragment=list(observations[0][0][:2]),
                     **template_path_linkage(matches, len(candidate["sequence"]), candidate["features"])))
         assignments[ids, outside] += 1
-        if err_rate > 0.0:
+        if use_tolerant_support:
             if fragment_used_error_tolerant:
                 tolerant_assignments[ids, outside] += 1
             else:
@@ -553,7 +580,7 @@ def support_rna_paths(groups, candidates, regions, collector, header, sample_id,
                 for read in template
             ],
         )
-        if err_rate > 0.0:
+        if use_tolerant_support:
             witness_row["match_mode"] = "error_tolerant" if fragment_used_error_tolerant else "exact"
         witnesses.append(witness_row)
         # Witnesses hold the consulted metadata. Caches need not grow with the
@@ -573,7 +600,7 @@ def support_rna_paths(groups, candidates, regions, collector, header, sample_id,
                          whole_path_segments=[list(key) for key in sorted(whole[cid])],
                          unique_fragments=assignments[((cid,), False)],
                          compatible_fragments=sum(n for (ids, _), n in assignments.items() if cid in ids))
-        if err_rate > 0.0:
+        if use_tolerant_support:
             candidate["exact_compatible_fragments"] = sum(
                 n for (ids, _), n in exact_assignments.items() if cid in ids
             )

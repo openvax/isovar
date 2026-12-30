@@ -1117,6 +1117,30 @@ class ReadCollector:
         profile = self.profile_for_read_group(read_group(read))
         return None if profile is None else profile.calibration
 
+    def calibrations_by_read_group(
+        self,
+    ) -> tuple[dict[str, LibraryCalibration], LibraryCalibration | None]:
+        """Return ``(per_rg_calibrations, default_calibration)`` resolved on this collector.
+
+        Per-read-group mappings are populated when ``read_end_profile`` is a
+        per-read-group dict (such as from ``read_end_profile='auto'`` on a
+        multi-RG or hybrid short+long library). Falls back to ``({}, None)``
+        when no calibration has been resolved.
+        """
+        profile = self.read_end_profile
+        if profile is None or profile == "auto":
+            return {}, None
+        if isinstance(profile, Mapping):
+            by_rg = {
+                rg: rg_prof.calibration
+                for rg, rg_prof in profile.items()
+                if rg_prof is not None and rg_prof.calibration is not None
+            }
+            report = self.adapter_inference_report
+            default_cal = None if report is None else report.calibration
+            return by_rg, default_cal
+        return {}, profile.calibration
+
     def _extra_adapter_sequences(self, pysam_aligned_segment) -> tuple[str, ...]:
         if self.read_end_profile is None:
             return ()

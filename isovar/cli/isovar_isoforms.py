@@ -51,6 +51,13 @@ def _warn_sample_id_mismatch(bam, sample_id):
         )
 
 
+def _parse_max_error_rate(value: str) -> float | None:
+    """Parse ``--max-error-rate`` as either ``"auto"`` (per-RG calibration) or a float."""
+    if str(value).strip().lower() == "auto":
+        return None
+    return float(value)
+
+
 def make_parser(prog="isovar isoforms"):
     parser = HelpArgumentParser(prog=prog, description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
@@ -106,10 +113,11 @@ def make_parser(prog="isovar isoforms"):
     )
     reconstruct.add_argument(
         "--max-error-rate",
-        type=float,
+        type=_parse_max_error_rate,
         default=0.05,
-        help="Maximum alignment edit rate for error-tolerant long-read support "
-             "attribution when --error-tolerant is set (default: %(default)s).",
+        help="Maximum alignment edit rate for error-tolerant support attribution when "
+             "--error-tolerant is set, or 'auto' to derive per-read-group tolerances from "
+             "LibraryCalibration (default: %(default)s).",
     )
     reconstruct.add_argument(
         "--min-allele-support",

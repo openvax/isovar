@@ -179,7 +179,7 @@ def reconstruct_antigen_isoforms(
         library_index: RnaLibraryIndex | None = None, read_filter_identity: str | None = None,
         library_counts: VariantLibraryCounts | None = None,
         error_tolerant: bool = False,
-        max_error_rate: float = 0.05,
+        max_error_rate: float | None = 0.05,
         min_allele_support: int = 2,
         min_allele_fraction: float = 0.20) -> dict[str, Any]:
     """Reconstruct targeted RNA without a nominated mutation.
@@ -264,8 +264,13 @@ def reconstruct_antigen_isoforms(
     for name, value in (("max_discovery_reads", max_discovery_reads), ("max_paths", max_paths), ("min_overlap", min_overlap), ("min_allele_support", min_allele_support)):
         if type(value) is not int or value < 1:
             raise ValueError("%s must be a positive integer" % name)
-    if isinstance(max_error_rate, bool) or not isinstance(max_error_rate, (int, float)) or not 0.0 <= float(max_error_rate) < 0.5:
-        raise ValueError("max_error_rate must be in [0.0, 0.5)")
+    if max_error_rate is not None and (
+        isinstance(max_error_rate, bool)
+        or not isinstance(max_error_rate, (int, float))
+        or not 0.0 <= float(max_error_rate) < 0.5
+    ):
+        raise ValueError("max_error_rate must be None or in [0.0, 0.5)")
+    resolved_max_error_rate = None if max_error_rate is None else float(max_error_rate)
     if isinstance(min_allele_fraction, bool) or not isinstance(min_allele_fraction, (int, float)) or not 0.0 < float(min_allele_fraction) <= 0.5:
         raise ValueError("min_allele_fraction must be in (0.0, 0.5]")
     names = [t.reference.transcript_id for t in targets]
@@ -311,7 +316,7 @@ def reconstruct_antigen_isoforms(
                 min_allele_support=min_allele_support,
                 min_allele_fraction=min_allele_fraction,
                 reference_paths_by_gene=reference_paths_by_gene,
-                max_error_rate=float(max_error_rate),
+                max_error_rate=resolved_max_error_rate,
             )
         else:
             paths, discovery = discover_rna_paths(
@@ -325,7 +330,7 @@ def reconstruct_antigen_isoforms(
                 min_allele_support=min_allele_support,
                 min_allele_fraction=min_allele_fraction,
                 reference_paths=reference_paths,
-                max_error_rate=float(max_error_rate),
+                max_error_rate=resolved_max_error_rate,
             )
         candidates = {}
         for target, model in zip(targets, models):
@@ -387,7 +392,7 @@ def reconstruct_antigen_isoforms(
             bam.header.to_dict(),
             sample_id,
             source,
-            max_error_rate=float(max_error_rate) if error_tolerant else 0.0,
+            max_error_rate=resolved_max_error_rate if error_tolerant else 0.0,
         )
         full_ids = {c["id"] for c in candidates}
         support["fragments_without_full_transcript_assignment"] = sum(

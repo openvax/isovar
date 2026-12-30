@@ -51,6 +51,7 @@ class LibraryCalibration:
     trim_dark_cycle_poly_g: bool = True
     sampled_reads: int = 0
     error_rate_source: CalibrationErrorRateSource = 'default'
+    aligned_base_error_rate: float | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -109,6 +110,19 @@ class LibraryCalibration:
             raise ValueError(
                 f'Invalid error_rate_source {self.error_rate_source!r}'
             )
+        if self.aligned_base_error_rate is not None:
+            if (
+                not isinstance(self.aligned_base_error_rate, (int, float))
+                or isinstance(self.aligned_base_error_rate, bool)
+                or not 0.0 < float(self.aligned_base_error_rate) < 0.5
+            ):
+                raise ValueError(
+                    f'aligned_base_error_rate must be None or in (0, 0.5), '
+                    f'got {self.aligned_base_error_rate!r}'
+                )
+            object.__setattr__(
+                self, 'aligned_base_error_rate', float(self.aligned_base_error_rate)
+            )
         object.__setattr__(self, 'empirical_error_rate', float(self.empirical_error_rate))
         object.__setattr__(self, 'background_at_fraction', float(self.background_at_fraction))
         object.__setattr__(self, 'adapter_max_error_rate', float(self.adapter_max_error_rate))
@@ -121,6 +135,13 @@ class LibraryCalibration:
         if b in ('G', 'C'):
             return (1.0 - self.background_at_fraction) / 2.0
         raise ValueError(f'Expected A, C, G, or T, got {base!r}')
+
+    @property
+    def effective_base_error_rate(self) -> float:
+        """Unclamped aligned base error rate for consensus (falls back to ``empirical_error_rate``)."""
+        if self.aligned_base_error_rate is not None:
+            return self.aligned_base_error_rate
+        return self.empirical_error_rate
 
     @property
     def is_long_read(self) -> bool:

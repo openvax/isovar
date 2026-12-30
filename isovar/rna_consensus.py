@@ -33,12 +33,15 @@ from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from itertools import repeat
+from math import lgamma, log, log10
 from typing import Any, Sequence
 
 import numpy as np
 
+from .read_end_profiles import LibraryCalibration
 from .rna_observation import RnaObservation
 from .rna_path_geometry import (
     PathPositions,
@@ -51,6 +54,20 @@ from .rna_path_geometry import (
 MIN_INTRON_GAP = 20
 MAX_INTRA_EXON_DELETION = 500
 DEFAULT_TILING_MIN_OVERLAP = 15
+DEFAULT_MISSING_QUAL_ERROR_RATE = 0.01  # Phred Q20 fallback when QUAL & calibration are absent
+DEFAULT_DELETION_ERROR_RATE = 0.02
+MIN_CALIBRATED_BASE_ERROR_RATE = 0.0005
+MAX_CALIBRATED_BASE_ERROR_RATE = 0.35
+DEFAULT_RARE_ALLELE_PHRED_THRESHOLD = 3.5  # P_err <= 3.2e-4 even under 100% single-channel systematic error
+
+_LN10 = log(10.0)
+_PHRED_ERROR_LUT = np.clip(
+    10.0 ** (-np.arange(94, dtype=np.float64) / 10.0),
+    MIN_CALIBRATED_BASE_ERROR_RATE,
+    MAX_CALIBRATED_BASE_ERROR_RATE,
+)
+_PHRED_LLR_LUT = np.log10((1.0 - _PHRED_ERROR_LUT) / (_PHRED_ERROR_LUT / 3.0))
+_PHRED_ALT_NLOG10_LUT = -np.log10(_PHRED_ERROR_LUT)
 
 IntronSpan = tuple[int, int, tuple[Any, ...]]
 PositionRun = tuple[int, int, str, int, int, str]
@@ -79,6 +96,185 @@ _NON_COLLINEAR_TAGS = frozenset(("chimeric", "noncollinear", "deletion"))
 def ensure_path_positions(positions: Sequence[Position | None]) -> PathPositions:
     """Return ``positions`` as a :class:`PathPositions`, reusing cached runs when present."""
     return positions if isinstance(positions, PathPositions) else PathPositions(positions)
+
+
+def _clamp_error_rate(rate: float) -> float:
+    if rate < MIN_CALIBRATED_BASE_ERROR_RATE:
+        return MIN_CALIBRATED_BASE_ERROR_RATE
+    if rate > MAX_CALIBRATED_BASE_ERROR_RATE:
+        return MAX_CALIBRATED_BASE_ERROR_RATE
+    return rate
+
+
+def _base_llr(error_rate: float) -> float:
+    p = _clamp_error_rate(error_rate)
+    return log10((1.0 - p) / (p / 3.0))
+
+
+def _alt_nlog10_err(error_rate: float) -> float:
+    p = _clamp_error_rate(error_rate)
+    return -log10(p)
+
+
+def _calibration_weight_luts(
+    calibration: LibraryCalibration | None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float, float, float]:
+    """Return 94-entry ``(p_lut, llr_lut, alt_err_lut, missing_p, missing_llr, missing_alt)``."""
+    if calibration is None:
+        mp = DEFAULT_MISSING_QUAL_ERROR_RATE
+        return (
+            _PHRED_ERROR_LUT,
+            _PHRED_LLR_LUT,
+            _PHRED_ALT_NLOG10_LUT,
+            mp,
+            _base_llr(mp),
+            _alt_nlog10_err(mp),
+        )
+    p_rg = _clamp_error_rate(calibration.effective_base_error_rate)
+    independent_cal = calibration.error_rate_source not in ("base_quality", "default")
+    if independent_cal:
+        p_lut = np.maximum(_PHRED_ERROR_LUT, p_rg)
+        llr_lut = np.log10((1.0 - p_lut) / (p_lut / 3.0))
+        alt_lut = -np.log10(p_lut)
+    else:
+        p_lut = _PHRED_ERROR_LUT
+        llr_lut = _PHRED_LLR_LUT
+        alt_lut = _PHRED_ALT_NLOG10_LUT
+    return p_lut, llr_lut, alt_lut, p_rg, _base_llr(p_rg), _alt_nlog10_err(p_rg)
+
+
+def observation_read_group(obs: RnaObservation) -> str | None:
+    """Extract the read-group identifier from ``obs.identity`` (plain or pooled)."""
+    if not obs.identity:
+        return None
+    rg = obs.identity[0]
+    if isinstance(rg, tuple):
+        return str(rg[1]) if len(rg) >= 2 else str(rg[0])
+    return str(rg) if rg is not None else None
+
+
+def resolve_observation_calibration(
+    obs: RnaObservation,
+    calibration_by_read_group: Mapping[str, LibraryCalibration] | None = None,
+    default_calibration: LibraryCalibration | None = None,
+) -> LibraryCalibration | None:
+    """Look up the per-read-group :class:`LibraryCalibration` for ``obs`` with explicit fallback."""
+    if calibration_by_read_group:
+        raw_rg = obs.identity[0] if obs.identity else None
+        if raw_rg is not None and raw_rg in calibration_by_read_group:
+            return calibration_by_read_group[raw_rg]
+        rg = observation_read_group(obs)
+        if rg is not None and rg in calibration_by_read_group:
+            return calibration_by_read_group[rg]
+    return default_calibration
+
+
+def calibrated_max_error_rate(
+    calibration: LibraryCalibration | None,
+    *,
+    fallback: float = 0.05,
+) -> float:
+    """Derive a per-read-group alignment edit tolerance from empirical calibration.
+
+    Scales smoothly from tight Illumina tolerance (~0.01 at 0.1% aligned error)
+    through PacBio HiFi/Kinnex (~0.025–0.05) to ONT R10/R9 (~0.08–0.20),
+    returning ``fallback`` when no calibration is available.
+    """
+    if calibration is None:
+        return float(fallback)
+    p = calibration.effective_base_error_rate
+    return round(min(0.20, max(0.01, 2.5 * p)), 4)
+
+
+def calibrated_base_error_rates(
+    qualities: tuple[Any, ...],
+    length: int,
+    calibration: LibraryCalibration | None = None,
+) -> np.ndarray:
+    """Compute per-base calibrated error probabilities without double-counting Phred scores.
+
+    Responsibilities are kept strictly separate:
+
+    - When ``calibration`` comes from an alignment-edit source (``nm_tag``,
+      ``star_nm_tag``, or ``cigar_ops``), its empirical aligned error rate
+      ``p_rg`` anchors per-base Phred error rates via ``max(p_phred, p_rg)`` so
+      overconfident base qualities on noisy platforms cannot masquerade as
+      ultra-low-error bases while genuinely low-Q bases are still downweighted.
+    - When ``calibration.error_rate_source == "base_quality"``, calibration was
+      already inferred from Phred qualities, so present per-base qualities use
+      ``p_phred`` directly (zero double-counting) and ``p_rg`` is used only
+      where per-base quality is missing.
+    - Missing qualities fall back explicitly to ``p_rg`` when calibrated, else
+      ``DEFAULT_MISSING_QUAL_ERROR_RATE`` (0.01, Q20-equivalent).
+    """
+    if calibration is not None:
+        p_rg = _clamp_error_rate(calibration.effective_base_error_rate)
+        independent_cal = calibration.error_rate_source not in ("base_quality", "default")
+        missing_p = p_rg
+    else:
+        p_rg = DEFAULT_MISSING_QUAL_ERROR_RATE
+        independent_cal = False
+        missing_p = DEFAULT_MISSING_QUAL_ERROR_RATE
+
+    if not qualities:
+        return np.full(length, missing_p, dtype=np.float64)
+
+    p_arr: np.ndarray | None = None
+    if len(qualities) >= length:
+        try:
+            q_arr = np.asarray(qualities[:length], dtype=np.int32)
+            np.clip(q_arr, 0, 93, out=q_arr)
+            p_arr = _PHRED_ERROR_LUT[q_arr].copy()
+        except (TypeError, ValueError):
+            p_arr = None
+
+    if p_arr is None:
+        p_arr = np.full(length, missing_p, dtype=np.float64)
+        limit = min(length, len(qualities))
+        for i in range(limit):
+            q = qualities[i]
+            if q is not None:
+                qi = int(q)
+                if qi < 0:
+                    qi = 0
+                elif qi > 93:
+                    qi = 93
+                p_arr[i] = _PHRED_ERROR_LUT[qi]
+
+    if independent_cal:
+        np.maximum(p_arr, p_rg, out=p_arr)
+    return p_arr
+
+
+def is_calibrated_rare_allele(
+    alt_count: int,
+    covering_count: int,
+    alt_nlog10_err_sum: float,
+    *,
+    min_allele_support: int = 2,
+    phred_threshold: float | None = DEFAULT_RARE_ALLELE_PHRED_THRESHOLD,
+) -> bool:
+    """Test whether ``alt_count`` low-frequency fragments decisively reject sequencing error.
+
+    Uses the worst-case single-channel binomial error tail upper bound in log10
+    space (conservative against systematic context/transition errors that
+    concentrate on one substitution channel):
+    ``evidence_phred = sum_i(-log10(p_i)) - log10(C(covering_count, alt_count))``.
+    Requires at least ``min_allele_support`` independent fragments so one isolated
+    read never invents an uncorroborated allele.
+    """
+    if (
+        phred_threshold is None
+        or alt_count < min_allele_support
+        or covering_count <= alt_count
+    ):
+        return False
+    log10_comb = (
+        lgamma(covering_count + 1)
+        - lgamma(alt_count + 1)
+        - lgamma(covering_count - alt_count + 1)
+    ) / _LN10
+    return (alt_nlog10_err_sum - log10_comb) >= phred_threshold
 
 
 def count_string_mismatches(a: str, b: str) -> int:
@@ -200,10 +396,11 @@ class ProjectedObservation:
     run_b_starts: tuple[int, ...]
     monotonic: bool
     seq_codes: np.ndarray  # uint8, shape (len(obs.sequence),)
-    qual_weights: np.ndarray | None  # int32, shape (len(obs.sequence),), or None -> constant 20
-    extra_bases: tuple[tuple[int, str, int], ...]
-    del_spans: tuple[tuple[int, int], ...]
-    insertions: dict[int, str]
+    llr_weights: np.ndarray  # float64, shape (len(obs.sequence),): log10((1-p)/(p/3))
+    alt_nlog10_errs: np.ndarray  # float64, shape (len(obs.sequence),): -log10(p/3)
+    extra_bases: tuple[tuple[int, str, float, float], ...]  # (b_idx, ch, llr, alt_nlog10)
+    del_spans: tuple[tuple[int, int, float, float], ...]  # (d0, d1, del_llr, del_alt_nlog10)
+    insertions: dict[int, tuple[str, float]]  # b_idx -> (ins_seq, ins_nlog10_err)
     gap_bridges: tuple[tuple[int, int], ...]
     cross_bridges: tuple[tuple[int, int], ...]
     sequence: str
@@ -225,7 +422,7 @@ class ProjectedObservation:
                     found = self.sequence[q0 + (b_idx - b0)]
             if found is not None:
                 return found
-        for d0, d1 in self.del_spans:
+        for d0, d1, _llr, _err in self.del_spans:
             if d0 <= b_idx < d1:
                 return "-"
         return None
@@ -980,27 +1177,6 @@ def build_cluster_backbone(
     )
 
 
-def encode_qualities(qualities: tuple[Any, ...], length: int) -> np.ndarray | None:
-    """Encode per-base Phred qualities as an ``int32`` array clamped to ``>= 1``, or ``None`` if absent."""
-    if not qualities:
-        return None
-    if len(qualities) >= length:
-        try:
-            arr = np.asarray(qualities[:length], dtype=np.int32)
-            np.maximum(arr, 1, out=arr)
-            return arr
-        except (TypeError, ValueError):
-            pass
-    out = np.full(length, 20, dtype=np.int32)
-    limit = min(length, len(qualities))
-    for i in range(limit):
-        q = qualities[i]
-        if q is not None:
-            v = int(q)
-            out[i] = v if v >= 1 else 1
-    return out
-
-
 def _subtract_intervals(
     lo: int, hi: int, blocked: Sequence[tuple[int, int]]
 ) -> list[tuple[int, int]]:
@@ -1027,8 +1203,10 @@ def project_observation(
     backbone: ClusterBackbone,
     *,
     min_intron_gap: int = MIN_INTRON_GAP,
+    calibration: LibraryCalibration | None = None,
+    weight_luts: tuple[np.ndarray, np.ndarray, np.ndarray, float, float, float] | None = None,
 ) -> ProjectedObservation | None:
-    """Project an ``RnaObservation`` onto ``backbone`` in O(#exons), honoring SAM ``N`` vs ``D`` breaks."""
+    """Project an ``RnaObservation`` onto ``backbone`` in O(#exons) with calibrated error weights."""
     obs_runs = position_runs(obs.positions)
     if not obs_runs:
         return None
@@ -1059,15 +1237,45 @@ def project_observation(
         return None
 
     seq = obs.sequence
+    seq_len = len(seq)
     seq_codes = _ASCII_TO_CODE[np.frombuffer(seq.encode("latin1"), dtype=np.uint8)]
-    qual_weights = encode_qualities(obs.qualities, len(seq))
+    p_lut, llr_lut, alt_lut, missing_p, missing_llr, missing_alt = (
+        _calibration_weight_luts(calibration) if weight_luts is None else weight_luts
+    )
+    quals = obs.qualities
+    if not quals:
+        p_err = np.full(seq_len, missing_p, dtype=np.float64)
+        llr_weights = np.full(seq_len, missing_llr, dtype=np.float64)
+        alt_nlog10_errs = np.full(seq_len, missing_alt, dtype=np.float64)
+    else:
+        q_arr: np.ndarray | None = None
+        if len(quals) >= seq_len:
+            try:
+                q_arr = np.asarray(quals[:seq_len], dtype=np.int32)
+            except (TypeError, ValueError):
+                q_arr = None
+        if q_arr is not None:
+            np.clip(q_arr, 0, 93, out=q_arr)
+            p_err = p_lut[q_arr]
+            llr_weights = llr_lut[q_arr]
+            alt_nlog10_errs = alt_lut[q_arr]
+        else:
+            p_err = calibrated_base_error_rates(quals, seq_len, calibration=calibration)
+            llr_weights = np.log10((1.0 - p_err) / (p_err / 3.0))
+            alt_nlog10_errs = -np.log10(p_err)
+
+    cal_indel_floor = (
+        DEFAULT_DELETION_ERROR_RATE
+        if calibration is None
+        else max(DEFAULT_DELETION_ERROR_RATE, _clamp_error_rate(calibration.effective_base_error_rate))
+    )
 
     run_slices: list[tuple[int, int, int, int]] = []
     min_idx = projected[0][2]
     max_idx = projected[0][3] - 1
     monotonic = True
     prev_b1 = -1
-    extra_bases: list[tuple[int, str, int]] = []
+    extra_bases: list[tuple[int, str, float, float]] = []
     has_any_other = bool(np.any(seq_codes == CODE_OTHER))
 
     for q0, q1, b0, b1, _c, _lo, _hi, _s in projected:
@@ -1083,17 +1291,23 @@ def project_observation(
             other_rel = np.flatnonzero(seq_codes[q0:q1] == CODE_OTHER)
             for rel in other_rel:
                 q_pos = q0 + int(rel)
-                w = 20 if qual_weights is None else int(qual_weights[q_pos])
-                extra_bases.append((b0 + int(rel), seq[q_pos], w))
+                extra_bases.append(
+                    (
+                        b0 + int(rel),
+                        seq[q_pos],
+                        float(llr_weights[q_pos]),
+                        float(alt_nlog10_errs[q_pos]),
+                    )
+                )
 
     covered_sorted = (
         None if monotonic else merge_intervals((b0, b1) for _q0, _q1, b0, b1 in run_slices)
     )
 
-    insertions: dict[int, str] = {}
+    insertions: dict[int, tuple[str, float]] = {}
     gap_bridges: list[tuple[int, int]] = []
     cross_bridges: list[tuple[int, int]] = []
-    del_spans: list[tuple[int, int]] = []
+    del_spans: list[tuple[int, int, float, float]] = []
 
     for prev_r, next_r in zip(projected, projected[1:]):
         _q0_a, q1_a, _b0_a, b1_a, c_a, lo_a, hi_a, s_a = prev_r
@@ -1106,7 +1320,14 @@ def project_observation(
             continue
         cross_bridges.append((idx_a, idx_b))
         if q_b > q_a + 1:
-            insertions[idx_a] = seq[q_a + 1 : q_b]
+            ins_seq = seq[q_a + 1 : q_b]
+            raw_ins_p = (
+                float(p_err[q_a + 1])
+                if q_b == q_a + 2
+                else float(p_err[q_a + 1 : q_b].mean())
+            )
+            ins_p = _clamp_error_rate(max(raw_ins_p, cal_indel_floor * 0.5))
+            insertions[idx_a] = (ins_seq, -log10(ins_p))
         if c_a != c_b or s_a != s_b:
             continue
         genomic_gap = (lo_b - hi_a) if s_a == "+" else (lo_a - hi_b)
@@ -1123,10 +1344,15 @@ def project_observation(
         if genomic_gap > 0:
             gap_bridges.append((idx_a, idx_b))
         if idx_b > idx_a + 1:
+            flank_p = max(float(p_err[q_a]), float(p_err[q_b]), cal_indel_floor)
+            del_p = _clamp_error_rate(flank_p)
+            del_llr = _base_llr(del_p)
+            del_alt_err = _alt_nlog10_err(del_p)
             if covered_sorted is None:
-                del_spans.append((idx_a + 1, idx_b))
+                del_spans.append((idx_a + 1, idx_b, del_llr, del_alt_err))
             else:
-                del_spans.extend(_subtract_intervals(idx_a + 1, idx_b, covered_sorted))
+                for sub_lo, sub_hi in _subtract_intervals(idx_a + 1, idx_b, covered_sorted):
+                    del_spans.append((sub_lo, sub_hi, del_llr, del_alt_err))
 
     return ProjectedObservation(
         fid=fid,
@@ -1136,7 +1362,8 @@ def project_observation(
         run_b_starts=tuple(r[2] for r in run_slices),
         monotonic=monotonic,
         seq_codes=seq_codes,
-        qual_weights=qual_weights,
+        llr_weights=llr_weights,
+        alt_nlog10_errs=alt_nlog10_errs,
         extra_bases=tuple(extra_bases),
         del_spans=tuple(del_spans),
         insertions=insertions,
@@ -1148,17 +1375,19 @@ def project_observation(
 
 @dataclass(slots=True)
 class ColumnarVotes:
-    """Vectorized per-position fragment counts, quality sums, and sparse indels."""
+    """Vectorized per-position fragment counts, calibrated LLR scores, and sparse indels."""
 
     counts: np.ndarray  # int32, shape (L, 5)
-    quals: np.ndarray  # int64, shape (L, 5)
+    llr_scores: np.ndarray  # float64, shape (L, 5)
+    alt_nlog10_errs: np.ndarray  # float64, shape (L, 5)
     covering: np.ndarray  # int32, shape (L,)
     non_del_covering: np.ndarray  # int32, shape (L,)
     bridge_diff: np.ndarray  # int32, shape (L + 1,)
-    ins_frags: dict[int, dict[str, set[int]]]
+    ins_frags: dict[int, dict[str, dict[int, float]]]  # idx -> ins_seq -> {fid: max_nlog10_err}
     gap_frags: dict[tuple[int, int], set[int]]
     extra_frags: dict[int, dict[str, set[int]]]
-    extra_quals: dict[int, Counter[str]]
+    extra_llrs: dict[int, dict[str, float]]
+    extra_alt_errs: dict[int, dict[str, float]]
 
 
 def _expand_runs(
@@ -1181,18 +1410,37 @@ def _expand_runs(
     return q_idx, b_idx
 
 
-def _expand_spans(spans: Sequence[tuple[int, int]]) -> np.ndarray:
-    """Expand half-open ``(d0, d1)`` spans into one flat ``intp`` index array in C."""
+def _expand_del_spans(
+    spans: Sequence[tuple[int, int, float, float]],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Expand deletion spans ``(d0, d1, llr, alt_err)`` into flat index and weight arrays."""
     if len(spans) == 1:
-        d0, d1 = spans[0]
-        return np.arange(d0, d1, dtype=np.intp)
-    arr = np.asarray(spans, dtype=np.intp)
-    d_starts = arr[:, 0]
-    lens = arr[:, 1] - d_starts
+        d0, d1, llr, alt_err = spans[0]
+        n = d1 - d0
+        if n == 1:
+            return (
+                np.array([d0], dtype=np.intp),
+                np.array([llr], dtype=np.float64),
+                np.array([alt_err], dtype=np.float64),
+            )
+        return (
+            np.arange(d0, d1, dtype=np.intp),
+            np.full(n, llr, dtype=np.float64),
+            np.full(n, alt_err, dtype=np.float64),
+        )
+    arr = np.asarray(spans, dtype=np.float64)
+    starts = arr[:, 0].astype(np.intp)
+    lens = arr[:, 1].astype(np.intp) - starts
+    llrs = arr[:, 2]
+    errs = arr[:, 3]
+    if np.all(lens == 1):
+        return starts, llrs, errs
     ends = np.cumsum(lens)
     total = int(ends[-1])
     base = np.arange(total, dtype=np.intp)
-    return base + np.repeat(d_starts - (ends - lens), lens)
+    starts_in_flat = ends - lens
+    idx = base + np.repeat(starts - starts_in_flat, lens)
+    return idx, np.repeat(llrs, lens), np.repeat(errs, lens)
 
 
 def accumulate_cluster_votes(
@@ -1202,16 +1450,17 @@ def accumulate_cluster_votes(
     need_bridges: bool = False,
     need_gaps: bool = False,
 ) -> ColumnarVotes:
-    """Accumulate per-fragment votes and Phred weights into ``(L, 5)`` NumPy arrays.
+    """Accumulate per-fragment votes and calibrated Bayesian LLR weights into ``(L, 5)`` arrays.
 
     Enforces strict per-fragment independence: overlapping paired-end mates or
     alternative placements belonging to the same fragment contribute at most
-    one allele vote and one (maximum) quality weight per backbone position.
-    When two observations of the same fragment disagree at a site, the higher-
-    quality call wins; exact quality ties cast zero votes at that site.
+    one allele vote and one (maximum-confidence) LLR weight per backbone
+    position. When two observations of the same fragment disagree at a site,
+    the higher-confidence call wins; exact ties cast zero votes at that site.
     """
     counts = np.zeros((backbone_len, 5), dtype=np.int32)
-    quals = np.zeros((backbone_len, 5), dtype=np.int64)
+    llr_scores = np.zeros((backbone_len, 5), dtype=np.float64)
+    alt_nlog10_errs = np.zeros((backbone_len, 5), dtype=np.float64)
     covering = np.zeros(backbone_len, dtype=np.int32)
     non_del_covering = np.zeros(backbone_len, dtype=np.int32)
     bridge_diff = (
@@ -1219,17 +1468,19 @@ def accumulate_cluster_votes(
         if need_bridges
         else np.empty(0, dtype=np.int32)
     )
-    ins_frags: dict[int, dict[str, set[int]]] = {}
+    ins_frags: dict[int, dict[str, dict[int, float]]] = {}
     gap_frags: dict[tuple[int, int], set[int]] = {}
     extra_frags: dict[int, dict[str, set[int]]] = {}
-    extra_quals: dict[int, Counter[str]] = {}
+    extra_llrs: dict[int, dict[str, float]] = {}
+    extra_alt_errs: dict[int, dict[str, float]] = {}
 
     frag_obs_count = Counter(m.fid for m in members)
     multi_by_fid: dict[int, list[ProjectedObservation]] = defaultdict(list)
 
     flat_len = backbone_len * 5
     key_chunks: list[np.ndarray] = []
-    qual_chunks: list[np.ndarray] = []
+    llr_chunks: list[np.ndarray] = []
+    err_chunks: list[np.ndarray] = []
     extra_cov_chunks: list[np.ndarray] = []
     buffered_bases = 0
     bridge_inc: list[int] = []
@@ -1240,25 +1491,29 @@ def accumulate_cluster_votes(
         if not key_chunks:
             return
         all_keys = key_chunks[0] if len(key_chunks) == 1 else np.concatenate(key_chunks)
-        all_quals = qual_chunks[0] if len(qual_chunks) == 1 else np.concatenate(qual_chunks)
+        all_llrs = llr_chunks[0] if len(llr_chunks) == 1 else np.concatenate(llr_chunks)
+        all_errs = err_chunks[0] if len(err_chunks) == 1 else np.concatenate(err_chunks)
         u_counts = (
             np.bincount(all_keys, minlength=flat_len).astype(np.int32).reshape(backbone_len, 5)
         )
-        u_quals = (
-            np.bincount(all_keys, weights=all_quals, minlength=flat_len)
-            .astype(np.int64)
-            .reshape(backbone_len, 5)
+        u_llrs = (
+            np.bincount(all_keys, weights=all_llrs, minlength=flat_len).reshape(backbone_len, 5)
+        )
+        u_errs = (
+            np.bincount(all_keys, weights=all_errs, minlength=flat_len).reshape(backbone_len, 5)
         )
         counts[...] += u_counts
-        quals[...] += u_quals
+        llr_scores[...] += u_llrs
+        alt_nlog10_errs[...] += u_errs
         non_del_u = u_counts[:, 1:5].sum(axis=1, dtype=np.int32)
         non_del_covering[...] += non_del_u
         covering[...] += non_del_u + u_counts[:, 0]
         key_chunks.clear()
-        qual_chunks.clear()
+        llr_chunks.clear()
+        err_chunks.clear()
         buffered_bases = 0
 
-    def _record_extra(b_pos: int, ch: str, w: int, fid_val: int) -> None:
+    def _record_extra(b_pos: int, ch: str, llr_w: float, alt_e: float, fid_val: int) -> None:
         emap = extra_frags.get(b_pos)
         if emap is None:
             extra_frags[b_pos] = {ch: {fid_val}}
@@ -1268,25 +1523,30 @@ def accumulate_cluster_votes(
                 emap[ch] = {fid_val}
             else:
                 fset.add(fid_val)
-        eq = extra_quals.get(b_pos)
-        if eq is None:
-            extra_quals[b_pos] = Counter({ch: w})
+        el = extra_llrs.get(b_pos)
+        if el is None:
+            extra_llrs[b_pos] = {ch: llr_w}
         else:
-            eq[ch] += w
+            el[ch] = el.get(ch, 0.0) + llr_w
+        ee = extra_alt_errs.get(b_pos)
+        if ee is None:
+            extra_alt_errs[b_pos] = {ch: alt_e}
+        else:
+            ee[ch] = ee.get(ch, 0.0) + alt_e
 
     for m in members:
         fid = m.fid
         if m.insertions:
-            for idx, ins_seq in m.insertions.items():
+            for idx, (ins_seq, ins_err) in m.insertions.items():
                 imap = ins_frags.get(idx)
                 if imap is None:
-                    ins_frags[idx] = {ins_seq: {fid}}
+                    ins_frags[idx] = {ins_seq: {fid: ins_err}}
                 else:
-                    fset = imap.get(ins_seq)
-                    if fset is None:
-                        imap[ins_seq] = {fid}
-                    else:
-                        fset.add(fid)
+                    fmap = imap.get(ins_seq)
+                    if fmap is None:
+                        imap[ins_seq] = {fid: ins_err}
+                    elif ins_err > fmap.get(fid, -1.0):
+                        fmap[fid] = ins_err
         if need_gaps and m.gap_bridges:
             for pair in m.gap_bridges:
                 gset = gap_frags.get(pair)
@@ -1309,22 +1569,21 @@ def accumulate_cluster_votes(
 
         q_idx, b_idx = _expand_runs(m.run_slices)
         c = m.seq_codes[q_idx]
-        qw = m.qual_weights
         if m.extra_bases:
             valid = c != CODE_OTHER
             extra_cov_chunks.append(b_idx[~valid])
             q_idx, b_idx, c = q_idx[valid], b_idx[valid], c[valid]
-            for b_pos, ch, w in m.extra_bases:
-                _record_extra(b_pos, ch, w, fid)
+            for b_pos, ch, llr_w, alt_e in m.extra_bases:
+                _record_extra(b_pos, ch, llr_w, alt_e, fid)
         key_chunks.append(b_idx * 5 + c)
-        qual_chunks.append(
-            np.full(b_idx.size, 20, dtype=np.int32) if qw is None else qw[q_idx]
-        )
+        llr_chunks.append(m.llr_weights[q_idx])
+        err_chunks.append(m.alt_nlog10_errs[q_idx])
         buffered_bases += b_idx.size
         if m.del_spans:
-            d_idx = _expand_spans(m.del_spans)
+            d_idx, d_llr, d_err = _expand_del_spans(m.del_spans)
             key_chunks.append(d_idx * 5)
-            qual_chunks.append(np.full(d_idx.size, 10, dtype=np.int32))
+            llr_chunks.append(d_llr)
+            err_chunks.append(d_err)
             buffered_bases += d_idx.size
         if buffered_bases >= 65536:
             _flush_chunks()
@@ -1345,103 +1604,115 @@ def accumulate_cluster_votes(
         non_del_covering += ext_counts
 
     # Multi-observation fragments (overlapping mates or alternative placements):
-    # each fragment contributes at most ONE allele vote and ONE max quality weight per site.
+    # each fragment contributes at most ONE allele vote and ONE max confidence weight per site.
     for fid, f_members in multi_by_fid.items():
         f_lo = min(m.lo for m in f_members)
         f_hi = max(m.hi for m in f_members) + 1
         span = f_hi - f_lo
-        frag_qual = np.zeros((span, 5), dtype=np.int32)
-        frag_extra: dict[int, dict[str, int]] = {}
+        frag_llr = np.zeros((span, 5), dtype=np.float64)
+        frag_err = np.zeros((span, 5), dtype=np.float64)
+        frag_extra: dict[int, dict[str, tuple[float, float]]] = {}
         for m in f_members:
             codes = m.seq_codes
-            qw = m.qual_weights
             if m.monotonic:
                 q_idx, b_idx = _expand_runs(m.run_slices)
                 c = codes[q_idx]
                 if m.extra_bases:
                     valid = c != CODE_OTHER
                     q_idx, b_idx, c = q_idx[valid], b_idx[valid], c[valid]
-                    for b_pos, ch, w in m.extra_bases:
+                    for b_pos, ch, llr_w, alt_e in m.extra_bases:
                         ed = frag_extra.setdefault(b_pos, {})
-                        if w > ed.get(ch, 0):
-                            ed[ch] = w
-                q_vals = np.full(b_idx.size, 20, dtype=np.int32) if qw is None else qw[q_idx]
+                        prev = ed.get(ch)
+                        if prev is None or llr_w > prev[0]:
+                            ed[ch] = (llr_w, alt_e)
                 rel = b_idx - f_lo
-                np.maximum.at(frag_qual, (rel, c), q_vals)
+                np.maximum.at(frag_llr, (rel, c), m.llr_weights[q_idx])
+                np.maximum.at(frag_err, (rel, c), m.alt_nlog10_errs[q_idx])
             else:
-                obs_bmap: dict[int, tuple[int, str, int]] = {}
+                obs_bmap: dict[int, tuple[int, str, float, float]] = {}
                 for q0, q1, b0, b1 in m.run_slices:
                     for k in range(q1 - q0):
                         q_pos = q0 + k
                         b_pos = b0 + k
-                        w = 20 if qw is None else int(qw[q_pos])
-                        obs_bmap[b_pos] = (int(codes[q_pos]), m.sequence[q_pos], w)
-                for b_pos, (code, ch, w) in obs_bmap.items():
+                        obs_bmap[b_pos] = (
+                            int(codes[q_pos]),
+                            m.sequence[q_pos],
+                            float(m.llr_weights[q_pos]),
+                            float(m.alt_nlog10_errs[q_pos]),
+                        )
+                for b_pos, (code, ch, llr_w, alt_e) in obs_bmap.items():
                     if code != CODE_OTHER:
                         rel_i = b_pos - f_lo
-                        if w > frag_qual[rel_i, code]:
-                            frag_qual[rel_i, code] = w
+                        if llr_w > frag_llr[rel_i, code]:
+                            frag_llr[rel_i, code] = llr_w
+                        if alt_e > frag_err[rel_i, code]:
+                            frag_err[rel_i, code] = alt_e
                     else:
                         ed = frag_extra.setdefault(b_pos, {})
-                        if w > ed.get(ch, 0):
-                            ed[ch] = w
+                        prev = ed.get(ch)
+                        if prev is None or llr_w > prev[0]:
+                            ed[ch] = (llr_w, alt_e)
             if m.del_spans:
-                d_idx = _expand_spans(m.del_spans)
+                d_idx, d_llr, d_err = _expand_del_spans(m.del_spans)
                 rel_d = d_idx - f_lo
-                frag_qual[rel_d, CODE_DEL] = np.maximum(frag_qual[rel_d, CODE_DEL], 10)
+                frag_llr[rel_d, CODE_DEL] = np.maximum(frag_llr[rel_d, CODE_DEL], d_llr)
+                frag_err[rel_d, CODE_DEL] = np.maximum(frag_err[rel_d, CODE_DEL], d_err)
 
-        # Resolve per-position winner for this fragment: unique max-quality allele wins;
-        # exact quality ties across discordant mates/placements cast zero votes.
-        max_q = frag_qual.max(axis=1)
-        is_max = (frag_qual == max_q[:, None]) & (max_q[:, None] > 0)
+        rounded_llr = np.round(frag_llr, 6)
+        max_llr = rounded_llr.max(axis=1)
+        is_max = (rounded_llr == max_llr[:, None]) & (max_llr[:, None] > 0.0)
         n_winners = is_max.sum(axis=1)
-        unambiguous = n_winners == 1
+        unambiguous = np.asarray(n_winners == 1, dtype=np.bool_)
 
         if frag_extra:
-            # Handle the rare sites where this fragment also observed a non-ACGT char.
             for b_pos, ed in frag_extra.items():
                 rel_i = b_pos - f_lo
                 unambiguous[rel_i] = False
-                best_q = int(max_q[rel_i])
+                best_l = float(max_llr[rel_i])
                 winners_std = (
-                    [k for k in range(5) if int(frag_qual[rel_i, k]) == best_q]
-                    if best_q > 0
+                    [k for k in range(5) if float(rounded_llr[rel_i, k]) == best_l]
+                    if best_l > 0.0
                     else []
                 )
-                ext_max_q = max(ed.values())
-                if ext_max_q > best_q:
-                    ext_winners = [ch for ch, w in ed.items() if w == ext_max_q]
+                ext_max_l = max(round(v[0], 6) for v in ed.values())
+                if ext_max_l > best_l:
+                    ext_winners = [ch for ch, v in ed.items() if round(v[0], 6) == ext_max_l]
                     if len(ext_winners) == 1:
-                        _record_extra(b_pos, ext_winners[0], ext_max_q, fid)
+                        ch_win = ext_winners[0]
+                        _record_extra(b_pos, ch_win, ed[ch_win][0], ed[ch_win][1], fid)
                         covering[b_pos] += 1
                         non_del_covering[b_pos] += 1
-                elif best_q > ext_max_q and len(winners_std) == 1:
+                elif best_l > ext_max_l and len(winners_std) == 1:
                     k_win = winners_std[0]
                     counts[b_pos, k_win] += 1
-                    quals[b_pos, k_win] += best_q
+                    llr_scores[b_pos, k_win] += frag_llr[rel_i, k_win]
+                    alt_nlog10_errs[b_pos, k_win] += frag_err[rel_i, k_win]
                     covering[b_pos] += 1
                     if k_win != CODE_DEL:
                         non_del_covering[b_pos] += 1
 
         win_rows = np.flatnonzero(unambiguous)
         if win_rows.size:
-            win_cols = np.argmax(frag_qual[win_rows], axis=1)
+            win_cols = np.argmax(rounded_llr[win_rows], axis=1)
             abs_rows = win_rows + f_lo
             counts[abs_rows, win_cols] += 1
-            quals[abs_rows, win_cols] += max_q[win_rows]
+            llr_scores[abs_rows, win_cols] += frag_llr[win_rows, win_cols]
+            alt_nlog10_errs[abs_rows, win_cols] += frag_err[win_rows, win_cols]
             covering[abs_rows] += 1
             non_del_covering[abs_rows] += (win_cols != CODE_DEL)
 
     return ColumnarVotes(
         counts=counts,
-        quals=quals,
+        llr_scores=llr_scores,
+        alt_nlog10_errs=alt_nlog10_errs,
         covering=covering,
         non_del_covering=non_del_covering,
         bridge_diff=bridge_diff,
         ins_frags=ins_frags,
         gap_frags=gap_frags,
         extra_frags=extra_frags,
-        extra_quals=extra_quals,
+        extra_llrs=extra_llrs,
+        extra_alt_errs=extra_alt_errs,
     )
 
 
@@ -1497,7 +1768,7 @@ def partition_phased_haplotypes(
                 val = m.allele_at(idx)
             else:
                 if idx in m.insertions:
-                    val = m.insertions[idx]
+                    val = m.insertions[idx][0]
                 elif m.hi > idx and m.allele_at(idx) is not None:
                     val = ""
                 else:
@@ -1537,10 +1808,12 @@ def partition_phased_haplotypes(
     if not haplotypes:
         return [list(projected)]
 
+    hap_items = [(_haplotype_sig_sort_key(h), h) for h in haplotypes]
     buckets: dict[tuple[str | None, ...], list[ProjectedObservation]] = {h: [] for h in haplotypes}
     for m, sig in zip(projected, read_sigs):
+        has_any_called = any(v is not None for v in sig)
         scored = []
-        for h in haplotypes:
+        for h_key, h in hap_items:
             mismatches = 0
             matches = 0
             for a, b in zip(sig, h):
@@ -1550,12 +1823,16 @@ def partition_phased_haplotypes(
                     matches += 1
                 else:
                     mismatches += 1
-            scored.append((mismatches, -matches, _haplotype_sig_sort_key(h), h))
+            scored.append((mismatches, -matches, h_key, h))
         scored.sort()
         best_mm, best_neg_m, _, _ = scored[0]
         if best_mm > 0 and (-best_neg_m) <= best_mm:
             # Do not let a discordant read with no net matching phased sites
             # contaminate an incompatible haplotype.
+            continue
+        if has_any_called and (-best_neg_m) == 0:
+            # Read carries calls only at sites outside every haplotype's defined
+            # sites; never fuse it into an unrelated partial haplotype.
             continue
         for mm, neg_m, _, h in scored:
             if mm == best_mm and neg_m == best_neg_m:
@@ -1594,27 +1871,27 @@ def polish_haplotype_cluster(
         return []
 
     counts = votes.counts
-    quals = votes.quals
+    rounded_llrs = np.where(counts > 0, np.round(votes.llr_scores, 6), -1.0)
     best_k = np.zeros(backbone.length, dtype=np.uint8)
+    best_s = rounded_llrs[:, 0].copy()
     best_c = counts[:, 0].copy()
-    best_q = quals[:, 0].copy()
     for k in (1, 2, 3, 4):
+        sk = rounded_llrs[:, k]
         ck = counts[:, k]
-        qk = quals[:, k]
-        better = (ck > best_c) | ((ck == best_c) & (qk >= best_q))
+        better = (sk > best_s) | ((sk == best_s) & (ck >= best_c))
         best_k = np.where(better, k, best_k)
+        best_s = np.where(better, sk, best_s)
         best_c = np.where(better, ck, best_c)
-        best_q = np.where(better, qk, best_q)
 
     extra_override: dict[int, tuple[str, int]] = {}
     for idx, amap in votes.extra_frags.items():
         cur_allele = CODE_TO_ALLELE[int(best_k[idx])]
-        cur_key = (int(best_c[idx]), int(best_q[idx]), cur_allele != "-", cur_allele)
+        cur_key = (float(best_s[idx]), int(best_c[idx]), cur_allele != "-", cur_allele)
         best_extra: tuple[str, int] | None = None
         for ch, fset in amap.items():
             cand_c = len(fset)
-            cand_q = votes.extra_quals[idx][ch]
-            cand_key = (cand_c, cand_q, ch != "-", ch)
+            cand_s = round(votes.extra_llrs[idx][ch], 6)
+            cand_key = (cand_s, cand_c, ch != "-", ch)
             if cand_key > cur_key:
                 cur_key = cand_key
                 best_extra = (ch, cand_c)
@@ -1642,11 +1919,14 @@ def polish_haplotype_cluster(
         for idx, icounts in votes.ins_frags.items():
             if best_k[idx] == CODE_DEL and idx not in extra_override:
                 continue
-            best_ins = max(icounts.keys(), key=lambda s: (len(icounts[s]), -len(s), s))
+            best_ins = max(
+                icounts.keys(),
+                key=lambda s: (len(icounts[s]), round(sum(icounts[s].values()), 6), -len(s), s),
+            )
             ins_sup = len(icounts[best_ins])
             if ins_sup < min_ins_req:
                 continue
-            all_ins_fids = set().union(*icounts.values())
+            all_ins_fids = set().union(*(fmap.keys() for fmap in icounts.values()))
             max_possible_no_ins = int(votes.non_del_covering[idx]) - len(all_ins_fids)
             if ins_sup > max_possible_no_ins:
                 winning_insertions[idx] = (best_ins, ins_sup)
@@ -1915,13 +2195,16 @@ def assemble_consensus_rna_paths(
     min_allele_fraction: float = 0.20,
     min_intron_gap: int = MIN_INTRON_GAP,
     reference_paths: Sequence[tuple[str, Sequence[Position | None]]] = (),
-    max_error_rate: float = 0.05,
+    max_error_rate: float | None = 0.05,
+    calibration_by_read_group: Mapping[str, LibraryCalibration] | None = None,
+    default_calibration: LibraryCalibration | None = None,
+    rare_allele_phred_threshold: float | None = DEFAULT_RARE_ALLELE_PHRED_THRESHOLD,
 ) -> tuple[list[tuple[str, PathPositions]], set[str]]:
-    """Assemble maximal splice-compatible RNA paths with columnar consensus and phasing.
+    """Assemble maximal splice-compatible RNA paths with calibrated quality-aware consensus.
 
     Handles short reads, 5′/3′-truncated long reads, full-length long reads, and
     hybrid pools uniformly through one splice-compatible tiling DAG and columnar
-    voting engine.
+    Bayesian voting engine.
 
     Parameters
     ----------
@@ -1938,17 +2221,31 @@ def assemble_consensus_rna_paths(
         phased haplotype site (default 2).
     min_allele_fraction : float, optional
         Minimum fraction of fragments covering a position required for an
-        allele to be treated as segregating rather than sequencing error
-        (default 0.20).
+        allele to be treated as segregating via the fraction gate (default 0.20).
     min_intron_gap : int, optional
         Minimum genomic gap treated as a splice junction when explicit SAM
         ``N``/``D`` break labels are absent (default 20 bp).
     reference_paths : sequence of (sequence, positions), optional
         Known reference transcript paths used to suppress uncorroborated
-        single-read error hypotheses.
-    max_error_rate : float, optional
+        single-read error hypotheses when ``max_error_rate > 0``.
+    max_error_rate : float or None, optional
         Edit-rate tolerance used when filtering uncorroborated error hypotheses
-        against reference or polished competitors (default 0.05).
+        against competitors (default 0.05). Setting ``0.0`` preserves exact
+        observed sequence differences verbatim without error collapsing; setting
+        ``None`` derives a calibrated tolerance from ``default_calibration``.
+    calibration_by_read_group : mapping of str to LibraryCalibration, optional
+        Per-read-group empirical calibrations (for example, distinct short-read
+        and long-read groups in a hybrid library).
+    default_calibration : LibraryCalibration, optional
+        Fallback library calibration when a read group has no dedicated entry.
+    rare_allele_phred_threshold : float or None, optional
+        Minimum calibrated single-channel binomial evidence (-log10 worst-case
+        error tail upper bound, default ``3.5`` => ``P_err <= 3.2e-4`` even
+        under 100% single-channel systematic error) allowing a low-frequency
+        allele with ``>= min_allele_support`` independent high-quality
+        fragments to remain segregating even below ``min_allele_fraction``.
+        Set ``None`` to disable rare-allele rescue beyond
+        ``min_allele_fraction``.
 
     Returns
     -------
@@ -1964,12 +2261,23 @@ def assemble_consensus_rna_paths(
         raise ValueError("min_allele_support must be a positive integer")
     if not 0.0 < min_allele_fraction <= 0.5:
         raise ValueError("min_allele_fraction must be in (0, 0.5]")
-    if (
-        isinstance(max_error_rate, bool)
-        or not isinstance(max_error_rate, (int, float))
-        or not 0.0 <= float(max_error_rate) < 0.5
+    if max_error_rate is None:
+        effective_max_error_rate = calibrated_max_error_rate(default_calibration)
+    else:
+        if (
+            isinstance(max_error_rate, bool)
+            or not isinstance(max_error_rate, (int, float))
+            or not 0.0 <= float(max_error_rate) < 0.5
+        ):
+            raise ValueError("max_error_rate must be None or in [0.0, 0.5)")
+        effective_max_error_rate = float(max_error_rate)
+    if rare_allele_phred_threshold is not None and (
+        isinstance(rare_allele_phred_threshold, bool)
+        or not isinstance(rare_allele_phred_threshold, (int, float))
+        or float(rare_allele_phred_threshold) <= 0.0
     ):
-        raise ValueError("max_error_rate must be in [0.0, 0.5)")
+        raise ValueError("rare_allele_phred_threshold must be None or positive")
+    exact_preservation = effective_max_error_rate == 0.0
 
     notes: set[str] = set()
     tiled_groups = tile_splice_components(
@@ -1979,6 +2287,20 @@ def assemble_consensus_rna_paths(
         max_tiled_groups=max(max_paths * 4, 256),
         notes=notes,
     )
+
+    lut_cache: dict[
+        LibraryCalibration | None,
+        tuple[np.ndarray, np.ndarray, np.ndarray, float, float, float],
+    ] = {None: _calibration_weight_luts(None)}
+
+    def _luts_for(
+        cal: LibraryCalibration | None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float, float, float]:
+        cached = lut_cache.get(cal)
+        if cached is None:
+            cached = _calibration_weight_luts(cal)
+            lut_cache[cal] = cached
+        return cached
 
     polished_by_key: dict[tuple[str, PathPositions], PolishedIsoformPath] = {}
     for group in tiled_groups:
@@ -2014,7 +2336,17 @@ def assemble_consensus_rna_paths(
         projected: list[ProjectedObservation] = []
         for obs in cluster_obs:
             fid = frag_to_id[obs.identity[:2]]
-            proj = project_observation(obs, fid, backbone, min_intron_gap=min_intron_gap)
+            obs_cal = resolve_observation_calibration(
+                obs, calibration_by_read_group, default_calibration
+            )
+            proj = project_observation(
+                obs,
+                fid,
+                backbone,
+                min_intron_gap=min_intron_gap,
+                calibration=obs_cal,
+                weight_luts=_luts_for(obs_cal),
+            )
             if proj is not None:
                 projected.append(proj)
 
@@ -2026,11 +2358,11 @@ def assemble_consensus_rna_paths(
         )
         segregating_sites: list[tuple[str, int, set[str]]] = []
 
-        min_cov = 2 * min_allele_support
+        seg_min_support = 1 if exact_preservation else min_allele_support
+        min_cov = 2 if exact_preservation else (2 * min_allele_support)
         eligible = votes.covering >= min_cov
         if np.any(eligible):
-            thresh = votes.covering[:, None] * min_allele_fraction - 1e-12
-            sup_mask = (votes.counts >= min_allele_support) & (votes.counts >= thresh)
+            sup_mask = votes.counts >= seg_min_support
             cand_indices = set(
                 np.flatnonzero(eligible & (sup_mask.sum(axis=1) >= 2)).tolist()
             )
@@ -2042,34 +2374,70 @@ def assemble_consensus_rna_paths(
                 cov = int(votes.covering[idx])
                 supported: set[str] = set()
                 row_counts = votes.counts[idx]
+                row_errs = votes.alt_nlog10_errs[idx]
                 for code in range(5):
                     c_val = int(row_counts[code])
-                    if c_val >= min_allele_support and c_val / cov >= min_allele_fraction:
+                    if c_val < seg_min_support:
+                        continue
+                    if (
+                        exact_preservation
+                        or c_val / cov >= min_allele_fraction
+                        or is_calibrated_rare_allele(
+                            c_val,
+                            cov,
+                            float(row_errs[code]),
+                            min_allele_support=min_allele_support,
+                            phred_threshold=rare_allele_phred_threshold,
+                        )
+                    ):
                         supported.add(CODE_TO_ALLELE[code])
                 if idx in votes.extra_frags:
                     for ch, fset in votes.extra_frags[idx].items():
                         c_val = len(fset)
-                        if c_val >= min_allele_support and c_val / cov >= min_allele_fraction:
+                        if c_val < seg_min_support:
+                            continue
+                        if (
+                            exact_preservation
+                            or c_val / cov >= min_allele_fraction
+                            or is_calibrated_rare_allele(
+                                c_val,
+                                cov,
+                                float(votes.extra_alt_errs[idx][ch]),
+                                min_allele_support=min_allele_support,
+                                phred_threshold=rare_allele_phred_threshold,
+                            )
+                        ):
                             supported.add(ch)
                 if len(supported) >= 2:
                     segregating_sites.append(("base", idx, supported))
 
         if votes.ins_frags:
             for idx, imap in sorted(votes.ins_frags.items()):
-                inserted = set().union(*imap.values())
+                inserted = set().union(*(fmap.keys() for fmap in imap.values()))
                 cov_non_del = int(votes.non_del_covering[idx])
                 cov = cov_non_del if cov_non_del >= len(inserted) else len(inserted)
                 if cov < min_cov:
                     continue
                 no_ins_count = cov - len(inserted)
-                supported = {
-                    s
-                    for s, fset in imap.items()
-                    if len(fset) >= min_allele_support and len(fset) / cov >= min_allele_fraction
-                }
-                if (
-                    no_ins_count >= min_allele_support
-                    and no_ins_count / cov >= min_allele_fraction
+                supported = set()
+                for s, fmap in imap.items():
+                    c_val = len(fmap)
+                    if c_val < seg_min_support:
+                        continue
+                    if (
+                        exact_preservation
+                        or c_val / cov >= min_allele_fraction
+                        or is_calibrated_rare_allele(
+                            c_val,
+                            cov,
+                            sum(fmap.values()),
+                            min_allele_support=min_allele_support,
+                            phred_threshold=rare_allele_phred_threshold,
+                        )
+                    ):
+                        supported.add(s)
+                if no_ins_count >= seg_min_support and (
+                    exact_preservation or no_ins_count / cov >= min_allele_fraction
                 ):
                     supported.add("")
                 if len(supported) >= 2:
@@ -2079,7 +2447,7 @@ def assemble_consensus_rna_paths(
             haplotype_groups: list[list[ProjectedObservation]] = [projected]
         else:
             haplotype_groups = partition_phased_haplotypes(
-                projected, segregating_sites, min_allele_support=min_allele_support
+                projected, segregating_sites, min_allele_support=seg_min_support
             )
 
         for hap_group in haplotype_groups:
@@ -2087,7 +2455,7 @@ def assemble_consensus_rna_paths(
             for polished in polish_haplotype_cluster(
                 hap_group,
                 backbone,
-                min_allele_support=min_allele_support,
+                min_allele_support=seg_min_support,
                 precomputed_votes=group_votes,
             ):
                 key = (polished.sequence, polished.positions)
@@ -2099,7 +2467,7 @@ def assemble_consensus_rna_paths(
                     polished_by_key[key] = polished
 
     kept_paths = list(polished_by_key.keys())
-    if float(max_error_rate) > 0.0 and kept_paths:
+    if effective_max_error_rate > 0.0 and kept_paths:
         competitors_by_cs: dict[
             tuple[str, str], list[tuple[str, PathPositions, CandidateMatchIndex, int | None]]
         ] = defaultdict(list)
@@ -2150,7 +2518,7 @@ def assemble_consensus_rna_paths(
                         c_pos,
                         polished.sequence,
                         polished.positions,
-                        max_error_rate=float(max_error_rate),
+                        max_error_rate=effective_max_error_rate,
                         min_intron_gap=min_intron_gap,
                         candidate_match_index=c_match_idx,
                         query_intron_spans=q_spans,

@@ -14,7 +14,7 @@
 
 from importlib import import_module
 
-__version__ = "2.39.18"
+__version__ = "2.39.19"
 
 # Lazily resolved top-level public API so importing ``isovar`` (or its CLI)
 # stays fast and avoids loading heavy runtime dependencies until needed.
@@ -297,6 +297,9 @@ _LAZY_EXPORTS = {
     "SpliceComponent": (".rna_consensus", "SpliceComponent"),
     "TiledSpliceGroup": (".rna_consensus", "TiledSpliceGroup"),
     "tile_splice_components": (".rna_consensus", "tile_splice_components"),
+    "calibrated_base_error_rates": (".rna_consensus", "calibrated_base_error_rates"),
+    "calibrated_max_error_rate": (".rna_consensus", "calibrated_max_error_rate"),
+    "is_calibrated_rare_allele": (".rna_consensus", "is_calibrated_rare_allele"),
     "assemble_consensus_rna_paths": (".rna_consensus", "assemble_consensus_rna_paths"),
     "consensus_path_match": (".rna_consensus", "consensus_path_match"),
     "consensus_observation_match": (".rna_consensus", "consensus_observation_match"),

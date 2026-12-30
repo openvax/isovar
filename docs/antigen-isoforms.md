@@ -200,18 +200,30 @@ for the complete six-stage vocabulary.
 ## Consensus tiling and long-read quantification
 
 For noisy RNA reads of any length (short reads, 5′-truncated ONT direct-RNA,
-3′-truncated ONT cDNA, or PacBio Iso-Seq / Kinnex), pass `--error-tolerant`
-(`error_tolerant=True` in `reconstruct_antigen_isoforms`) to tile
-splice-compatible overlapping observations into maximal splice chains (never
-bridging uncovered zero-depth gaps and keeping `whole_path_segments` distinct
-from tiled coverage), separate well-supported phased alleles
-(`--min-allele-support`, `--min-allele-fraction`) from single-read sequencing
-errors while keeping unlinked segregating sites unphased, follow explicit SAM
-`CIGAR N` vs `D` evidence, polish strictly over observed coordinates, and
-assign reads up to `--max-error-rate` (default `0.05`) to the lowest-edit
-splice-compatible candidate(s) while preserving ties across competing paralogs
-and shared exons. Exact and error-tolerant compatible fragment counts remain
+3′-truncated ONT cDNA, PacBio Iso-Seq / Kinnex, or hybrid short+long pools),
+pass `--error-tolerant` (`error_tolerant=True` in
+`reconstruct_antigen_isoforms`) to tile splice-compatible overlapping
+observations into maximal splice chains (never bridging uncovered zero-depth
+gaps and keeping `whole_path_segments` distinct from tiled coverage). Consensus
+separates three evidence layers: independent fragment counts (`--min-allele-support`),
+per-read-group empirical calibration (`LibraryCalibration.aligned_base_error_rate`,
+without double-counting Phred scores when inferred from base qualities), and
+per-base Phred log-likelihood weights with explicit handling of missing
+qualities and indels. Credible low-frequency alleles supported by
+`>= --min-allele-support` high-quality independent fragments remain preserved
+even below `--min-allele-fraction`, setting `--max-error-rate 0.0` retains
+exact sequence differences without collapsing, and `--max-error-rate auto`
+(`max_error_rate=None`) scales edit tolerance per read group from empirical
+calibration. Explicit SAM `CIGAR N` vs `D` breaks are honored, unlinked
+segregating sites remain unphased, and competing-paralog / shared-exon ties
+stay preserved. Exact and error-tolerant compatible fragment counts remain
 reported separately.
+
+While discovery and support attribution handle hybrid short+long libraries
+uniformly, abundance quantification remains intentionally separate between
+short-read Salmon (`quantify_antigen_isoforms`) and long-read EM
+(`quantify_long_read_isoforms`) because those technologies have distinct
+sampling processes, fragment-length distributions, and library denominators.
 
 ```sh
 isovar isoforms reconstruct \
