@@ -47,6 +47,7 @@ from .rna_path_geometry import (
     PathPositions,
     Position,
     merge_intervals,
+    next_position,
     position_runs,
     prune_contained_paths,
 )
@@ -442,6 +443,7 @@ class ProjectedObservation:
     sequence: str
     left_clip: str = ""
     right_clip: str = ""
+    break_kinds: tuple[tuple[int, int, str], ...] = ()
 
     def allele_at(self, b_idx: int) -> str | None:
         """Return observed allele (base or ``"-"``) at backbone offset ``b_idx``, else ``None``."""
@@ -479,6 +481,24 @@ class ProjectedObservation:
 
 
 @dataclass(frozen=True, slots=True)
+class ConsensusPathMatch:
+    """Scored alignment of an RNA path or observation against a candidate isoform path.
+
+    Separates overall bounding span (``cand_lo``, ``cand_hi``) and edit
+    compatibility from ``covered_blocks`` (the candidate half-open intervals
+    where the query actually observed aligned bases, excluding deleted
+    candidate positions; #1127).
+    """
+
+    cand_lo: int
+    cand_hi: int
+    edits: int
+    aligned_bases: int
+    contained: bool
+    covered_blocks: tuple[tuple[int, int], ...]
+
+
+@dataclass(frozen=True, slots=True)
 class CandidateMatchIndex:
     """Reusable O(#exons) run index for edit-tolerant candidate matching."""
 
@@ -488,13 +508,14 @@ class CandidateMatchIndex:
     introns: frozenset[tuple[Any, ...]]
     has_duplicates: bool
     pos_map: dict[Position, int] | None = None
+    explicit_break_introns: frozenset[tuple[Any, ...]] = frozenset()
 
     @classmethod
     def from_positions(
         cls,
         positions: Sequence[Position | None],
         *,
-        breaks: Sequence[BreakEntry] = (),
+        breaks: Sequence[BreakEntry] | None = None,
         min_intron_gap: int = MIN_INTRON_GAP,
         intron_spans: Sequence[IntronSpan] | None = None,
         introns: set[tuple[Any, ...]] | frozenset[tuple[Any, ...]] | None = None,
@@ -502,6 +523,7 @@ class CandidateMatchIndex:
     ) -> CandidateMatchIndex:
         """Build a reusable run-based match index from ``positions``."""
         path_pos = ensure_path_positions(positions)
+        resolved_breaks = path_pos.breaks if breaks is None else tuple(breaks)
         runs = tuple(position_runs(path_pos))
         grouped: dict[tuple[str, str], list[PositionRun]] = defaultdict(list)
         for run in runs:
@@ -528,12 +550,18 @@ class CandidateMatchIndex:
                 max_highs.append(cur_max)
             runs_by_cs[cs] = (tuple(lows), tuple(max_highs), tuple(cs_runs))
         spans = (
-            observation_intron_spans(path_pos, breaks=breaks, min_intron_gap=min_intron_gap)
+            observation_intron_spans(
+                path_pos, breaks=resolved_breaks, min_intron_gap=min_intron_gap
+            )
             if intron_spans is None
             else tuple(intron_spans)
         )
         intron_set = (
             frozenset(j for _qa, _qb, j in spans) if introns is None else frozenset(introns)
+        )
+        explicit_n_pairs = {(i, j) for i, j, kind in resolved_breaks if kind == "N"}
+        explicit_break_introns = frozenset(
+            j for qa, qb, j in spans if (qa, qb) in explicit_n_pairs
         )
         resolved_pos_map = pos_map
         if has_duplicates and resolved_pos_map is None:
@@ -545,6 +573,7 @@ class CandidateMatchIndex:
             introns=intron_set,
             has_duplicates=has_duplicates,
             pos_map=resolved_pos_map,
+            explicit_break_introns=explicit_break_introns,
         )
 
 
@@ -595,13 +624,14 @@ class PolishedIsoformPath:
 def observation_intron_spans(
     positions: Sequence[Position | None],
     *,
-    breaks: Sequence[BreakEntry] = (),
+    breaks: Sequence[BreakEntry] | None = None,
     min_intron_gap: int = MIN_INTRON_GAP,
 ) -> tuple[IntronSpan, ...]:
     """Return ordered ``(prev_q_last, next_q_first, junction)`` intron/structural spans.
 
     Follows explicit SAM ``CIGAR N`` vs ``D`` evidence from ``breaks`` when
-    present:
+    present (inheriting ``positions.breaks`` when ``breaks is None`` and
+    ``positions`` is a :class:`PathPositions`):
 
     - ``kind == "N"`` is always an intron splice junction.
     - ``kind == "D"`` up to ``MAX_INTRA_EXON_DELETION`` (500 bp) is an
@@ -613,7 +643,12 @@ def observation_intron_spans(
       as splice junctions.
     """
     runs = position_runs(positions)
-    break_kinds = {(i, j): kind for i, j, kind in breaks} if breaks else None
+    resolved_breaks = (
+        positions.breaks
+        if breaks is None and isinstance(positions, PathPositions)
+        else (breaks or ())
+    )
+    break_kinds = {(i, j): kind for i, j, kind in resolved_breaks} if resolved_breaks else None
     spans: list[IntronSpan] = []
     for prev_run, next_run in zip(runs, runs[1:]):
         _q0_a, q1_a, contig_a, low_a, high_a, strand_a = prev_run
@@ -671,7 +706,7 @@ def observation_intron_spans(
 def observation_splice_chain(
     positions: Sequence[Position | None],
     *,
-    breaks: Sequence[BreakEntry] = (),
+    breaks: Sequence[BreakEntry] | None = None,
     min_intron_gap: int = MIN_INTRON_GAP,
 ) -> tuple[tuple[Any, ...], ...]:
     """Return the ordered intron / structural junction chain of ``positions``."""
@@ -1528,6 +1563,7 @@ def project_observation(
     gap_bridges: list[tuple[int, int]] = []
     cross_bridges: list[tuple[int, int]] = []
     del_spans: list[tuple[int, int, float, float]] = []
+    obs_break_kinds: list[tuple[int, int, str]] = []
 
     for prev_r, next_r in zip(projected, projected[1:]):
         _q0_a, q1_a, _b0_a, b1_a, c_a, lo_a, hi_a, s_a = prev_r
@@ -1539,6 +1575,9 @@ def project_observation(
         if idx_b <= idx_a:
             continue
         cross_bridges.append((idx_a, idx_b))
+        kind = None if break_kinds is None else break_kinds.get((q_a, q_b))
+        if kind is not None:
+            obs_break_kinds.append((idx_a, idx_b, kind))
         if q_b > q_a + 1:
             ins_seq = seq[q_a + 1 : q_b]
             raw_ins_p = (
@@ -1553,7 +1592,6 @@ def project_observation(
         genomic_gap = (lo_b - hi_a) if s_a == "+" else (lo_a - hi_b)
         if genomic_gap < 0:
             continue
-        kind = None if break_kinds is None else break_kinds.get((q_a, q_b))
         if kind == "N":
             continue
         if kind == "D":
@@ -1607,6 +1645,7 @@ def project_observation(
         sequence=seq,
         left_clip=left_clip,
         right_clip=right_clip,
+        break_kinds=tuple(obs_break_kinds),
     )
 
 
@@ -1619,6 +1658,7 @@ class ColumnarVotes:
     alt_nlog10_errs: np.ndarray  # float64, shape (L, 5)
     covering: np.ndarray  # int32, shape (L,)
     non_del_covering: np.ndarray  # int32, shape (L,)
+    span_right_covering: np.ndarray  # int32, shape (L,): distinct frags spanning (idx, idx+1)
     bridge_diff: np.ndarray  # int32, shape (L + 1,)
     ins_frags: dict[int, dict[str, dict[int, float]]]  # idx -> ins_seq -> {fid: max_nlog10_err}
     gap_frags: dict[tuple[int, int], set[int]]
@@ -1722,6 +1762,7 @@ def accumulate_cluster_votes(
     buffered_bases = 0
     bridge_inc: list[int] = []
     bridge_dec: list[int] = []
+    single_end_his: list[int] = []
 
     def _flush_chunks() -> None:
         nonlocal buffered_bases
@@ -1804,6 +1845,7 @@ def accumulate_cluster_votes(
             multi_by_fid[fid].append(m)
             continue
 
+        single_end_his.append(m.hi)
         q_idx, b_idx = _expand_runs(m.run_slices)
         c = m.seq_codes[q_idx]
         if m.extra_bases:
@@ -1840,6 +1882,15 @@ def accumulate_cluster_votes(
         covering += ext_counts
         non_del_covering += ext_counts
 
+    # For single-observation monotonic fragments, every non-deleted base except
+    # the rightmost placed base m.hi physically spans across (idx, idx+1) (#1126).
+    span_right_covering = non_del_covering.copy()
+    if single_end_his:
+        end_counts = np.bincount(
+            np.asarray(single_end_his, dtype=np.intp), minlength=backbone_len
+        ).astype(np.int32)
+        span_right_covering -= end_counts
+
     # Multi-observation fragments (overlapping mates or alternative placements):
     # each fragment contributes at most ONE allele vote and ONE max confidence weight per site.
     for fid, f_members in multi_by_fid.items():
@@ -1848,11 +1899,15 @@ def accumulate_cluster_votes(
         span = f_hi - f_lo
         frag_llr = np.zeros((span, 5), dtype=np.float64)
         frag_err = np.zeros((span, 5), dtype=np.float64)
+        frag_span_right = np.zeros(span, dtype=np.bool_)
         frag_extra: dict[int, dict[str, tuple[float, float]]] = {}
         for m in f_members:
             codes = m.seq_codes
             if m.monotonic:
                 q_idx, b_idx = _expand_runs(m.run_slices)
+                span_mask = b_idx < m.hi
+                if np.any(span_mask):
+                    frag_span_right[b_idx[span_mask] - f_lo] = True
                 c = codes[q_idx]
                 if m.extra_bases:
                     valid = c != CODE_OTHER
@@ -1878,6 +1933,8 @@ def accumulate_cluster_votes(
                             float(m.alt_nlog10_errs[q_pos]),
                         )
                 for b_pos, (code, ch, llr_w, alt_e) in obs_bmap.items():
+                    if b_pos < m.hi:
+                        frag_span_right[b_pos - f_lo] = True
                     if code != CODE_OTHER:
                         rel_i = b_pos - f_lo
                         if llr_w > frag_llr[rel_i, code]:
@@ -1938,12 +1995,23 @@ def accumulate_cluster_votes(
             covering[abs_rows] += 1
             non_del_covering[abs_rows] += (win_cols != CODE_DEL)
 
+        # Count this fragment once at each position where an observation spanned
+        # across (idx, idx+1) and deletion did not win or tie for top confidence.
+        del_blocks = (rounded_llr[:, CODE_DEL] > 0.0) & (rounded_llr[:, CODE_DEL] == max_llr)
+        if frag_extra:
+            for b_pos, ed in frag_extra.items():
+                rel_i = b_pos - f_lo
+                if del_blocks[rel_i] and max(round(v[0], 6) for v in ed.values()) > float(max_llr[rel_i]):
+                    del_blocks[rel_i] = False
+        span_right_covering[f_lo:f_hi] += (frag_span_right & ~del_blocks)
+
     return ColumnarVotes(
         counts=counts,
         llr_scores=llr_scores,
         alt_nlog10_errs=alt_nlog10_errs,
         covering=covering,
         non_del_covering=non_del_covering,
+        span_right_covering=span_right_covering,
         bridge_diff=bridge_diff,
         ins_frags=ins_frags,
         gap_frags=gap_frags,
@@ -2168,16 +2236,20 @@ def polish_haplotype_cluster(
             if ins_sup < min_ins_req:
                 continue
             all_ins_fids = set().union(*(fmap.keys() for fmap in icounts.values()))
-            max_possible_no_ins = int(votes.non_del_covering[idx]) - len(all_ins_fids)
-            if ins_sup > max_possible_no_ins:
-                winning_insertions[idx] = (best_ins, ins_sup)
-                continue
-            covering_at_idx = {
-                m.fid for m in members if m.hi > idx and m.has_non_del_base_at(idx)
-            }
-            no_ins_sup = len(covering_at_idx - all_ins_fids)
+            span_cov = int(votes.span_right_covering[idx])
+            no_ins_sup = max(0, span_cov - len(all_ins_fids))
             if ins_sup > no_ins_sup:
                 winning_insertions[idx] = (best_ins, ins_sup)
+
+    break_kind_votes: dict[tuple[Position, Position], dict[str, set[int]]] = defaultdict(
+        lambda: defaultdict(set)
+    )
+    for m in members:
+        if m.break_kinds:
+            for idx_a, idx_b, bkind in m.break_kinds:
+                break_kind_votes[
+                    (backbone.position_at(idx_a), backbone.position_at(idx_b))
+                ][bkind].add(m.fid)
 
     results: list[PolishedIsoformPath] = []
     for seg_lo, seg_hi in seg_ranges:
@@ -2335,10 +2407,41 @@ def polish_haplotype_cluster(
                     pos_list.extend([None] * rc_len)
                     support_list.extend([rc_sup] * rc_len)
 
+            out_breaks: list[BreakEntry] = []
+            for r_a, r_b in zip(out_runs, out_runs[1:]):
+                qa = r_a[1] - 1
+                qb = r_b[0]
+                pos_a = pos_list[qa]
+                pos_b = pos_list[qb]
+                if pos_a is None or pos_b is None or pos_b == next_position(pos_a):
+                    continue
+                kv = break_kind_votes.get((pos_a, pos_b))
+                if kv:
+                    chosen_kind = max(
+                        kv, key=lambda k: (len(kv[k]), k == "N", k == "D", k)
+                    )
+                    out_breaks.append((qa, qb, chosen_kind))
+                elif (
+                    pos_a[0] == pos_b[0]
+                    and pos_a[2] == pos_b[2]
+                    and deletion_support
+                    and any(
+                        d_pos[0] == pos_a[0]
+                        and d_pos[2] == pos_a[2]
+                        and (
+                            (pos_a[1] < d_pos[1] < pos_b[1])
+                            if pos_a[2] == "+"
+                            else (pos_b[1] < d_pos[1] < pos_a[1])
+                        )
+                        for d_pos in deletion_support
+                    )
+                ):
+                    out_breaks.append((qa, qb, "D"))
+
             results.append(
                 PolishedIsoformPath(
                     sequence="".join(seq_chunks),
-                    positions=PathPositions(pos_list, out_runs),
+                    positions=PathPositions(pos_list, out_runs, tuple(out_breaks)),
                     base_support=tuple(support_list),
                     deletion_support=deletion_support,
                     cluster_fragments=cluster_frags,
@@ -2763,7 +2866,12 @@ def assemble_consensus_rna_paths(
             break
         if len(cluster_obs) == 1:
             sole = cluster_obs[0]
-            sole_pos = ensure_path_positions(sole.positions)
+            sole_breaks = tuple(sole.breaks)
+            sole_pos = (
+                sole.positions
+                if isinstance(sole.positions, PathPositions) and sole.positions.breaks == sole_breaks
+                else PathPositions(sole.positions, position_runs(sole.positions), sole_breaks)
+            )
             key = (sole.sequence, sole_pos)
             if key not in polished_by_key:
                 polished_by_key[key] = PolishedIsoformPath(
@@ -2868,8 +2976,8 @@ def assemble_consensus_rna_paths(
         if votes.ins_frags:
             for idx, imap in sorted(votes.ins_frags.items()):
                 inserted = set().union(*(fmap.keys() for fmap in imap.values()))
-                cov_non_del = int(votes.non_del_covering[idx])
-                cov = cov_non_del if cov_non_del >= len(inserted) else len(inserted)
+                cov_spanning = int(votes.span_right_covering[idx])
+                cov = cov_spanning if cov_spanning >= len(inserted) else len(inserted)
                 if cov < min_cov:
                     continue
                 no_ins_count = cov - len(inserted)
@@ -3028,7 +3136,7 @@ def assemble_consensus_rna_paths(
     return maximal, notes
 
 
-def consensus_path_match(
+def match_consensus_path(
     candidate_sequence: str,
     candidate_positions: Sequence[Position | None],
     query_sequence: str,
@@ -3036,21 +3144,23 @@ def consensus_path_match(
     *,
     max_error_rate: float = 0.05,
     min_intron_gap: int = MIN_INTRON_GAP,
-    query_breaks: Sequence[BreakEntry] = (),
+    query_breaks: Sequence[BreakEntry] | None = None,
     candidate_index: dict[Position, int] | None = None,
     candidate_introns: set[tuple[Any, ...]] | None = None,
     candidate_intron_spans: Sequence[IntronSpan] | None = None,
     query_intron_spans: Sequence[IntronSpan] | None = None,
     candidate_match_index: CandidateMatchIndex | None = None,
-) -> tuple[int, int, int, int, bool] | None:
+) -> ConsensusPathMatch | None:
     """Compare an RNA sequence path against a candidate isoform path in O(#exons).
 
     Requires splice-junction compatibility over their jointly covered span
-    (honoring explicit SAM ``N`` vs ``D`` evidence via ``query_breaks`` when
-    supplied) and rejects structural divergence at exon boundaries.
+    (honoring explicit SAM ``N`` vs ``D`` evidence via ``query_breaks`` and
+    candidate :attr:`PathPositions.breaks` when present) and rejects structural
+    divergence at exon boundaries.
 
-    Returns ``(cand_lo, cand_hi, edits, aligned_bases, contained)`` if the
-    query matches within ``max_error_rate``, else ``None``.
+    Returns a :class:`ConsensusPathMatch` carrying both the bounding interval
+    and the actually observed ``covered_blocks`` (excluding deleted candidate
+    positions; #1127), or ``None`` if the query exceeds ``max_error_rate``.
     """
     if max_error_rate < 0.0:
         raise ValueError("max_error_rate must be nonnegative")
@@ -3067,9 +3177,14 @@ def consensus_path_match(
         else candidate_match_index
     )
 
+    resolved_q_breaks = (
+        query_positions.breaks
+        if query_breaks is None and isinstance(query_positions, PathPositions)
+        else (query_breaks or ())
+    )
     q_spans = (
         observation_intron_spans(
-            query_positions, breaks=query_breaks, min_intron_gap=min_intron_gap
+            query_positions, breaks=resolved_q_breaks, min_intron_gap=min_intron_gap
         )
         if query_intron_spans is None
         else query_intron_spans
@@ -3122,10 +3237,13 @@ def consensus_path_match(
     }
     if obs_sub_introns != cand_sub_introns:
         # Allow an explicit SAM CIGAR D deletion (min_intron_gap <= gap <= MAX_INTRA_EXON_DELETION)
-        # in query_breaks to match an identical genomic gap in a candidate lacking breaks.
-        if not query_breaks or not obs_sub_introns.issubset(cand_sub_introns):
+        # in query_breaks to match an identical genomic gap ONLY when the candidate lacked
+        # an explicit SAM "N" break at that junction (#1118, #1128).
+        if not resolved_q_breaks or not obs_sub_introns.issubset(cand_sub_introns):
             return None
         missing = cand_sub_introns - obs_sub_introns
+        if missing & cand_match.explicit_break_introns:
+            return None
         if any(
             not j or isinstance(j[0], str) and j[0] in _NON_COLLINEAR_TAGS
             or (j[2] - j[1]) > MAX_INTRA_EXON_DELETION
@@ -3133,7 +3251,7 @@ def consensus_path_match(
         ):
             return None
         obs_sub_dels: set[tuple[Any, ...]] = set()
-        for qa, qb, kind in query_breaks:
+        for qa, qb, kind in resolved_q_breaks:
             if kind != "D" or qa < first_obs_q or qb > last_obs_q:
                 continue
             pos_a = query_positions[qa]
@@ -3153,9 +3271,11 @@ def consensus_path_match(
 
     edits = 0
     shared_placed = 0
+    raw_covered: list[tuple[int, int]] = []
     for oq0, oq1, cq0, cq1 in shared_blocks:
         shared_placed += oq1 - oq0
         edits += count_string_mismatches(query_sequence[oq0:oq1], candidate_sequence[cq0:cq1])
+        raw_covered.append((cq0, cq1))
 
     indel_bases = 0
     for (_oq0_a, oq1_a, _cq0_a, cq1_a), (oq0_b, _oq1_b, cq0_b, _cq1_b) in zip(
@@ -3170,6 +3290,7 @@ def consensus_path_match(
                 query_sequence[oq1_a:oq0_b], candidate_sequence[cq1_a:cq0_b]
             )
             shared_placed += obs_between
+            raw_covered.append((cq1_a, cq0_b))
         else:
             indel_bases += abs(obs_between - cand_between) + min(obs_between, cand_between)
 
@@ -3188,7 +3309,89 @@ def consensus_path_match(
     aligned_bases = shared_placed + indel_bases
     if aligned_bases == 0 or total_edits / aligned_bases > max_error_rate + 1e-12:
         return None
-    return cand_lo, cand_hi, total_edits, aligned_bases, contained
+    return ConsensusPathMatch(
+        cand_lo=cand_lo,
+        cand_hi=cand_hi,
+        edits=total_edits,
+        aligned_bases=aligned_bases,
+        contained=contained,
+        covered_blocks=tuple(merge_intervals(raw_covered)),
+    )
+
+
+def match_consensus_observation(
+    candidate_sequence: str,
+    candidate_positions: Sequence[Position | None],
+    observation: RnaObservation,
+    *,
+    max_error_rate: float = 0.05,
+    min_intron_gap: int = MIN_INTRON_GAP,
+    candidate_index: dict[Position, int] | None = None,
+    candidate_introns: set[tuple[Any, ...]] | None = None,
+    candidate_intron_spans: Sequence[IntronSpan] | None = None,
+    query_intron_spans: Sequence[IntronSpan] | None = None,
+    candidate_match_index: CandidateMatchIndex | None = None,
+) -> ConsensusPathMatch | None:
+    """Compare an :class:`RnaObservation` against a candidate path, retaining observed blocks."""
+    return match_consensus_path(
+        candidate_sequence,
+        candidate_positions,
+        observation.sequence,
+        observation.positions,
+        max_error_rate=max_error_rate,
+        min_intron_gap=min_intron_gap,
+        query_breaks=observation.breaks,
+        candidate_index=candidate_index,
+        candidate_introns=candidate_introns,
+        candidate_intron_spans=candidate_intron_spans,
+        query_intron_spans=query_intron_spans,
+        candidate_match_index=candidate_match_index,
+    )
+
+
+def consensus_path_match(
+    candidate_sequence: str,
+    candidate_positions: Sequence[Position | None],
+    query_sequence: str,
+    query_positions: Sequence[Position | None],
+    *,
+    max_error_rate: float = 0.05,
+    min_intron_gap: int = MIN_INTRON_GAP,
+    query_breaks: Sequence[BreakEntry] | None = None,
+    candidate_index: dict[Position, int] | None = None,
+    candidate_introns: set[tuple[Any, ...]] | None = None,
+    candidate_intron_spans: Sequence[IntronSpan] | None = None,
+    query_intron_spans: Sequence[IntronSpan] | None = None,
+    candidate_match_index: CandidateMatchIndex | None = None,
+) -> tuple[int, int, int, int, bool] | None:
+    """Compare an RNA sequence path against a candidate isoform path in O(#exons).
+
+    Returns ``(cand_lo, cand_hi, edits, aligned_bases, contained)`` if the
+    query matches within ``max_error_rate``, else ``None``.
+    """
+    matched = match_consensus_path(
+        candidate_sequence,
+        candidate_positions,
+        query_sequence,
+        query_positions,
+        max_error_rate=max_error_rate,
+        min_intron_gap=min_intron_gap,
+        query_breaks=query_breaks,
+        candidate_index=candidate_index,
+        candidate_introns=candidate_introns,
+        candidate_intron_spans=candidate_intron_spans,
+        query_intron_spans=query_intron_spans,
+        candidate_match_index=candidate_match_index,
+    )
+    if matched is None:
+        return None
+    return (
+        matched.cand_lo,
+        matched.cand_hi,
+        matched.edits,
+        matched.aligned_bases,
+        matched.contained,
+    )
 
 
 def consensus_observation_match(
@@ -3205,17 +3408,24 @@ def consensus_observation_match(
     candidate_match_index: CandidateMatchIndex | None = None,
 ) -> tuple[int, int, int, int, bool] | None:
     """Compare an :class:`RnaObservation` against a candidate isoform path."""
-    return consensus_path_match(
+    matched = match_consensus_observation(
         candidate_sequence,
         candidate_positions,
-        observation.sequence,
-        observation.positions,
+        observation,
         max_error_rate=max_error_rate,
         min_intron_gap=min_intron_gap,
-        query_breaks=observation.breaks,
         candidate_index=candidate_index,
         candidate_introns=candidate_introns,
         candidate_intron_spans=candidate_intron_spans,
         query_intron_spans=query_intron_spans,
         candidate_match_index=candidate_match_index,
+    )
+    if matched is None:
+        return None
+    return (
+        matched.cand_lo,
+        matched.cand_hi,
+        matched.edits,
+        matched.aligned_bases,
+        matched.contained,
     )

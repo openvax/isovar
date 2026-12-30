@@ -14,7 +14,7 @@
 
 from importlib import import_module
 
-__version__ = "2.40.0"
+__version__ = "2.40.1"
 
 # Lazily resolved top-level public API so importing ``isovar`` (or its CLI)
 # stays fast and avoids loading heavy runtime dependencies until needed.
@@ -293,6 +293,7 @@ _LAZY_EXPORTS = {
     "quantify_antigen_isoforms": (".isoform_quantification", "quantify_antigen_isoforms"),
     "quantify_long_read_isoforms": (".isoform_quantification", "quantify_long_read_isoforms"),
     "CandidateMatchIndex": (".rna_consensus", "CandidateMatchIndex"),
+    "ConsensusPathMatch": (".rna_consensus", "ConsensusPathMatch"),
     "PolishedIsoformPath": (".rna_consensus", "PolishedIsoformPath"),
     "SpliceComponent": (".rna_consensus", "SpliceComponent"),
     "TiledSpliceGroup": (".rna_consensus", "TiledSpliceGroup"),
@@ -303,6 +304,8 @@ _LAZY_EXPORTS = {
     "calibrate_alignment_by_read_group": (".adapter_profile_inference", "calibrate_alignment_by_read_group"),
     "is_calibrated_rare_allele": (".rna_consensus", "is_calibrated_rare_allele"),
     "assemble_consensus_rna_paths": (".rna_consensus", "assemble_consensus_rna_paths"),
+    "match_consensus_path": (".rna_consensus", "match_consensus_path"),
+    "match_consensus_observation": (".rna_consensus", "match_consensus_observation"),
     "consensus_path_match": (".rna_consensus", "consensus_path_match"),
     "consensus_observation_match": (".rna_consensus", "consensus_observation_match"),
     "add_isoform_abundances": (".isoform_quantification", "add_isoform_abundances"),

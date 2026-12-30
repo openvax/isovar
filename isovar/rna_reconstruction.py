@@ -17,9 +17,12 @@ from .read_lineage import ReadLineage
 from .read_metadata import record_evidence
 from .rna_consensus import (
     CandidateMatchIndex,
+    ConsensusPathMatch,
     assemble_consensus_rna_paths,
     calibrated_max_error_rate,
-    consensus_observation_match,
+    ensure_path_positions,
+    intervals_contained,
+    match_consensus_observation,
     observation_intron_spans,
     parse_max_error_rate,
     resolve_observation_calibration,
@@ -30,7 +33,6 @@ from .rna_observation import (
     build_segment_observations,
 )
 from .rna_path_geometry import (
-    PathPositions,
     PlacementIndex,
     exact_overlap_agrees,
     merge_intervals,
@@ -235,6 +237,34 @@ def discover_rna_paths(groups, regions, collector, max_discovery_reads, max_path
     return maximal, summary
 
 
+def add_uncovered_intervals(diff, intervals, already_counted):
+    """Increment prefix-difference array ``diff`` over ``intervals`` minus ``already_counted``."""
+    if not already_counted:
+        for lo, hi in intervals:
+            diff[lo] += 1
+            diff[hi] -= 1
+        return
+    e_idx = 0
+    n_exact = len(already_counted)
+    for lo, hi in intervals:
+        cursor = lo
+        while e_idx < n_exact and already_counted[e_idx][1] <= cursor:
+            e_idx += 1
+        j = e_idx
+        while j < n_exact and already_counted[j][0] < hi:
+            e_lo, e_hi = already_counted[j]
+            if e_lo > cursor:
+                diff[cursor] += 1
+                diff[e_lo] -= 1
+            cursor = max(cursor, e_hi)
+            if cursor >= hi:
+                break
+            j += 1
+        if cursor < hi:
+            diff[cursor] += 1
+            diff[hi] -= 1
+
+
 def support_rna_paths(groups, candidates, regions, collector, header, sample_id, source, *, label="isoform",
                       max_path_matches=0, max_error_rate: float | str | None = 0.0,
                       calibration_by_read_group=None, default_calibration=None):
@@ -294,9 +324,9 @@ def support_rna_paths(groups, candidates, regions, collector, header, sample_id,
     ids_key = label + "_ids"
     cov_diff = {c["id"]: [0] * (len(c["sequence"]) + 1) for c in candidates}
     by_id = {c['id']: c for c in candidates}
-    # Reuse each immutable candidate's collinear blocks across the entire
-    # original-input recount. Raw output placements remain unchanged.
-    placements = {c["id"]: PathPositions(c["placements"]) for c in candidates}
+    # Reuse each immutable candidate's collinear blocks and break provenance
+    # across the entire original-input recount. Raw output placements remain unchanged.
+    placements = {c["id"]: ensure_path_positions(c["placements"]) for c in candidates}
     candidate_index = PlacementIndex({i: c['placements'] for i, c in enumerate(candidates)})
     use_tolerant_support = auto_error_rate or err_rate > 0.0
     if use_tolerant_support:
@@ -378,7 +408,7 @@ def support_rna_paths(groups, candidates, regions, collector, header, sample_id,
             if (
                 use_tolerant_support
                 and not compatible
-                and consensus_observation_match is not None
+                and match_consensus_observation is not None
                 and observation_intron_spans is not None
             ):
                 obs_spans = [
@@ -393,15 +423,15 @@ def support_rna_paths(groups, candidates, regions, collector, header, sample_id,
                     for o in observed
                 ]
                 best_edits: int | None = None
-                tolerant_hits: list[tuple[str, int, int, int, bool]] = []
+                tolerant_hits: list[tuple[str, ConsensusPathMatch]] = []
                 for i in relevant:
                     candidate = candidates[i]
                     cid = candidate["id"]
-                    best_for_cand: tuple[int, int, int, bool] | None = None
+                    best_for_cand: ConsensusPathMatch | None = None
                     for o, q_spans, obs_err in zip(observed, obs_spans, obs_err_rates):
                         if obs_err <= 0.0:
                             continue
-                        match = consensus_observation_match(
+                        match = match_consensus_observation(
                             candidate["sequence"],
                             placements[cid],
                             o,
@@ -411,55 +441,51 @@ def support_rna_paths(groups, candidates, regions, collector, header, sample_id,
                         )
                         if match is None:
                             continue
-                        lo, hi, edits, _aligned, contained = match
-                        if best_for_cand is None or (not contained, edits, -(hi - lo)) < (
-                            not best_for_cand[3],
-                            best_for_cand[2],
-                            -(best_for_cand[1] - best_for_cand[0]),
+                        if best_for_cand is None or (
+                            not match.contained,
+                            match.edits,
+                            -(match.cand_hi - match.cand_lo),
+                        ) < (
+                            not best_for_cand.contained,
+                            best_for_cand.edits,
+                            -(best_for_cand.cand_hi - best_for_cand.cand_lo),
                         ):
-                            best_for_cand = (lo, hi, edits, contained)
+                            best_for_cand = match
                     if best_for_cand is not None:
-                        lo, hi, edits, contained = best_for_cand
-                        tolerant_hits.append((cid, lo, hi, edits, contained))
-                        if contained and (best_edits is None or edits < best_edits):
-                            best_edits = edits
+                        tolerant_hits.append((cid, best_for_cand))
+                        if best_for_cand.contained and (
+                            best_edits is None or best_for_cand.edits < best_edits
+                        ):
+                            best_edits = best_for_cand.edits
                 if tolerant_hits:
                     seg_match_mode = "error_tolerant"
                     fragment_used_error_tolerant = True
-                    for cid, lo, hi, edits, contained in tolerant_hits:
-                        if contained and best_edits is not None and edits == best_edits:
+                    for cid, matched in tolerant_hits:
+                        if matched.contained and best_edits is not None and matched.edits == best_edits:
                             compatible.add(cid)
-                        if best_edits is None or edits <= best_edits:
+                        if best_edits is None or matched.edits <= best_edits:
                             supporting.add(cid)
                             supporters[cid].add(identity)
                             prev_exact = exact_intervals_by_cid.get(cid)
-                            diff = cov_diff[cid]
-                            if not prev_exact:
-                                diff[lo] += 1
-                                diff[hi] -= 1
-                            else:
-                                # Only add portions of [lo, hi) not already counted in exact pass.
-                                cursor = lo
-                                for e_lo, e_hi in prev_exact:
-                                    if e_hi <= cursor:
-                                        continue
-                                    if e_lo >= hi:
-                                        break
-                                    if e_lo > cursor:
-                                        diff[cursor] += 1
-                                        diff[min(e_lo, hi)] -= 1
-                                    cursor = max(cursor, e_hi)
-                                if cursor < hi:
-                                    diff[cursor] += 1
-                                    diff[hi] -= 1
+                            add_uncovered_intervals(
+                                cov_diff[cid], matched.covered_blocks, prev_exact
+                            )
+                            seg_covered = (
+                                merge_intervals(list(prev_exact) + list(matched.covered_blocks))
+                                if prev_exact
+                                else list(matched.covered_blocks)
+                            )
                             candidate = by_id[cid]
-                            if lo == 0 and hi == len(candidate["sequence"]):
+                            cand_len = len(candidate["sequence"])
+                            if len(seg_covered) == 1 and seg_covered[0] == (0, cand_len):
                                 whole[cid].add(identity)
                             for coding_idx, coding in enumerate(candidate["coding"]):
                                 if (
                                     coding["status"] == "complete_CDS"
-                                    and lo <= coding["query_start"]
-                                    and hi >= coding["query_end"]
+                                    and intervals_contained(
+                                        [(coding["query_start"], coding["query_end"])],
+                                        seg_covered,
+                                    )
                                 ):
                                     whole_cds[cid, coding_idx].add(identity)
 
