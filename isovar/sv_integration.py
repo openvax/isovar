@@ -196,6 +196,7 @@ def top_sv_effect(
     transcript_id_whitelist=None,
     *,
     literal_fallback=None,
+    germline=None,
     precomputed_effects=None,
     dna_annotation_options=None,
 ):
@@ -215,9 +216,15 @@ def top_sv_effect(
     try:
         if precomputed_effects is not None:
             effects = precomputed_effects.effects_for_variant(variant)
-        elif has_custom_opts and isinstance(variant, (Variant, StructuralVariant)):
-            assert opts is not None
-            effects = VariantCollection([variant]).effects(**opts.to_effect_kwargs())
+        elif (has_custom_opts or germline is not None) and isinstance(
+            variant, (Variant, StructuralVariant)
+        ):
+            effect_kwargs = (
+                opts.to_effect_kwargs(germline=germline)
+                if opts is not None
+                else {"germline": germline}
+            )
+            effects = VariantCollection([variant]).effects(**effect_kwargs)
         else:
             effects = variant.effects()
         if transcript_id_whitelist is not None:
@@ -246,6 +253,7 @@ def top_sv_effect(
             literal_effect = top_varcode_effect(
                 variant=literal_fallback,
                 transcript_id_whitelist=transcript_id_whitelist,
+                germline=germline,
                 precomputed_effects=precomputed_effects,
                 **literal_kwargs,
             )
@@ -1538,6 +1546,7 @@ def run_nomination_junctions(
     source="rna",
     sv_options=None,
     local_evidence=None,
+    germline=None,
     precomputed_effects=None,
     dna_annotation_options=None,
     retain_varcode_effects=False,
@@ -1583,6 +1592,7 @@ def run_nomination_junctions(
             result_variant,
             transcript_id_whitelist=transcript_id_whitelist,
             literal_fallback=literal_fallback,
+            germline=germline,
             precomputed_effects=precomputed_effects,
             dna_annotation_options=dna_annotation_options,
         )

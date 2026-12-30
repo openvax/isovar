@@ -16,7 +16,7 @@ Helper functions for normalizing and working with genomic variants
 
 from dataclasses import dataclass
 
-from varcode import Variant, local_edit
+from varcode import Variant, allele_key as varcode_allele_key, local_edit
 from varcode.genome_sequence import reference_range
 from varcode.string_helpers import trim_shared_flanking_strings
 
@@ -29,6 +29,33 @@ logger = get_logger(__name__)
 
 class NoExonicReferenceBases(ValueError):
     """A variant's affected reference bases or insertion anchor are not exonic."""
+
+
+def variant_allele_key(variant):
+    """Return Varcode's representation-independent canonical allele key, or ``None``.
+
+    Identical biological edits nominated as a literal ``Variant`` (e.g. a
+    1,300 bp insertion from a normal/long-read caller) or a sequence-resolved
+    ``StructuralVariant`` (e.g. ``<INS>`` with ``alt_assembly``) produce equal
+    keys (#1092). Returns ``None`` for non-Varcode test stubs lacking standard
+    variant attributes.
+    """
+    if variant is None:
+        return None
+    try:
+        return varcode_allele_key(variant)
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
+def same_biological_allele(first, second) -> bool:
+    """Return whether ``first`` and ``second`` denote the same genomic edit."""
+    if first == second:
+        return True
+    first_key = variant_allele_key(first)
+    if first_key is None:
+        return False
+    return first_key == variant_allele_key(second)
 
 
 @dataclass(frozen=True)

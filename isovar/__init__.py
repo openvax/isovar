@@ -14,7 +14,7 @@
 
 from importlib import import_module
 
-__version__ = "2.39.11"
+__version__ = "2.39.12"
 
 # Lazily resolved top-level public API so importing ``isovar`` (or its CLI)
 # stays fast and avoids loading heavy runtime dependencies until needed.
@@ -324,6 +324,7 @@ _LAZY_EXPORTS = {
     "reconstruct_variant_rna_paths": (".variant_rna_paths", "reconstruct_variant_rna_paths"),
     "variant_rna_path_input_from_dict": (".variant_rna_paths", "variant_rna_path_input_from_dict"),
     "resolve_assembly_route": (".variant_read_assessment", "resolve_assembly_route"),
+    "variant_allele_key": (".variant_helpers", "variant_allele_key"),
     "SystemStrainSnapshot": (".worker_budget", "SystemStrainSnapshot"),
     "WorkerBudgetDecision": (".worker_budget", "WorkerBudgetDecision"),
     "probe_system_strain": (".worker_budget", "probe_system_strain"),

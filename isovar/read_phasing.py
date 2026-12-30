@@ -84,6 +84,7 @@ from .phasing import (
     validate_phasing_rates,
     variant_order_key,
 )
+from .variant_helpers import same_biological_allele
 
 
 class IsovarReadPhasing(IsovarResultProvider):
@@ -285,6 +286,8 @@ class IsovarReadPhasing(IsovarResultProvider):
         return self._calls[key]
 
     def _in_cis(self, v1, v2):
+        if same_biological_allele(v1, v2):
+            return None
         r1 = self._by_variant.get(v1)
         r2 = self._by_variant.get(v2)
         if r1 is None and r2 is None:

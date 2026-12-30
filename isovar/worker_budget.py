@@ -454,18 +454,36 @@ def compute_worker_budget(
         and snapshot.swap_total_bytes > 0
     ):
         swap_used = max(0, snapshot.swap_used_bytes)
-        swap_ratio = swap_used / snapshot.swap_total_bytes
-        if (swap_used >= 4 * GIB and swap_ratio >= 0.75) or (
-            swap_used >= 8 * GIB and swap_ratio >= 0.50
-        ):
-            if allowed > 1:
-                allowed = 1
-                reasons.append("swap_critical")
-        elif swap_used >= 2 * GIB and swap_ratio >= 0.50:
-            swap_cap = max(1, allowed // 2)
-            if swap_cap < allowed:
-                allowed = swap_cap
-                reasons.append("swap_elevated")
+        if snapshot.platform == "darwin":
+            # macOS grows dynamic swap files in 1 GiB steps (~ceil(used)+1 GiB)
+            # and keeps cold pages in swap even with abundant free RAM and normal
+            # pressure, so ratio-based thresholds false-trigger (#1096).
+            if swap_used >= 12 * GIB or (
+                snapshot.memory_pressure != "normal" and swap_used >= 4 * GIB
+            ):
+                if allowed > 1:
+                    allowed = 1
+                    reasons.append("swap_critical")
+            elif swap_used >= 8 * GIB or (
+                snapshot.memory_pressure != "normal" and swap_used >= 2 * GIB
+            ):
+                swap_cap = max(1, allowed // 2)
+                if swap_cap < allowed:
+                    allowed = swap_cap
+                    reasons.append("swap_elevated")
+        else:
+            swap_ratio = swap_used / snapshot.swap_total_bytes
+            if (swap_used >= 4 * GIB and swap_ratio >= 0.75) or (
+                swap_used >= 8 * GIB and swap_ratio >= 0.50
+            ):
+                if allowed > 1:
+                    allowed = 1
+                    reasons.append("swap_critical")
+            elif swap_used >= 2 * GIB and swap_ratio >= 0.50:
+                swap_cap = max(1, allowed // 2)
+                if swap_cap < allowed:
+                    allowed = swap_cap
+                    reasons.append("swap_elevated")
 
     if (
         snapshot.cpu_count is not None
