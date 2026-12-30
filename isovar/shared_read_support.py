@@ -23,10 +23,9 @@ import numpy as np
 
 from .read_identity import observation_groups, read_sort_key
 from .variant_sequence import (
+    ReadPoolIndex,
     ReadSupportMask,
     VariantSequence,
-    build_read_pool_delta_masks,
-    build_read_pool_identity_summary,
 )
 
 __all__ = ["SharedReadSupportIndex"]
@@ -541,20 +540,14 @@ class SharedReadSupportIndex:
         # segments keep the usual materialized path.
         count = unique_mask.bit_count()
         if not multi_mask and count >= 16 and count * 32 >= len(state["read_pool"]):
-            identity_summary = state.get("identity_summary")
-            if identity_summary is None:
-                identity_summary = build_read_pool_identity_summary(state["read_pool"])
-                state["identity_summary"] = identity_summary
-            delta_masks = state.get("delta_masks")
-            if delta_masks is None:
-                delta_masks = build_read_pool_delta_masks(state["read_pool"])
-                state["delta_masks"] = delta_masks
+            pool_index = state.get("pool_index")
+            if pool_index is None:
+                pool_index = ReadPoolIndex.from_pool(state["read_pool"])
+                state["pool_index"] = pool_index
             support = ReadSupportMask(
                 state["read_pool"],
                 unique_mask,
-                (),
-                identity_summary,
-                delta_masks,
+                pool_index,
             )
             final_tx_ids = seq_tx_ids if preserve_candidate_transcript_ids else None
             if not preserve_candidate_transcript_ids:

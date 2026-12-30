@@ -426,32 +426,54 @@ def trim_poly_at_tail(
     return (best, n) if side == "left" else (0, n - best)
 
 
+@dataclass(frozen=True, slots=True)
+class AdapterSeedChunk:
+    """One reversed pigeonhole seed chunk from an adapter prefix."""
+
+    reversed_sequence: str
+    start: int
+    end: int
+
+
+@dataclass(frozen=True, slots=True)
+class AdapterOverlapBand:
+    """Constant-edit-budget partial-overlap band ``[min_overlap, max_overlap]``."""
+
+    min_overlap: int
+    max_overlap: int
+    edit_budget: int
+    seed_chunks: tuple[AdapterSeedChunk, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedAdapter:
+    """Precomputed exact and pigeonhole-band seed tables for one adapter sequence."""
+
+    sequence: str
+    exact_seed: str
+    reversed_sequence: str
+    full_edit_budget: int
+    full_seeds: tuple[str, ...]
+    overlap_bands: tuple[AdapterOverlapBand, ...]
+
+
 @lru_cache(maxsize=256)
-def _prepared_adapter_entries(
+def prepare_adapter_entries(
     adapters: tuple[str, ...],
     max_error_rate: float,
-) -> tuple[
-    tuple[
-        str,
-        str,
-        str,
-        int,
-        tuple[str, ...],
-        tuple[tuple[int, int, int, tuple[tuple[str, int, int], ...]], ...],
-    ],
-    ...,
-]:
-    """Precompute exact seed & band-bounded pigeonhole tables per adapter catalogue (#1103).
+) -> tuple[PreparedAdapter, ...]:
+    """Precompute exact seed & band-bounded pigeonhole tables per adapter catalogue.
 
     For partial right-edge overlaps ``ov in [MIN_ADAPTER_FUZZY_OVERLAP, len(adapter)]``
     grouped into constant-budget bands ``b = int(ov * max_error_rate)`` over
-    ``[lo_ov, hi_ov]``, any alignment of ``adapter[:ov]`` to a suffix of ``sub``
-    with ``<= b`` edits incurs ``<= b`` edits across ``adapter[:lo_ov]``. By the
-    pigeonhole principle, at least one of ``b + 1`` disjoint chunks
-    ``adapter[a:c]`` must match verbatim inside ``sub_rev[max(0, ov - c - b) : ov - a + b]``
-    (hence within ``sub_rev[max(0, lo_ov - c - b) : hi_ov - a + b]`` for the band).
+    ``[min_overlap, max_overlap]``, any alignment of ``adapter[:ov]`` to a suffix
+    of ``sub`` with ``<= b`` edits incurs ``<= b`` edits across
+    ``adapter[:min_overlap]``. By the pigeonhole principle, at least one of
+    ``b + 1`` disjoint chunks ``adapter[start:end]`` must match verbatim inside
+    ``sub_rev[max(0, ov - end - b) : ov - start + b]`` (hence within
+    ``sub_rev[max(0, min_overlap - end - b) : max_overlap - start + b]`` for the band).
     """
-    entries = []
+    entries: list[PreparedAdapter] = []
     for adapter in adapters:
         alen = len(adapter)
         if alen < MIN_ADAPTER_EXACT_EDGE:
@@ -467,7 +489,7 @@ def _prepared_adapter_entries(
             if (i + 1) * step <= alen
         ) or (adapter,)
 
-        bands = []
+        bands: list[AdapterOverlapBand] = []
         ov = MIN_ADAPTER_FUZZY_OVERLAP
         while ov <= alen:
             b = int(ov * max_error_rate)
@@ -477,20 +499,42 @@ def _prepared_adapter_entries(
             n_chunks = b + 1
             if n_chunks <= ov:
                 base_len, rem = divmod(ov, n_chunks)
-                chunks = []
+                chunks: list[AdapterSeedChunk] = []
                 pos = 0
                 for j in range(n_chunks):
                     clen = base_len + (1 if j < rem else 0)
                     c_end = pos + clen
-                    chunks.append((adapter[pos:c_end][::-1], pos, c_end))
+                    chunks.append(
+                        AdapterSeedChunk(
+                            reversed_sequence=adapter[pos:c_end][::-1],
+                            start=pos,
+                            end=c_end,
+                        )
+                    )
                     pos = c_end
                 band_chunks = tuple(chunks)
             else:
                 band_chunks = ()
-            bands.append((ov, hi_ov, b, band_chunks))
+            bands.append(
+                AdapterOverlapBand(
+                    min_overlap=ov,
+                    max_overlap=hi_ov,
+                    edit_budget=b,
+                    seed_chunks=band_chunks,
+                )
+            )
             ov = hi_ov + 1
 
-        entries.append((adapter, exact_seed, adapter_rev, full_budget, full_seeds, tuple(bands)))
+        entries.append(
+            PreparedAdapter(
+                sequence=adapter,
+                exact_seed=exact_seed,
+                reversed_sequence=adapter_rev,
+                full_edit_budget=full_budget,
+                full_seeds=full_seeds,
+                overlap_bands=tuple(bands),
+            )
+        )
     return tuple(entries)
 
 
@@ -510,7 +554,7 @@ def _trim_adapter_from_clip_right(
     except ImportError:
         edlib = None
 
-    entries = _prepared_adapter_entries(adapters, max_error_rate)
+    entries = prepare_adapter_entries(adapters, max_error_rate)
     if not entries:
         return 0, n
 
@@ -522,8 +566,9 @@ def _trim_adapter_from_clip_right(
         sub = clip[:cut]
         # 1. Exact prefix of an adapter at/before the right edge (>= 8 bp)
         #    covering from match_pos to the right end (or full adapter inside clip).
-        for adapter, exact_seed, _, _, _, _ in entries:
-            pos = sub.find(exact_seed)
+        for entry in entries:
+            adapter = entry.sequence
+            pos = sub.find(entry.exact_seed)
             while pos != -1 and pos < cut:
                 rem = len(sub) - pos
                 cmp_len = rem if rem < len(adapter) else len(adapter)
@@ -537,7 +582,7 @@ def _trim_adapter_from_clip_right(
                     cut = pos
                     sub = clip[:cut]
                     break
-                pos = sub.find(exact_seed, pos + 1)
+                pos = sub.find(entry.exact_seed, pos + 1)
             if cut < MIN_ADAPTER_EXACT_EDGE:
                 return 0, cut
 
@@ -545,9 +590,12 @@ def _trim_adapter_from_clip_right(
         if edlib is not None and cut >= MIN_ADAPTER_FUZZY_OVERLAP:
             sub_rev = sub[::-1]
             sub_rev_find = sub_rev.find
-            for adapter, _, adapter_rev, full_budget, full_seeds, bands in entries:
+            for entry in entries:
+                adapter = entry.sequence
+                adapter_rev = entry.reversed_sequence
+                full_budget = entry.full_edit_budget
                 alen = len(adapter)
-                if len(sub) >= alen and any(s in sub for s in full_seeds):
+                if len(sub) >= alen and any(s in sub for s in entry.full_seeds):
                     dist_res = edlib.align(adapter, sub, mode="HW", task="distance", k=full_budget)
                     if dist_res["editDistance"] >= 0:
                         res = edlib.align(adapter, sub, mode="HW", task="locations", k=full_budget)
@@ -583,17 +631,26 @@ def _trim_adapter_from_clip_right(
                 max_ov = len(sub) if len(sub) < alen else alen
                 best_score: tuple[int, int, int] | None = None
                 best_consumed = 0
-                for lo_ov, hi_ov, budget, band_chunks in bands:
+                for band in entry.overlap_bands:
+                    lo_ov = band.min_overlap
                     if max_ov < lo_ov:
                         break
+                    hi_ov = band.max_overlap
+                    budget = band.edit_budget
+                    band_chunks = band.seed_chunks
                     eff_hi = hi_ov if hi_ov <= max_ov else max_ov
                     if band_chunks:
                         band_hit = False
-                        for c_rev, c_start, c_end in band_chunks:
-                            w_lo = lo_ov - c_end - budget
+                        for chunk in band_chunks:
+                            w_lo = lo_ov - chunk.end - budget
                             if w_lo < 0:
                                 w_lo = 0
-                            if sub_rev_find(c_rev, w_lo, eff_hi - c_start + budget) != -1:
+                            if (
+                                sub_rev_find(
+                                    chunk.reversed_sequence, w_lo, eff_hi - chunk.start + budget
+                                )
+                                != -1
+                            ):
                                 band_hit = True
                                 break
                         if not band_hit:
@@ -609,11 +666,16 @@ def _trim_adapter_from_clip_right(
                     for ov in range(lo_ov, eff_hi + 1):
                         if band_chunks:
                             ov_hit = False
-                            for c_rev, c_start, c_end in band_chunks:
-                                w_lo = ov - c_end - budget
+                            for chunk in band_chunks:
+                                w_lo = ov - chunk.end - budget
                                 if w_lo < 0:
                                     w_lo = 0
-                                if sub_rev_find(c_rev, w_lo, ov - c_start + budget) != -1:
+                                if (
+                                    sub_rev_find(
+                                        chunk.reversed_sequence, w_lo, ov - chunk.start + budget
+                                    )
+                                    != -1
+                                ):
                                     ov_hit = True
                                     break
                             if not ov_hit:

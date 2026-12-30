@@ -388,12 +388,15 @@ def test_adapt_prepared_references_reuses_and_fusion_reference_stop_codon_check(
     reused = adapt_prepared_references((ref,), same_resolver)
     assert len(reused) == 1 and reused[0] is ref
 
-    # Different contig alias ("1" -> "chr1") -> cached across repeated calls
+    # Different contig alias ("1" -> "chr1") -> adapted via FusionReference.with_contig
+    # without copying immutable exon/sequence data or holding a global side-table cache.
     chr_resolver = ContigResolver(("chr1", "chr2"), reference_name="GRCh38")
     first_adapted = adapt_prepared_references((ref,), chr_resolver)
     second_adapted = adapt_prepared_references((ref,), chr_resolver)
     assert first_adapted[0].contig == "chr1"
-    assert second_adapted[0] is first_adapted[0]
+    assert second_adapted[0] == first_adapted[0]
+    assert first_adapted[0].exons is ref.exons
+    assert first_adapted[0].sequence is ref.sequence
 
     # In-frame internal stop codons (TAA/TAG/TGA at % 3 == 0) are still rejected
     for stop in ("TAA", "TAG", "TGA"):

@@ -40,17 +40,21 @@ to the next:
    for filtering.
 5. [`VariantSequence`](https://github.com/openvax/isovar/blob/master/isovar/variant_sequence.py): a longer candidate coding
    sequence that `VariantSequenceCreator` assembles from overlapping alt reads,
-   together with the reads used to build it.
+   together with the reads used to build it. At high-depth loci, dense support
+   sets are stored as a `ReadSupportMask` backed by a shared locus
+   `ReadPoolIndex` so genomic span extraction and fragment/segment support
+   counts resolve via bitwise operations without unpacking individual reads.
 6. [`ReferenceContext`](https://github.com/openvax/isovar/blob/master/isovar/reference_context.py): the cDNA upstream of
    the variant and which of the {0, +1, +2} reading frames it is translated in.
    Isovar collapses the Ensembl transcripts overlapping the locus into one or
    more of these.
 7. [`VariantORF`](https://github.com/openvax/isovar/blob/master/isovar/variant_orf.py),
    [`Translation`](https://github.com/openvax/isovar/blob/master/isovar/translation.py), and `SVTranslation`: a
-   `VariantSequence` or reconstructed structural RNA path placed in the reading
-   frame of a reference transcript and translated into a protein fragment. Both
-   `Translation` and `SVTranslation` expose the same `reading_frame_keys`
-   contract for frame-diverse ranking.
+   `VariantSequence` or reconstructed structural RNA path (anchored against
+   versioned [`FusionReference`](https://github.com/openvax/isovar/blob/master/isovar/fusion.py)
+   models) placed in the reading frame of a reference transcript and translated
+   into a protein fragment. Both `Translation` and `SVTranslation` expose the
+   same `reading_frame_keys` contract for frame-diverse ranking.
 8. [`ProteinSequence`](https://github.com/openvax/isovar/blob/master/isovar/protein_sequence.py): distinct variant
    sequences and reference contexts can give the same translation, so
    `ProteinSequenceCreator` groups equivalent translations into one

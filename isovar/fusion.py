@@ -6,6 +6,7 @@ fusions, fill sequence from reference, or infer phase across unobserved gaps.
 """
 
 from dataclasses import asdict, dataclass, field
+from functools import cached_property
 from hashlib import sha256
 from typing import Any, Optional, Tuple
 
@@ -187,6 +188,49 @@ class FusionReference:
                     coding[-3:] not in standard_genetic_code.stop_codons or
                     has_internal_stop):
                 raise ValueError("Reference CDS must have a justified complete start/frame/stop")
+
+    @cached_property
+    def junctions(self) -> frozenset[tuple[tuple[str, int, str], tuple[str, int, str]]]:
+        """Annotated exon-exon splice junctions in both path orientations."""
+        contig = self.contig
+        exons = self.exons
+        pairs = []
+        for (_, end), (start, _) in zip(exons, exons[1:]):
+            if start > end:
+                pairs.append(((contig, end - 1, "+"), (contig, start, "+")))
+                pairs.append(((contig, start, "-"), (contig, end - 1, "-")))
+        return frozenset(pairs)
+
+    def with_contig(self, contig: str) -> "FusionReference":
+        """Return an equivalent reference bound to ``contig`` without revalidating exons/CDS.
+
+        Parameters
+        ----------
+        contig : str
+            Non-empty target contig name (for example, resolved to a BAM header).
+
+        Returns
+        -------
+        FusionReference
+            ``self`` when ``contig == self.contig``; otherwise a copy reusing the
+            already-validated immutable exon, sequence, and CDS fields.
+        """
+        if not contig or not isinstance(contig, str):
+            raise ValueError("Reference transcript/annotation identity is required")
+        if contig == self.contig:
+            return self
+        adapted = object.__new__(type(self))
+        object.__setattr__(adapted, "transcript_id", self.transcript_id)
+        object.__setattr__(adapted, "reference_name", self.reference_name)
+        object.__setattr__(adapted, "annotation", self.annotation)
+        object.__setattr__(adapted, "contig", contig)
+        object.__setattr__(adapted, "strand", self.strand)
+        object.__setattr__(adapted, "exons", self.exons)
+        object.__setattr__(adapted, "sequence", self.sequence)
+        object.__setattr__(adapted, "cds_start", self.cds_start)
+        object.__setattr__(adapted, "cds_end", self.cds_end)
+        object.__setattr__(adapted, "genetic_code", self.genetic_code)
+        return adapted
 
     def spliced_offset(self, position):
         """Map one genomic base (0-based) to a transcript base."""

@@ -489,9 +489,7 @@ class ProteinSequenceCreator:
                 key = (id(support.pool), group_tx_ids)
                 if key not in tagged_pools:
                     tagged_pools[key] = tuple(map(clone_map.get, support.pool))
-                tagged_fs = ReadSupportMask(
-                    tagged_pools[key], support.mask, support.layout_masks
-                )
+                tagged_fs = support.with_pool(tagged_pools[key])
             else:
                 cache_key = (id(support), group_tx_ids)
                 tagged_fs = retagged_reads_cache.get(cache_key)

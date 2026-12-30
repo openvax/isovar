@@ -24,7 +24,6 @@ from functools import lru_cache
 import multiprocessing
 import pickle
 from typing import Any
-from weakref import WeakKeyDictionary
 
 from varcode import ContigResolver, StructuralVariant, Variant, VariantCollection
 
@@ -537,9 +536,6 @@ def reconstruct_literal_sv_allele(
     )
 
 
-_ADAPTED_REFERENCE_CACHE: WeakKeyDictionary[FusionReference, dict[str, FusionReference]] = WeakKeyDictionary()
-
-
 def adapt_prepared_references(
     prepared_references,
     bam_resolver: ContigResolver | None,
@@ -559,31 +555,7 @@ def adapt_prepared_references(
             contig_cache[model_contig] = bam_contig
         if bam_contig is None:
             continue
-        if bam_contig == model_contig:
-            refs.append(model)
-            continue
-        by_contig = _ADAPTED_REFERENCE_CACHE.get(model)
-        if by_contig is not None:
-            cached = by_contig.get(bam_contig)
-            if cached is not None:
-                refs.append(cached)
-                continue
-        else:
-            by_contig = {}
-            _ADAPTED_REFERENCE_CACHE[model] = by_contig
-        adapted = FusionReference(
-            transcript_id=model.transcript_id,
-            reference_name=model.reference_name,
-            annotation=model.annotation,
-            contig=bam_contig,
-            strand=model.strand,
-            exons=model.exons,
-            sequence=model.sequence,
-            cds_start=model.cds_start,
-            cds_end=model.cds_end,
-        )
-        by_contig[bam_contig] = adapted
-        refs.append(adapted)
+        refs.append(model.with_contig(bam_contig))
     return refs
 
 
