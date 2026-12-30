@@ -302,7 +302,12 @@ def test_command_export_is_opt_in_and_contains_scoped_attribution(tmp_path):
     assert export["schema"] == "isovar.cell_reconstruction.v1" and export["mode"] == "library"
     assert export["events"][0]["input_support"]["reads"] == 6
     assert len(export["events"][0]["cells"]) == 3
-    for extra in (["--cell-max-edits", "1"], ["--cell-reconstruction", "group"],
+    groups = tmp_path / "groups.json"
+    groups.write_text(json.dumps({cell["cell_id"]: "one" for cell in export["events"][0]["cells"]}))
+    run(args + ["--cell-groups", str(groups)])
+    assert json.loads(output.read_text())["cell_reconstruction"]["mode"] == "group"
+    for extra in (["--cell-reconstruction", "library", "--cell-groups", str(groups)],
+                  ["--cell-max-edits", "1"], ["--cell-reconstruction", "group"],
                   ["--cell-reconstruction", "cell", "--cell-min-overlap", "0"]):
         with pytest.raises(SystemExit) as error:
             run(args + extra)

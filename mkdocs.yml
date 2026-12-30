@@ -25,6 +25,11 @@ theme:
 extra_css:
   - stylesheets/docs.css
 
+hooks:
+  - docs/cli_reference.py
+exclude_docs: |
+  cli_reference.py
+
 nav:
   - Home: README.md
   - Getting started:
@@ -34,17 +39,22 @@ nav:
       - Sequencing recommendations: sequencing-recommendations.md
   - Running the pipeline:
       - Collecting and counting RNA reads: read-collection.md
-      - Multiple samples and technical libraries: multi-sample-and-libraries.md
-      - Performance and parallel execution: performance.md
-      - Read eligibility across platforms: read-processing-audit.md
-      - Shared RNA reconstruction and support: rna-reconstruction.md
-      - Common RNA feature support: rna-feature-support.md
-      - Nuclear versus mitochondrial RNA origin: rna-origin.md
+      - Adapter and poly-A trimming: read-end-inference.md
+      - Bounded adapter-profile inference: adapter-profile-inference.md
+      - Base-quality evidence: base-quality.md
       - Assembly and translation: assembly-and-translation.md
       - Protein context selection: protein-selection.md
-      - Reading frames from aligned reads: aligned-reading-frame.md
       - Phasing: phasing.md
       - Matched-normal evidence: matched-normal-evidence.md
+  - Shared inputs and performance:
+      - Performance and parallel execution: performance.md
+      - Multiple samples and technical libraries: multi-sample-and-libraries.md
+      - Reusing original RNA libraries: rna-library-index.md
+      - Shared RNA reconstruction and support: rna-reconstruction.md
+      - Literal-allele RNA paths: variant-rna-paths.md
+      - Common RNA feature support: rna-feature-support.md
+      - Nuclear versus mitochondrial RNA origin: rna-origin.md
+      - Reading frames from aligned reads: aligned-reading-frame.md
   - Exports and evidence:
       - Unified RNA candidates: rna-candidates.md
       - Protein hypotheses and Proteome adapter: protein-hypotheses.md
@@ -53,9 +63,6 @@ nav:
       - Patient-background peptide pairs: patient-background-pairs.md
       - Competing allele interpretations: allele-interpretations.md
       - Mutation-evidence figures: visualization.md
-      - Adapter and poly-A trimming: read-end-inference.md
-      - Bounded adapter-profile inference: adapter-profile-inference.md
-      - Base-quality evidence: base-quality.md
       - Partial-read support: partial-read-support.md
       - Cell/UMI evidence: cell-umi-evidence.md
   - Structural variants and fusions:
@@ -64,10 +71,8 @@ nav:
       - Multi-source SV inventory reconciliation: sv-inventory.md
       - COLO829 expanded 2026 SV audit: colo829-expanded-sv-audit-587.md
       - Unified SV RNA audit: sv-rna-audit.md
-      - Reusing original RNA libraries: rna-library-index.md
       - SV RNA reconstruction: sv-rna.md
       - Supplied fusion RNA: fusion.md
-      - Literal-allele RNA paths: variant-rna-paths.md
       - ORF start evidence: orf-start-evidence.md
       - ONT read lineage: ont-read-lineage.md
       - uORF evidence: uorf-evidence.md
@@ -76,14 +81,18 @@ nav:
       - CTA and other antigen isoforms: antigen-isoforms.md
       - Antigen-source evidence report: antigen-evidence-report.md
       - Reproducible RNA cohort reports: cohort-reports.md
+  - CLI reference:
+      - Options by command: cli-reference.md
   - Concepts and design:
       - White paper: white-paper.md
       - Library responsibilities: library-responsibilities.md
       - Internal design: internal-design.md
+      - Read eligibility across platforms: read-processing-audit.md
       - RNA assessment before protein selection: variant-read-assessment.md
       - RNA in supplied ORF frames: variant-rna-orfs.md
       - Observed-path reading frames: transcript-path-frames.md
   - Development:
+      - Embed the CLI in another tool: dev/embedding.md
       - Documentation style: dev/documentation-style.md
 
 markdown_extensions:

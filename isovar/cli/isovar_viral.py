@@ -10,6 +10,7 @@ from .output_args import add_force_arg, add_log_level_arg, add_output_dir_arg
 from .rna_args import (
     add_rna_consensus_args,
     add_rna_path_args,
+    alignment_sample_id,
     cram_reference_from_args,
     rna_path_context,
 )
@@ -22,7 +23,7 @@ def make_parser(prog="isovar viral-rna"):
     parser = HelpArgumentParser(prog=prog, description=__doc__)
     add_rna_path_args(parser)
     add_genome_fasta_arg(parser, required=True, help="Local FASTA used for alignment")
-    add_sample_id_arg(parser, required=True)
+    add_sample_id_arg(parser, help="Sample ID. Omit only when all read groups declare the same SM")
     add_output_dir_arg(
         parser,
         required=True,
@@ -89,25 +90,19 @@ def run(args=None, prog=None):
             else canonical_reference_name(options.assembly)
         )
         with rna_path_context(options, reference_name=reference_name) as (bam, collector, library):
-            bam_samples = {row["SM"] for row in bam.header.to_dict().get("RG", []) if row.get("SM")}
-            if len(bam_samples) == 1 and options.sample_id not in bam_samples:
-                logger.warning(
-                    "Provided --sample-id %r differs from BAM @RG SM %r",
-                    options.sample_id,
-                    next(iter(bam_samples)),
-                )
+            sample_id = alignment_sample_id(bam, options.sample_id)
             lib_counts = None
             if getattr(options, "library_cpm", False):
                 from ..variant_library_counts import VariantLibraryCounts
 
                 lib_counts = VariantLibraryCounts.from_flagstat(
                     bam,
-                    options.sample_id,
+                    sample_id,
                     threads=getattr(options, "num_rna_decompression_threads", 1),
                     reference_filename=cram_reference_from_args(options),
                 )
             result = reconstruct_viral_sequences(
-                bam, genome_fasta=fasta, sample_id=options.sample_id, source=str(bam_path),
+                bam, genome_fasta=fasta, sample_id=sample_id, source=str(bam_path),
                 contigs=options.contig,
                 reference_profile=None if options.alignment_reference == "custom" else GDC_REFERENCE,
                 reference_name=reference_name,

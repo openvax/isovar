@@ -1,6 +1,5 @@
 """Reconstruct antigen isoforms, then optionally estimate short-read abundance."""
 
-import gzip
 import json
 from pathlib import Path
 
@@ -18,42 +17,13 @@ from .output_args import add_force_arg, add_log_level_arg, add_output_dir_arg
 from .rna_args import (
     add_rna_consensus_args,
     add_rna_path_args,
+    alignment_sample_id,
     cram_reference_from_args,
     rna_path_context,
 )
 from .validation import check_outputs, input_error
 
 logger = get_logger(__name__)
-
-
-def _infer_annotation_name(gtf_path):
-    """Infer Ensembl vs GENCODE from GTF header comments, defaulting to GENCODE."""
-    path = Path(gtf_path).expanduser()
-    opener = gzip.open if path.suffix == ".gz" else open
-    try:
-        with opener(path, "rt", encoding="utf-8", errors="replace") as handle:
-            for _ in range(30):
-                line = handle.readline()
-                if not line or not line.startswith("#"):
-                    break
-                lower = line.lower()
-                if "gencode" in lower:
-                    return "GENCODE"
-                if line.startswith(("#!genome-build", "#!genebuild")):
-                    return "Ensembl"
-    except OSError:
-        pass
-    return "GENCODE"
-
-
-def _warn_sample_id_mismatch(bam, sample_id):
-    bam_samples = {row["SM"] for row in bam.header.to_dict().get("RG", []) if row.get("SM")}
-    if len(bam_samples) == 1 and sample_id not in bam_samples:
-        logger.warning(
-            "Provided --sample-id %r differs from BAM @RG SM %r",
-            sample_id,
-            next(iter(bam_samples)),
-        )
 
 
 def make_parser(prog="isovar isoforms"):
@@ -64,14 +34,14 @@ def make_parser(prog="isovar isoforms"):
     selection = reconstruct.add_mutually_exclusive_group(required=True)
     selection.add_argument("--gene", action="append", help="Gene ID/name; repeat for each target")
     selection.add_argument("--gene-set", choices=[CTA_GENE_SET], help="Versioned OncoRef CTA catalogue")
-    add_sample_id_arg(reconstruct, required=True)
+    add_sample_id_arg(reconstruct, help="Sample ID. Omit only when all read groups declare the same SM")
     add_genome_fasta_arg(reconstruct, required=True, help="Local FASTA used for alignment")
     add_gtf_arg(reconstruct, required=True, help="Local, versioned transcript/CDS annotation")
-    reconstruct.add_argument("--annotation-version", required=True,
-                             help="Release of the --gtf annotation, e.g. 115 for Ensembl or 47 for GENCODE")
+    reconstruct.add_argument("--annotation-version",
+                             help="GTF release, required unless a GENCODE header declares one unambiguously")
     reconstruct.add_argument("--annotation-name", default=None,
                              help="Source of the --gtf annotation, e.g. Ensembl or GENCODE "
-                                  "(inferred from GTF header when omitted)")
+                                  "(inferred from header, otherwise recorded as unknown)")
     reconstruct.add_argument("--assembly", default="GRCh38",
                              help="Assembly of the reads, FASTA and GTF (default: %(default)s)")
     reconstruct.add_argument("--alignment-reference", choices=[GDC_REFERENCE, "custom"], default=GDC_REFERENCE,
@@ -223,27 +193,26 @@ def run(args=None, prog=None):
         if options.min_protein_fragments < 1:
             raise ValueError("--min-protein-fragments must be a positive integer")
         bam_path = Path(options.bam).expanduser().resolve()
-        annotation_name = options.annotation_name or _infer_annotation_name(options.gtf)
         with rna_path_context(options, reference_name=options.assembly) as (bam, collector, library):
-            _warn_sample_id_mismatch(bam, options.sample_id)
+            sample_id = alignment_sample_id(bam, options.sample_id)
             lib_counts = None
             if getattr(options, "library_cpm", False):
                 from ..variant_library_counts import VariantLibraryCounts
 
                 lib_counts = VariantLibraryCounts.from_flagstat(
                     bam,
-                    options.sample_id,
+                    sample_id,
                     threads=getattr(options, "num_rna_decompression_threads", 1),
                     reference_filename=cram_reference_from_args(options),
                 )
             prepared = prepare_antigen_reference(
                 bam, genes=options.gene, gene_set=options.gene_set,
                 genome_fasta=options.genome_fasta, gtf=options.gtf,
-                annotation_version=options.annotation_version, annotation_name=annotation_name,
+                annotation_version=options.annotation_version, annotation_name=options.annotation_name,
                 assembly=options.assembly, alignment_reference=options.alignment_reference,
                 reference_cache=options.reference_cache)
             result = reconstruct_antigen_isoforms(
-                bam, targets=prepared.targets, sample_id=options.sample_id, source=str(bam_path),
+                bam, targets=prepared.targets, sample_id=sample_id, source=str(bam_path),
                 reference_identity=prepared.identity, max_discovery_reads=options.max_discovery_reads,
                 max_paths=options.max_paths, min_overlap=options.min_overlap, scratch_dir=options.scratch_dir,
                 discovery_partition=options.discovery_partition,

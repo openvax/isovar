@@ -51,7 +51,7 @@ def make_parser(prog=None):
     group.add_argument(
         "--cell-reconstruction", choices=MODES,
         help="Also reconstruct by this pool and attribute original reads to scoped cells (JSON)")
-    group.add_argument("--cell-groups", metavar="JSON", help="Scoped cell ID to group-name mapping for group mode")
+    group.add_argument("--cell-groups", metavar="JSON", help="Scoped cell ID to group-name mapping. Implies --cell-reconstruction group (JSON)")
     group.add_argument("--partial-read-support", action="store_true",
                        help="Also score partial-read support as fractional fragments across compatible hypotheses")
     group.add_argument("--include-reference-completion", action="store_true",
@@ -76,6 +76,8 @@ def run(args=None, *, prog=None):
             write_protein_hypotheses,
         )
 
+        if args.cell_groups is not None and args.cell_reconstruction is None:
+            args.cell_reconstruction = "group"
         tsv = protein_hypotheses_tsv_path(args.output)
         table_only = tsv == Path(args.output).expanduser()
         check_outputs(
@@ -92,9 +94,8 @@ def run(args=None, *, prog=None):
                              "require JSON output (--output FILE.json or FILE.json.gz)")
         if args.compact and args.cell_reconstruction:
             raise ValueError("--cell-reconstruction requires full read identities. Omit --compact.")
-        if not args.cell_reconstruction and (args.cell_groups is not None or (
-                not args.partial_read_support and any(value is not None for value in
-                                                      (args.cell_max_edits, args.cell_min_overlap)))):
+        if (not args.cell_reconstruction and not args.partial_read_support
+                and (args.cell_max_edits is not None or args.cell_min_overlap is not None)):
             raise ValueError("Cell attribution options require --cell-reconstruction or --partial-read-support")
         max_edits = 1 if args.cell_max_edits is None else args.cell_max_edits
         min_overlap = 10 if args.cell_min_overlap is None else args.cell_min_overlap

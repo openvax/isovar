@@ -390,7 +390,7 @@ def make_isovar_arg_parser(
             add_sample_id_arg(
                 parser,
                 required=False,
-                help="Sample identifier scoping live RNA exports and {sample_id} templates "
+                help="Single or pooled sample ID for RNA exports and {sample_id} templates. Omit with a manifest or separate samples "
                      "(default: 'sample' or --library-cpm)",
                 group=rna_inputs_group,
             )

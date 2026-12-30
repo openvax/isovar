@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.41.0
+
+- Generate a searchable reference for every CLI workflow. Correct the B16
+  example and the mixed structural variant input guide (#1134, #1135, #1142).
+- Remove unused SV settings from `evidence-report`. Use the same CRAM reference
+  for direct and cached `variant-rna-paths` reads (#1136, #1137).
+- Resolve one sample ID for pooled exports, support `--sample-id` with
+  `--library-cpm`, and reject conflicting or ineffective sample and counting
+  options before processing (#1138, #1139).
+- Infer group reconstruction from `--cell-groups` and allow the viral and
+  antigen isoform commands to infer a single sample from complete read group
+  metadata. Use the GTF provider and unambiguous GENCODE release when
+  available. Unidentified providers are recorded as `unknown` (#1141).
+
 ## 2.34.8
 
 - Implement `__getstate__` / `__setstate__` on `AlignmentContigCache` in `isovar.contig_resolution` so a `ReadCollector` whose contig cache was populated by a `pysam.AlignmentHeader` remains picklable for `iter_nomination_reconstructions(..., num_workers > 1)` instead of falling back to `num_workers=1` (#999).

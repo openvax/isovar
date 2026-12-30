@@ -49,7 +49,7 @@ def make_parser(prog=None):
         help="Add num_{ref,alt,other}_{umis,cells,unlabeled_reads,unknown_library_reads}, "
              "{ref,alt,other}_{umis,cells}_complete and num_cells_with_ref_and_alt columns from "
              "CB/UB tags; needs --sample-id")
-    add_sample_id_arg(p, help="Sample the reads came from; scopes the labels", group=cells)
+    add_sample_id_arg(p, help="Sample ID for cell labels or pooled technical libraries", group=cells)
     add_source_arg(p, help="Identity of the read set (default: --bam)", group=cells)
     add_base_quality_args(p)
     return p
@@ -58,8 +58,9 @@ def make_parser(prog=None):
 def _counts(args):
     if args.cell_umi_labels and not args.sample_id:
         raise CommandInputError("--cell-umi-labels needs --sample-id")
-    if not args.cell_umi_labels and (args.sample_id or args.source):
-        raise CommandInputError("--sample-id and --source only apply with --cell-umi-labels")
+    if not args.cell_umi_labels and (args.source or (args.sample_id and not args.rna_combine_alignment_files)):
+        raise CommandInputError("--sample-id and --source only apply with --cell-umi-labels "
+                                "except for --sample-id with --rna-combine-alignment-files")
     policy = base_quality_policy_from_args(args)
     manifest = sample_manifest_from_args(args)
     if getattr(args, "output", None) is not None:

@@ -194,7 +194,8 @@ The pooling modes are:
 | `cell` | One trusted, scoped barcode; unresolved cells are excluded from discovery |
 | `group` | An external cell-group name within a declared sample |
 
-For group mode, supply `--cell-groups groups.json`, a JSON object mapping the
+`--cell-groups groups.json` selects group mode automatically. Use full
+JSON output and omit `--compact`. The file is a JSON object mapping the
 exported `cell_id` values to group names. Obtain those IDs from a first sample
 export with the same `--sample-id` and `--source`. Identical barcode strings
 from different libraries have different IDs. Explicit group membership may

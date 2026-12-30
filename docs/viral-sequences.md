@@ -11,6 +11,9 @@ isovar viral-rna \
     --output-dir tumor-1-viral
 ```
 
+If every BAM or CRAM read group declares the same sample (`SM`), you
+can omit `--sample-id`. Otherwise supply the sample ID explicitly.
+
 This examines the 200 viral contigs explicitly listed by GDC, including `chrEBV`,
 `HPV16`, `HPV18`, `HBV`, `HCV-1`, `KSHV` and `MCV`. It verifies the full BAM/FASTA
 sequence dictionary and the selected viral DNA against GDC's published MD5s.

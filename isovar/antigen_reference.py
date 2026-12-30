@@ -4,7 +4,10 @@ GDC's combined FASTA is a recommended alignment profile, not an Ensembl
 release. No function here downloads data or changes existing genome defaults.
 """
 
+import gzip
 import json
+import logging
+import re
 from dataclasses import dataclass
 from hashlib import md5, sha256
 from importlib.resources import files
@@ -24,6 +27,65 @@ from .file_identity import file_sha256
 from .fusion import FusionReference
 
 from .default_parameters import GDC_REFERENCE
+
+
+def gtf_annotation_identity(gtf, *, name=None, version=None):
+    """Resolve annotation provenance from explicit values and GTF comments.
+
+    Parameters
+    ----------
+    gtf : str or pathlib.Path
+        Plain or gzipped annotation. Only leading comments are scanned.
+    name, version : optional
+        Explicit provider and release. An assembly build or gene build date
+        alone identifies neither the annotation provider nor its release.
+
+    Returns
+    -------
+    tuple of str and str or int
+        Provider and release. An unidentified provider is recorded as
+        "unknown" with a warning. An unresolved release requires a value.
+    """
+    providers = set()
+    releases = set()
+    genebuild = False
+    if name is None or version is None:
+        path = Path(gtf).expanduser()
+        opener = gzip.open if path.suffix in (".gz", ".bgz") else open
+        with opener(path, "rt", encoding="utf-8-sig") as stream:
+            for line in stream:
+                line = line.strip()
+                if not line:
+                    continue
+                if not line.startswith("#"):
+                    break
+                key, _, value = line.lstrip("#").partition(":")
+                key, value = key.strip().lower(), value.strip()
+                if key == "provider" and value:
+                    providers.add(value.casefold())
+                elif key == "description":
+                    if re.match(r"GENCODE\b", value, re.I):
+                        providers.add("gencode")
+                    # GENCODE descriptions can also cite a different Ensembl release.
+                    match = re.search(r"\bversion\s+(M?\d+)(?=[\s,;)]|$)", value, re.I)
+                    if match:
+                        releases.add(match[1].upper())
+                elif line.startswith("#!genebuild-version "):
+                    genebuild = True
+    if name is None:
+        if providers == {"gencode"}:
+            name = "GENCODE"
+        elif providers == {"ensembl"} or (not providers and genebuild):
+            name = "Ensembl"
+        else:
+            name = "unknown"
+            logging.getLogger(__name__).warning(
+                "No unambiguous provider in %s. Recording unknown. Set --annotation-name explicitly.", gtf)
+    if version is None:
+        if name.casefold() != "gencode" or providers != {"gencode"} or len(releases) != 1:
+            raise ValueError("Supply --annotation-version when the GTF has no unambiguous GENCODE release")
+        version = releases.pop()
+    return name, version
 
 
 def gdc_reference_dictionary():

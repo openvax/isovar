@@ -16,6 +16,7 @@ Common command-line arguments for all Isovar commands which use RNA
 
 from argparse import Action, ArgumentTypeError, BooleanOptionalAction
 from contextlib import ExitStack, contextmanager
+import logging
 import os
 
 from ..default_parameters import (
@@ -172,7 +173,7 @@ def add_multi_bam_args(parser, *, group=None):
         "--pooled-sample-id",
         metavar="SAMPLE_ID",
         default=None,
-        help="Sample identifier when using --rna-combine-alignment-files (default: 'sample').",
+        help="ID for --rna-combine-alignment-files. Must agree with --sample-id (default 'sample').",
     )
     return target
 
@@ -199,6 +200,27 @@ def enable_multi_bam_args(parser, *, group=None):
     return add_multi_bam_args(parser, group=group)
 
 
+def alignment_sample_id(bam, sample_id=None):
+    """Resolve one sample for the viral and antigen isoform workflows.
+
+    Accept an omitted label only when all declared read groups agree.
+    A caller may supply an analysis label distinct from the header sample.
+    """
+    groups = bam.header.to_dict().get("RG", [])
+    labels = {group.get("SM") for group in groups}
+    if sample_id is None:
+        if len(labels) != 1 or not all(label and label.strip() for label in labels):
+            raise CommandInputError("Provide --sample-id unless all BAM/CRAM read groups declare the same SM")
+        return next(iter(labels))
+    if not sample_id.strip():
+        raise CommandInputError("--sample-id cannot be blank")
+    labels.discard(None)
+    if len(labels) == 1 and sample_id not in labels:
+        logging.getLogger(__name__).warning(
+            "Provided --sample-id %r differs from BAM @RG SM %r", sample_id, next(iter(labels)))
+    return sample_id
+
+
 def sample_manifest_from_args(args):
     """Build a :class:`SampleManifest` when multi-BAM or manifest options are used.
 
@@ -219,10 +241,17 @@ def sample_manifest_from_args(args):
         raise CommandInputError(
             "Cannot combine --rna-multiple-samples and --rna-combine-alignment-files"
         )
+    sample_id = getattr(args, "sample_id", None)
+    if sample_id is not None and (multiple_samples or manifest_path is not None):
+        raise CommandInputError(
+            "--sample-id cannot override IDs from --rna-multiple-samples or --sample-manifest"
+        )
     if pooled_sample_id is not None and not combine_files:
         raise CommandInputError(
             "--pooled-sample-id requires --rna-combine-alignment-files"
         )
+    if pooled_sample_id is not None and sample_id is not None and pooled_sample_id != sample_id:
+        raise CommandInputError("--sample-id conflicts with --pooled-sample-id")
     if manifest_path is not None:
         if bams:
             raise CommandInputError("Provide either --bam or --sample-manifest, not both")
@@ -253,7 +282,7 @@ def sample_manifest_from_args(args):
     try:
         if multiple_samples:
             return SampleManifest.from_separate_samples(bams)
-        return SampleManifest.from_pooled_libraries(pooled_sample_id or "sample", bams)
+        return SampleManifest.from_pooled_libraries(sample_id or pooled_sample_id or "sample", bams)
     except (OSError, ValueError, TypeError) as error:
         raise CommandInputError(str(error)) from error
 

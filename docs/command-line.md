@@ -12,7 +12,7 @@ isovar run \
 ```
 
 `isovar --help` lists the subcommands; each subcommand's `--help` lists its
-options and defaults, which match the Python API. `isovar --vcf ... --bam ...`
+options. Defaults can differ by command. See [options by command](cli-reference.md). `isovar --vcf ... --bam ...`
 (without a subcommand) also runs the pipeline, and `python -m isovar` works too.
 `--genome` chooses the annotation; see
 [choosing the reference annotation](reference-annotation.md).
@@ -63,7 +63,7 @@ options and defaults, which match the Python API. `isovar --vcf ... --bam ...`
 | Command | Output |
 |---|---|
 | `isovar viral-rna` | Observed viral RNA recovered from combined-reference alignments without a GTF ([guide](viral-sequences.md)) |
-| `isovar isoforms` | Targeted antigen (for example CTA) isoforms reconstructed and quantified (`reconstruct`, `quantify`; [guide](antigen-isoforms.md)) |
+| `isovar isoforms` | Targeted antigen (for example CTA) isoforms reconstructed and quantified (`reconstruct`, `quantify`, `quantify-long-reads`, see [guide](antigen-isoforms.md)) |
 
 ### Proteome and patient background
 
@@ -137,47 +137,24 @@ The CLI applies the same default filters as `run_isovar`. Filters only set the
 
 ## Changing options
 
+Start with the effect you want. The [option reference](cli-reference.md)
+lists each command's flags, accepted values and defaults.
+
+| Goal | Setting | Effect |
+|---|---|---|
+| Exclude poorly mapped reads | `--min-mapping-quality` | Changes which alignments contribute evidence |
+| Trim low-quality flanks | `--min-flank-base-quality` | Limits how far cDNA can extend from the variant |
+| Require coverage at every assembled base | `--min-variant-sequence-coverage` | Can shorten a sequence or prevent translation |
+| Inspect all candidate proteins | `--max-protein-sequences-per-variant 0` | Removes the result cap |
+| Mark weak allele support | [Support filters](results.md#filtering-results) | Sets pass/fail columns and keeps the rows |
+| Write fewer columns | `--output-columns` | Only changes the exported table |
+
 ### Inheriting reconstruction settings
 
-`isovar.PROTEIN_SEQUENCE_DEFAULTS` is a read-only mapping of constructor
-keywords. A length of `None` asks Isovar to derive the target. Inspect
-`isovar.ProteinSequenceCreator().settings()` for the effective values.
-
-```python
-from argparse import ArgumentParser
-
-from isovar import ProteinSequenceCreator
-from isovar.cli import (
-    RECONSTRUCTION_ARG_GROUP_TITLE,
-    add_reconstruction_args,
-    reconstruction_kwargs_from_args,
-)
-
-parser = ArgumentParser()
-# Single-group layout for embedded CLIs (for example Topiary); omit group_title
-# to keep the default three-group layout.
-add_reconstruction_args(parser, group_title=RECONSTRUCTION_ARG_GROUP_TITLE)
-args = parser.parse_args(["--min-variant-sequence-coverage", "0"])
-creator = ProteinSequenceCreator(**reconstruction_kwargs_from_args(args))
-```
-
-You can also pass an existing `argparse._ArgumentGroup` via `group=...` to place
-all eleven reconstruction flags inside a caller-managed section. Omitted flags
-remain `None` on the parsed namespace so DNA-only callers can detect explicit
-RNA flags cleanly before calling `reconstruction_kwargs_from_args(args)`.
-
-For a complete RNA CLI, use `isovar.cli.make_isovar_arg_parser()`.
-Pass `consolidated_layout=True` for the pipeline-ordered grouping used by
-`isovar run` (variants, matched germline, and DNA/ORF annotation, followed by
-RNA inputs, read handling, assembly and translation, structural variants,
-phasing, support filters, execution, and outputs); leave `consolidated_layout=False`
-(the default) to keep the legacy section titles expected by downstream help
-topics such as `vaxrank help isovar`.
-Pass `defer_defaults=("min_variant_sequence_coverage",)`, for example, to
-distinguish omission from an explicit value while merging configuration.
-Resolve omitted settings from the mapping after applying user overrides.
-Use `isovar.cli.sv_kwargs_from_args` to forward search limits and
-`isovar.cli.nc_orf_catalog_from_args` to resolve the RNA catalog.
+Some defaults follow another setting. For example, a peptide of length
+`K` requests `2*K - 1` residues of protein context. Set `--protein-sequence-length`
+only to override that target. For downstream Python tools see
+[embedding the CLI](dev/embedding.md).
 
 `isovar run` and `isovar evidence-report` both default `--nc-orf-catalog` to
 `isovar.DEFAULT_NC_ORF_CATALOG` (`bundled`) for RNA-side ncORF coding-block
@@ -188,9 +165,9 @@ predictions stay unchanged unless requested.
 The evidence report, protein hypotheses and patient background pairs
 commands explicitly retain all proteins by default for inspection.
 
-For example, to use only primary alignments, keep terminal soft-clipped bases
+For example, to drop secondary alignments, keep terminal soft-clipped bases
 without consensus gating, require at least three reads at every retained cDNA
-base, and decompress the BAM with four threads:
+base, and decompress the BAM with four threads, run the following command.
 
 ```sh
 isovar run --vcf somatic-variants.vcf --bam rnaseq.bam \

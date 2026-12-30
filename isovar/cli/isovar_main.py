@@ -97,6 +97,10 @@ def isovar_results_dataframe_from_args(args):
     if review and library_cpm is not None:
         raise CommandInputError("--sv-review reports direct junction counts and cannot use --library-cpm")
     sample_id_arg = getattr(args, "sample_id", None)
+    if library_cpm is True:
+        if not sample_id_arg:
+            raise CommandInputError("--library-cpm requires --sample-id or a sample ID after --library-cpm")
+        library_cpm = sample_id_arg
     source_arg = getattr(args, "source", None)
     if library_cpm is not None and sample_id_arg is not None and sample_id_arg != library_cpm:
         raise CommandInputError(
@@ -105,9 +109,22 @@ def isovar_results_dataframe_from_args(args):
     output_rna_candidates = getattr(args, "output_rna_candidates", None)
     library_cache = getattr(args, "library_cache", None)
     scratch_dir = getattr(args, "scratch_dir", None)
+    cpm_method = getattr(args, "library_cpm_method", None)
+    if library_cpm is None:
+        for name, value in (("--library-cpm-method", cpm_method), ("--library-cache", library_cache),
+                            ("--scratch-dir", scratch_dir)):
+            if value is not None:
+                raise CommandInputError(f"{name} on 'isovar run' requires --library-cpm")
+    if library_cache is not None and cpm_method == "flagstat":
+        raise CommandInputError("--library-cache uses exact counts and conflicts with --library-cpm-method flagstat")
+    if scratch_dir is not None and (library_cache is not None or cpm_method == "flagstat"):
+        raise CommandInputError("--scratch-dir applies only to an uncached exact scan or auto fallback")
     manifest = sample_manifest_from_args(args)
-    if manifest is None and sample_id_arg is None and library_cpm is not None:
-        args.sample_id = library_cpm
+    if manifest is None:
+        if sample_id_arg is None and library_cpm is not None:
+            args.sample_id = library_cpm
+        if output_rna_candidates is not None:
+            output_rna_candidates = output_rna_candidates.replace("{sample_id}", sample_id_arg or library_cpm or "sample")
     manifest_rna_paths = (
         _resolve_manifest_rna_candidate_paths(output_rna_candidates, manifest)
         if manifest is not None
@@ -139,10 +156,6 @@ def isovar_results_dataframe_from_args(args):
                 "cross-sample normalization requires explicit per-sample denominators "
                 "(see VariantLibraryCounts)."
             )
-        if library_cache is not None:
-            raise CommandInputError("--library-cache on 'isovar run' requires --library-cpm")
-        if scratch_dir is not None:
-            raise CommandInputError("--scratch-dir on 'isovar run' requires --library-cpm")
         variants = variant_collection_from_args(args, allow_structural=True)
         germline_variants = germline_variants_from_args(args, variants)
         dna_options, output_varcode_effects = dna_annotation_options_from_args(args, variants)
@@ -199,10 +212,6 @@ def isovar_results_dataframe_from_args(args):
         return sample_results_to_dataframe(results_by_sample)
 
     if library_cpm is None:
-        if library_cache is not None:
-            raise CommandInputError("--library-cache on 'isovar run' requires --library-cpm")
-        if scratch_dir is not None:
-            raise CommandInputError("--scratch-dir on 'isovar run' requires --library-cpm")
         try:
             results = run_isovar_from_parsed_args(
                 args, retain_rna_assessment=bool(output_rna_candidates)
@@ -228,7 +237,6 @@ def isovar_results_dataframe_from_args(args):
 
     collector = read_collector_from_args(args)
     cram_ref = cram_reference_from_args(args)
-    cpm_method = getattr(args, "library_cpm_method", "auto")
     with alignment_file_from_args(args) as bam:
         try:
             if library_cache is not None:
@@ -244,7 +252,7 @@ def isovar_results_dataframe_from_args(args):
                     bam,
                     collector,
                     library_cpm,
-                    method=cpm_method,
+                    method=cpm_method or "auto",
                     threads=getattr(args, "num_rna_decompression_threads", 1),
                     reference_filename=cram_ref,
                     scratch_dir=scratch_dir,
@@ -289,18 +297,19 @@ def make_parser(prog=None):
     group.add_argument(
         "--library-cpm",
         metavar="SAMPLE_ID",
-        help="Declare --bam a complete single-sample library and report allele "
-        "reads and fragments per million whole-library reads and fragments.",
+        nargs="?",
+        const=True,
+        help="Declare --bam a complete library and report allele reads and fragments per million. "
+        "Supply the sample ID here or with --sample-id.",
     )
     group.add_argument(
         "--library-cpm-method",
         choices=("auto", "flagstat", "exact"),
-        default="auto",
         help="Denominator counting method for --library-cpm: 'auto' uses fast "
         "compiled htslib flagstat (N_total + N_aligned) on complete pure PE/SE "
         "libraries with automatic exact-scan fallback; 'flagstat' requires "
         "flagstat; 'exact' runs full per-read template deduplication "
-        "(default: %(default)s).",
+        "(default: auto). A library cache requires auto or exact.",
     )
     add_library_cache_arg(
         parser,
@@ -310,7 +319,7 @@ def make_parser(prog=None):
     add_scratch_dir_arg(
         parser,
         group=group,
-        help="Existing directory for temporary disk partitions used by --library-cpm",
+        help="Existing temporary directory for uncached exact CPM scans or auto fallback",
     )
     outputs_group = parser.add_argument_group("Outputs")
     add_output_args(

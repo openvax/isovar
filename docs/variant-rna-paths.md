@@ -1,5 +1,9 @@
 # Original RNA paths around literal variants
 
+Use `--cram-reference reference.fa` for a CRAM whose original FASTA is
+unavailable. The reader and `--library-cache` use the same FASTA.
+`--genome-fasta` supplies the fallback when `--cram-reference` is omitted.
+
 Use `reconstruct_variant_rna_paths` or `isovar variant-rna-paths` when local ALT
 RNA needs a larger exon, splice or retained-intron context. This opt-in workflow
 assembles RNA **before** consulting coding annotation. It shares allele calling,

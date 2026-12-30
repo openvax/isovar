@@ -6,9 +6,10 @@ means, and how filters mark results. Read it after the
 
 ## Reading the results
 
-`run_isovar` returns one `IsovarResult` per input variant, in input order. Each
-holds the RNA evidence at that variant's locus and any mutant protein sequences
-assembled for it.
+`run_isovar` returns an `IsovarResult` for each loaded small variant,
+followed by results for resolved structural events. Each holds RNA evidence
+and any reconstructed proteins. Use variant identity to join tables. VCF
+loading may reorder records and multiple breakends may describe one event.
 
 | `IsovarResult` property | Table column | Meaning |
 |---|---|---|
@@ -66,13 +67,15 @@ do not divide by library size or effective transcript length.
 
 ### Counts per million for one library
 
-When the BAM or CRAM represents one complete library, pass its sample ID to
-`isovar run --library-cpm` (or `--library-cpm` on `isovar viral-rna` and
-`isovar isoforms reconstruct`, or `--bam` on `isovar rna-candidates`). Use the
-same ID as the SAM read-group sample (`@RG SM`) when present.
+When the BAM or CRAM represents one complete library, enable normalization with
+`--library-cpm` on `isovar run`, `isovar viral-rna` and
+`isovar isoforms reconstruct`. Supply `--sample-id` matching the SAM
+read-group sample (`@RG SM`) when present. The `run` command also accepts
+`--library-cpm SAMPLE_ID`. If you supply both IDs they must agree.
+For `isovar rna-candidates` use `--bam` with the recorded sample.
 
 ```sh
-isovar run --vcf somatic.vcf --bam tumor-rna.bam --library-cpm tumor --output tumor.csv
+isovar run --vcf somatic.vcf --bam tumor-rna.bam --sample-id tumor --library-cpm --output tumor.csv
 ```
 
 By default (`--library-cpm-method auto`), Isovar uses compiled htslib
@@ -99,6 +102,11 @@ automatically use exact per-read template deduplication
 (`VariantLibraryCounts.from_alignment` / `from_rna_library`), which applies
 mapping quality, duplicate, secondary, QC, and missing-quality rules across the
 whole aligned file and reports `library_denominator_basis = "aligned"`.
+
+`--library-cpm-method flagstat` requires the fast method and rejects
+incomplete pairs. A cache always uses exact counting, so you cannot combine
+`--library-cache` with explicit `flagstat`. Use `--scratch-dir` only for an
+uncached exact scan or automatic fallback. These options require `--library-cpm`.
 
 In Python, compute denominators once per BAM/CRAM and reuse `library_counts`
 across all target classes without rescanning:
@@ -150,6 +158,35 @@ and do not estimate UMI abundance or differential expression.
 `False` in its `filter_values` dictionary and in `passes_all_filters`. In the
 DataFrame and CSV each filter becomes a `filter:<name>` column. Filters never
 remove a result or a row.
+
+### Change a support threshold
+
+On the [B16 example](README.md#quick-start), require 20 alternate fragments
+and export three columns.
+
+```sh
+isovar run --vcf tests/data/b16.f10/b16.vcf \
+    --bam tests/data/b16.f10/b16.combined.sorted.bam \
+    --min-alt-rna-fragments 20 \
+    --output-columns variant num_alt_fragments passes_all_filters \
+    --output min20.tsv
+```
+
+The chromosome 9 variant has 15 fragments. It now fails while the variants
+with 53 and 21 still pass. All four rows remain. To investigate a missing
+protein, check [the earlier stages](README.md#follow-a-variant-through-the-pipeline).
+
+| CLI flag | Python `filter_thresholds` key | CLI default |
+|---|---|---|
+| `--min-alt-rna-reads` | `min_num_alt_reads` | 3 individual reads |
+| `--min-alt-rna-fragments` | `min_num_alt_fragments` | 2 distinct fragments |
+| `--min-alt-rna-fraction` | `min_fraction_alt_fragments` | 0.005 of covering fragments |
+| `--min-alt-rna-read-fraction` | `min_fraction_alt_reads` | Inherits `--min-alt-rna-fraction` unless set separately |
+| `--min-ratio-alt-to-other-fragments` | `min_ratio_alt_to_other_fragments` | 3 alternate fragments per other-allele fragment |
+
+A read pair can contribute two reads from one fragment. A fraction of
+0.005 means 0.5%. The last ratio compares the requested allele to other
+non-reference alleles at the same locus.
 
 `filter_thresholds` maps names like `'min_num_alt_reads'` or
 `'max_fraction_other_fragments'` to numbers. The text after `min_` or `max_`

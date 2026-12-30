@@ -15,6 +15,7 @@ from .antigen_reference import (
     GDC_REFERENCE,
     IsoformTarget,
     annotation_cache,
+    gtf_annotation_identity,
     gdc_genome,
     isoform_targets_from_genome,
     reference_file_identity,
@@ -183,8 +184,8 @@ def _check_assembly_contig_lengths(bam: pysam.AlignmentFile, assembly: str) -> N
 
 def prepare_antigen_reference(
         bam: pysam.AlignmentFile, *, genome_fasta: str | Path, gtf: str | Path,
-        annotation_version: str | int, genes: Iterable[str] | None = None,
-        gene_set: str | None = None, annotation_name: str = "GENCODE",
+        annotation_version: str | int | None = None, genes: Iterable[str] | None = None,
+        gene_set: str | None = None, annotation_name: str | None = None,
         assembly: str = "GRCh38", alignment_reference: str = GDC_REFERENCE,
         reference_cache: str | Path | None = None) -> AntigenReference:
     """Load all target transcripts using one explicit annotation/reference pair.
@@ -195,12 +196,14 @@ def prepare_antigen_reference(
         Open sample alignment; its sequence dictionary is validated.
     genome_fasta, gtf : str or Path
         Local alignment FASTA and transcript/CDS annotation; hashes are retained.
-    annotation_version : str or int
-        Annotation release, independent of the alignment reference profile.
+    annotation_version : str or int, optional
+        Annotation release. Omit only when the GENCODE header identifies it.
     genes, gene_set : optional
         Exactly one selection, as described by :func:`antigen_gene_selection`.
-    annotation_name, assembly, alignment_reference : str
-        Annotation identity and either the GDC profile or ``custom``. The human
+    annotation_name : str, optional
+        Provider. See :func:`gtf_annotation_identity` for header inference.
+    assembly, alignment_reference : str
+        Assembly and either the GDC profile or ``custom``. The human
         OncoRef catalogue accepts GRCh37/GRCh38 stable IDs without liftover.
     reference_cache : str or Path, optional
         Content-addressed annotation cache root, shared across sample sources.
@@ -216,6 +219,8 @@ def prepare_antigen_reference(
     _check_assembly_contig_lengths(bam, assembly)
     if gene_set is not None and assembly not in {"GRCh37", "GRCh38"}:
         raise ValueError("The OncoRef human CTA catalogue requires GRCh37 or GRCh38")
+    annotation_name, annotation_version = gtf_annotation_identity(
+        gtf, name=annotation_name, version=annotation_version)
     if alignment_reference == GDC_REFERENCE:
         if assembly != "GRCh38":
             raise ValueError("The GDC profile uses GRCh38; use custom for other assemblies")
