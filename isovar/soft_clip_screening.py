@@ -137,40 +137,6 @@ def _reversed_adapter_sequences(adapters: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(adapter[::-1] for adapter in adapters)
 
 
-@lru_cache(maxsize=2048)
-def _adapter_pigeonhole_seeds(
-    adapter: str, max_error_rate: float
-) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """Return exact lossless ``(full_seeds, partial_seeds)`` for ``edlib`` prefiltering.
-
-    By the pigeonhole principle, any full alignment with ``<= budget`` edits
-    must contain at least one of ``budget + 1`` disjoint blocks verbatim, and
-    any partial prefix alignment of length ``>= MIN_ADAPTER_FUZZY_OVERLAP``
-    with ``<= int(ov * max_error_rate)`` edits must contain at least one
-    disjoint 4-mer (when ``max_error_rate < 0.20``) or 3-mer (when
-    ``max_error_rate < 0.25``) verbatim.
-    """
-    alen = len(adapter)
-    full_budget = int(alen * max_error_rate)
-    n_full = full_budget + 1
-    step = max(1, alen // n_full)
-    full_seeds = tuple(
-        adapter[i * step : (i + 1) * step]
-        for i in range(n_full)
-        if (i + 1) * step <= alen
-    ) or (adapter,)
-    if max_error_rate < 0.20:
-        k = 4
-    elif max_error_rate < 0.25:
-        k = 3
-    else:
-        k = 2
-    partial_seeds = tuple(
-        adapter[pos : pos + k] for pos in range(0, alen - k + 1, k)
-    ) or (adapter,)
-    return full_seeds, partial_seeds
-
-
 def is_low_complexity_homopolymer(seq: str) -> bool:
     """Return True if ``seq`` is empty or >= 85% a single homopolymer nucleotide."""
     if not seq:
@@ -460,13 +426,81 @@ def trim_poly_at_tail(
     return (best, n) if side == "left" else (0, n - best)
 
 
+@lru_cache(maxsize=256)
+def _prepared_adapter_entries(
+    adapters: tuple[str, ...],
+    max_error_rate: float,
+) -> tuple[
+    tuple[
+        str,
+        str,
+        str,
+        int,
+        tuple[str, ...],
+        tuple[tuple[int, int, int, tuple[tuple[str, int, int], ...]], ...],
+    ],
+    ...,
+]:
+    """Precompute exact seed & band-bounded pigeonhole tables per adapter catalogue (#1103).
+
+    For partial right-edge overlaps ``ov in [MIN_ADAPTER_FUZZY_OVERLAP, len(adapter)]``
+    grouped into constant-budget bands ``b = int(ov * max_error_rate)`` over
+    ``[lo_ov, hi_ov]``, any alignment of ``adapter[:ov]`` to a suffix of ``sub``
+    with ``<= b`` edits incurs ``<= b`` edits across ``adapter[:lo_ov]``. By the
+    pigeonhole principle, at least one of ``b + 1`` disjoint chunks
+    ``adapter[a:c]`` must match verbatim inside ``sub_rev[max(0, ov - c - b) : ov - a + b]``
+    (hence within ``sub_rev[max(0, lo_ov - c - b) : hi_ov - a + b]`` for the band).
+    """
+    entries = []
+    for adapter in adapters:
+        alen = len(adapter)
+        if alen < MIN_ADAPTER_EXACT_EDGE:
+            continue
+        exact_seed = adapter[:MIN_ADAPTER_EXACT_EDGE]
+        adapter_rev = adapter[::-1]
+        full_budget = int(alen * max_error_rate)
+        n_full = full_budget + 1
+        step = max(1, alen // n_full)
+        full_seeds = tuple(
+            adapter[i * step : (i + 1) * step]
+            for i in range(n_full)
+            if (i + 1) * step <= alen
+        ) or (adapter,)
+
+        bands = []
+        ov = MIN_ADAPTER_FUZZY_OVERLAP
+        while ov <= alen:
+            b = int(ov * max_error_rate)
+            hi_ov = ov
+            while hi_ov + 1 <= alen and int((hi_ov + 1) * max_error_rate) == b:
+                hi_ov += 1
+            n_chunks = b + 1
+            if n_chunks <= ov:
+                base_len, rem = divmod(ov, n_chunks)
+                chunks = []
+                pos = 0
+                for j in range(n_chunks):
+                    clen = base_len + (1 if j < rem else 0)
+                    c_end = pos + clen
+                    chunks.append((adapter[pos:c_end][::-1], pos, c_end))
+                    pos = c_end
+                band_chunks = tuple(chunks)
+            else:
+                band_chunks = ()
+            bands.append((ov, hi_ov, b, band_chunks))
+            ov = hi_ov + 1
+
+        entries.append((adapter, exact_seed, adapter_rev, full_budget, full_seeds, tuple(bands)))
+    return tuple(entries)
+
+
 @lru_cache(maxsize=8192)
 def _trim_adapter_from_clip_right(
     clip: str,
     adapters: tuple[str, ...],
     max_error_rate: float,
 ) -> tuple[int, int]:
-    """Cached right-edge adapter trimmer using pigeonhole prefiltering and bounded reversed SHW."""
+    """Cached right-edge adapter trimmer using band-bounded pigeonhole prefiltering and SHW."""
     n = len(clip)
     if n < MIN_ADAPTER_EXACT_EDGE:
         return 0, n
@@ -476,8 +510,8 @@ def _trim_adapter_from_clip_right(
     except ImportError:
         edlib = None
 
-    valid_adapters = tuple(a for a in adapters if len(a) >= MIN_ADAPTER_EXACT_EDGE)
-    if not valid_adapters:
+    entries = _prepared_adapter_entries(adapters, max_error_rate)
+    if not entries:
         return 0, n
 
     cut = n
@@ -488,12 +522,11 @@ def _trim_adapter_from_clip_right(
         sub = clip[:cut]
         # 1. Exact prefix of an adapter at/before the right edge (>= 8 bp)
         #    covering from match_pos to the right end (or full adapter inside clip).
-        for adapter in valid_adapters:
-            seed = adapter[:MIN_ADAPTER_EXACT_EDGE]
-            pos = sub.find(seed)
+        for adapter, exact_seed, _, _, _, _ in entries:
+            pos = sub.find(exact_seed)
             while pos != -1 and pos < cut:
                 rem = len(sub) - pos
-                cmp_len = min(rem, len(adapter))
+                cmp_len = rem if rem < len(adapter) else len(adapter)
                 mismatches = sum(
                     1 for a, b in zip(sub[pos : pos + cmp_len], adapter[:cmp_len]) if a != b
                 )
@@ -504,77 +537,110 @@ def _trim_adapter_from_clip_right(
                     cut = pos
                     sub = clip[:cut]
                     break
-                pos = sub.find(seed, pos + 1)
+                pos = sub.find(exact_seed, pos + 1)
             if cut < MIN_ADAPTER_EXACT_EDGE:
                 return 0, cut
 
         # 2. Error-tolerant partial/full adapter match on the surviving clip using edlib.
         if edlib is not None and cut >= MIN_ADAPTER_FUZZY_OVERLAP:
             sub_rev = sub[::-1]
-            for adapter in valid_adapters:
-                full_seeds, partial_seeds = _adapter_pigeonhole_seeds(adapter, max_error_rate)
-                if len(sub) >= len(adapter) and any(s in sub for s in full_seeds):
-                    budget = int(len(adapter) * max_error_rate)
-                    res = edlib.align(adapter, sub, mode="HW", task="locations", k=budget)
-                    dist = res["editDistance"]
-                    if dist >= 0 and res["locations"]:
-                        min_end = min(loc[1] for loc in res["locations"])
-                        if dist > 0:
-                            first = max(0, min_end + 1 - len(adapter) - dist)
-                            anchored = edlib.align(
-                                adapter[::-1],
-                                sub[first : min_end + 1][::-1],
-                                mode="SHW",
-                                task="locations",
-                                k=dist,
-                            )
-                            starts = [min_end - rev_end for _, rev_end in anchored["locations"]]
-                            start_pos = (
-                                max(starts) if starts else min(loc[0] for loc in res["locations"])
-                            )
-                        else:
-                            start_pos = min(
-                                loc[0] for loc in res["locations"] if loc[1] == min_end
-                            )
-                        if start_pos < cut:
-                            cut = start_pos
-                            sub = clip[:cut]
-                            sub_rev = sub[::-1]
-                            if cut < MIN_ADAPTER_FUZZY_OVERLAP:
-                                break
-                # Partial adapter prefix anchored at the right edge of sub via bounded reversed
-                # SHW (catches 1-bp indel partials and maximizes ov - 3*errors).
-                max_ov = min(len(sub), len(adapter))
-                max_budget = int(max_ov * max_error_rate)
-                tail_slice = sub[max(0, len(sub) - (max_ov + max_budget)) :]
-                if not any(s in tail_slice for s in partial_seeds):
-                    continue
+            sub_rev_find = sub_rev.find
+            for adapter, _, adapter_rev, full_budget, full_seeds, bands in entries:
+                alen = len(adapter)
+                if len(sub) >= alen and any(s in sub for s in full_seeds):
+                    dist_res = edlib.align(adapter, sub, mode="HW", task="distance", k=full_budget)
+                    if dist_res["editDistance"] >= 0:
+                        res = edlib.align(adapter, sub, mode="HW", task="locations", k=full_budget)
+                        dist = res["editDistance"]
+                        if dist >= 0 and res["locations"]:
+                            min_end = min(loc[1] for loc in res["locations"])
+                            if dist > 0:
+                                first = max(0, min_end + 1 - alen - dist)
+                                anchored = edlib.align(
+                                    adapter_rev,
+                                    sub[first : min_end + 1][::-1],
+                                    mode="SHW",
+                                    task="locations",
+                                    k=dist,
+                                )
+                                starts = [min_end - rev_end for _, rev_end in anchored["locations"]]
+                                start_pos = (
+                                    max(starts) if starts else min(loc[0] for loc in res["locations"])
+                                )
+                            else:
+                                start_pos = min(
+                                    loc[0] for loc in res["locations"] if loc[1] == min_end
+                                )
+                            if start_pos < cut:
+                                cut = start_pos
+                                sub = clip[:cut]
+                                sub_rev = sub[::-1]
+                                sub_rev_find = sub_rev.find
+                                if cut < MIN_ADAPTER_FUZZY_OVERLAP:
+                                    break
+                # Partial adapter prefix anchored at the right edge of sub via band-bounded
+                # pigeonhole prefiltering + reversed SHW (maximizing ov - 3*errors).
+                max_ov = len(sub) if len(sub) < alen else alen
                 best_score: tuple[int, int, int] | None = None
                 best_consumed = 0
-                for ov in range(MIN_ADAPTER_FUZZY_OVERLAP, max_ov + 1):
-                    budget = int(ov * max_error_rate)
-                    res = edlib.align(
-                        adapter[:ov][::-1],
-                        sub_rev[: ov + budget],
-                        mode="SHW",
-                        task="locations",
-                        k=budget,
-                    )
-                    dist = res["editDistance"]
-                    if 0 <= dist <= budget and res["locations"]:
-                        # Pick shortest consumed suffix on tie so we never over-cut into biology.
-                        consumed = min(
-                            loc[1] for loc in res["locations"] if loc[1] is not None
-                        ) + 1
-                        if consumed <= len(sub):
-                            score = (ov - 3 * dist, -dist, ov)
-                            if best_score is None or score > best_score:
-                                best_score = score
-                                best_consumed = consumed
+                for lo_ov, hi_ov, budget, band_chunks in bands:
+                    if max_ov < lo_ov:
+                        break
+                    eff_hi = hi_ov if hi_ov <= max_ov else max_ov
+                    if band_chunks:
+                        band_hit = False
+                        for c_rev, c_start, c_end in band_chunks:
+                            w_lo = lo_ov - c_end - budget
+                            if w_lo < 0:
+                                w_lo = 0
+                            if sub_rev_find(c_rev, w_lo, eff_hi - c_start + budget) != -1:
+                                band_hit = True
+                                break
+                        if not band_hit:
+                            continue
+                    if budget == 0:
+                        for ov in range(lo_ov, eff_hi + 1):
+                            if adapter_rev[alen - ov :] == sub_rev[:ov]:
+                                score = (ov, 0, ov)
+                                if best_score is None or score > best_score:
+                                    best_score = score
+                                    best_consumed = ov
+                        continue
+                    for ov in range(lo_ov, eff_hi + 1):
+                        if band_chunks:
+                            ov_hit = False
+                            for c_rev, c_start, c_end in band_chunks:
+                                w_lo = ov - c_end - budget
+                                if w_lo < 0:
+                                    w_lo = 0
+                                if sub_rev_find(c_rev, w_lo, ov - c_start + budget) != -1:
+                                    ov_hit = True
+                                    break
+                            if not ov_hit:
+                                continue
+                        res = edlib.align(
+                            adapter_rev[alen - ov :],
+                            sub_rev[: ov + budget],
+                            mode="SHW",
+                            task="locations",
+                            k=budget,
+                        )
+                        dist = res["editDistance"]
+                        if 0 <= dist <= budget and res["locations"]:
+                            # Pick shortest consumed suffix on tie so we never over-cut into biology.
+                            consumed = min(
+                                loc[1] for loc in res["locations"] if loc[1] is not None
+                            ) + 1
+                            if consumed <= len(sub):
+                                score = (ov - 3 * dist, -dist, ov)
+                                if best_score is None or score > best_score:
+                                    best_score = score
+                                    best_consumed = consumed
                 if best_consumed:
                     cut = len(sub) - best_consumed
                     sub = clip[:cut]
                     sub_rev = sub[::-1]
+                    sub_rev_find = sub_rev.find
                     if cut < MIN_ADAPTER_FUZZY_OVERLAP:
                         break
         if cut >= start_cut:

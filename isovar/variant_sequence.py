@@ -520,9 +520,10 @@ class VariantSequence(ValueObject):
                         blk_hi = seq_len
                     if blk_lo < blk_hi:
                         delta = g0 - q0 - shift
-                        self._aligned_positions_cache = tuple(
-                            () if offset < blk_lo or offset >= blk_hi else (offset + delta,)
-                            for offset in range(seq_len)
+                        self._aligned_positions_cache = (
+                            ((),) * blk_lo
+                            + tuple(zip(range(blk_lo + delta, blk_hi + delta)))
+                            + ((),) * (seq_len - blk_hi)
                         )
                     else:
                         self._aligned_positions_cache = ((),) * seq_len
@@ -583,9 +584,10 @@ class VariantSequence(ValueObject):
                 delta, flat_spans = next(iter(spans_by_delta.items()))
                 if delta is not None and len(flat_spans) == 2:
                     lo, hi = flat_spans
-                    self._aligned_positions_cache = tuple(
-                        () if offset < lo or offset >= hi else (offset + delta,)
-                        for offset in range(seq_len)
+                    self._aligned_positions_cache = (
+                        ((),) * lo
+                        + tuple(zip(range(lo + delta, hi + delta)))
+                        + ((),) * (seq_len - hi)
                     )
                     return self._aligned_positions_cache
 
@@ -622,9 +624,12 @@ class VariantSequence(ValueObject):
 
             empty = _EMPTY_PLACEMENT
             if multi is None:
-                self._aligned_positions_cache = tuple(
-                    [() if v is empty else (v,) for v in first]
-                )
+                if empty not in first:
+                    self._aligned_positions_cache = tuple(zip(first))
+                else:
+                    self._aligned_positions_cache = tuple(
+                        [() if v is empty else (v,) for v in first]
+                    )
             else:
                 self._aligned_positions_cache = tuple([
                     tuple(sorted(multi[offset], key=lambda g: (g is None, g)))

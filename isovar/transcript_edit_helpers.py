@@ -58,6 +58,9 @@ def transcript_edits_from_sequence_diff(
     """
     edits = []
 
+    if reference_sequence == observed_sequence:
+        return ()
+
     if len(reference_sequence) == len(observed_sequence):
         mismatch_start = None
         for idx, (ref_base, observed_base) in enumerate(zip(
@@ -86,6 +89,21 @@ def transcript_edits_from_sequence_diff(
                 )
             )
         return tuple(edits)
+
+    # Exact prefix match with ignored terminal deletion/insertion guarantees
+    # SequenceMatcher emits a single matching prefix plus ignored trailing edit (#1105).
+    if (
+        ignore_terminal_deletions
+        and len(observed_sequence) < len(reference_sequence)
+        and reference_sequence.startswith(observed_sequence)
+    ):
+        return ()
+    if (
+        ignore_terminal_insertions
+        and len(observed_sequence) > len(reference_sequence)
+        and observed_sequence.startswith(reference_sequence)
+    ):
+        return ()
 
     matcher = SequenceMatcher(
         a=reference_sequence,

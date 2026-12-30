@@ -120,11 +120,12 @@ class RecordDeduplicator:
     is computed only if two genuinely distinct records collide on the same key.
     """
 
-    __slots__ = ("_buckets", "_count")
+    __slots__ = ("_buckets", "_count", "_texts")
 
-    def __init__(self, buckets=None, count=0):
+    def __init__(self, buckets=None, count=0, texts=None):
         self._buckets = {} if buckets is None else buckets
         self._count = count
+        self._texts = {} if texts is None else texts
 
     def __len__(self):
         return self._count
@@ -134,7 +135,29 @@ class RecordDeduplicator:
             k: (list(v) if isinstance(v, list) else v)
             for k, v in self._buckets.items()
         }
-        return RecordDeduplicator(copied, self._count)
+        return RecordDeduplicator(copied, self._count, dict(self._texts))
+
+    def _cached_text(self, read) -> str:
+        rid = id(read)
+        text = self._texts.get(rid)
+        if text is None:
+            text = read.to_string()
+            self._texts[rid] = text
+        return text
+
+    def _same_record(self, existing, read, read_text=None):
+        if existing is read:
+            return True, read_text
+        if (
+            existing.mapping_quality != read.mapping_quality
+            or existing.next_reference_id != read.next_reference_id
+            or existing.next_reference_start != read.next_reference_start
+            or existing.query_sequence != read.query_sequence
+        ):
+            return False, read_text
+        if read_text is None:
+            read_text = read.to_string()
+        return self._cached_text(existing) == read_text, read_text
 
     def contains(self, read) -> bool:
         """Return True if an identical SAM record is already stored."""
@@ -143,16 +166,14 @@ class RecordDeduplicator:
         if existing is None:
             return False
         if not isinstance(existing, list):
-            return existing is read or (
-                existing.query_sequence == read.query_sequence
-                and existing.to_string() == read.to_string()
-            )
-        read_text = read.to_string()
-        return any(
-            prev is read
-            or (prev.query_sequence == read.query_sequence and prev.to_string() == read_text)
-            for prev in existing
-        )
+            same, _ = self._same_record(existing, read)
+            return same
+        read_text = None
+        for prev in existing:
+            same, read_text = self._same_record(prev, read, read_text)
+            if same:
+                return True
+        return False
 
     def add(self, read) -> bool:
         """Insert ``read`` if not already present; return True if newly added."""
@@ -163,22 +184,16 @@ class RecordDeduplicator:
             self._count += 1
             return True
         if not isinstance(existing, list):
-            if existing is read:
-                return False
-            if (
-                existing.query_sequence == read.query_sequence
-                and existing.to_string() == read.to_string()
-            ):
+            same, _ = self._same_record(existing, read)
+            if same:
                 return False
             self._buckets[skey] = [existing, read]
             self._count += 1
             return True
-        read_text = read.to_string()
+        read_text = None
         for prev in existing:
-            if prev is read or (
-                prev.query_sequence == read.query_sequence
-                and prev.to_string() == read_text
-            ):
+            same, read_text = self._same_record(prev, read, read_text)
+            if same:
                 return False
         existing.append(read)
         self._count += 1

@@ -23,6 +23,7 @@ import math
 import os
 from pathlib import Path
 import sys
+import threading
 import time
 from typing import Any, Literal, TypeVar
 
@@ -32,8 +33,10 @@ logger = get_logger(__name__)
 
 GIB = 1024 ** 3
 DEFAULT_BYTES_PER_WORKER = 4 * GIB
+DEFAULT_ACTIVE_TASK_BYTES = 1 * GIB
 DEFAULT_RESERVE_BYTES = 1 * GIB
 DEFAULT_RECHECK_INTERVAL_SECONDS = 2.0
+LOAD_AVG_1M_TIME_CONSTANT_SECONDS = 60.0
 
 MemoryPressureLevel = Literal["normal", "warn", "critical"]
 
@@ -398,12 +401,71 @@ def probe_system_strain() -> SystemStrainSnapshot:
     )
 
 
+class OwnLoadTracker:
+    """Kernel-matched 1-minute EWMA of active workers owned by this process (#1102).
+
+    Linux and macOS ``load_1m`` include this process's own worker pool and decay
+    with time constant ``tau = 60s`` (``alpha = 1 - exp(-dt / 60)``). Subtracting
+    this tracker's estimate from OS ``load_1m`` isolates external CPU load so an
+    already-running pool never self-throttles down to 1-2 workers mid-run or
+    across sequential phases.
+    """
+
+    def __init__(self, *, time_constant_seconds: float = LOAD_AVG_1M_TIME_CONSTANT_SECONDS) -> None:
+        if time_constant_seconds <= 0:
+            raise ValueError(
+                f"time_constant_seconds must be positive, got {time_constant_seconds!r}"
+            )
+        self._tau = float(time_constant_seconds)
+        self._lock = threading.Lock()
+        self._load_1m = 0.0
+        self._active_workers = 0
+        self._last_time: float | None = None
+
+    def _advance_unlocked(self, now: float) -> None:
+        if self._last_time is None:
+            self._last_time = now
+            return
+        dt = now - self._last_time
+        if dt > 0.0:
+            decay = math.exp(-dt / self._tau)
+            self._load_1m = self._load_1m * decay + self._active_workers * (1.0 - decay)
+            self._last_time = now
+
+    def update(self, active_workers: int, *, now: float | None = None) -> float:
+        """Advance EWMA to ``now`` and record a new active-worker count."""
+        ts = time.monotonic() if now is None else float(now)
+        clamped = max(0, int(active_workers))
+        with self._lock:
+            self._advance_unlocked(ts)
+            self._active_workers = clamped
+            return self._load_1m
+
+    def current_load(self, *, now: float | None = None) -> float:
+        """Return the decayed 1-minute EWMA at ``now`` without changing active count."""
+        ts = time.monotonic() if now is None else float(now)
+        with self._lock:
+            self._advance_unlocked(ts)
+            return self._load_1m
+
+    def reset(self) -> None:
+        """Reset tracked load and active count to zero."""
+        with self._lock:
+            self._load_1m = 0.0
+            self._active_workers = 0
+            self._last_time = None
+
+
+PROCESS_OWN_LOAD_TRACKER = OwnLoadTracker()
+
+
 def compute_worker_budget(
     requested: int,
     snapshot: SystemStrainSnapshot,
     *,
     per_worker_bytes: int = DEFAULT_BYTES_PER_WORKER,
     reserve_bytes: int = DEFAULT_RESERVE_BYTES,
+    own_load_1m: float = 0.0,
 ) -> WorkerBudgetDecision:
     """Bound ``requested`` workers against ``snapshot`` memory, pressure, swap, and CPU load.
 
@@ -414,9 +476,13 @@ def compute_worker_budget(
     snapshot : SystemStrainSnapshot
         Host memory, pressure, swap, and load observations.
     per_worker_bytes : int, optional
-        Estimated resident memory per spawned worker process (default 4 GiB).
+        Estimated memory per worker/active task (default 4 GiB for pool spawn).
     reserve_bytes : int, optional
         Memory reserved for the parent process and OS headroom (default 1 GiB).
+    own_load_1m : float, optional
+        Estimated 1-minute load average contributed by this process's own
+        active workers, subtracted from ``snapshot.load_1m`` so a running pool
+        never double-counts its own CPU usage as external strain (#1102).
 
     Returns
     -------
@@ -426,6 +492,8 @@ def compute_worker_budget(
     """
     if isinstance(requested, bool) or not isinstance(requested, int) or requested < 1:
         raise ValueError(f"requested workers must be a positive integer, got {requested!r}")
+    if isinstance(own_load_1m, bool) or not isinstance(own_load_1m, (int, float)) or own_load_1m < 0:
+        raise ValueError(f"own_load_1m must be a non-negative number, got {own_load_1m!r}")
     if requested == 1:
         return WorkerBudgetDecision(requested=1, allowed=1, reasons=(), snapshot=snapshot)
 
@@ -491,9 +559,9 @@ def compute_worker_budget(
         and snapshot.load_1m is not None
     ):
         cpus = snapshot.cpu_count
-        load_1m = max(0.0, float(snapshot.load_1m))
-        if load_1m > 0.5 * cpus:
-            load_cap = max(1, math.floor(cpus - load_1m + 0.5))
+        external_load_1m = max(0.0, float(snapshot.load_1m) - float(own_load_1m))
+        if external_load_1m > 0.5 * cpus:
+            load_cap = max(1, math.floor(cpus - external_load_1m + 0.5))
             if load_cap < allowed:
                 allowed = load_cap
                 reasons.append("cpu_load")
@@ -512,19 +580,27 @@ def worker_budget_decision(
     snapshot: SystemStrainSnapshot | None = None,
     per_worker_bytes: int = DEFAULT_BYTES_PER_WORKER,
     reserve_bytes: int = DEFAULT_RESERVE_BYTES,
+    own_load_1m: float | None = None,
 ) -> WorkerBudgetDecision:
     """Compute a :class:`WorkerBudgetDecision` using ``snapshot`` or a live system probe."""
     resolved_snapshot = probe_system_strain() if snapshot is None else snapshot
+    if own_load_1m is None:
+        resolved_own_load = (
+            PROCESS_OWN_LOAD_TRACKER.current_load() if snapshot is None else 0.0
+        )
+    else:
+        resolved_own_load = float(own_load_1m)
     return compute_worker_budget(
         requested,
         resolved_snapshot,
         per_worker_bytes=per_worker_bytes,
         reserve_bytes=reserve_bytes,
+        own_load_1m=resolved_own_load,
     )
 
 
 def adaptive_worker_budget(requested: int) -> int:
-    """Return a strain-bounded worker count for the current macOS or Linux host.
+    """Return a strain-bounded worker count for spawning a pool on macOS or Linux.
 
     Parameters
     ----------
@@ -535,9 +611,31 @@ def adaptive_worker_budget(requested: int) -> int:
     -------
     int
         Safe worker count in ``[1, requested]`` accounting for available RAM,
-        OS memory pressure, swap saturation, and 1-minute CPU load average.
+        OS memory pressure, swap saturation, and external 1-minute CPU load.
     """
     return worker_budget_decision(requested).allowed
+
+
+def active_pool_worker_budget(
+    requested: int,
+    *,
+    own_load_1m: float | None = None,
+    per_active_task_bytes: int = DEFAULT_ACTIVE_TASK_BYTES,
+    reserve_bytes: int = DEFAULT_RESERVE_BYTES,
+) -> int:
+    """Return a mid-run active-task cap for an already-spawned worker pool (#1102).
+
+    Because pool worker processes are already resident in memory and contribute
+    to OS ``load_1m``, mid-run concurrency checks subtract this process's own
+    tracked 1-minute load EWMA and budget ``per_active_task_bytes`` (1 GiB)
+    of incremental working RAM rather than re-charging the 4 GiB spawn cost.
+    """
+    return worker_budget_decision(
+        requested,
+        per_worker_bytes=per_active_task_bytes,
+        reserve_bytes=reserve_bytes,
+        own_load_1m=own_load_1m,
+    ).allowed
 
 
 def linux_worker_budget(
@@ -565,6 +663,7 @@ def run_adaptive_pool_tasks(
     budget_fn: Callable[[int], int] | None = None,
     recheck_interval_seconds: float = DEFAULT_RECHECK_INTERVAL_SECONDS,
     monotonic_fn: Callable[[], float] = time.monotonic,
+    load_tracker: OwnLoadTracker | None = None,
 ) -> list[R]:
     """Execute ``tasks`` on ``executor`` while adapting active concurrency to live strain.
 
@@ -585,12 +684,18 @@ def run_adaptive_pool_tasks(
         Upper bound on simultaneously active futures.
     budget_fn : callable, optional
         Function taking ``max_workers`` and returning the current safe
-        concurrency cap in ``[1, max_workers]``. When ``None``, stays fixed at
+        concurrency cap in ``[1, max_workers]``. When ``adaptive_worker_budget``
+        is supplied, mid-run checks automatically use
+        :func:`active_pool_worker_budget` with live own-load tracking so a busy
+        pool never self-throttles (#1102). When ``None``, stays fixed at
         ``max_workers``.
     recheck_interval_seconds : float, optional
         Minimum wall-clock seconds between mid-run strain re-checks (default 2.0).
     monotonic_fn : callable, optional
         Monotonic clock source (injectable for unit tests).
+    load_tracker : OwnLoadTracker, optional
+        Explicit own-load EWMA tracker (defaults to ``PROCESS_OWN_LOAD_TRACKER``
+        when using live budgeting).
 
     Returns
     -------
@@ -608,8 +713,23 @@ def run_adaptive_pool_tasks(
     results: list[R] = []
     last_check = monotonic_fn()
 
+    uses_live_budget = (
+        budget_fn is adaptive_worker_budget
+        or budget_fn is active_pool_worker_budget
+    )
+    effective_budget_fn = (
+        active_pool_worker_budget
+        if budget_fn is adaptive_worker_budget
+        else budget_fn
+    )
+    tracker = load_tracker if load_tracker is not None else (
+        PROCESS_OWN_LOAD_TRACKER if uses_live_budget else None
+    )
+    tracker_clock = monotonic_fn if load_tracker is not None else time.monotonic
+
     try:
         while True:
+            submitted = False
             while not exhausted and len(in_flight) < active_limit:
                 try:
                     item = next(task_iter)
@@ -617,19 +737,25 @@ def run_adaptive_pool_tasks(
                     exhausted = True
                     break
                 in_flight.add(executor.submit(fn, item))
+                submitted = True
+
+            if submitted and tracker is not None:
+                tracker.update(len(in_flight), now=tracker_clock())
 
             if not in_flight:
                 break
 
             done, in_flight = wait(in_flight, return_when=FIRST_COMPLETED)
+            if tracker is not None:
+                tracker.update(len(in_flight), now=tracker_clock())
             for fut in done:
                 results.append(fut.result())
 
-            if not exhausted and budget_fn is not None:
+            if not exhausted and effective_budget_fn is not None:
                 now = monotonic_fn()
                 if now - last_check >= recheck_interval_seconds:
                     last_check = now
-                    new_limit = max(1, min(ceiling, int(budget_fn(ceiling))))
+                    new_limit = max(1, min(ceiling, int(effective_budget_fn(ceiling))))
                     if new_limit != active_limit:
                         logger.info(
                             "Adjusted active worker concurrency from %d to %d (ceiling=%d) "
@@ -643,5 +769,8 @@ def run_adaptive_pool_tasks(
         for fut in in_flight:
             fut.cancel()
         raise
+    finally:
+        if tracker is not None:
+            tracker.update(0, now=tracker_clock())
 
     return results

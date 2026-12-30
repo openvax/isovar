@@ -23,6 +23,7 @@ from copy import deepcopy
 import multiprocessing
 import pickle
 from typing import Any
+from weakref import WeakKeyDictionary
 
 from varcode import ContigResolver, StructuralVariant, Variant, VariantCollection
 
@@ -526,6 +527,9 @@ def reconstruct_literal_sv_allele(
     )
 
 
+_ADAPTED_REFERENCE_CACHE: WeakKeyDictionary[FusionReference, dict[str, FusionReference]] = WeakKeyDictionary()
+
+
 def adapt_prepared_references(
     prepared_references,
     bam_resolver: ContigResolver | None,
@@ -533,25 +537,43 @@ def adapt_prepared_references(
 ) -> list[FusionReference]:
     """Resolve prepared reference transcript contigs to BAM header names once per event."""
     refs: list[FusionReference] = []
+    contig_cache: dict[str, str | None] = {}
     for model in prepared_references:
         if transcript_id_whitelist is not None and model.transcript_id not in transcript_id_whitelist:
             continue
-        bam_contig = resolve_bam_contig(model.contig, bam_resolver)
+        model_contig = model.contig
+        if model_contig in contig_cache:
+            bam_contig = contig_cache[model_contig]
+        else:
+            bam_contig = resolve_bam_contig(model_contig, bam_resolver)
+            contig_cache[model_contig] = bam_contig
         if bam_contig is None:
             continue
-        refs.append(
-            FusionReference(
-                transcript_id=model.transcript_id,
-                reference_name=model.reference_name,
-                annotation=model.annotation,
-                contig=bam_contig,
-                strand=model.strand,
-                exons=model.exons,
-                sequence=model.sequence,
-                cds_start=model.cds_start,
-                cds_end=model.cds_end,
-            )
+        if bam_contig == model_contig:
+            refs.append(model)
+            continue
+        by_contig = _ADAPTED_REFERENCE_CACHE.get(model)
+        if by_contig is not None:
+            cached = by_contig.get(bam_contig)
+            if cached is not None:
+                refs.append(cached)
+                continue
+        else:
+            by_contig = {}
+            _ADAPTED_REFERENCE_CACHE[model] = by_contig
+        adapted = FusionReference(
+            transcript_id=model.transcript_id,
+            reference_name=model.reference_name,
+            annotation=model.annotation,
+            contig=bam_contig,
+            strand=model.strand,
+            exons=model.exons,
+            sequence=model.sequence,
+            cds_start=model.cds_start,
+            cds_end=model.cds_end,
         )
+        by_contig[bam_contig] = adapted
+        refs.append(adapted)
     return refs
 
 

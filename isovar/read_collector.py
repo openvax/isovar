@@ -214,15 +214,28 @@ def _scan_cigar_for_locus(cigartuples, ref_start, base0_start_inclusive, base0_e
     is_insertion_locus = base0_start_inclusive == base0_end_exclusive
     ins_start = None
     ins_end = None
+    # Keep the active contiguous block in scalars so minimap2 ``--eqx`` (=/X)
+    # alignments never reallocate a 4-tuple on every mismatch op (#1103).
+    has_block = False
+    cur_qs = 0
+    cur_qe = 0
+    cur_rs = 0
+    cur_re = 0
 
     for operation, length in cigartuples:
-        if operation in (0, 7, 8):
+        if operation == 0 or operation == 7 or operation == 8:
             if length > 0:
-                if blocks and blocks[-1][1] == q_pos and blocks[-1][3] == r_pos:
-                    prev_qs, _, prev_rs, _ = blocks[-1]
-                    blocks[-1] = (prev_qs, q_pos + length, prev_rs, r_pos + length)
+                if has_block and cur_qe == q_pos and cur_re == r_pos:
+                    cur_qe = q_pos + length
+                    cur_re = r_pos + length
                 else:
-                    blocks.append((q_pos, q_pos + length, r_pos, r_pos + length))
+                    if has_block:
+                        blocks.append((cur_qs, cur_qe, cur_rs, cur_re))
+                    cur_qs = q_pos
+                    cur_qe = q_pos + length
+                    cur_rs = r_pos
+                    cur_re = r_pos + length
+                    has_block = True
                 q_pos += length
                 r_pos += length
         elif operation == 1:
@@ -234,16 +247,20 @@ def _scan_cigar_for_locus(cigartuples, ref_start, base0_start_inclusive, base0_e
         elif operation == 2:
             r_pos += length
         elif operation == 3:
-            if (is_insertion_locus and r_pos <= base0_start_inclusive <= r_pos + length) or (
+            r_end = r_pos + length
+            if (is_insertion_locus and r_pos <= base0_start_inclusive <= r_end) or (
                 not is_insertion_locus
-                and base0_start_inclusive < r_pos + length
+                and base0_start_inclusive < r_end
                 and base0_end_exclusive > r_pos
             ):
                 return None
-            junctions.append((r_pos, r_pos + length))
-            r_pos += length
+            junctions.append((r_pos, r_end))
+            r_pos = r_end
         elif operation == 4:
             q_pos += length
+
+    if has_block:
+        blocks.append((cur_qs, cur_qe, cur_rs, cur_re))
 
     blocks_tuple = tuple(blocks)
     locus_span = resolve_locus_query_span(
@@ -319,16 +336,43 @@ def _query_pos_from_blocks(reference_blocks, ref_pos):
     return None
 
 
+def _first_overlapping_block_index(reference_blocks, retained_start):
+    """Return the index of the first sorted block with ``q_end > retained_start``."""
+    lo = 0
+    hi = len(reference_blocks)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if reference_blocks[mid][1] <= retained_start:
+            lo = mid + 1
+        else:
+            hi = mid
+    return lo
+
+
 def _slice_reference_blocks(reference_blocks, retained_start, retained_end):
     """Clip and rebase gapless ``(q_start, q_end, r_start, r_end)`` blocks to a slice."""
+    n = len(reference_blocks)
+    if n == 0 or retained_start >= retained_end:
+        return ()
+    if retained_start == 0 and retained_end >= reference_blocks[-1][1]:
+        return reference_blocks if isinstance(reference_blocks, tuple) else tuple(reference_blocks)
+    if retained_end <= reference_blocks[0][0] or retained_start >= reference_blocks[-1][1]:
+        return ()
+    start_idx = _first_overlapping_block_index(reference_blocks, retained_start) if n > 8 else 0
     sliced = []
-    for q_start, q_end, r_start, r_end in reference_blocks:
-        overlap_start = max(q_start, retained_start)
-        overlap_end = min(q_end, retained_end)
+    append = sliced.append
+    for idx in range(start_idx, n):
+        q_start, q_end, r_start, r_end = reference_blocks[idx]
+        if q_start >= retained_end:
+            break
+        if q_end <= retained_start:
+            continue
+        overlap_start = q_start if q_start >= retained_start else retained_start
+        overlap_end = q_end if q_end <= retained_end else retained_end
         if overlap_start < overlap_end:
             delta = overlap_start - q_start
             length = overlap_end - overlap_start
-            sliced.append((
+            append((
                 overlap_start - retained_start,
                 overlap_end - retained_start,
                 r_start + delta,
@@ -339,14 +383,28 @@ def _slice_reference_blocks(reference_blocks, retained_start, retained_end):
 
 def _truncate_reference_blocks_keep_coords(reference_blocks, min_q, max_q):
     """Clip ``(q_start, q_end, r_start, r_end)`` blocks to ``[min_q, max_q)`` without rebasing."""
+    n = len(reference_blocks)
+    if n == 0 or min_q >= max_q:
+        return ()
+    if min_q <= reference_blocks[0][0] and max_q >= reference_blocks[-1][1]:
+        return reference_blocks if isinstance(reference_blocks, tuple) else tuple(reference_blocks)
+    if max_q <= reference_blocks[0][0] or min_q >= reference_blocks[-1][1]:
+        return ()
+    start_idx = _first_overlapping_block_index(reference_blocks, min_q) if n > 8 else 0
     truncated = []
-    for q_start, q_end, r_start, r_end in reference_blocks:
-        overlap_start = max(q_start, min_q)
-        overlap_end = min(q_end, max_q)
+    append = truncated.append
+    for idx in range(start_idx, n):
+        q_start, q_end, r_start, r_end = reference_blocks[idx]
+        if q_start >= max_q:
+            break
+        if q_end <= min_q:
+            continue
+        overlap_start = q_start if q_start >= min_q else min_q
+        overlap_end = q_end if q_end <= max_q else max_q
         if overlap_start < overlap_end:
             delta = overlap_start - q_start
             length = overlap_end - overlap_start
-            truncated.append((
+            append((
                 overlap_start,
                 overlap_end,
                 r_start + delta,
@@ -2473,19 +2531,43 @@ class ReadCollector:
 
     @classmethod
     def _merge_locus_read_pair(cls, first, second):
+        tokenize = (
+            base_tokens_from_locus_read
+            if cls._base_tokens_from_locus_read is ReadCollector._base_tokens_from_locus_read
+            else cls._base_tokens_from_locus_read
+        )
+        translate = (
+            translate_read_interval
+            if cls._translate_read_interval is ReadCollector._translate_read_interval
+            else cls._translate_read_interval
+        )
         return merge_locus_read_pair(
             first,
             second,
-            tokenize=cls._base_tokens_from_locus_read,
-            translate_interval=cls._translate_read_interval,
+            tokenize=tokenize,
+            translate_interval=translate,
         )
 
     @classmethod
     def _merge_overlapping_locus_reads(cls, reads):
+        sort_key = (
+            locus_read_sort_key
+            if cls._locus_read_sort_key is ReadCollector._locus_read_sort_key
+            else cls._locus_read_sort_key
+        )
+        merge_pair = (
+            merge_locus_read_pair
+            if (
+                cls._merge_locus_read_pair.__func__ is ReadCollector._merge_locus_read_pair.__func__
+                and cls._base_tokens_from_locus_read is ReadCollector._base_tokens_from_locus_read
+                and cls._translate_read_interval is ReadCollector._translate_read_interval
+            )
+            else cls._merge_locus_read_pair
+        )
         return merge_overlapping_locus_reads(
             reads,
-            sort_key=cls._locus_read_sort_key,
-            merge_pair=cls._merge_locus_read_pair,
+            sort_key=sort_key,
+            merge_pair=merge_pair,
         )
 
     def get_locus_reads(
