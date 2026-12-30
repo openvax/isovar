@@ -29,8 +29,8 @@ from .rna_path_geometry import (
     exact_overlap_agrees,
     merge_intervals,
     overlap_offsets,
-    path_contains,
     position_runs,
+    prune_contained_paths,
     reverse_path,
 )
 from .rna_path_linkage import OriginalPathMatch, template_path_linkage
@@ -174,18 +174,20 @@ def assemble_rna_paths(chosen, max_paths, min_overlap, *, seed_observations: tup
     index = ObservationIndex(list(observations.values()))
     paths, notes = {}, set()
     for seed in _seed_choices(originals, seed_observations):
-        key = seed.sequence, tuple(seed.positions)
+        seed_pos = seed.positions if isinstance(seed.positions, PathPositions) else PathPositions(seed.positions)
+        key = seed.sequence, seed_pos
         if len(paths) >= max_paths:
             notes.add("path_limit")
             break
         for sequence, positions, _, _ in extend_path_both_directions(
                 *key, index, min_overlap, (0, 0, 0), max_paths - len(paths), [], notes,
                 seed_observation=seed):
-            paths[sequence, tuple(positions)] = None
+            pos_val = positions if isinstance(positions, PathPositions) else PathPositions(positions)
+            paths[sequence, pos_val] = None
             if len(paths) >= max_paths:
                 notes.add("path_limit")
                 break
-    maximal = [p for p in paths if not any(len(q[0]) > len(p[0]) and path_contains(q, p) for q in paths)]
+    maximal = prune_contained_paths(paths)
     return maximal, notes
 
 
@@ -345,26 +347,20 @@ def support_rna_paths(groups, candidates, regions, collector, header, sample_id,
     placements = {c["id"]: PathPositions(c["placements"]) for c in candidates}
     candidate_index = PlacementIndex({i: c['placements'] for i, c in enumerate(candidates)})
     if err_rate > 0.0:
-        from .long_read_isoforms import error_tolerant_observation_match, observation_intron_spans
+        from .long_read_isoforms import (
+            CandidateMatchIndex,
+            error_tolerant_observation_match,
+            observation_intron_spans,
+        )
 
-        cand_pos_maps = {
-            c["id"]: {p: idx for idx, p in enumerate(c["placements"]) if p is not None}
+        cand_match_indices = {
+            c["id"]: CandidateMatchIndex.from_positions(placements[c["id"]])
             for c in candidates
-        }
-        cand_intron_spans = {
-            c["id"]: observation_intron_spans(c["placements"])
-            for c in candidates
-        }
-        cand_introns = {
-            cid: {j for _qa, _qb, j in spans}
-            for cid, spans in cand_intron_spans.items()
         }
     else:
         error_tolerant_observation_match = None
         observation_intron_spans = None
-        cand_pos_maps = {}
-        cand_intron_spans = {}
-        cand_introns = {}
+        cand_match_indices = {}
     supporters, whole, assignments = defaultdict(set), defaultdict(set), Counter()
     exact_assignments, tolerant_assignments = Counter(), Counter()
     whole_cds = defaultdict(set)
@@ -445,9 +441,7 @@ def support_rna_paths(groups, candidates, regions, collector, header, sample_id,
                             placements[cid],
                             o,
                             max_error_rate=err_rate,
-                            candidate_index=cand_pos_maps[cid],
-                            candidate_introns=cand_introns[cid],
-                            candidate_intron_spans=cand_intron_spans[cid],
+                            candidate_match_index=cand_match_indices[cid],
                             query_intron_spans=q_spans,
                         )
                         if match is None:

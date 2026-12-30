@@ -103,6 +103,65 @@ def path_contains(first, second):
     return False
 
 
+def prune_contained_paths(paths):
+    """Return maximal RNA paths by removing paths wholly contained in a strictly longer path.
+
+    Indexes every path under all ``(contig, strand)`` keys touched by its
+    placed runs so chimeric paths are indexed accurately across all partners
+    and unplaced paths are still checked against all longer candidates.
+
+    Parameters
+    ----------
+    paths : sequence of tuple[str, sequence]
+        Observed ``(sequence, positions)`` paths in caller order.
+
+    Returns
+    -------
+    list of tuple[str, sequence]
+        Maximal paths in their original input order.
+    """
+    items = list(paths)
+    if len(items) <= 1:
+        return items
+
+    by_cs: dict[tuple[str, str], list[tuple[int, int, int, Any]]] = defaultdict(list)
+    item_spans: list[dict[tuple[str, str], tuple[int, int]]] = []
+    for path in items:
+        seq, positions = path
+        runs = position_runs(positions)
+        spans: dict[tuple[str, str], tuple[int, int]] = {}
+        for _q0, _q1, contig, low, high, strand in runs:
+            cs = (contig, strand)
+            prev = spans.get(cs)
+            if prev is None:
+                spans[cs] = (low, high)
+            else:
+                spans[cs] = (low if low < prev[0] else prev[0], high if high > prev[1] else prev[1])
+        item_spans.append(spans)
+        seq_len = len(seq)
+        for cs, (lo, hi) in spans.items():
+            by_cs[cs].append((seq_len, lo, hi, path))
+
+    maximal = []
+    for path, spans in zip(items, item_spans):
+        p_len = len(path[0])
+        if not spans:
+            if not any(len(q[0]) > p_len and path_contains(q, path) for q in items):
+                maximal.append(path)
+            continue
+        # Pick the touched (contig, strand) bucket with the fewest candidate containers.
+        best_cs = min(spans, key=lambda cs: len(by_cs[cs]))
+        p_lo, p_hi = spans[best_cs]
+        contained = False
+        for q_len, q_lo, q_hi, q_path in by_cs[best_cs]:
+            if q_len > p_len and q_lo <= p_lo and q_hi >= p_hi and path_contains(q_path, path):
+                contained = True
+                break
+        if not contained:
+            maximal.append(path)
+    return maximal
+
+
 def reverse_path(sequence, positions):
     """Reverse-complement observed RNA and its placements.
 

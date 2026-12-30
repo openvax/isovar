@@ -17,9 +17,9 @@ from typing import Any, Literal, NamedTuple
 
 from .fusion import FusionReference
 from .genetic_code import standard_genetic_code
-from .rna_path_geometry import Position, position_runs
+from .rna_path_geometry import PathPositions, Position, position_runs
 
-PathPositions = Sequence[Position | None]
+PlacementSequence = Sequence[Position | None]
 FocalCoverage = Literal[
     "not_assessed", "covered", "partially_covered", "upstream_of_frame_anchor",
     "after_stop", "beyond_observed_translation",
@@ -50,14 +50,39 @@ class TranscriptPathModel:
             raise TypeError("A transcript path model requires a FusionReference")
 
     @cached_property
-    def positions(self) -> tuple[Position, ...]:
-        """Placed transcript bases, cached in transcript orientation."""
+    def positions(self) -> PathPositions:
+        """Placed transcript bases, cached in transcript orientation with precomputed runs."""
         reference = self.reference
-        positions = [(reference.contig, base, reference.strand)
+        contig = reference.contig
+        strand = reference.strand
+        positions = [(contig, base, strand)
                      for start, end in reference.exons for base in range(start, end)]
-        if reference.strand == "-":
+        runs = []
+        q = 0
+        if strand == "-":
             positions.reverse()
-        return tuple(positions)
+            for start, end in reversed(reference.exons):
+                length = end - start
+                if length <= 0:
+                    continue
+                if runs and runs[-1][3] == end:
+                    prev = runs[-1]
+                    runs[-1] = (prev[0], q + length, contig, start, prev[4], strand)
+                else:
+                    runs.append((q, q + length, contig, start, end, strand))
+                q += length
+        else:
+            for start, end in reference.exons:
+                length = end - start
+                if length <= 0:
+                    continue
+                if runs and runs[-1][4] == start:
+                    prev = runs[-1]
+                    runs[-1] = (prev[0], q + length, contig, prev[3], end, strand)
+                else:
+                    runs.append((q, q + length, contig, start, end, strand))
+                q += length
+        return PathPositions(positions, runs)
 
     @cached_property
     def offsets(self) -> Mapping[Position, int]:
@@ -109,7 +134,7 @@ class TranscriptPathModel:
 
 def exact_anchor_runs(
     sequence: str,
-    positions: PathPositions,
+    positions: PlacementSequence,
     model: TranscriptPathModel,
     *,
     runs=None,
@@ -174,7 +199,7 @@ def exact_anchor_runs(
         anchors.append(ExactAnchor(cur_start, cur_end, cur_origin))
     return anchors
 
-def retained_intron_departures(positions: PathPositions, model: TranscriptPathModel) -> dict[int, str]:
+def retained_intron_departures(positions: PlacementSequence, model: TranscriptPathModel) -> dict[int, str]:
     """Find observed genomic continuations across this model's exon ends.
 
     The model would splice to its next exon, but the observed RNA instead
@@ -253,7 +278,7 @@ def _focal_coverage(reading: PathFrameReading, interval: tuple[int, int] | None)
     return "partially_covered"
 
 
-def _reading_from_anchor(sequence: str, positions: PathPositions, model: TranscriptPathModel,
+def _reading_from_anchor(sequence: str, positions: PlacementSequence, model: TranscriptPathModel,
                          anchor: ExactAnchor, minimum: int) -> PathFrameReading | None:
     reference = model.reference
     assert reference.cds_start is not None and reference.cds_end is not None
@@ -311,7 +336,7 @@ def _retain_longest(readings: dict[int, PathFrameReading], reading: PathFrameRea
 
 
 def assess_transcript_path(
-        sequence: str, positions: PathPositions, model: TranscriptPathModel, *,
+        sequence: str, positions: PlacementSequence, model: TranscriptPathModel, *,
         min_anchor_bases: int = 12, permitted_departures: Mapping[int, str] | None = None,
         allow_retained_introns: bool = False,
         focal_interval: tuple[int, int] | None = None) -> TranscriptFrameAssessment:
@@ -344,7 +369,7 @@ def assess_transcript_path(
                                permitted_departures, allow_retained_introns, focal_interval))
 
 
-def _assess_models(sequence: str, positions: PathPositions, models: Sequence[TranscriptPathModel],
+def _assess_models(sequence: str, positions: PlacementSequence, models: Sequence[TranscriptPathModel],
                    min_anchor_bases: int, permitted_departures: Mapping[int, str] | None,
                    allow_retained_introns: bool, focal_interval: tuple[int, int] | None
                    ) -> Iterator[TranscriptFrameAssessment]:
@@ -474,7 +499,7 @@ def reference_panel(models):
     return NormalPanel(tuple(products))
 
 
-def sv_frame_evidence(sequence: str, positions: PathPositions, departures: Mapping[int, str],
+def sv_frame_evidence(sequence: str, positions: PlacementSequence, departures: Mapping[int, str],
                       models: Sequence[TranscriptPathModel], min_anchor: int,
                       reference_peptides: set[str], lengths: Sequence[int],
                       *, allow_retained_introns: bool = False, normal_panel=None,
