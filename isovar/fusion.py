@@ -170,10 +170,22 @@ class FusionReference:
             _integer(self.cds_start, "CDS start")
             _integer(self.cds_end, "CDS end")
             coding = self.sequence[self.cds_start:self.cds_end]
+            body_end = len(coding) - 3
+            has_internal_stop = False
+            if body_end > 0 and len(coding) % 3 == 0:
+                for stop in standard_genetic_code.stop_codons:
+                    pos = coding.find(stop, 0, body_end)
+                    while pos != -1:
+                        if pos % 3 == 0:
+                            has_internal_stop = True
+                            break
+                        pos = coding.find(stop, pos + 1, body_end)
+                    if has_internal_stop:
+                        break
             if (not 0 <= self.cds_start < self.cds_end <= len(self.sequence) or len(coding) % 3 or
                     coding[:3] not in standard_genetic_code.start_codons or
                     coding[-3:] not in standard_genetic_code.stop_codons or
-                    any(coding[i:i + 3] in standard_genetic_code.stop_codons for i in range(0, len(coding) - 3, 3))):
+                    has_internal_stop):
                 raise ValueError("Reference CDS must have a justified complete start/frame/stop")
 
     def spliced_offset(self, position):

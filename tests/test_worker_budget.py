@@ -24,8 +24,11 @@ import threading
 import pytest
 
 from isovar.worker_budget import (
+    DEFAULT_ACTIVE_TASK_BYTES,
     GIB,
+    OwnLoadTracker,
     SystemStrainSnapshot,
+    active_pool_worker_budget,
     adaptive_worker_budget,
     compute_worker_budget,
     linux_worker_budget,
@@ -518,3 +521,106 @@ def test_test_sh_scales_workers_down_under_macos_strain_and_up_when_calm(tmp_pat
     )
     assert "swap=4.05/5.00GB(ok)" in cold_swap_log
     assert "workers=4 " in cold_swap_log
+
+
+def test_own_load_tracker_ewma_ramp_and_decay():
+    """OwnLoadTracker follows the exact kernel 1-minute EWMA (tau=60s) (#1102)."""
+    import math
+
+    tracker = OwnLoadTracker(time_constant_seconds=60.0)
+    assert tracker.update(24, now=0.0) == pytest.approx(0.0)
+    # After 60s of 24 active workers, EWMA reaches 24 * (1 - 1/e).
+    load_60 = tracker.current_load(now=60.0)
+    assert load_60 == pytest.approx(24.0 * (1.0 - math.exp(-1.0)))
+    # After stopping all workers at t=60s and waiting another 60s, EWMA decays by 1/e.
+    assert tracker.update(0, now=60.0) == pytest.approx(load_60)
+    assert tracker.current_load(now=120.0) == pytest.approx(load_60 * math.exp(-1.0))
+    tracker.reset()
+    assert tracker.current_load(now=130.0) == 0.0
+
+
+def test_compute_worker_budget_subtracts_own_load_without_self_throttling():
+    """Own 24 workers on a 26-vCPU host must not self-throttle; external load still caps (#1102)."""
+    # 24 own workers driving load_1m == 24.0 on 26 vCPUs with 180 GiB free RAM:
+    # previously load_cap = floor(26 - 24 + 0.5) = 2! With own_load_1m=24.0,
+    # external load is 0.0 so all 24 workers stay active.
+    self_only = SystemStrainSnapshot(
+        platform="linux",
+        cpu_count=26,
+        load_1m=24.0,
+        available_memory_bytes=180 * GIB,
+    )
+    assert compute_worker_budget(24, self_only).allowed == 2  # external load == 24.0
+    d_self = compute_worker_budget(24, self_only, own_load_1m=24.0)
+    assert d_self.allowed == 24
+    assert d_self.reasons == ()
+
+    # Genuine external load of 16 cores alongside 24 own workers (total load_1m = 40.0):
+    # external_load = 16.0 > 13.0 -> load_cap = floor(26 - 16 + 0.5) = 10.
+    with_external = SystemStrainSnapshot(
+        platform="linux",
+        cpu_count=26,
+        load_1m=40.0,
+        available_memory_bytes=180 * GIB,
+    )
+    d_ext = compute_worker_budget(24, with_external, own_load_1m=24.0)
+    assert d_ext.allowed == 10
+    assert d_ext.reasons == ("cpu_load",)
+
+    with pytest.raises(ValueError, match="own_load_1m"):
+        compute_worker_budget(4, self_only, own_load_1m=-1.0)
+
+
+def test_active_pool_worker_budget_avoids_spawn_ram_double_counting(monkeypatch):
+    """Mid-run pool budget uses active-task RAM (1 GiB) rather than 4 GiB spawn cost (#1102)."""
+    from isovar import worker_budget as wb
+
+    # 24 workers already spawned and resident, leaving 28 GiB still free:
+    # spawn budget (4 GiB/worker) would falsely cap to 6; active budget (1 GiB/task) keeps 24.
+    mid_run_snap = SystemStrainSnapshot(
+        platform="linux",
+        cpu_count=26,
+        load_1m=22.0,
+        available_memory_bytes=28 * GIB,
+    )
+    monkeypatch.setattr(wb, "probe_system_strain", lambda: mid_run_snap)
+    assert DEFAULT_ACTIVE_TASK_BYTES == 1 * GIB
+    assert active_pool_worker_budget(24, own_load_1m=22.0) == 24
+
+    # When free RAM genuinely tightens to 5 GiB, active budget throttles to (5 - 1) // 1 = 4.
+    tight_snap = SystemStrainSnapshot(
+        platform="linux",
+        cpu_count=26,
+        load_1m=22.0,
+        available_memory_bytes=5 * GIB,
+    )
+    monkeypatch.setattr(wb, "probe_system_strain", lambda: tight_snap)
+    assert active_pool_worker_budget(24, own_load_1m=22.0) == 4
+
+
+def test_run_adaptive_pool_tasks_updates_and_resets_load_tracker():
+    """run_adaptive_pool_tasks updates load_tracker during execution and zeroes it on exit (#1102)."""
+    clock = [0.0]
+    tracker = OwnLoadTracker(time_constant_seconds=60.0)
+    seen_loads: list[float] = []
+
+    def work(idx: int) -> int:
+        clock[0] += 5.0
+        seen_loads.append(tracker.current_load(now=clock[0]))
+        return idx * 2
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        out = run_adaptive_pool_tasks(
+            pool,
+            work,
+            range(4),
+            max_workers=2,
+            budget_fn=lambda n: n,
+            monotonic_fn=lambda: clock[0],
+            load_tracker=tracker,
+        )
+    assert sorted(out) == [0, 2, 4, 6]
+    assert any(load > 0.0 for load in seen_loads)
+    # After exit, active_workers is reset to 0 so tracked load decays cleanly.
+    load_after = tracker.current_load(now=clock[0])
+    assert tracker.current_load(now=clock[0] + 60.0) < load_after

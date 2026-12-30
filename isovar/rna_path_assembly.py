@@ -92,15 +92,24 @@ def _vote_members(groups):
 def _gather_extenders(sequence, positions, index, need, used, carried, conflicts=None, rejected=None):
     """Compare each sequence/placement once, including already agreeing groups."""
     n = len(sequence)
-    found = {(o.comparison_key, offset): (o, offset, members) for o, offset, members in carried
-             if offset <= n - need and offset + len(o.sequence) > n}
+    obs_group_keys = getattr(index, "obs_group_keys", None)
+    if obs_group_keys is not None:
+        found = {
+            (obs_group_keys.get(o.key, o.comparison_key), offset): (o, offset, members)
+            for o, offset, members in carried
+            if offset <= n - need and offset + len(o.sequence) > n
+        }
+    else:
+        found = {(o.comparison_key, offset): (o, offset, members) for o, offset, members in carried
+                 if offset <= n - need and offset + len(o.sequence) > n}
     grouped = index.grouped_overlapping(positions, n - need, n, sequence=sequence)
     if getattr(index, 'sequence_overlaps', False):
         grouped += _sequence_overlapping(index, sequence, positions, need)
     for o, offset, members in grouped:
         if offset > n - need or offset + len(o.sequence) <= n:
             continue
-        key = o.comparison_key, offset
+        comp_key = obs_group_keys.get(o.key, o.comparison_key) if obs_group_keys is not None else o.comparison_key
+        key = comp_key, offset
         if rejected is not None and key in rejected:
             continue
         previous = found.get(key)

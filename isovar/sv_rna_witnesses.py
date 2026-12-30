@@ -348,23 +348,98 @@ def _best_extensions(sequence, positions, joins, interval, window, stop, step, *
     """Keep the two furthest exact extensions from distinct fragments."""
     left, right = interval
     start, end = window
+    candidates = joins.get((positions[left - 1], positions[right]), ())
+    if not candidates:
+        return []
+    win_seq = sequence[start:end]
+    win_pos = positions[start:end]
+    # Precompute the earliest non-ACGT base in the path along ``step`` once
+    # rather than re-checking ``sequence[q] not in "ACGT"`` on every read.
+    if step == 1:
+        eff_stop = stop
+        if end < stop and sequence[end:stop].strip("ACGT"):
+            for q in range(end, stop):
+                if sequence[q] not in "ACGT":
+                    eff_stop = q
+                    break
+    else:
+        eff_stop = stop
+        if stop < start and sequence[stop:start].strip("ACGT"):
+            for q in range(start - 1, stop - 1, -1):
+                if sequence[q] not in "ACGT":
+                    eff_stop = q + 1
+                    break
+
     best = {}
-    for obs, i, j, kind in joins.get((positions[left - 1], positions[right]), ()):
-        if j - i - 1 != right - left or (splice and kind not in ("N", "split")):
+    span_len = right - left
+    for obs, i, j, kind in candidates:
+        if j - i - 1 != span_len or (splice and kind not in ("N", "split")):
             continue
         shift = i + 1 - left
-        if (start + shift < 0 or end + shift > len(obs.sequence)
-                or obs.sequence[start + shift:end + shift] != sequence[start:end]
-                or obs.positions[start + shift:end + shift] != positions[start:end]):
+        obs_seq = obs.sequence
+        obs_len = len(obs_seq)
+        if (start + shift < 0 or end + shift > obs_len
+                or obs_seq[start + shift:end + shift] != win_seq
+                or obs.positions[start + shift:end + shift] != win_pos):
             continue
-        reach = end if step == 1 else start
-        while step * (stop - reach) > 0:
-            q = reach if step == 1 else reach - 1
-            k = q + shift
-            if (not 0 <= k < len(obs.sequence) or sequence[q] not in "ACGT"
-                    or sequence[q] != obs.sequence[k] or positions[q] != obs.positions[k]):
-                break
-            reach += step
+        obs_pos = obs.positions
+        if step == 1:
+            max_reach = eff_stop
+            obs_limit = obs_len - shift
+            if obs_limit < max_reach:
+                max_reach = obs_limit
+            if max_reach <= end:
+                reach = end
+            elif (
+                obs_seq[end + shift:max_reach + shift] == sequence[end:max_reach]
+                and obs_pos[end + shift:max_reach + shift] == positions[end:max_reach]
+            ):
+                reach = max_reach
+            else:
+                reach = end
+                while reach + 64 <= max_reach:
+                    nxt = reach + 64
+                    if (
+                        obs_seq[reach + shift:nxt + shift] == sequence[reach:nxt]
+                        and obs_pos[reach + shift:nxt + shift] == positions[reach:nxt]
+                    ):
+                        reach = nxt
+                    else:
+                        break
+                while reach < max_reach:
+                    k = reach + shift
+                    if sequence[reach] != obs_seq[k] or positions[reach] != obs_pos[k]:
+                        break
+                    reach += 1
+        else:
+            min_reach = eff_stop
+            obs_limit = -shift
+            if obs_limit > min_reach:
+                min_reach = obs_limit
+            if min_reach >= start:
+                reach = start
+            elif (
+                obs_seq[min_reach + shift:start + shift] == sequence[min_reach:start]
+                and obs_pos[min_reach + shift:start + shift] == positions[min_reach:start]
+            ):
+                reach = min_reach
+            else:
+                reach = start
+                while reach - 64 >= min_reach:
+                    nxt = reach - 64
+                    if (
+                        obs_seq[nxt + shift:reach + shift] == sequence[nxt:reach]
+                        and obs_pos[nxt + shift:reach + shift] == positions[nxt:reach]
+                    ):
+                        reach = nxt
+                    else:
+                        break
+                while reach > min_reach:
+                    q = reach - 1
+                    k = q + shift
+                    if sequence[q] != obs_seq[k] or positions[q] != obs_pos[k]:
+                        break
+                    reach = q
         # The opposite witness can rule out at most one fragment. Avoid
         # storing or pairing all the reads spanning a high-depth splice.
         rank = (step * reach, obs.key)

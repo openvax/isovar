@@ -23,13 +23,44 @@ def coding_splice_donors(models, exonic):
         ref = model.reference
         if ref.cds_start is None or ref.cds_end is None:
             continue
-        limit = min(ref.cds_end, len(model.positions)) - 1
-        for offset in range(max(0, ref.cds_start), max(0, limit)):
-            left = model.positions[offset]
-            expected_next = model.positions[offset + 1]
-            intron_entry = next_position(left)
-            if expected_next != intron_entry and not exonic(intron_entry):
-                donors.add((left, intron_entry))
+        exons = ref.exons
+        if len(exons) < 2:
+            continue
+        strand = ref.strand
+        ordered = exons if strand == "+" else exons[::-1]
+        total_len = len(ref.sequence)
+        cds_lo = ref.cds_start if ref.cds_start > 0 else 0
+        limit = (ref.cds_end if ref.cds_end < total_len else total_len) - 1
+        if cds_lo >= limit:
+            continue
+        contig = ref.contig
+        cum_len = 0
+        if strand == "+":
+            for i in range(len(ordered) - 1):
+                ex_start, ex_end = ordered[i]
+                cum_len += ex_end - ex_start
+                offset = cum_len - 1
+                if offset >= limit:
+                    break
+                if offset < cds_lo:
+                    continue
+                if ordered[i + 1][0] != ex_end:
+                    intron_entry = (contig, ex_end, "+")
+                    if not exonic(intron_entry):
+                        donors.add(((contig, ex_end - 1, "+"), intron_entry))
+        else:
+            for i in range(len(ordered) - 1):
+                ex_start, ex_end = ordered[i]
+                cum_len += ex_end - ex_start
+                offset = cum_len - 1
+                if offset >= limit:
+                    break
+                if offset < cds_lo:
+                    continue
+                if ordered[i + 1][1] != ex_start:
+                    intron_entry = (contig, ex_start - 1, "-")
+                    if not exonic(intron_entry):
+                        donors.add(((contig, ex_start, "-"), intron_entry))
     return frozenset(donors)
 
 

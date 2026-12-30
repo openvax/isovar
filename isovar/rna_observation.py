@@ -709,8 +709,16 @@ def can_extend_alignment(
     if path_runs is None:
         path_runs = position_runs(positions)
     check_full_untrimmed = clip_mode == "raw" and not clip_trim_active
+    single_window_run = len(window_runs) == 1
+    if single_window_run:
+        w_start, _, w_contig, w_low, w_high, w_strand = window_runs[0]
+        strands = (w_strand,)
+    else:
+        w_start = w_low = w_high = 0
+        w_contig = w_strand = ""
+        strands = {run[-1] for run in window_runs}
 
-    for strand in {run[-1] for run in window_runs}:
+    for strand in strands:
         if strand == "+":
             oriented = blocks
             core_lo, core_hi = aligned_start, aligned_end
@@ -732,6 +740,70 @@ def can_extend_alignment(
         else:
             min_obs_lo, max_obs_hi = 0, length
         seq_lo, seq_hi = (0, length) if check_full_untrimmed else (core_lo, core_hi)
+
+        if single_window_run:
+            # Fast single-run path avoids allocating a set in overlap_offsets (~100k+ calls).
+            if not oriented:
+                continue
+            is_plus = strand == "+"
+            if is_plus:
+                if oriented[0][2] != w_contig or oriented[-1][4] <= w_low or oriented[0][3] >= w_high:
+                    continue
+            else:
+                if oriented[0][2] != w_contig or oriented[0][4] <= w_low or oriented[-1][3] >= w_high:
+                    continue
+            seen_first = None
+            seen_more = None
+            for other, _, other_contig, other_low, other_high, other_strand in oriented:
+                if other_strand != strand or other_contig != w_contig or other_low >= w_high or w_low >= other_high:
+                    continue
+                if is_plus:
+                    shared = w_low if w_low > other_low else other_low
+                    offset = start + (w_start + shared - w_low) - (other + shared - other_low)
+                else:
+                    shared = (w_high if w_high < other_high else other_high) - 1
+                    offset = start + (w_start + w_high - 1 - shared) - (other + other_high - 1 - shared)
+                if seen_first is None:
+                    seen_first = offset
+                elif offset == seen_first:
+                    continue
+                else:
+                    if seen_more is None:
+                        seen_more = {seen_first, offset}
+                    elif offset in seen_more:
+                        continue
+                    else:
+                        seen_more.add(offset)
+                if offset + min_obs_lo > start or n_seq - offset >= max_obs_hi:
+                    continue
+                if not _runs_agree(path_runs, oriented, offset):
+                    continue
+                ov_lo = offset + seq_lo
+                if ov_lo < 0:
+                    ov_lo = 0
+                ov_hi = offset + seq_hi
+                if ov_hi > n_seq:
+                    ov_hi = n_seq
+                if ov_lo >= ov_hi:
+                    return True
+                if is_plus:
+                    if bases[ov_lo - offset:ov_hi - offset] == sequence[ov_lo:ov_hi]:
+                        return True
+                else:
+                    win_lo = start if start > ov_lo else ov_lo
+                    if win_lo < ov_hi:
+                        r_lo = length - (ov_hi - offset)
+                        r_hi = length - (win_lo - offset)
+                        if reverse_complement_dna(bases[r_lo:r_hi]) != sequence[win_lo:ov_hi]:
+                            continue
+                    if ov_lo < win_lo:
+                        r_lo = length - (win_lo - offset)
+                        r_hi = length - (ov_lo - offset)
+                        if reverse_complement_dna(bases[r_lo:r_hi]) != sequence[ov_lo:win_lo]:
+                            continue
+                    return True
+            continue
+
         for _, offset in overlap_offsets(window_runs, start, None, oriented):
             if offset + min_obs_lo > start or n_seq - offset >= max_obs_hi:
                 continue
@@ -908,6 +980,19 @@ class ObservationIndex(PlacementIndex[str]):
         self.observations = {o.key: o for o in observations}
         super().__init__({key: o.positions for key, o in self.observations.items()})
         self.windows = {}
+        self._geom_ids: dict[tuple, int] = {}
+        self._geom_id_by_obj: dict[int, int] = {}
+        self.obs_group_keys: dict[str, tuple[str, int]] = {}
+        for o in self.observations.values():
+            pos_id = id(o.positions)
+            gid = self._geom_id_by_obj.get(pos_id)
+            if gid is None:
+                gid = self._geom_ids.get(o.positions)
+                if gid is None:
+                    gid = len(self._geom_ids)
+                    self._geom_ids[o.positions] = gid
+                self._geom_id_by_obj[pos_id] = gid
+            self.obs_group_keys[o.key] = (o.sequence, gid)
 
     def grouped_overlapping(self, positions, lo, hi, *, sequence=None):
         window = positions[lo:hi]
@@ -965,6 +1050,9 @@ class RnaObservationStore:
         self.extent, self.bins = defaultdict(dict), defaultdict(list)
         self.built, self.observations, self.joins, self.runs = {}, {}, defaultdict(list), {}
         self.intern, self.windows, self.geometry_runs = {}, {}, {}
+        self._geom_ids: dict[tuple, int] = {}
+        self._geom_id_by_obj: dict[int, int] = {}
+        self.obs_group_keys: dict[str, tuple[str, int]] = {}
         self.geometry_cache = ObservationGeometryCache() if geometry_cache is None else geometry_cache
         for read in records:
             reason = _ineligible(read, collector)
@@ -997,8 +1085,20 @@ class RnaObservationStore:
 
     def _register(self, identity, observations):
         self.built[identity] = observations
+        geom_ids = self._geom_ids
+        geom_id_by_obj = self._geom_id_by_obj
+        obs_group_keys = self.obs_group_keys
         for o in observations:
             self.observations[o.key] = o
+            pos_id = id(o.positions)
+            gid = geom_id_by_obj.get(pos_id)
+            if gid is None:
+                gid = geom_ids.get(o.positions)
+                if gid is None:
+                    gid = len(geom_ids)
+                    geom_ids[o.positions] = gid
+                geom_id_by_obj[pos_id] = gid
+            obs_group_keys[o.key] = (o.sequence, gid)
             for i, j, kind in o.breaks:
                 self.joins[o.positions[i], o.positions[j]].append((o, i, j, kind))
 
@@ -1074,6 +1174,7 @@ class RnaObservationStore:
         """Group surviving observations by sequence, placement and window-relative offset."""
         built = self.built
         runs_by_key = self.runs
+        obs_group_keys = self.obs_group_keys
         groups = {}
         offsets_by_runs_id: dict[int, tuple[int, ...]] = {}
         single_query_run = len(runs) == 1
@@ -1161,8 +1262,8 @@ class RnaObservationStore:
                     offsets_by_runs_id[runs_id] = offsets
                 if not offsets:
                     continue
-                comp_key = o.comparison_key
                 o_key = o.key
+                comp_key = obs_group_keys[o_key]
                 for offset in offsets:
                     gkey = (comp_key, offset)
                     entry = groups.get(gkey)

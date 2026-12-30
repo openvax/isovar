@@ -421,16 +421,15 @@ def _collect_sv_observations(bam, config: _SvConfig) -> _SvCollected:
     def exonic(position):
         return interval_contains(exon_spans.get((position[0], position[2]), ()), position[1])
 
-    splice_donors = (
-        coding_splice_donors(models, exonic)
-        if (config.include_retained_introns and config.include_regional_candidates and models)
-        else frozenset()
-    )
-
     breakpoints = tuple(b for b in (config.donor, config.acceptor) if b is not None)
     records, acquisition = collect_sv_records(
         bam, config.regions, config.references, config.max_records, config.max_queries,
         breakpoints, config.breakpoint_window, budget=config.budget,
+    )
+    splice_donors = (
+        coding_splice_donors(models, exonic)
+        if (records and config.include_retained_introns and config.include_regional_candidates and models)
+        else frozenset()
     )
     header = ({"headers_by_library": bam.headers_by_library}
               if hasattr(bam, "headers_by_library") else bam.header.to_dict())
