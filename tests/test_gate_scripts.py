@@ -25,6 +25,9 @@ SOURCE_ROOT = Path(__file__).resolve().parents[1]
 def _fake_python(python_path):
     python_path.parent.mkdir(parents=True, exist_ok=True)
     python_path.write_text("""#!/usr/bin/env bash
+if [[ "${1:-}" == "-c" && "${2:-}" == *fcntl.flock* ]]; then
+    exit "${LOCK_STATUS:-0}"
+fi
 printf '%s\\n' "$*" >> "$PYTHON_INVOCATION_LOG"
 if [[ "${1:-}" == "-c" && "${2:-}" == "import xdist" ]]; then
     exit "${XDIST_IMPORT_STATUS:-0}"
@@ -107,7 +110,7 @@ def test_lint_uses_selected_python_module_not_path_ruff(tmp_path):
         ]),
         ("test.sh", [
             "-c import xdist",
-            "-m pytest -n 1 --max-worker-restart=0 --cov=isovar/ --cov-report=term-missing tests",
+            "-m pytest --cov=isovar/ --cov-report=term-missing tests",
         ]),
     ],
 )
@@ -149,7 +152,7 @@ def test_gate_resolves_virtualenv_python_when_python_is_unset(
 @pytest.mark.parametrize(
     "xdist_import_status, expected_pytest_invocation",
     [
-        ("0", "-m pytest -n 1 --max-worker-restart=0 --cov=isovar/ --cov-report=term-missing "
+        ("0", "-m pytest --cov=isovar/ --cov-report=term-missing "
               "tests selected-test"),
         ("1", "-m pytest --cov=isovar/ --cov-report=term-missing "
               "tests selected-test"),
@@ -171,3 +174,13 @@ def test_test_gate_uses_same_python_for_plugin_probe_and_pytest(
         expected_pytest_invocation,
     ]
     assert not trap_log.exists()
+
+
+def test_failed_suite_lock_stops_before_pytest(tmp_path):
+    result, calls, _ = _run_gate(tmp_path, "test.sh", env_updates={
+        "CI": None, "GITHUB_ACTIONS": None, "OPENVAX_TEST_LOCK_OWNER": None,
+        "TEST_SH_ALLOW_CONCURRENT": "0", "OPENVAX_TEST_LOCK_FILE": str(tmp_path / "lock"),
+        "LOCK_STATUS": "73",
+    })
+    assert result.returncode == 73
+    assert not calls

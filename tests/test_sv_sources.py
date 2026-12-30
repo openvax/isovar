@@ -114,7 +114,7 @@ def test_annotation_adapter_resolves_names_without_mutating_source():
     from pyensembl import EnsemblRelease
     from varcode import ContigResolver
     record = next(r for r in inspect(COLO, 'embedded_bnd_end') if r.record_id.endswith('SV22_BND'))
-    genome = EnsemblRelease(87)
+    genome = EnsemblRelease.cached(87)
     adapted = record.for_annotation(genome, ContigResolver(['7', '15'], reference_name='GRCh38'))
     assert (adapted.contig, adapted.mate_contig) == ('7', '15')
     assert (record.variant.contig, record.variant.mate_contig) == ('chr7', 'chr15')

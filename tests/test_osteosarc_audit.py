@@ -1,7 +1,6 @@
 """The reporting harness must distinguish errors, zeros and analysis stages."""
 
 from collections import Counter
-import gzip
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,7 +9,6 @@ import pysam
 import pytest
 
 from .data.osteosarc import audit
-from tests import sid_data
 
 
 DATA = Path(__file__).parent / "data" / "osteosarc"
@@ -69,16 +67,12 @@ def test_audit_rejects_source_drift_before_producing_counts(tmp_path):
 
 
 @pytest.fixture(scope="module")
-def fixture_results(tmp_path_factory):
+def fixture_results(tmp_path_factory, osteosarc_bams):
     directory = tmp_path_factory.mktemp("osteosarc_audit")
     result = {}
     for name, data in MANIFEST["datasets"].items():
-        sam = directory / (name + ".sam")
-        sam.write_bytes(gzip.decompress(sid_data.path("osteosarc/" + data["file"]).read_bytes()))
-        full = directory / (name + ".bam")
+        full = osteosarc_bams[name]
         primary = directory / (name + ".primary.bam")
-        pysam.sort("--no-PG", "-o", str(full), str(sam))
-        pysam.index(str(full))
         pysam.view("--no-PG", "-b", "-F", str(audit.PRIMARY_EXCLUDE_FLAGS), "-o",
                    str(primary), str(full), catch_stdout=False)
         pysam.index(str(primary))

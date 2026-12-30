@@ -17,7 +17,7 @@ from .testing_helpers import data_path
 
 
 def test_resolve_nc_orf_catalog_auto_matches_grch38_and_skips_other_builds():
-    grch38 = EnsemblRelease(87)
+    grch38 = EnsemblRelease.cached(87)
     cat, idx = resolve_nc_orf_catalog("bundled", genome=grch38)
     assert cat is not None and idx is not None
     assert cat.genome_build == "GRCh38"
@@ -37,7 +37,7 @@ def test_resolve_nc_orf_catalog_auto_matches_grch38_and_skips_other_builds():
 
 def test_run_isovar_screens_bundled_orfdata_ncorfs_by_default():
     """COLO829 DYNLL2 dORF (chr17:58089866 G>A) is reconstructed automatically by run_isovar."""
-    genome = EnsemblRelease(87)
+    genome = EnsemblRelease.cached(87)
     variant = Variant("17", 58089866, "G", "A", genome=genome)
     bam = data_path("data/colo829_whole_run/SRR8615617.all_sites.grch38.bam")
 
@@ -145,7 +145,7 @@ def test_bind_nc_orf_record_cross_annotation_release_same_assembly():
     import orfdata
     from isovar.ncorf_catalog import bind_nc_orf_record
 
-    cat, _ = resolve_nc_orf_catalog("bundled", genome=EnsemblRelease(87))
+    cat, _ = resolve_nc_orf_catalog("bundled", genome=EnsemblRelease.cached(87))
     rec = cat.get("c17norep133")
     pinned_107 = orfdata.ReferenceContext(
         taxon_id=9606,
@@ -158,7 +158,7 @@ def test_bind_nc_orf_record_cross_annotation_release_same_assembly():
 
     # Strict bind against Ensembl 87 fails on annotation release mismatch,
     # while bind_nc_orf_record verifies identical coding path + protein and succeeds.
-    g87 = EnsemblRelease(87)
+    g87 = EnsemblRelease.cached(87)
     tx87 = g87.transcript_by_id(rec_107.transcript_id.split(".")[0])
     try:
         rec_107.bind(tx87)

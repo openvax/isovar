@@ -324,7 +324,7 @@ def test_attached_ncorf_scope_validated_before_writing(tmp_path):
     from isovar import run_isovar
     from tests.testing_helpers import data_path
 
-    v = Variant("17", 58089866, "G", "A", genome=EnsemblRelease(87))
+    v = Variant("17", 58089866, "G", "A", genome=EnsemblRelease.cached(87))
     bam = data_path("data/colo829_whole_run/SRR8615617.all_sites.grch38.bam")
 
     default_results = run_isovar([v], bam)

@@ -344,7 +344,7 @@ def run_small_variant_source(task, source, files, output, *, resume=False):
 
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
-    genome = EnsemblRelease(task["ensembl_release"])
+    genome = EnsemblRelease.cached(task["ensembl_release"])
     reference_declaration = _reference_declaration(source, genome)
     nominations = read_json(files[task["variants"]])
     variants = [_literal(row, genome) for row in nominations]
@@ -650,7 +650,7 @@ def cohort_cpx_rows(task, source, files, bam, collector):
     from .cpx_rna import cpx_path_rows, reconstruct_cpx_rna
     from .variant_nomination import extract_vcf_record_ids
 
-    genome = EnsemblRelease(task["ensembl_release"])
+    genome = EnsemblRelease.cached(task["ensembl_release"])
     _reference_declaration(source, genome)
     variants = load_vcf(files[task["variants"]], genome=genome, parse_structural_variants=True, distinct=False)
     ids = extract_vcf_record_ids(variants)
