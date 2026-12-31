@@ -482,7 +482,7 @@ def test_isoform_fastas_include_provenance_skip_unobserved_and_compact_zero_cove
 
 def test_isoforms_assembly_mismatch_annotation_inference_and_sample_warning(tmp_path, caplog):
     from isovar.antigen_targets import _check_assembly_contig_lengths
-    from isovar.cli.isovar_isoforms import _infer_annotation_name
+    from isovar import gtf_annotation_identity
 
     # GRCh38 chr1 length must conflict with --assembly GRCh37 (and vice versa).
     grch38_bam = tmp_path / "grch38.bam"
@@ -496,10 +496,10 @@ def test_isoforms_assembly_mismatch_annotation_inference_and_sample_warning(tmp_
 
     ensembl_gtf = tmp_path / "ensembl.gtf"
     ensembl_gtf.write_text("#!genome-build GRCh38.p14\n#!genebuild-version 115\n")
-    assert _infer_annotation_name(ensembl_gtf) == "Ensembl"
+    assert gtf_annotation_identity(ensembl_gtf, version=115) == ("Ensembl", 115)
     gencode_gtf = tmp_path / "gencode.gtf"
     gencode_gtf.write_text("##description: evidence-based annotation of the human genome (GRCh38), version 47 (Ensembl 113)\n##provider: GENCODE\n")
-    assert _infer_annotation_name(gencode_gtf) == "GENCODE"
+    assert gtf_annotation_identity(gencode_gtf) == ("GENCODE", "47")
 
     fasta, gtf, bam_path = reference_fixture(tmp_path)
     sm_bam = tmp_path / "with_sm.bam"
@@ -516,6 +516,18 @@ def test_isoforms_assembly_mismatch_annotation_inference_and_sample_warning(tmp_
              "--annotation-version", "test", "--alignment-reference", "custom",
              "--reference-cache", str(tmp_path / "cache-warn"), "--output-dir", str(output)])
     assert any("differs from BAM @RG SM" in entry.getMessage() for entry in caplog.records)
+
+    # The CLI can use one unambiguous sample and the release from the GTF.
+    gtf.write_text("##provider: GENCODE\n##description: human genome, version 47 (Ensembl 113)\n"
+                   + gtf.read_text())
+    inferred = tmp_path / "inferred"
+    run(["isoforms", "reconstruct", "--bam", str(sm_bam), "--gene", "CTA",
+         "--genome-fasta", str(fasta), "--gtf", str(gtf), "--alignment-reference", "custom",
+         "--reference-cache", str(tmp_path / "cache-infer"), "--output-dir", str(inferred)])
+    result = json.loads((inferred / "isoforms.json").read_text())
+    assert result["sample_id"] == "declared-sample"
+    assert result["reference"]["annotation"]["name"] == "GENCODE"
+    assert str(result["reference"]["annotation"]["version"]) == "47"
 
 
 def _mutate_base(seq: str, idx: int) -> str:
@@ -1045,3 +1057,53 @@ def test_long_read_consensus_audit_regressions_1060(tmp_path):
     cx_obs = [_obs(f"cx{i}", cx_del_ins_seq, cx_del_ins_pos) for i in range(4)]
     cx_paths, _ = assemble_consensus_rna_paths(cx_obs)
     assert cx_paths == [(cx_del_ins_seq, cx_del_ins_pos)]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_gtf_annotation_provider_is_independent_of_comment_order(tmp_path, reverse):
+    import gzip
+    from isovar import gtf_annotation_identity
+
+    gtf = tmp_path / "models.gtf.gz"
+    lines = ["#!genome-build GRCh38.p14", "##description: GENCODE version 50 (Ensembl 116)"]
+    with gzip.open(gtf, "wt") as handle:
+        handle.write("# comment\n" * 35 + "\n".join(reversed(lines) if reverse else lines) + "\n")
+    assert gtf_annotation_identity(gtf) == ("GENCODE", "50")
+
+
+def test_ambiguous_gtf_metadata_never_acquires_an_invented_provider(tmp_path, caplog):
+    from isovar import gtf_annotation_identity
+
+    gtf = tmp_path / "custom.gtf"
+    for header in ["# source: local-lab", "#!genome-build GRCh38.p14",
+                   "##provider: GENCODE\n##provider: Ensembl"]:
+        gtf.write_text(header + "\n")
+        assert gtf_annotation_identity(gtf, version=3) == ("unknown", 3)
+        assert "--annotation-name" in caplog.text
+        assert gtf_annotation_identity(gtf, name="custom", version=3) == ("custom", 3)
+        with pytest.raises(ValueError, match="--annotation-version"):
+            gtf_annotation_identity(gtf)
+
+
+@pytest.mark.parametrize("description", [
+    "GENCODE version 47 or version 48",
+    "derived from Ensembl version 113",
+    "GENCODE version 47\n##description: GENCODE version 48",
+])
+def test_gtf_annotation_release_must_be_unambiguous(tmp_path, description):
+    from isovar import gtf_annotation_identity
+
+    gtf = tmp_path / "ambiguous.gtf"
+    gtf.write_text(f"##provider: GENCODE\n##description: {description}\n")
+    with pytest.raises(ValueError, match="--annotation-version"):
+        gtf_annotation_identity(gtf)
+    assert gtf_annotation_identity(gtf, version=47) == ("GENCODE", 47)
+
+
+def test_mouse_gencode_release_is_distinct_from_ensembl_release(tmp_path):
+    from isovar import gtf_annotation_identity
+
+    gtf = tmp_path / "mouse.gtf"
+    gtf.write_text("##description: evidence-based annotation of the mouse genome (GRCm39), "
+                   "version M36 (Ensembl 113)\n##provider: GENCODE\n")
+    assert gtf_annotation_identity(gtf) == ("GENCODE", "M36")

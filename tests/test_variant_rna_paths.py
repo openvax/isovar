@@ -255,3 +255,33 @@ def test_report_exemplars_include_ref_controls_and_hide_mirror_duplicates(tmp_pa
     assert {f['state'] for candidate in selected for f in candidate['focal_alleles']} == {'ALT', 'REF'}
     assert all(block[-1] == '+' for candidate in selected for block in candidate['mapping'])
     assert sorted(_allele_fragments(candidate, 'ALT') for candidate in selected) == [0, 1]
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_cram_reference_after_moving_the_original_fasta(tmp_path, monkeypatch, cached):
+    import json
+    from isovar.cli.isovar_variant_rna_paths import run
+
+    data, reference = inputs()
+    request = tmp_path / "in.json"
+    request.write_text(json.dumps(data))
+    bam = bam_file(tmp_path / "input.bam", reference)
+    fasta = tmp_path / "original.fa"
+    fasta.write_text(">chr1\n" + ("A" * 100 + reference).ljust(1000, "A") + "\n")
+    pysam.faidx(str(fasta))
+    cram = tmp_path / "input.cram"
+    with pysam.AlignmentFile(bam) as source, pysam.AlignmentFile(
+            cram, "wc", template=source, reference_filename=str(fasta)) as dest:
+        for read in source:
+            dest.write(read)
+    pysam.index(str(cram))
+    moved = fasta.rename(tmp_path / "moved.fa")
+    (tmp_path / "original.fa.fai").rename(tmp_path / "moved.fa.fai")
+    for key in ("REF_PATH", "REF_CACHE"):
+        monkeypatch.setenv(key, str(tmp_path / "empty" / "%s"))
+    output = tmp_path / "out.json"
+    run(["--bam", str(cram), "--input", str(request), "--source", "original",
+         "--min-overlap", "12", "--flank", "100", "-o", str(output),
+         "--cram-reference", str(moved)] + (["--library-cache", str(tmp_path / "cache")] if cached else []))
+    counts = json.loads(output.read_text())["allele_counts"]
+    assert counts["ALT"]["fragments"] == counts["REF"]["fragments"] == 1

@@ -1,4 +1,5 @@
-"""Build a visual evidence report from a variant VCF and indexed tumor RNA BAM.
+"""Build a visual evidence report from small variants and indexed tumor RNA.
+Use isovar run for structural variants.
 
 The PDF and per-call TSV distinguish original-read allele support, reference
 annotation and local mutant protein contexts. Optional ncORF and reference-self
@@ -15,13 +16,15 @@ from .input_args import add_sample_id_arg
 from .main_args import add_nc_orf_catalog_arg, nc_orf_catalog_from_args
 from .output_args import add_log_level_arg, add_output_file_arg
 from ..logging import configure_cli_logging
-from .protein_sequence_args import make_protein_sequences_arg_parser, protein_sequence_creator_from_args
+from .protein_sequence_args import add_protein_sequence_args, protein_sequence_creator_from_args
+from .translation_args import make_translation_arg_parser
 from .rna_args import alignment_file_from_args, read_collector_from_args
 from .validation import CommandInputError, check_outputs, input_error, variant_collection_from_args
 
 
 def make_parser(prog=None):
-    p = make_protein_sequences_arg_parser(prog=prog, description=__doc__)
+    p = make_translation_arg_parser(prog=prog, description=__doc__)
+    add_protein_sequence_args(p)
     p.set_defaults(max_protein_sequences_per_variant=ALL_PROTEIN_SEQUENCES)
     add_sample_id_arg(p, required=True, help="Identity of the RNA sample")
     add_output_file_arg(p, required=True, type=Path, help="Output PDF file")

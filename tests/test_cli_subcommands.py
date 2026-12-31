@@ -373,3 +373,18 @@ def test_help_command_shows_the_listing_or_a_command_help(capsys):
     with pytest.raises(SystemExit) as error:
         commands.run(["help", "fusion-rna"])
     assert error.value.code == 0 and capsys.readouterr().out.startswith("usage: isovar fusion-rna ")
+
+
+def test_only_sv_capable_protein_commands_accept_sv_controls():
+    report = commands.load_subcommand_parser("evidence-report")
+    flags = ["--include-sv-exploratory-orfs", "--sv-max-scanned-records", "--sv-max-read-groups",
+             "--sv-max-query-bases", "--sv-timeout-seconds"]
+    args = ["--bam", "rna.bam", "--vcf", "calls.vcf"]
+    for flag in flags:
+        control = [flag] if flag == flags[0] else [flag, "1"]
+        assert flag not in report.format_help()
+        with pytest.raises(SystemExit) as exc:
+            report.parse_args(args + ["--sample-id", "S", "-o", "out.pdf"] + control)
+        assert exc.value.code == 2
+        for name in ("run", "protein-sequences"):
+            commands.load_subcommand_parser(name).parse_args(args + control)

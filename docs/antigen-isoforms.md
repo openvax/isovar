@@ -35,8 +35,12 @@ Use the FASTA used for alignment and a matching, versioned GTF. For new human
 analyses, the preferred combined alignment reference is GDC **GRCh38.d1.vd1**;
 see [reference annotation](reference-annotation.md#combined-human-and-viral-reference).
 GENCODE's comprehensive primary-assembly annotation retains more isoforms than
-the basic subset. The annotation version is an explicit input, separate from
-the alignment reference.
+the basic subset. Use `--annotation-name` and `--annotation-version` to identify
+the annotation independently of the assembly. You may omit the version
+when the GTF header unambiguously declares a GENCODE release. A genome
+build alone cannot identify an annotation release. For a custom panel,
+supply the provider name explicitly. If the header cannot identify a
+provider, Isovar warns and records `unknown`.
 
 ```sh
 isovar isoforms reconstruct \
@@ -48,6 +52,9 @@ isovar isoforms reconstruct \
     --annotation-version 50 \
     --output-dir tumor-1-isoforms
 ```
+
+You can omit `--sample-id` when every alignment read group declares the
+same sample (`SM`). An absent or mixed sample label requires an explicit ID.
 
 To reconstruct an explicit panel, replace `--gene-set oncoref-cta` with repeated
 `--gene` arguments, such as `--gene PRAME --gene MAGEA4`. The two selection modes

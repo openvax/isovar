@@ -64,6 +64,10 @@ Before submitting documentation changes, run from the repository root:
 ./test.sh tests/test_docs.py
 ```
 
+Install Isovar and its dependencies along with `mkdocs>=1.6,<2` and
+`mkdocs-material`. The build reads the local command parsers and generates a
+searchable page for each invocation. Edit the parser help for individual flags
+and [the reference overview](../cli-reference.md) for interactions and defaults.
 `./docs.sh` runs `mkdocs build --strict` with nav, link, and anchor validation.
 `tests/test_docs.py` verifies `run_isovar` parameter documentation, filter
 names in `docs/results.md`, and repository links/anchors across all Markdown

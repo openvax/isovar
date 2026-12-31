@@ -244,12 +244,9 @@ Other examples:
 
 ### Structural variants
 
-Literal indels, symbolic SV calls and supplied fusion transcripts are different
-inputs. The small-variant pipeline rejects symbolic alleles
-([#270](https://github.com/openvax/isovar/issues/270)) rather than inferring a
-rearranged protein from `END` and a gene label. Use
-[`isovar sv-rna`](sv-rna.md) for an SV call and [`isovar fusion-rna`](fusion.md) for
-a supplied fusion transcript.
+`isovar plot` operates on literal alleles. Use `isovar run` on a mixed
+VCF, [`isovar sv-rna`](sv-rna.md) for a nominated junction or
+[`isovar fusion-rna`](fusion.md) for a supplied fusion transcript.
 
 The expanded gallery includes original fusion RNA and the
 [nine-candidate RNA footprint audit](https://github.com/openvax/isovar/blob/master/tests/data/osteosarc/figure_comparisons/EXTENDED_RNA.md),

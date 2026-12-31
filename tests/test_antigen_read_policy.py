@@ -183,3 +183,18 @@ def test_cohort_reuses_library_across_views_and_separates_changed_policy(tmp_pat
         third = _antigen_path_task('isoforms', task, source_row, files, contexts, tmp_path, libraries)
         assert third['support']['target_fragments'] == 4
         assert len(prepared) == 2
+
+
+@pytest.mark.parametrize("labels", [[], [None], ["A", None], ["A", "B"], ["A", "A"]])
+def test_alignment_sample_inference_requires_one_complete_label(tmp_path, labels):
+    from isovar.cli.rna_args import alignment_sample_id
+
+    groups = [dict(ID=str(i), SM=label) if label else dict(ID=str(i)) for i, label in enumerate(labels)]
+    header = {"SQ": [{"SN": "1", "LN": 100}], "RG": groups}
+    with pysam.AlignmentFile(tmp_path / "groups.bam", "wb", header=header) as bam:
+        if labels == ["A", "A"]:
+            assert alignment_sample_id(bam) == "A"
+        else:
+            with pytest.raises(ValueError, match="--sample-id"):
+                alignment_sample_id(bam)
+        assert alignment_sample_id(bam, "declared") == "declared"

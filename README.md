@@ -42,36 +42,48 @@ Figures and PDF reports are included in the standard installation.
 
 ## Quick start
 
+Try the B16 mouse melanoma example with mouse Ensembl release 102. From
+the repository root, use the three files in
+[tests/data/b16.f10](https://github.com/openvax/isovar/tree/master/tests/data/b16.f10).
+If you installed with pip, run these commands in an empty directory to get
+the VCF, coordinate-sorted BAM and its index.
+
+```sh
+pyensembl install --release 102 --species mouse
+mkdir -p tests/data/b16.f10
+for file in b16.vcf b16.combined.sorted.bam b16.combined.sorted.bam.bai; do
+    curl -fL "https://raw.githubusercontent.com/openvax/isovar/v2.40.0/tests/data/b16.f10/$file" -o "tests/data/b16.f10/$file"
+done
+```
+
 ```python
 from isovar import run_isovar, isovar_results_to_dataframe
 
 isovar_results = run_isovar(
-    variants="cancer-mutations.vcf",
-    alignment_file="tumor-rna.bam")
-
-for isovar_result in isovar_results:
-    # The protein preferred by the context/support policy, or None.
-    protein = isovar_result.top_protein_sequence
-    if protein is not None:
-        # num_alt_fragments: distinct fragments supporting the variant allele.
-        print(isovar_result.variant, isovar_result.num_alt_fragments, protein.amino_acids)
-
-# One row per variant.
+    variants="tests/data/b16.f10/b16.vcf",
+    alignment_file="tests/data/b16.f10/b16.combined.sorted.bam",
+)
 df = isovar_results_to_dataframe(isovar_results)
+for result in isovar_results:
+    protein = result.top_protein_sequence
+    print(result.variant.contig, result.num_alt_fragments,
+          protein.amino_acids if protein is not None else "-")
 ```
 
-With this repository's B16 mouse melanoma test files
-(`tests/data/b16.f10/b16.vcf` and `b16.combined.sorted.bam`, after
-`pyensembl install --release 102 --species mouse`), it prints:
+The columns below show chromosome, distinct fragments supporting the
+alternate allele and the highest-ranked RNA-derived protein sequence.
 
 ```text
-Variant(contig='9', start=82927102, ref='G', alt='T', reference_name='GRCm38') 15 GIEDKITKMKVTMVAWDRHDNTVIHAVNNMTLKVWNSYTGQLIHVLMGH
-Variant(contig='X', start=8125624, ref='C', alt='A', reference_name='GRCm38') 21 FDVERAAKAAVNKLQGHSAPVLDVIVNCDESLLASSDASGMVIVWRREQ
+13 53 PCYVSASEIKFDSQEDLWTKFILARGGEEGGIRTEDFF
+4 0 -
+9 15 GIEDKITKMKVTMVAWDRHDNTVIHAVNNMTLKVWNSYTGQLIHVLMGH
+X 21 FDVERAAKAAVNKLQGHSAPVLDVIVNCDESLLASSDASGMVIVWRREQ
 ```
 
-The file's other two variants have no supporting RNA fragments and no protein.
-They are still in `isovar_results` and in `df`, where they fail the default
-filters.
+The Klf6 insertion on chromosome 13 yields a frameshift protein. The variant
+on chromosome 4 has no alternate fragments and `top_protein_sequence` is
+`None`. It stays in the table with `passes_all_filters` set to `False`.
+Match results by variant identity because loading a VCF can change row order.
 
 <a id="reading-the-results"></a>
 <a id="filtering-results"></a>
@@ -99,7 +111,7 @@ The CSV has one row per variant, with the same columns as the DataFrame.
 structural variants and fusions, viral and antigen-isoform evidence, proteomes,
 reports and figures, and audits. The
 [command-line guide](https://openvax.github.io/isovar/command-line/)
-describes each one and its output.
+describes each one and its output. The [option reference](https://openvax.github.io/isovar/cli-reference/) lists flags by command.
 
 ### Shell tab completion
 
@@ -126,11 +138,12 @@ lists every guide in reading order. Start with:
   and [sequencing recommendations](https://openvax.github.io/isovar/sequencing-recommendations/)
 - [Collecting and counting RNA reads](https://openvax.github.io/isovar/read-collection/)
   and [protein context selection](https://openvax.github.io/isovar/protein-selection/)
-- <a id="structural-variants-and-fusions"></a>Structural variants: `run_isovar` rejects symbolic SVs and breakends; use
+- <a id="structural-variants-and-fusions"></a>`run_isovar` accepts mixed VCFs with supported symbolic SVs and breakends.
+  For a nominated junction or a source inventory, see
   [`isovar sv-rna`](https://openvax.github.io/isovar/sv-rna/),
   [`isovar sv-audit`](https://openvax.github.io/isovar/sv-rna-audit/)
   or, for a fusion assembled by another tool,
-  [`isovar fusion`](https://openvax.github.io/isovar/fusion/)
+  [`isovar fusion-rna`](https://openvax.github.io/isovar/fusion/)
 - <a id="how-it-works"></a>[Internal design](https://openvax.github.io/isovar/internal-design/):
   how reads become proteins
 - [Changelog](https://github.com/openvax/isovar/blob/master/CHANGELOG.md)

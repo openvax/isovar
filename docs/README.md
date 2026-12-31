@@ -1,12 +1,12 @@
 # Isovar
 
-Isovar finds the mutant protein sequence that tumor RNA actually encodes around
+Isovar reconstructs candidate mutant protein sequences from tumor RNA around
 each somatic mutation. Given variant calls (VCF) and aligned tumor RNA-seq reads
 (BAM), it assembles reads carrying each mutation into cDNA and translates that
 cDNA in the reading frames of annotated transcripts.
 
-The protein comes from the reads, not from the reference plus one edit, so it
-can include nearby variants and splice junctions that the reads show. Where
+The assembled sequence can include nearby variants and splice junctions
+observed in the reads. Where
 coverage runs out or no reading frame can be established, the result is shorter
 or empty: Isovar never fills gaps with reference sequence.
 
@@ -24,18 +24,28 @@ matches your alignments:
 
 ```sh
 pip install isovar
-pyensembl install --release 102 --species mouse
 ```
 
-Release 102 (mouse GRCm38) matches the bundled B16 melanoma example below. For
+The B16 melanoma example below uses release 102 (mouse GRCm38). For
 human GRCh37 alignments, install e.g. `pyensembl install --release 75 --species human`;
 see [choosing the reference annotation](reference-annotation.md) to select
 another release or supply your own GTF.
 
 ## Quick start
 
-Run `run_isovar` with a VCF and aligned RNA-seq BAM, then inspect each variant's
-fragment support and reconstructed protein:
+Try the B16 mouse melanoma example with mouse Ensembl release 102. From
+the repository root, use the three files in
+[tests/data/b16.f10](https://github.com/openvax/isovar/tree/master/tests/data/b16.f10).
+If you installed with pip, run these commands in an empty directory to get
+the VCF, coordinate-sorted BAM and its index.
+
+```sh
+pyensembl install --release 102 --species mouse
+mkdir -p tests/data/b16.f10
+for file in b16.vcf b16.combined.sorted.bam b16.combined.sorted.bam.bai; do
+    curl -fL "https://raw.githubusercontent.com/openvax/isovar/v2.40.0/tests/data/b16.f10/$file" -o "tests/data/b16.f10/$file"
+done
+```
 
 ```python
 from isovar import run_isovar, isovar_results_to_dataframe
@@ -44,34 +54,31 @@ isovar_results = run_isovar(
     variants="tests/data/b16.f10/b16.vcf",
     alignment_file="tests/data/b16.f10/b16.combined.sorted.bam",
 )
-
+df = isovar_results_to_dataframe(isovar_results)
 for result in isovar_results:
     protein = result.top_protein_sequence
-    if protein is not None:
-        print(result.variant, result.num_alt_fragments, protein.amino_acids)
-
-df = isovar_results_to_dataframe(isovar_results)
+    print(result.variant.contig, result.num_alt_fragments,
+          protein.amino_acids if protein is not None else "-")
 ```
 
-With the repository's B16 mouse melanoma test files, this prints:
+The columns below show chromosome, distinct fragments supporting the
+alternate allele and the highest-ranked RNA-derived protein sequence.
 
 ```text
-Variant(contig='9', start=82927102, ref='G', alt='T', reference_name='GRCm38') 15 GIEDKITKMKVTMVAWDRHDNTVIHAVNNMTLKVWNSYTGQLIHVLMGH
-Variant(contig='X', start=8125624, ref='C', alt='A', reference_name='GRCm38') 21 FDVERAAKAAVNKLQGHSAPVLDVIVNCDESLLASSDASGMVIVWRREQ
+13 53 PCYVSASEIKFDSQEDLWTKFILARGGEEGGIRTEDFF
+4 0 -
+9 15 GIEDKITKMKVTMVAWDRHDNTVIHAVNNMTLKVWNSYTGQLIHVLMGH
+X 21 FDVERAAKAAVNKLQGHSAPVLDVIVNCDESLLASSDASGMVIVWRREQ
 ```
 
-How to read the output:
+The Klf6 insertion on chromosome 13 yields a frameshift protein. The variant
+on chromosome 4 has no alternate fragments and `top_protein_sequence` is
+`None`. It stays in the table with `passes_all_filters` set to `False`.
+Match results by variant identity because loading a VCF can change row order.
 
-- `run_isovar` returns one `IsovarResult` per input variant, in input order.
-- `num_alt_fragments` counts distinct sequenced fragments supporting the mutant
-  allele; `top_protein_sequence` is the highest-ranked RNA-assembled protein,
-  or `None` when no supporting reads or valid reading frame were established.
-- The other two variants in `b16.vcf` have no supporting RNA fragments and
-  `top_protein_sequence is None`. They remain in `isovar_results` and `df`,
-  where filters mark them rather than removing them.
-- Reconstructed RNA supports transcription of the allele, not protein
-  expression. See [reading and filtering results](results.md) for every
-  property, table column, and filter flag.
+See [reading and filtering results](results.md) for the full table and filter
+definitions. RNA evidence supports transcription. It cannot establish protein
+expression.
 
 ## Command line
 
@@ -82,10 +89,38 @@ isovar run \
     --output isovar-results.csv
 ```
 
-The CSV has one row per variant, matching `isovar_results_to_dataframe`. Run
-`isovar --help` or see the [command-line guide](command-line.md) for all
-subcommands (`sv-rna`, `sv-audit`, `fusion`, `viral`, `isoforms`, `plot`,
-`evidence-report`, and `cohort`).
+For a VCF with small variants, the CSV has the same result rows as the
+Python DataFrame. Use [the command guide](command-line.md) to choose an
+output or [look up an option](cli-reference.md) for a specific command.
+
+## Follow a variant through the pipeline
+
+Isovar collects reads at a locus, identifies the alternate allele, assembles
+overlapping sequences into cDNA and finds compatible transcript reading frames.
+It translates those sequences, ranks the proteins, then flags results that
+fail the filters. When the protein is missing, inspect the stages in order
+using the same input files and read settings.
+
+| Question | Command | What to check |
+|---|---|---|
+| Are there usable reads? | `isovar allele-reads` | Contig names, mapping quality and missing base qualities |
+| Do they carry the variant? | `isovar allele-counts` | Compare alternate reads with distinct supporting fragments |
+| Is there enough overlap? | `isovar variant-sequences` | Coverage across the assembled sequence, including flanks |
+| Can the cDNA be translated? | `isovar translations` | Reference annotation, matching prefix and transcript mismatches |
+| Did another protein rank higher? | `isovar protein-sequences --max-protein-sequences-per-variant 0` | Compare all candidates and their support |
+| Why did a row fail? | `isovar run` | Inspect each `filter:` column and `passes_all_filters` |
+
+`run_isovar`, `isovar run` and `isovar protein-sequences` accept mixed VCFs
+with small variants, [supported symbolic structural variants and breakends](sv-rna.md).
+Small-variant results come first, followed by resolved structural events.
+`isovar evidence-report` covers small variants only. For a fusion called
+by another tool, use [`isovar fusion-rna`](fusion.md).
+
+Without a variant list, use [`isovar isoforms reconstruct`](antigen-isoforms.md)
+for selected genes or [`isovar viral-rna`](viral-sequences.md) for viral contigs.
+For transcript abundance, use `isovar isoforms quantify` with short reads
+or `isovar isoforms quantify-long-reads` with long-read evidence.
+[`isovar cohort-report`](cohort-reports.md) replays analyses from a manifest.
 
 ## Choose a guide
 
@@ -101,13 +136,6 @@ subcommands (`sv-rna`, `sv-audit`, `fusion`, `viral`, `isoforms`, `plot`,
 | Reconstruct or audit structural variants and fusions | [SV RNA reconstruction](sv-rna.md), [Unified SV RNA audit](sv-rna-audit.md), and [Supplied fusion RNA](fusion.md) |
 | Recover viral RNA, CTA isoforms, or cohort reports | [Viral sequence recovery](viral-sequences.md), [CTA and other antigen isoforms](antigen-isoforms.md), and [Reproducible RNA cohort reports](cohort-reports.md) |
 | Plot mutation-evidence figures | [Mutation-evidence figures](visualization.md) |
-
-`run_isovar` accepts literal nucleotide alleles, including sequence-resolved
-indels. Symbolic structural variants (`<DEL>`, `<DUP>`, etc.), breakends, and
-`varcode.StructuralVariant` objects are rejected rather than treated as small
-variants; use [SV RNA reconstruction](sv-rna.md),
-[Unified SV RNA audit](sv-rna-audit.md), or
-[Supplied fusion RNA](fusion.md) instead.
 
 ## Start here
 

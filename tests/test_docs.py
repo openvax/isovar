@@ -13,6 +13,8 @@
 import inspect
 from pathlib import Path
 import re
+import runpy
+import shlex
 
 from isovar import IsovarResult, run_isovar
 from isovar.default_parameters import DEFAULT_FILTER_FLAGS
@@ -73,3 +75,63 @@ def test_markdown_links_to_this_repository_resolve():
             if fragment and path.suffix == ".md":
                 assert fragment in heading_anchors(path.read_text()), (
                     "%s links to missing section %s#%s" % (page.name, target, fragment))
+
+
+def test_quick_start_matches_b16_and_support_filter_example(tmp_path):
+    from isovar.cli.commands import run
+    import csv
+
+    folder = ROOT / "tests/data/b16.f10"
+    vcf = str(folder / "b16.vcf")
+    bam = str(folder / "b16.combined.sorted.bam")
+    results = run_isovar(variants=vcf, alignment_file=bam)
+    lines = []
+    for result in results:
+        protein = result.top_protein_sequence
+        lines.append(f"{result.variant.contig} {result.num_alt_fragments} "
+                     f"{protein.amino_acids if protein is not None else '-'}")
+    for page in [ROOT / "README.md", ROOT / "docs/README.md"]:
+        example = page.read_text().split("## Quick start\n", 1)[1]
+        displayed = example.split("```text\n", 1)[1].split("```", 1)[0].splitlines()
+        assert sorted(displayed) == sorted(lines)
+    assert {r.variant.contig for r in results if r.passes_all_filters} == {"13", "9", "X"}
+    out = tmp_path / "min20.tsv"
+    run(["run", "--vcf", vcf, "--bam", bam, "--min-alt-rna-fragments", "20",
+         "--output-columns", "variant", "num_alt_fragments", "passes_all_filters", "-o", str(out)])
+    with out.open() as stream:
+        rows = list(csv.DictReader(stream, delimiter="\t"))
+    assert len(rows) == 4
+    assert sorted(int(r["num_alt_fragments"]) for r in rows if r["passes_all_filters"] == "True") == [21, 53]
+
+
+def test_option_reference_covers_all_command_parsers_and_documented_examples(tmp_path, monkeypatch):
+    from isovar.cli.commands import COMMANDS, load_subcommand_parser
+
+    hook = runpy.run_path(str(ROOT / "docs/cli_reference.py"))
+    names = set()
+    for _, name, parser in hook["command_parsers"]():
+        names.add(name)
+        markdown = hook["option_markdown"](name, parser)
+        for action in parser._actions:
+            for flag in action.option_strings:
+                assert f"`{flag}`" in markdown, (name, flag)
+        if name == "evidence-report":
+            assert "--sv-max-read-groups" not in markdown
+    assert {name.split()[0] for name in names} == set(COMMANDS)
+    assert {"isoforms reconstruct", "isoforms quantify", "isoforms quantify-long-reads"} <= names
+
+    # A profile is read at parse time, before the alignment is opened.
+    monkeypatch.chdir(tmp_path)
+    guide = (ROOT / "docs/read-end-inference.md").read_text()
+    (tmp_path / "library.json").write_text(guide.split("```json\n", 1)[1].split("```", 1)[0])
+    for page in [ROOT / "README.md", *(ROOT / "docs").rglob("*.md")]:
+        for block in re.findall(r"^```(?:sh|bash|shell|console)\s*\n([\s\S]*?)^```", page.read_text(), re.M):
+            for line in block.replace("\\\n", " ").splitlines():
+                if not line.strip().startswith("isovar "):
+                    continue
+                _, name, *args = shlex.split(line, comments=True)
+                if name.startswith("-"):
+                    args.insert(0, name)
+                    name = "run"
+                assert name in COMMANDS, (page, line)
+                load_subcommand_parser(name).parse_args(args)

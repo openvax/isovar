@@ -14,7 +14,7 @@
 
 from importlib import import_module
 
-__version__ = "2.40.1"
+__version__ = "2.41.0"
 
 # Lazily resolved top-level public API so importing ``isovar`` (or its CLI)
 # stays fast and avoids loading heavy runtime dependencies until needed.
@@ -265,6 +265,7 @@ _LAZY_EXPORTS = {
     "protein_initiation": (".variant_initiation", "protein_initiation"),
     "annotate_initiation_context": (".initiation_context", "annotate_initiation_context"),
     "IsoformTarget": (".antigen_reference", "IsoformTarget"),
+    "gtf_annotation_identity": (".antigen_reference", "gtf_annotation_identity"),
     "gdc_genome": (".antigen_reference", "gdc_genome"),
     "gdc_viral_panel": (".antigen_reference", "gdc_viral_panel"),
     "isoform_targets_from_genome": (".antigen_reference", "isoform_targets_from_genome"),

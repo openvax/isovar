@@ -121,13 +121,19 @@ isovar run --vcf somatic.vcf \
 # Technical libraries belonging to one sample (pooled with provenance)
 isovar run --vcf somatic.vcf \
     --bam lane1.bam --bam lane2.bam --rna-combine-alignment-files \
-    --pooled-sample-id patient_01 \
+    --sample-id patient_01 \
     --output pooled_results.csv
 
 # Manifest with both separate samples and per-sample pooled technical libraries
 isovar run --vcf somatic.vcf --sample-manifest samples.tsv --output results.csv
 isovar allele-counts --vcf somatic.vcf --sample-manifest samples.tsv --output counts.csv
 ```
+
+With `--rna-combine-alignment-files`, `--sample-id` scopes table rows,
+evidence and `{sample_id}` templates for matched-normal inputs and RNA exports.
+`--pooled-sample-id` also sets this ID. Supplying conflicting IDs is an error.
+If neither is given the pooled ID is `sample`. Omit both flags with a
+manifest or `--rna-multiple-samples`.
 
 ## Raw counts versus normalized expression
 

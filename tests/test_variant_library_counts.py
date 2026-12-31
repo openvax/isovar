@@ -229,6 +229,13 @@ def test_rna_library_cache_reuse_matches_direct_scan(tmp_path):
     cached_df = isovar_results_dataframe_from_args(
         parser.parse_args(base_args + ["--library-cpm", sample, "--library-cache", str(cache_dir)])
     )
+    explicit = isovar_results_dataframe_from_args(
+        parser.parse_args(base_args + ["--sample-id", sample, "--library-cpm",
+                                       "--library-cpm-method", "exact", "--library-cache", str(cache_dir)])
+    )
+    assert set(explicit.library_denominator_basis) == {"aligned"}
+    assert set(explicit.library_count_method) == {"exact_scan"}
+    pd.testing.assert_frame_equal(explicit, cached_df)
     for col in direct_df.columns:
         if col == "library_source":
             continue
@@ -331,3 +338,20 @@ def test_variant_library_counts_validates_invariants_on_init_and_from_dict():
     assert table["alt_aligned_fragments_per_million"].iloc[0] == pytest.approx(
         scalar["aligned_fragments_per_million"]
     )
+
+
+@pytest.mark.parametrize("extra, message", [
+    (["--library-cpm-method", "auto"], "requires --library-cpm"),
+    (["--library-cpm-method", "exact"], "requires --library-cpm"),
+    (["--library-cpm-method", "flagstat"], "requires --library-cpm"),
+    (["--library-cpm", "S", "--library-cache", "cache", "--library-cpm-method", "flagstat"], "conflicts"),
+    (["--library-cpm", "S", "--library-cache", "cache", "--scratch-dir", "."], "--scratch-dir"),
+    (["--library-cpm", "S", "--library-cpm-method", "flagstat", "--scratch-dir", "."], "--scratch-dir"),
+    (["--library-cpm"], "requires --sample-id"),
+])
+def test_invalid_cpm_combinations_fail_before_opening_inputs(extra, message):
+    from isovar.cli.validation import CommandInputError
+
+    args = make_parser().parse_args(["--vcf", "missing.vcf", "--bam", "missing.bam"] + extra)
+    with pytest.raises(CommandInputError, match=message):
+        isovar_results_dataframe_from_args(args)

@@ -533,6 +533,23 @@ def test_cli_multi_bam_and_manifest_modes_and_guardrails(tmp_path, capsys):
     assert list(df_pool["num_alt_fragments"]) == [2]
     assert list(df_pool["num_ref_reads"]) == [1]
 
+    # One effective sample identity scopes both the table and the RNA evidence.
+    pooled = ["--vcf", str(vcf), "--genome", "GRCh37", "--bam", str(bam_a), "--bam", str(bam_b),
+              "--rna-combine-alignment-files", "--sample-id", "patient_x", "-o", str(out_pool),
+              "--output-rna-candidates", str(tmp_path / "{sample_id}.json")]
+    isovar_main.run(pooled)
+    pd.testing.assert_frame_equal(pd.read_csv(out_pool), df_pool)
+    exported = json.loads((tmp_path / "patient_x.json").read_text())
+    assert exported["sample_id"] == exported["evidence_scope"][0] == "patient_x"
+    with pytest.raises(SystemExit):
+        isovar_main.run(pooled + ["--pooled-sample-id", "another"])
+    assert "conflicts" in capsys.readouterr().err
+    assert not (tmp_path / "another.json").exists()
+    for grouping in (["--sample-manifest", "missing.tsv"], ["--bam", str(bam_a), "--rna-multiple-samples"]):
+        with pytest.raises(SystemExit):
+            isovar_main.run(["--vcf", str(vcf), "--sample-id", "global", "-o", str(out_pool)] + grouping)
+        assert "--sample-id cannot override" in capsys.readouterr().err
+
     # 4. --sample-manifest works on both isovar run and isovar allele-counts
     manifest_tsv = tmp_path / "cohort.tsv"
     manifest_tsv.write_text(
