@@ -1238,13 +1238,17 @@ def test_local_indel_equivalence(tmp_path, monkeypatch, op, length):
     assert local == (literal,)
     assert junctions == ((literal, symbolic) if length >= 50 else (symbolic,))
     bam = _indel_bam(tmp_path, f"30M{length}{op}27M", first + alt + last)
-    a, b = run_isovar([literal, symbolic], str(bam), nc_orf_catalog=None)
+    a, = run_isovar([literal], str(bam), nc_orf_catalog=None)
+    b, = run_isovar([symbolic], str(bam), nc_orf_catalog=None)
     assert a.variant is literal and b.variant.is_structural
     assert b.sv_rna_result["resolution_mode"] == "literal_alt_assembly"
     assert a.num_alt_fragments == b.num_alt_fragments == 3
     assert a.top_protein_sequence.amino_acids == b.top_protein_sequence.amino_acids
     assert a.read_evidence.trimmed_ref == b.read_evidence.trimmed_ref == ref
     assert a.read_evidence.trimmed_alt == b.read_evidence.trimmed_alt == alt
+    # Combined literal + symbolic deduplicates to one result.
+    combined = run_isovar([literal, symbolic], str(bam), nc_orf_catalog=None)
+    assert len(combined) == 1 and combined[0].variant == literal
     from isovar.rna_candidates import candidates_from_result
     for r in (a, b):
         candidates = candidates_from_result(r, sample_id="sample", source="library")
@@ -1270,8 +1274,11 @@ def test_indel_junction_equivalence(tmp_path, monkeypatch, cigar):
         f"1\t{start}\tsym\t{anchor}\t<DEL>\t.\tPASS\tSVTYPE=DEL;END={end}\n"
     )
     calls = load_vcf(str(vcf), genome=genome, parse_structural_variants=True)
+    lit_call = next(v for v in calls if not getattr(v, "is_structural", False))
+    sym_call = next(v for v in calls if getattr(v, "is_structural", False))
     bam = _indel_bam(tmp_path, cigar, seq)
-    a, b = run_isovar(calls, str(bam), nc_orf_catalog=None)
+    a, = run_isovar([lit_call], str(bam), nc_orf_catalog=None)
+    b, = run_isovar([sym_call], str(bam), nc_orf_catalog=None)
     assert a.variant.ref == ref and b.variant.is_structural
     assert a.num_alt_fragments == b.num_alt_fragments
     if "N" in cigar:
@@ -1288,14 +1295,14 @@ def test_indel_junction_equivalence(tmp_path, monkeypatch, cigar):
     else:
         assert a.num_alt_fragments == 3
         assert a.top_protein_sequence.amino_acids == b.top_protein_sequence.amino_acids == "MAEGSKVLDYINQK"
-        assert [r.sv_rna_result["event_id"] for r in (a, b)] == ["lit", "sym"]
+        assert len(run_isovar(calls, str(bam), nc_orf_catalog=None)) == 1
         monkeypatch.setattr("varcode.reference.infer_genome", lambda name: (genome, False))
         monkeypatch.setattr("varcode.vcf.infer_genome", lambda name: (genome, False))
         for command, column in [("run", "protein_sequence"), ("protein-sequences", "amino_acids")]:
             output = tmp_path / f"{command}.csv"
             commands.run([command, "--vcf", str(vcf), "--genome", "GRCh38", "--bam", str(bam),
                           "--output", str(output), "--log-level", "ERROR"])
-            assert pd.read_csv(output)[column].tolist() == ["MAEGSKVLDYINQK"] * 2
+            assert pd.read_csv(output)[column].tolist() == ["MAEGSKVLDYINQK"]
         stopped, = run_isovar([a.variant], str(bam), nc_orf_catalog=None, sv_options={"max_scanned_records": 1})
         assert stopped.sv_rna_result["status"] == "unassessed"
         assert stopped.num_alt_fragments == 0 and stopped.top_protein_sequence is None
@@ -1670,17 +1677,17 @@ def test_variant_nomination_pickle_roundtrip():
 def test_parallel_sv_reconstruction_matches_serial(tmp_path, monkeypatch, caplog):
     """Regression for #972: num_workers > 1 executes SV RNA reconstruction in parallel with exact parity."""
     import logging
-    from isovar import sv_integration
+    from isovar import nomination_runner
     from isovar.sv_integration import run_sv_variants
 
-    real_pool_cls = sv_integration.ProcessPoolExecutor
+    real_pool_cls = nomination_runner.ProcessPoolExecutor
     pool_invocations = []
 
     def tracking_pool(*args, **kwargs):
         pool_invocations.append(kwargs.get("max_workers"))
         return real_pool_cls(*args, **kwargs)
 
-    monkeypatch.setattr(sv_integration, "ProcessPoolExecutor", tracking_pool)
+    monkeypatch.setattr(nomination_runner, "ProcessPoolExecutor", tracking_pool)
 
     bam_path = _write_chimeric_bam(tmp_path)
     sv_vcf = tmp_path / "multi_sv.vcf"
@@ -1695,6 +1702,7 @@ def test_parallel_sv_reconstruction_matches_serial(tmp_path, monkeypatch, caplog
     monkeypatch.setattr(StructuralVariant, "effects", lambda self: [])
     # Small in-memory fixture needs negligible RAM; allow 2 workers on 7 GiB CI runners.
     monkeypatch.setattr("isovar.main.adaptive_worker_budget", lambda requested: requested)
+    monkeypatch.setattr("isovar.nomination_runner.adaptive_worker_budget", lambda requested: requested)
 
     opts = dict(
         read_collector=ReadCollector(soft_clips="raw"),
@@ -1776,6 +1784,7 @@ def test_parallel_sv_reconstruction_falls_back_on_unpicklable_genome(tmp_path, m
     genome = _make_fake_genome()
     monkeypatch.setattr(StructuralVariant, "effects", lambda self: [])
     monkeypatch.setattr("isovar.main.adaptive_worker_budget", lambda requested: requested)
+    monkeypatch.setattr("isovar.nomination_runner.adaptive_worker_budget", lambda requested: requested)
 
     opts = dict(
         read_collector=ReadCollector(soft_clips="raw"),
@@ -1810,16 +1819,16 @@ def test_parallel_sv_reconstruction_pickles_used_read_collector(tmp_path, monkey
     import logging
     import pickle
     import pysam
-    from isovar import sv_integration
+    from isovar import nomination_runner
 
-    real_pool_cls = sv_integration.ProcessPoolExecutor
+    real_pool_cls = nomination_runner.ProcessPoolExecutor
     pool_invocations = []
 
     def tracking_pool(*args, **kwargs):
         pool_invocations.append(kwargs.get("max_workers"))
         return real_pool_cls(*args, **kwargs)
 
-    monkeypatch.setattr(sv_integration, "ProcessPoolExecutor", tracking_pool)
+    monkeypatch.setattr(nomination_runner, "ProcessPoolExecutor", tracking_pool)
 
     bam_path = _write_chimeric_bam(tmp_path)
     sv_vcf = tmp_path / "used_collector_sv.vcf"
@@ -1832,6 +1841,7 @@ def test_parallel_sv_reconstruction_pickles_used_read_collector(tmp_path, monkey
     genome = PicklableTestGenome()
     monkeypatch.setattr(StructuralVariant, "effects", lambda self: [])
     monkeypatch.setattr("isovar.main.adaptive_worker_budget", lambda requested: requested)
+    monkeypatch.setattr("isovar.nomination_runner.adaptive_worker_budget", lambda requested: requested)
 
     collector = ReadCollector(soft_clips="raw", match_mitochondrion_by_length=True)
     # Simulate Phase 1 SNV collection populating AlignmentContigCache with a pysam.AlignmentHeader.
@@ -1932,10 +1942,10 @@ def test_mixed_small_and_sv_run_reuses_single_worker_pool_1069(tmp_path, monkeyp
     """Mixed small-variant + SV runs must reuse the warm run_isovar worker pool (#1069)."""
     from varcode import Variant
     from isovar import main as isovar_main
-    from isovar import sv_integration
+    from isovar import nomination_runner
 
     real_main_pool = isovar_main.ProcessPoolExecutor
-    real_sv_pool = sv_integration.ProcessPoolExecutor
+    real_sv_pool = nomination_runner.ProcessPoolExecutor
     main_pools = []
     sv_pools = []
 
@@ -1948,9 +1958,10 @@ def test_mixed_small_and_sv_run_reuses_single_worker_pool_1069(tmp_path, monkeyp
         return real_sv_pool(*args, **kwargs)
 
     monkeypatch.setattr(isovar_main, "ProcessPoolExecutor", track_main_pool)
-    monkeypatch.setattr(sv_integration, "ProcessPoolExecutor", track_sv_pool)
+    monkeypatch.setattr(nomination_runner, "ProcessPoolExecutor", track_sv_pool)
     monkeypatch.setattr(StructuralVariant, "effects", lambda self: [])
     monkeypatch.setattr("isovar.main.adaptive_worker_budget", lambda requested: requested)
+    monkeypatch.setattr("isovar.nomination_runner.adaptive_worker_budget", lambda requested: requested)
 
     bam_path = _write_chimeric_bam(tmp_path)
     sv_vcf = tmp_path / "mixed_sv.vcf"
@@ -2191,3 +2202,241 @@ def test_annotated_sv_translations_immediate_junction_stop_and_top_sv_effect_106
     )
     assert seen_lookup_variants == [literal_var]
     assert results[0].predicted_effect == "PRECOMPUTED_LITERAL_EFFECT"
+
+
+def test_pooled_multi_library_supports_all_sv_types(tmp_path, monkeypatch):
+    """#1085 PR A: Pooled multi-library BAMs work across BND, INV, DUP, INS, and DEL."""
+    from isovar.dna import reverse_complement_dna
+    from isovar.read_identity import source_library_ids
+    from isovar.sample_manifest import PooledAlignmentFiles
+
+    monkeypatch.setattr(StructuralVariant, "effects", lambda self: [])
+
+    # 1. Pooled multi-contig BND (chr1 -> chr2) across two libraries sharing QNAMEs.
+    bnd_genome = _make_fake_genome()
+    (tmp_path / "bnd_a").mkdir()
+    (tmp_path / "bnd_b").mkdir()
+    bnd_a = _write_chimeric_bam(tmp_path / "bnd_a", n_reads=2)
+    bnd_b = _write_chimeric_bam(tmp_path / "bnd_b", n_reads=3)
+    bnd_sv = StructuralVariant(
+        "1", 1030, "BND", ref="T", alt="T[2:2001[",
+        mate_contig="2", mate_start=2001, genome=bnd_genome,
+    )
+    with pysam.AlignmentFile(str(bnd_a), "rb") as fa, pysam.AlignmentFile(str(bnd_b), "rb") as fb:
+        pool = PooledAlignmentFiles("tumor", [("libA", fa), ("libB", fb)])
+        bnd_res, = run_isovar([bnd_sv], pool, nc_orf_catalog=None)
+    assert bnd_res.top_protein_sequence is not None
+    assert bnd_res.top_protein_sequence.amino_acids == EXPECTED_CHIMERIC_AA
+    assert bnd_res.num_alt_fragments == 5
+    assert source_library_ids(bnd_res.read_evidence.alt_reads) == ("libA", "libB")
+
+    # 2. Pooled tandem DUP (<DUP:TANDEM>) across two libraries.
+    genome, exon1, exon2, exon3 = _make_single_contig_multi_exon_genome()
+    dup_seq = exon2 + exon1
+
+    def make_dup_reads(n_reads):
+        def _builder(header):
+            segs = []
+            for i in range(n_reads):
+                prim = pysam.AlignedSegment(header)
+                prim.query_name = f"dup_{i}"
+                prim.reference_id = header.get_tid("1")
+                prim.reference_start = 1200
+                prim.cigarstring = f"{len(exon2)}M{len(exon1)}S"
+                prim.flag = 0
+                prim.query_sequence = dup_seq
+                prim.query_qualities = pysam.qualitystring_to_array("I" * len(dup_seq))
+                prim.mapping_quality = 60
+                prim.set_tag("RG", "rg")
+                prim.set_tag("SA", f"1,1001,+,{len(exon2)}S{len(exon1)}M,60,0;")
+
+                supp = pysam.AlignedSegment(header)
+                supp.query_name = f"dup_{i}"
+                supp.reference_id = header.get_tid("1")
+                supp.reference_start = 1000
+                supp.cigarstring = f"{len(exon2)}H{len(exon1)}M"
+                supp.flag = 2048
+                supp.query_sequence = exon1
+                supp.query_qualities = pysam.qualitystring_to_array("I" * len(exon1))
+                supp.mapping_quality = 60
+                supp.set_tag("RG", "rg")
+                supp.set_tag("SA", f"1,1201,+,{len(exon2)}M{len(exon1)}S,60,0;")
+                segs.extend([prim, supp])
+            return segs
+
+        return _builder
+
+    dup_a = _write_bam_from_segments(tmp_path, "dup_a", ["1"], make_dup_reads(2))
+    dup_b = _write_bam_from_segments(tmp_path, "dup_b", ["1"], make_dup_reads(2))
+    dup_sv = StructuralVariant("1", 1000, "DUP", end=1230, ref="N", alt="<DUP:TANDEM>", genome=genome)
+    with pysam.AlignmentFile(str(dup_a), "rb") as fa, pysam.AlignmentFile(str(dup_b), "rb") as fb:
+        pool = PooledAlignmentFiles("tumor", [("libA", fa), ("libB", fb)])
+        dup_res, = run_isovar([dup_sv], pool, nc_orf_catalog=None)
+    assert dup_res.top_protein_sequence is not None
+    assert dup_res.top_protein_sequence.amino_acids == "AAAGGGSSSAMAEGSKVLRP"
+    assert dup_res.num_alt_fragments == 4
+    assert source_library_ids(dup_res.read_evidence.alt_reads) == ("libA", "libB")
+
+    # 3. Pooled INV (<INV>) across two libraries (keeping_left junction 1:1030 -> 1:1230 reverse).
+    inv_seq = exon1 + reverse_complement_dna(exon2)
+
+    def make_inv_reads(n_reads):
+        def _builder(header):
+            segs = []
+            for i in range(n_reads):
+                prim = pysam.AlignedSegment(header)
+                prim.query_name = f"inv_{i}"
+                prim.reference_id = header.get_tid("1")
+                prim.reference_start = 1000
+                prim.cigarstring = f"{len(exon1)}M{len(exon2)}S"
+                prim.flag = 0
+                prim.query_sequence = inv_seq
+                prim.query_qualities = pysam.qualitystring_to_array("I" * len(inv_seq))
+                prim.mapping_quality = 60
+                prim.set_tag("RG", "rg")
+                prim.set_tag("SA", f"1,1201,-,{len(exon2)}M{len(exon1)}S,60,0;")
+
+                supp = pysam.AlignedSegment(header)
+                supp.query_name = f"inv_{i}"
+                supp.reference_id = header.get_tid("1")
+                supp.reference_start = 1200
+                supp.cigarstring = f"{len(exon2)}M{len(exon1)}H"
+                supp.flag = 2048 | 16
+                supp.query_sequence = exon2
+                supp.query_qualities = pysam.qualitystring_to_array("I" * len(exon2))
+                supp.mapping_quality = 60
+                supp.set_tag("RG", "rg")
+                supp.set_tag("SA", f"1,1001,+,{len(exon1)}M{len(exon2)}S,60,0;")
+                segs.extend([prim, supp])
+            return segs
+
+        return _builder
+
+    inv_a = _write_bam_from_segments(tmp_path, "inv_a", ["1"], make_inv_reads(2))
+    inv_b = _write_bam_from_segments(tmp_path, "inv_b", ["1"], make_inv_reads(2))
+    inv_sv = StructuralVariant("1", 1030, "INV", end=1230, ref="N", alt="<INV>", genome=genome)
+    with pysam.AlignmentFile(str(inv_a), "rb") as fa, pysam.AlignmentFile(str(inv_b), "rb") as fb:
+        pool = PooledAlignmentFiles("tumor", [("libA", fa), ("libB", fb)])
+        inv_res, = run_isovar([inv_sv], pool, nc_orf_catalog=None)
+    assert inv_res.top_protein_sequence is not None
+    assert inv_res.num_alt_fragments == 4
+    assert source_library_ids(inv_res.read_evidence.alt_reads) == ("libA", "libB")
+
+    # 4. Pooled INS (<INS> with INSSEQ rescued via OEA across two libraries) + unresolved <INS> via CIGAR I.
+    tx = genome.transcript_by_id("ENST_MULTI1")
+    tx.start_codon_positions = [1001, 1002, 1003]
+    tx.stop_codon_positions = [1425, 1426, 1427]
+    ins_seq = "GCTTGGGAT" * 4
+    mut_tx_span = (exon1 + exon2 + exon3)[:15] + ins_seq + (exon1 + exon2 + exon3)[15:]
+
+    def make_oea_ins_reads(n_reads):
+        def _builder(header):
+            segs = []
+            for i in range(n_reads):
+                r1 = pysam.AlignedSegment(header)
+                r1.query_name = f"ins_oea_{i}"
+                r1.flag = 65 | 8
+                r1.reference_id = header.get_tid("1")
+                r1.reference_start = 1000
+                r1.next_reference_id = header.get_tid("1")
+                r1.next_reference_start = 1000
+                r1.cigarstring = "12M"
+                r1.query_sequence = exon1[:12]
+                r1.query_qualities = pysam.qualitystring_to_array("I" * 12)
+                r1.mapping_quality = 60
+                r1.set_tag("RG", "rg")
+
+                r2 = pysam.AlignedSegment(header)
+                r2.query_name = f"ins_oea_{i}"
+                r2.flag = 129 | 4
+                r2.reference_id = header.get_tid("1")
+                r2.reference_start = 1000
+                r2.next_reference_id = header.get_tid("1")
+                r2.next_reference_start = 1000
+                r2.query_sequence = mut_tx_span
+                r2.query_qualities = pysam.qualitystring_to_array("I" * len(mut_tx_span))
+                r2.mapping_quality = 0
+                r2.set_tag("RG", "rg")
+                segs.extend([r1, r2])
+            return segs
+
+        return _builder
+
+    ins_a = _write_bam_from_segments(tmp_path, "ins_a", ["1"], make_oea_ins_reads(2))
+    ins_b = _write_bam_from_segments(tmp_path, "ins_b", ["1"], make_oea_ins_reads(2))
+    ins_sv = StructuralVariant(
+        "1", 1015, "INS", ref="", alt="<INS>", info={"INSSEQ": ins_seq}, genome=genome
+    )
+    with pysam.AlignmentFile(str(ins_a), "rb") as fa, pysam.AlignmentFile(str(ins_b), "rb") as fb:
+        pool = PooledAlignmentFiles("tumor", [("libA", fa), ("libB", fb)])
+        ins_res, = run_isovar([ins_sv], pool, nc_orf_catalog=None)
+    assert ins_res.top_protein_sequence is not None
+    assert "AWDAWDAWDAWD" in ins_res.top_protein_sequence.amino_acids
+    assert ins_res.num_alt_fragments == 4
+    assert source_library_ids(ins_res.read_evidence.alt_reads) == ("libA", "libB")
+
+    # 5. Pooled sequence-unresolved <INS> (RNA CIGAR I discovery on junction route) + pooled DEL.
+    inserted_small = "TTTTGGGAT"
+    seq_cigar_ins = exon1[:21] + inserted_small + exon1[21:]
+
+    def make_cigar_ins_reads(n_reads):
+        def _builder(header):
+            segs = []
+            for i in range(n_reads):
+                seg = pysam.AlignedSegment(header)
+                seg.query_name = f"cigar_ins_{i}"
+                seg.reference_id = header.get_tid("1")
+                seg.reference_start = 1000
+                seg.cigarstring = f"21M{len(inserted_small)}I9M"
+                seg.flag = 0
+                seg.query_sequence = seq_cigar_ins
+                seg.query_qualities = pysam.qualitystring_to_array("I" * len(seq_cigar_ins))
+                seg.mapping_quality = 60
+                seg.set_tag("RG", "rg")
+                segs.append(seg)
+            return segs
+
+        return _builder
+
+    unres_a = _write_bam_from_segments(tmp_path, "unres_a", ["1"], make_cigar_ins_reads(2))
+    unres_b = _write_bam_from_segments(tmp_path, "unres_b", ["1"], make_cigar_ins_reads(2))
+    unres_ins_sv = StructuralVariant("1", 1021, "INS", ref="T", alt="<INS:ME:ALU>", genome=genome)
+    with pysam.AlignmentFile(str(unres_a), "rb") as fa, pysam.AlignmentFile(str(unres_b), "rb") as fb:
+        pool = PooledAlignmentFiles("tumor", [("libA", fa), ("libB", fb)])
+        unres_res, = run_isovar([unres_ins_sv], pool, nc_orf_catalog=None)
+    assert unres_res.top_protein_sequence is not None
+    assert unres_res.top_protein_sequence.amino_acids == "MAEGSKVFWDLRP"
+    assert unres_res.num_alt_fragments == 4
+    assert source_library_ids(unres_res.read_evidence.alt_reads) == ("libA", "libB")
+
+    del_seq = exon1[:24] + exon3[6:]
+
+    def make_del_reads(n_reads):
+        def _builder(header):
+            segs = []
+            for i in range(n_reads):
+                seg = pysam.AlignedSegment(header)
+                seg.query_name = f"del_{i}"
+                seg.reference_id = header.get_tid("1")
+                seg.reference_start = 1000
+                seg.cigarstring = "24M382D21M"
+                seg.flag = 0
+                seg.query_sequence = del_seq
+                seg.query_qualities = pysam.qualitystring_to_array("I" * len(del_seq))
+                seg.mapping_quality = 60
+                seg.set_tag("RG", "rg")
+                segs.append(seg)
+            return segs
+
+        return _builder
+
+    del_a = _write_bam_from_segments(tmp_path, "del_a", ["1"], make_del_reads(2))
+    del_b = _write_bam_from_segments(tmp_path, "del_b", ["1"], make_del_reads(2))
+    del_sv = StructuralVariant("1", 1024, "DEL", end=1406, ref="N", alt="<DEL>", genome=genome)
+    with pysam.AlignmentFile(str(del_a), "rb") as fa, pysam.AlignmentFile(str(del_b), "rb") as fb:
+        pool = PooledAlignmentFiles("tumor", [("libA", fa), ("libB", fb)])
+        del_res, = run_isovar([del_sv], pool, nc_orf_catalog=None)
+    assert del_res.top_protein_sequence is not None
+    assert del_res.top_protein_sequence.amino_acids == "MAEGSKVLDYINQK"
+    assert del_res.num_alt_fragments == 4
+    assert source_library_ids(del_res.read_evidence.alt_reads) == ("libA", "libB")

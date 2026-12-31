@@ -284,7 +284,7 @@ def test_second_segment_can_find_its_first_segment_mate(tmp_path):
 
 
 def test_matched_dna_table_resolves_baseline_before_retaining_reads(tmp_path, monkeypatch):
-    import isovar.main as main
+    import isovar.nomination_runner as runner
 
     reads = [read("alt%d" % i, "G", "C") for i in range(3)]
     path = write_bam(tmp_path / "table.bam", reads)
@@ -295,7 +295,7 @@ def test_matched_dna_table_resolves_baseline_before_retaining_reads(tmp_path, mo
     expected_rows = [r.to_record() for r in expected]
 
     calls = []
-    predict = main.top_varcode_effect
+    predict = runner.top_varcode_effect
     collect = ReadCollector.read_evidence_generator
 
     def prediction(*args, **kwargs):
@@ -306,7 +306,7 @@ def test_matched_dna_table_resolves_baseline_before_retaining_reads(tmp_path, mo
         calls.append(("RNA", None))
         return collect(*args, **kwargs)
 
-    monkeypatch.setattr(main, "top_varcode_effect", prediction)
+    monkeypatch.setattr(runner, "top_varcode_effect", prediction)
     monkeypatch.setattr(ReadCollector, "read_evidence_generator", collection)
     results = run_isovar(variants, str(path), retain_rna_assessment=False, **options)
     assert calls[:3] == [("DNA", SOMATIC), ("DNA", DISTANT), ("RNA", None)]

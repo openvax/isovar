@@ -21,17 +21,17 @@ and/or breakpoint-junction reconstruction strategies.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 import os
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from varcode import ContigResolver, Variant
+from varcode import ContigResolver, Variant, local_edit
 from varcode.reference import infer_genome
 from varcode.structural_variant import StructuralVariant
-from varcode.sv_allele_parser import parse_symbolic_alt
+from varcode.sv_allele_parser import insertion_evidence, parse_symbolic_alt
 
 from .contig_resolution import resolve_reference_contig
 from .default_parameters import DEFAULT_SV_SOURCE_PROFILE, SV_BREAKPOINT_WINDOW
@@ -248,14 +248,34 @@ def local_allele_for_nomination(
     if variant.sv_type == "INS":
         info = {**(vcf_info or {}), **(variant.info or {})}
         if (
-            info.get("imprecise")
+            getattr(variant, "imprecise", False)
+            or info.get("imprecise")
             or info.get("IMPRECISE")
-            or any(ci and any(ci) for ci in (variant.ci_start, variant.ci_end))
+            or any(
+                ci and any(ci)
+                for ci in (
+                    variant.ci_start,
+                    variant.ci_end,
+                    getattr(variant, "ci_len", None),
+                )
+            )
         ):
             return None
         if not geometry.literal_insertion_sequence:
             return None
-        start, ref, alt = variant.start, "", geometry.literal_insertion_sequence
+        try:
+            svlen, primary, alternate = insertion_evidence(info)
+        except ValueError:
+            return None
+        seq = geometry.literal_insertion_sequence
+        if svlen is not None and svlen != len(seq):
+            return None
+        if any(
+            claim and claim.upper() != seq.upper()
+            for claim in (getattr(variant, "alt_assembly", None), primary, alternate)
+        ):
+            return None
+        start, ref, alt = variant.start, "", seq
     else:
         interval = precise_deletion_interval(variant, vcf_info)
         if interval is None:
@@ -409,6 +429,110 @@ class VariantNomination:
         )
 
 
+def resolve_nomination_local_variants(
+    nominations: Sequence[VariantNomination],
+    genome,
+) -> tuple[VariantNomination, ...]:
+    """Resolve ``VariantNomination.local_variant`` upfront for every exact bounded edit."""
+    if not nominations or genome is None:
+        return tuple(nominations)
+    contigs_fn = getattr(genome, "contigs", None)
+    if not callable(contigs_fn):
+        return tuple(nominations)
+    try:
+        resolver = ContigResolver(
+            contigs_fn(),
+            reference_name=getattr(genome, "reference_name", None),
+        )
+    except Exception:
+        return tuple(nominations)
+    resolved: list[VariantNomination] = []
+    for nomination in nominations:
+        if (
+            nomination.local_variant is None
+            and not nomination.from_literal
+            and nomination.structural_record is not None
+            and nomination.geometry is not None
+        ):
+            local_var = local_allele_for_nomination(
+                nomination.structural_record,
+                nomination.geometry,
+                genome,
+                resolver,
+                nomination.vcf_info,
+            )
+            if local_var is not None:
+                nomination = replace(nomination, local_variant=local_var)
+        resolved.append(nomination)
+    return tuple(resolved)
+
+
+def nomination_local_allele_key(nomination: VariantNomination):
+    """Return canonical allele key for an exact linear DNA edit, or ``None``.
+
+    Exact linear edits include SNVs, MNVs, literal indels/compound indels,
+    exact symbolic ``<DEL>`` calls, and sequence-resolved ``<INS>`` calls.
+    Non-local rearrangements (such as reciprocal ``BND`` breakend pairs,
+    inversions, duplications, and CNVs) and imprecise or unresolved calls
+    return ``None`` so reciprocal breakend pairs remain intact for mate-adapted
+    output while sharing a single reconstruction pass.
+    """
+    local_var = nomination.local_variant
+    if local_var is not None and isinstance(local_var, Variant):
+        try:
+            local_ed = local_edit(local_var)
+        except (AttributeError, TypeError, ValueError):
+            local_ed = None
+        if local_ed is not None and local_ed.alt is not None:
+            return variant_allele_key(local_var)
+    variant = nomination.variant
+    if isinstance(variant, Variant):
+        try:
+            edit = local_edit(variant)
+        except (AttributeError, TypeError, ValueError):
+            edit = None
+        if edit is not None and edit.alt is not None:
+            return nomination.allele_key
+    return None
+
+
+def deduplicate_nominations(
+    nominations: Sequence[VariantNomination],
+) -> tuple[VariantNomination, ...]:
+    """Collapse biologically identical exact linear edits by canonical ``allele_key``.
+
+    Preserves the first nomination in input order while merging any missing
+    local or breakpoint-junction capability from later duplicate encodings
+    (for example a literal insertion and a symbolic ``<INS>`` in the same VCF).
+    """
+    if len(nominations) <= 1:
+        return tuple(nominations)
+    deduped: list[VariantNomination] = []
+    seen_by_key: dict[Any, int] = {}
+    for nomination in nominations:
+        key = nomination_local_allele_key(nomination)
+        if key is None:
+            deduped.append(nomination)
+            continue
+        existing_idx = seen_by_key.get(key)
+        if existing_idx is None:
+            seen_by_key[key] = len(deduped)
+            deduped.append(nomination)
+            continue
+        kept = deduped[existing_idx]
+        updates: dict[str, Any] = {}
+        if kept.local_variant is None and nomination.local_variant is not None:
+            updates["local_variant"] = nomination.local_variant
+        if not kept.supports_junction_reconstruction and nomination.supports_junction_reconstruction:
+            updates["structural_record"] = nomination.structural_record
+            updates["geometry"] = nomination.geometry
+        if not kept.vcf_info and nomination.vcf_info:
+            updates["vcf_info"] = nomination.vcf_info
+        if updates:
+            deduped[existing_idx] = replace(kept, **updates)
+    return tuple(deduped)
+
+
 def infer_variant_genome(variant, resolved_genome, ref_name):
     """Fill in ``resolved_genome`` and ``ref_name`` from ``variant`` if not already known."""
     if resolved_genome is None and getattr(variant, "genome", None) is not None:
@@ -557,7 +681,8 @@ def nominate_sv_inputs(
 
     if resolved_genome is None and ref_name is not None:
         resolved_genome = resolve_nomination_genome(None, ref_name)
-    return tuple(nominations), resolved_genome
+    resolved_noms = resolve_nomination_local_variants(nominations, resolved_genome)
+    return deduplicate_nominations(resolved_noms), resolved_genome
 
 
 def nominate_variants(
@@ -687,7 +812,8 @@ def nominate_variants(
 
     if resolved_genome is None and ref_name is not None:
         resolved_genome = resolve_nomination_genome(None, ref_name)
-    return tuple(nominations), resolved_genome
+    resolved_noms = resolve_nomination_local_variants(nominations, resolved_genome)
+    return deduplicate_nominations(resolved_noms), resolved_genome
 
 
 def load_sv_source_records(

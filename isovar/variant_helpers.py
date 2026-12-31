@@ -140,8 +140,9 @@ def precise_deletion_interval(variant, info=None):
         return None
     info = {**(info or {}), **(variant.info or {})}
     if (variant.alt_assembly or info.get("INSSEQ") or info.get("SVINSSEQ")
+            or getattr(variant, "imprecise", False)
             or info.get("imprecise") or info.get("IMPRECISE")
-            or any(ci and any(ci) for ci in (variant.ci_start, variant.ci_end))):
+            or any(ci and any(ci) for ci in (variant.ci_start, variant.ci_end, getattr(variant, "ci_len", None)))):
         return None
     left, right = variant.junctions[0]
     if (left.contig != right.contig or (left.keeps, right.keeps) != ("left", "right")

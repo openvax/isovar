@@ -7,7 +7,7 @@ import pytest
 from varcode import Variant
 
 from isovar import AlleleRead, IsovarResult, ProteinSequenceCreator, ReadEvidence, export_protein_hypotheses
-from isovar.main import _assess_and_select
+from isovar.nomination_runner import assess_and_select
 from isovar.rna_evidence import EvidenceSets
 from isovar.variant_read_assessment import assemble_variant_reads
 
@@ -109,7 +109,7 @@ def test_reference_matches_reuse_one_assembly_and_keep_per_path_failures(monkeyp
 
     creator = CountedCreator(max_transcript_mismatches=0)
     evidence = ReadEvidence.from_variant_and_allele_reads(variant, reads)
-    assessment, proteins = _assess_and_select(creator, variant, evidence, None)
+    assessment, proteins = assess_and_select(creator, variant, evidence, None)
     assert creator.calls == 1 and proteins
     exported = assessment.to_dict(EvidenceSets(["sample", "library"]))
     assert exported["frame_state"] == "rna_frame_candidates"
@@ -130,7 +130,7 @@ def test_legacy_creator_hooks_remain_authoritative(monkeypatch):
         def sorted_protein_sequences_for_variant(self, **kwargs):
             return [sentinel]
 
-    assessment, proteins = _assess_and_select(CustomCreator(), variant, evidence, None)
+    assessment, proteins = assess_and_select(CustomCreator(), variant, evidence, None)
     assert assessment is None and proteins == [sentinel]
 
 
