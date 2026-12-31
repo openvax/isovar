@@ -629,7 +629,10 @@ def test_unified_viral_consensus_polishes_noisy_long_reads_and_respects_min_over
             reference_cache=tmp_path / "scache",
             max_error_rate="auto",
         )
-    assert len(siha_exact["sequences"]) == 7
+    # Exact mode retains 6 paths (fragment-level phasing #1121 + shared-core guard #1123 prevent
+    # SRR12650977.380150's single-read T>A variant from bridging across T-bearing mates or cloning
+    # onto both spliced E6*I and unspliced E6); "auto" polishes to 5 clean paths keeping E7 intact.
+    assert len(siha_exact["sequences"]) == 6
     assert len(siha_auto["sequences"]) == 5
     # Target E7 transcript is preserved identically across both exact and calibrated auto modes.
     e7_exact = next(r for r in siha_exact["sequences"] if len(r["sequence"]) == 344)

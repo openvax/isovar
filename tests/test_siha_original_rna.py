@@ -52,7 +52,10 @@ def test_cli_replays_original_slice_without_downloads_or_reference_padding(tmp_p
          '--reference-cache', str(tmp_path / 'cache'), '--output-dir', str(output)])
     result = json.loads((output / 'viral.json').read_text())
     expected = manifest['expected']
-    assert len(result['sequences']) == expected['paths'] == 7
+    # Fragment-level phasing (#1121) and the shared-core splice-fork guard (#1123)
+    # keep SRR12650977.380150's single-read pos-519 T>A observation as one honest
+    # 75-nt path instead of cloning it onto both spliced E6*I and unspliced E6.
+    assert len(result['sequences']) == expected['paths'] == 6
     assert result['support']['target_fragments'] == expected['target_fragments'] == 23
     assert result['input']['sha256'] == manifest['files']['original-rna.bam']
     reference = result['coding_reference']['contigs'][0]
