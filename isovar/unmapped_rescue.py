@@ -55,8 +55,9 @@ from .read_identity import segment_identity
 from .soft_clip_screening import (
     is_low_complexity_homopolymer,
     normalize_adapter_sequences,
-    trim_adapter_from_clip,
+    trim_left_edge_adapter,
     trim_poly_at_tail,
+    trim_right_edge_adapter,
 )
 from .variant_library_counts import VariantLibraryCounts
 
@@ -390,36 +391,19 @@ def screen_unmapped_read(
             s_hi = s_lo + (p_hi - p_lo)
         return s_lo, s_hi
 
-    def _strip_left_edge_adapter(s_lo: int, s_hi: int) -> tuple[int, int]:
-        sub_s = seq[s_lo:s_hi]
-        if len(sub_s) < 8:
-            return s_lo, s_hi
-        # Check whether any known adapter starts within the first 4 bases of sub_s.
-        best_cut = 0
-        for adapter in adapters:
-            alen = len(adapter)
-            for offset in range(min(5, len(sub_s) - 7)):
-                cmp_len = min(alen, len(sub_s) - offset)
-                if cmp_len < 8:
-                    continue
-                mismatches = sum(
-                    1
-                    for a, b in zip(sub_s[offset : offset + cmp_len], adapter[:cmp_len])
-                    if a != b
-                )
-                max_err = 0 if cmp_len < 10 else int(cmp_len * 0.15)
-                if mismatches <= max_err:
-                    best_cut = max(best_cut, offset + cmp_len)
-        return s_lo + best_cut, s_hi
-
     lo, hi = _strip_polya_both(lo, hi)
+    prev_lo, prev_hi = lo, hi
     sub = seq[lo:hi]
     if sub:
-        a_lo, a_hi = trim_adapter_from_clip(sub, side="right", adapters=adapters)
+        # Use uncached right-edge trimming so unique full-length unmapped reads
+        # never thrash the short-clip LRU cache (#1110).
+        a_lo, a_hi = trim_right_edge_adapter(sub, adapters)
         lo += a_lo
         hi = lo + (a_hi - a_lo)
-    lo, hi = _strip_left_edge_adapter(lo, hi)
-    lo, hi = _strip_polya_both(lo, hi)
+    if hi - lo >= 8:
+        lo += trim_left_edge_adapter(seq[lo:hi], adapters)
+    if lo != prev_lo or hi != prev_hi:
+        lo, hi = _strip_polya_both(lo, hi)
 
     screened = seq[lo:hi]
     if len(screened) < min_length:
@@ -562,11 +546,11 @@ def _verify_and_pick_target(
     return (target, strand, t_start, t_end, dist, comp_dist, span_mode), None
 
 
-def _read_sequence_and_qualities(read: pysam.AlignedSegment) -> tuple[str | None, Sequence[int] | None]:
+def _read_upper_sequence(read: pysam.AlignedSegment) -> str | None:
     seq = read.query_sequence
     if not seq:
-        return None, None
-    return seq.upper(), read.query_qualities
+        return None
+    return seq.upper()
 
 
 def _build_rescued_read(
@@ -663,6 +647,7 @@ def rescue_oea_unmapped_mates(
     bait_index = RescueBaitIndex(target_tuple, k=k) if (use_bait_prefilter and target_tuple) else None
     has_competitors = bool(competitor_sequences) or any(t.competitor_sequences for t in target_tuple)
 
+    extra_adapters_tuple = tuple(extra_adapters)
     scanned = 0
     prefilter_hits = 0
     for read in reads:
@@ -671,10 +656,12 @@ def rescue_oea_unmapped_mates(
         if read.is_paired and read.mate_is_unmapped:
             continue
         scanned += 1
-        seg_id = segment_identity(read)
-        if seg_id in seen_segments:
-            continue
-        seq, quals = _read_sequence_and_qualities(read)
+        seg_id: tuple[str, str, int] | None = None
+        if seen_segments:
+            seg_id = segment_identity(read)
+            if seg_id in seen_segments:
+                continue
+        seq = _read_upper_sequence(read)
         if seq is None:
             rejected["missing_sequence"] += 1
             continue
@@ -687,12 +674,16 @@ def rescue_oea_unmapped_mates(
         else:
             cand_targets = list(target_tuple)
         prefilter_hits += 1
+        if seg_id is None:
+            seg_id = segment_identity(read)
+        # Defer copying C quality array until after k-mer bait hit (#1110).
+        quals = read.query_qualities if min_base_quality > 0 else None
         screened, trim_l, trim_r, screen_reason = screen_unmapped_read(
             seq,
             quals,
             min_base_quality=min_base_quality,
             min_length=min_aligned_bases,
-            extra_adapters=extra_adapters,
+            extra_adapters=extra_adapters_tuple,
         )
         if screened is None:
             rejected[screen_reason or "screened_out"] += 1
@@ -888,6 +879,7 @@ def rescue_unmapped_tail(
         scanned = 0
         prefilter_hits = 0
 
+        extra_adapters_tuple = tuple(extra_adapters)
         for read in _unmapped_tail_iterator(bam):
             if on_scan is not None:
                 on_scan()
@@ -897,7 +889,7 @@ def rescue_unmapped_tail(
             if max_unmapped_records is not None and scanned > max_unmapped_records:
                 rejected["scan_limit_reached"] += 1
                 break
-            seq, quals = _read_sequence_and_qualities(read)
+            seq = _read_upper_sequence(read)
             if seq is None:
                 rejected["missing_sequence"] += 1
                 continue
@@ -908,12 +900,14 @@ def rescue_unmapped_tail(
             seg_id = segment_identity(read)
             if seg_id in seen_segments:
                 continue
+            # Defer copying C quality array until after k-mer hit & dedup (#1110).
+            quals = read.query_qualities if min_base_quality > 0 else None
             screened, trim_l, trim_r, screen_reason = screen_unmapped_read(
                 seq,
                 quals,
                 min_base_quality=min_base_quality,
                 min_length=min_aligned_bases,
-                extra_adapters=extra_adapters,
+                extra_adapters=extra_adapters_tuple,
             )
             if screened is None:
                 rejected[screen_reason or "screened_out"] += 1
@@ -1048,6 +1042,7 @@ def rescue_unmapped_tail_by_group(
         total_iterated = 0
         scanned = 0
 
+        extra_adapters_tuple = tuple(extra_adapters)
         for read in _unmapped_tail_iterator(bam):
             total_iterated += 1
             if on_scan is not None:
@@ -1059,7 +1054,7 @@ def rescue_unmapped_tail_by_group(
                 for key in groups:
                     rejected_by_group[key]["scan_limit_reached"] += 1
                 break
-            seq, quals = _read_sequence_and_qualities(read)
+            seq = _read_upper_sequence(read)
             if seq is None:
                 for key in groups:
                     rejected_by_group[key]["missing_sequence"] += 1
@@ -1079,12 +1074,14 @@ def rescue_unmapped_tail_by_group(
                     active_groups.append(gkey)
             if not active_groups:
                 continue
+            # Defer copying C quality array until after k-mer hit & dedup (#1110).
+            quals = read.query_qualities if min_base_quality > 0 else None
             screened, trim_l, trim_r, screen_reason = screen_unmapped_read(
                 seq,
                 quals,
                 min_base_quality=min_base_quality,
                 min_length=min_aligned_bases,
-                extra_adapters=extra_adapters,
+                extra_adapters=extra_adapters_tuple,
             )
             if screened is None:
                 for gkey in active_groups:
