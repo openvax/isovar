@@ -132,8 +132,65 @@ def bind_nc_orf_record(record, genome):
     )
 
 
+def sv_breakpoint_positions(variant) -> tuple[tuple[str, int], ...]:
+    """Return deduplicated resolved 1-based genomic ``(contig, position)`` breakpoints for ``variant``."""
+    positions: list[tuple[str, int]] = []
+    seen: set[tuple[str, int]] = set()
+
+    def add_point(contig, pos):
+        if not contig or pos is None:
+            return
+        try:
+            pos_int = int(pos)
+        except (TypeError, ValueError):
+            return
+        if pos_int < 1:
+            return
+        key = (str(contig), pos_int)
+        if key not in seen:
+            seen.add(key)
+            positions.append(key)
+
+    junctions = getattr(variant, "junctions", None)
+    if callable(junctions):
+        try:
+            junctions = junctions()
+        except Exception:
+            junctions = ()
+    for pair in junctions or ():
+        if isinstance(pair, (tuple, list)) and len(pair) == 2:
+            for end in pair:
+                add_point(getattr(end, "contig", None), getattr(end, "position", None))
+
+    singles = getattr(variant, "single_breakends", None)
+    if callable(singles):
+        try:
+            singles = singles()
+        except Exception:
+            singles = ()
+    for end in singles or ():
+        add_point(getattr(end, "contig", None), getattr(end, "position", None))
+
+    add_point(getattr(variant, "contig", None), getattr(variant, "start", None))
+    add_point(getattr(variant, "contig", None), getattr(variant, "end", None))
+    add_point(getattr(variant, "mate_contig", None), getattr(variant, "mate_start", None))
+    return tuple(positions)
+
+
+def sv_breakpoint_nc_orf_overlap_keys(index, variant) -> tuple[str, ...]:
+    """Return sorted catalog ORF IDs whose coding blocks overlap any resolved breakpoint of ``variant``."""
+    if index is None:
+        return ()
+    matched: set[str] = set()
+    for contig, pos1 in sv_breakpoint_positions(variant):
+        matched.update(overlapping_catalog_orfs(index, contig, pos1 - 1, pos1))
+    return tuple(sorted(matched))
+
+
 def variant_nc_orf_overlap_keys(index, variant) -> tuple[str, ...]:
     """Return catalog record keys whose coding blocks overlap ``variant``."""
+    if getattr(variant, "is_structural", False):
+        return sv_breakpoint_nc_orf_overlap_keys(index, variant)
     orig_ref = getattr(variant, "original_ref", None)
     orig_alt = getattr(variant, "original_alt", None)
     if (
@@ -244,4 +301,87 @@ def assess_variant_nc_orfs(
         bound_models=len(references),
         unresolved_models=unresolved,
         result=result,
+    )
+
+
+def assess_sv_breakpoint_nc_orfs(
+    variant,
+    read_evidence,
+    sv_rna_result,
+    catalog,
+    index,
+    genome=None,
+):
+    """Assess breakpoint-overlapping ORFdata ncORF models for a junction-reconstructed SV.
+
+    Returns ``None`` immediately when no resolved breakpoint overlaps any
+    catalog coding block so canonical-only SVs pay negligible overhead.
+    """
+    if catalog is None or index is None:
+        return None
+    breakpoints = sv_breakpoint_positions(variant)
+    if not breakpoints:
+        return None
+    overlapping_ids = sv_breakpoint_nc_orf_overlap_keys(index, variant)
+    if not overlapping_ids:
+        return None
+    records = [catalog.get(key) for key in overlapping_ids]
+    bp_rows = [dict(contig=contig, position=pos) for contig, pos in breakpoints]
+    if not getattr(read_evidence, "alt_reads", ()):
+        return dict(
+            status="no_alt_reads",
+            overlapping_models=len(records),
+            bound_models=None,
+            unresolved_models=[],
+            overlapping_orf_ids=list(overlapping_ids),
+            bound_orfs=[],
+            breakpoints=bp_rows,
+            result=None,
+        )
+    target_genome = genome if genome is not None else getattr(variant, "genome", None)
+    bound_orfs = []
+    unresolved = []
+    for record in records:
+        if target_genome is None:
+            unresolved.append(
+                dict(
+                    orf_id=record.orf_id,
+                    transcript_id=record.transcript_id,
+                    source_ids=list(record.source_ids),
+                    reason="no genome available for ncORF reference binding",
+                )
+            )
+            continue
+        try:
+            bound = bind_nc_orf_record(record, target_genome)
+        except (ValueError, KeyError) as error:
+            unresolved.append(
+                dict(
+                    orf_id=record.orf_id,
+                    transcript_id=record.transcript_id,
+                    source_ids=list(record.source_ids),
+                    reason=str(error),
+                )
+            )
+        else:
+            transcript = getattr(bound, "transcript", None)
+            gene = getattr(transcript, "gene", None)
+            bound_orfs.append(
+                dict(
+                    orf_id=record.orf_id,
+                    transcript_id=getattr(bound, "transcript_id", record.transcript_id),
+                    gene_name=getattr(gene, "name", None),
+                    contig=getattr(bound, "contig", record.contig),
+                    strand=getattr(bound, "strand", record.strand),
+                )
+            )
+    return dict(
+        status="breakpoint_overlap",
+        overlapping_models=len(records),
+        bound_models=len(bound_orfs),
+        unresolved_models=unresolved,
+        overlapping_orf_ids=list(overlapping_ids),
+        bound_orfs=bound_orfs,
+        breakpoints=bp_rows,
+        result=None,
     )

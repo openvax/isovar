@@ -19,7 +19,8 @@ _malformed_sa_warnings = 0
 
 _Alignment = namedtuple(
     "_Alignment", "contig start reverse cigar query_start query_end query_length reference_end")
-_AlignmentPath = namedtuple("_AlignmentPath", "secondary supplementary alignment others query_interval")
+AlignmentPath = namedtuple("_AlignmentPath", "secondary supplementary alignment others query_interval")
+_AlignmentPath = AlignmentPath
 _CIGAR = re.compile(r"(?:[1-9][0-9]*[MIDNSHP=X])+")
 
 
@@ -139,6 +140,58 @@ def source_alignment_paths_from_pysam(read, source_alignments, query_interval=No
             )
         else:
             logger.debug("Ignoring chimeric-path evidence for read %s: %s", read.query_name, error)
+        return ()
+
+
+def source_alignment_paths_from_sam_fields(
+    rname,
+    ref_start,
+    is_reverse,
+    cigar,
+    sa_value,
+    *,
+    seg_id,
+    tid_by_contig,
+    is_secondary=False,
+    is_supplementary=False,
+):
+    """Build validated ``source_alignment_paths`` from serialized SAM fields and an ``SA`` tag."""
+    if not sa_value:
+        return ()
+    try:
+        own = alignment_placement(rname, ref_start, is_reverse, cigar)
+        others = []
+        for contig, start, strand, other_cigar, mapq, nm in sa_entries(sa_value):
+            if (
+                strand not in ("+", "-")
+                or contig not in tid_by_contig
+                or not 0 <= mapq <= 255
+                or (nm is not None and nm < 0)
+            ):
+                raise ValueError("invalid SA entry")
+            others.append(alignment_placement(contig, start, strand == "-", other_cigar))
+        members = sorted([own, *others], key=lambda a: (a.query_start, a.query_end))
+        if any(a.query_length != own.query_length for a in others) or any(
+            a.query_start >= b.query_start or a.query_end >= b.query_end
+            for a, b in zip(members, members[1:])
+        ):
+            raise ValueError("inconsistent or contained query spans")
+        lo, hi = own.query_start, own.query_end
+        for other in others:
+            if other.query_start < own.query_start:
+                lo = max(lo, other.query_end)
+            elif other.query_end > own.query_end:
+                hi = min(hi, other.query_start)
+        query_interval = ((lo + hi) // 2, (lo + hi) // 2 + 1) if lo < hi else None
+        path = AlignmentPath(
+            bool(is_secondary),
+            bool(is_supplementary),
+            own,
+            tuple(sorted(others)),
+            query_interval,
+        )
+        return ((seg_id, path),)
+    except ValueError:
         return ()
 
 

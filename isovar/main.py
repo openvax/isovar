@@ -75,6 +75,7 @@ from .germline_evidence import (
 from .known_variants import KnownVariants
 from .logging import get_logger
 from .ncorf_catalog import (
+    assess_sv_breakpoint_nc_orfs,
     is_nc_orf_catalog_disabled,
     resolve_nc_orf_catalog,
     subset_nc_orf_catalog_for_variants,
@@ -118,19 +119,6 @@ from .worker_budget import (
 )
 
 logger = get_logger(__name__)
-
-
-def _has_literal_read_evidence(read_evidence) -> bool:
-    """Return True when ``read_evidence`` carries concrete literal nucleotide alleles."""
-    if read_evidence is None:
-        return False
-    ref = getattr(read_evidence, "trimmed_ref", None)
-    alt = getattr(read_evidence, "trimmed_alt", None)
-    return (
-        isinstance(ref, str)
-        and isinstance(alt, str)
-        and not any(c in ref or c in alt for c in "<>[]*.")
-    )
 
 
 def matched_germline_context(normal, variants, genome, *, window_bp, overlap_policy):
@@ -816,8 +804,27 @@ def execute_isovar_run(
         resolved_nc_catalog = None
         resolved_nc_index = None
         nc_catalog_resolved = False
+        sv_nc_catalog = None
+        sv_nc_index = None
+        sv_nc_catalog_resolved = False
+
+        def _ensure_sv_nc_catalog():
+            nonlocal sv_nc_catalog, sv_nc_index, sv_nc_catalog_resolved
+            if sv_nc_catalog_resolved:
+                return sv_nc_catalog, sv_nc_index
+            sv_nc_catalog_resolved = True
+            if is_nc_orf_catalog_disabled(nc_orf_catalog):
+                return None, None
+            if nc_catalog_resolved and sv_effective_genome == genome:
+                sv_nc_catalog, sv_nc_index = resolved_nc_catalog, resolved_nc_index
+            else:
+                sv_nc_catalog, sv_nc_index = resolve_nc_orf_catalog(
+                    nc_orf_catalog, genome=sv_effective_genome
+                )
+            return sv_nc_catalog, sv_nc_index
 
         def _merge_junction_results(junction_entries, sv_results):
+            junction_nc_cat, junction_nc_idx = _ensure_sv_nc_catalog()
             for (orig_idx, nomination), raw_result in zip(junction_entries, sv_results):
                 sv_raw = raw_result.sv_rna_result
                 if library_counts is not None and isinstance(sv_raw, dict):
@@ -844,6 +851,16 @@ def execute_isovar_run(
                 )
                 previous = results_by_idx.get(orig_idx)
                 if previous is None:
+                    bp_nc_orf = assess_sv_breakpoint_nc_orfs(
+                        result.variant,
+                        result.read_evidence,
+                        result.sv_rna_result,
+                        junction_nc_cat,
+                        junction_nc_idx,
+                        sv_effective_genome,
+                    )
+                    if bp_nc_orf is not None:
+                        result = result.clone_with_updates(nc_orf_result=bp_nc_orf)
                     results_by_idx[orig_idx] = result
                     continue
                 if (
@@ -863,8 +880,18 @@ def execute_isovar_run(
                         merged if nomination.from_literal else apply_filters(merged)
                     )
                 elif not (result.sv_rna_result or {}).get("budget_exceeded"):
+                    nc_orf_for_merged = previous.nc_orf_result
+                    if nc_orf_for_merged is None:
+                        nc_orf_for_merged = assess_sv_breakpoint_nc_orfs(
+                            result.variant,
+                            result.read_evidence,
+                            result.sv_rna_result,
+                            junction_nc_cat,
+                            junction_nc_idx,
+                            sv_effective_genome,
+                        )
                     results_by_idx[orig_idx] = result.clone_with_updates(
-                        nc_orf_result=previous.nc_orf_result,
+                        nc_orf_result=nc_orf_for_merged,
                         germline_read_evidence=previous.germline_read_evidence,
                     )
                 else:
@@ -873,15 +900,7 @@ def execute_isovar_run(
         def _run_post_reconstruction(results, *, pool=None, pool_workers=1, contig_weights=None):
             if not results:
                 return results
-            phaseable_indices = [
-                i
-                for i, r in enumerate(results)
-                if not getattr(r.variant, "is_structural", False)
-                or _has_literal_read_evidence(r.read_evidence)
-            ]
-            if not phaseable_indices:
-                return results
-            phaseable = [results[i] for i in phaseable_indices]
+            phaseable = list(results)
 
             if germline_variants:
                 use_inpool_germline = (
@@ -1060,10 +1079,7 @@ def execute_isovar_run(
                 for pos_idx, effect in refined_by_pos.items():
                     refined_effects[phaseable[pos_idx].variant] = effect
 
-            updated_results = list(results)
-            for idx, phased_res in zip(phaseable_indices, phaseable):
-                updated_results[idx] = phased_res
-            return updated_results
+            return phaseable
 
         ran_in_pool = False
         results = []

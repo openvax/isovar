@@ -65,6 +65,9 @@ def _result_locus_base0_interval(result):
     """Return ``(start, end)`` 0-based reference span for literal or literal-assembled results."""
     if not getattr(result.variant, "is_structural", False):
         return base0_interval_for_variant(result.variant)
+    sv_res = getattr(result, "sv_rna_result", None)
+    if isinstance(sv_res, dict) and sv_res.get("resolution_mode") != "literal_alt_assembly":
+        return None
     evidence = getattr(result, "read_evidence", None)
     if evidence is None:
         return None
@@ -74,6 +77,7 @@ def _result_locus_base0_interval(result):
     if (
         not isinstance(trimmed_ref, str)
         or not isinstance(trimmed_alt, str)
+        or (not trimmed_ref and not trimmed_alt)
         or type(trimmed_start) is not int
         or any(c in trimmed_ref or c in trimmed_alt for c in "<>[]*.")
     ):

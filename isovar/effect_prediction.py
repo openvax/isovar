@@ -367,6 +367,14 @@ def _select_top_effect_for_variant(variant, effects, transcript_id_whitelist=Non
     return collection.top_priority_effect()
 
 
+def has_literal_refinement_edit(result) -> bool:
+    """Return True when ``result`` carries a literal edit eligible for Varcode haplotype refinement."""
+    if not getattr(result.variant, "is_structural", False):
+        return True
+    sv_res = getattr(result, "sv_rna_result", None)
+    return isinstance(sv_res, Mapping) and sv_res.get("resolution_mode") == "literal_alt_assembly"
+
+
 def _connected_phased_clusters(results):
     """Partition eligible results into cis-phased somatic clusters and germline-phased singletons."""
     # Identify variants with any somatic/germline phasing evidence BEFORE reading
@@ -375,6 +383,8 @@ def _connected_phased_clusters(results):
     somatic_partners_by_variant = {}
     germline_flagged = set()
     for r in results:
+        if not has_literal_refinement_edit(r):
+            continue
         partners = (
             set(getattr(r, "phased_variants_in_supporting_reads", ()))
             | set(r.co_somatic_variants_in_top_protein_sequence)
@@ -398,6 +408,7 @@ def _connected_phased_clusters(results):
         r.variant: r
         for r in results
         if r.variant in candidate_variants
+        and has_literal_refinement_edit(r)
         and r.predicted_effect is not None
         and getattr(r.predicted_effect, "transcript", None) is not None
     }
@@ -508,7 +519,9 @@ def plan_phasing_refinement_tasks(results, *, germline=None, read_phasing=None):
             else (germline if isinstance(germline, (set, frozenset)) else set(germline))
         )
         for r in results:
-            if _variant_in_germline(r.variant, germline, germline_set):
+            if has_literal_refinement_edit(r) and _variant_in_germline(
+                r.variant, germline, germline_set
+            ):
                 overlapping_by_contig.setdefault(r.variant.contig, []).append(r)
 
     if not somatic_clusters and not germline_singletons and not overlapping_by_contig:
@@ -539,7 +552,8 @@ def plan_phasing_refinement_tasks(results, *, germline=None, read_phasing=None):
         # variants on those contigs for trans-phasing against them (#1062).
         for r in results:
             if (
-                r.variant not in in_somatic_cluster
+                has_literal_refinement_edit(r)
+                and r.variant not in in_somatic_cluster
                 and r.variant not in seen_singletons
                 and r.variant.contig in overlapping_by_contig
                 and getattr(r, "alt_reads", None)

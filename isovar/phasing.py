@@ -132,12 +132,30 @@ def locus_error_rates(variant, error_rates, floor):
     return tuple(max(floor, rate) for rate in error_rates.get(variant, (floor, floor)))
 
 
+def has_unmeasured_ref_reads(result) -> bool:
+    """Return True when ``result`` is a non-literal junction SV whose ``ref_reads`` are unmeasured.
+
+    Breakpoint-window SV reconstruction collects alt-supporting chimeric/split
+    witnesses without collecting wild-type reference reads at the breakpoint.
+    Treating an empty ``ref_reads`` tuple as measured zero would break the
+    four-gamete nested-subclone guard and let sequencing errors false-phase as cis.
+    """
+    variant = getattr(result, "variant", None)
+    if not getattr(variant, "is_structural", False):
+        return False
+    sv_res = getattr(result, "sv_rna_result", None)
+    if isinstance(sv_res, Mapping) and sv_res.get("resolution_mode") == "literal_alt_assembly":
+        return False
+    return not bool(reads_for_allele(result, "ref"))
+
+
 def assess_four_gamete(
         both, first, second, neither,
         min_shared_fragments_for_phasing=MIN_SHARED_FRAGMENTS_FOR_PHASING,
         phasing_error_rate=PHASING_ERROR_RATE,
         max_p_value_for_phasing=MAX_P_VALUE_FOR_PHASING,
-        first_error_rates=None, second_error_rates=None):
+        first_error_rates=None, second_error_rates=None,
+        first_ref_unmeasured=False, second_ref_unmeasured=False):
     """Cis, trans or ``None`` for two variants in the run, from their fragment table.
 
     Parameters
@@ -152,6 +170,11 @@ def assess_four_gamete(
         Maximum binomial-tail probability accepted as evidence.
     first_error_rates, second_error_rates : tuple[float, float], optional
         Directional locus-specific (ref-to-alt, alt-to-ref) rates.
+    first_ref_unmeasured, second_ref_unmeasured : bool, optional
+        When True, that variant's reference allele was not measured (e.g. a
+        junction-reconstructed SV whose ``ref_reads`` is empty). When the other
+        locus shows significant REF evidence on that variant's ALT fragments,
+        nested-subclone cis cannot be inferred from an unmeasured zero cell.
 
     Returns
     -------
@@ -172,31 +195,51 @@ def assess_four_gamete(
     together = present(both, first, second, max(first_ra, second_ra))
     first_alone = present(first, neither, both, max(first_ra, second_ar))
     second_alone = present(second, neither, both, max(second_ra, first_ar))
-    if together and not (first_alone and second_alone):
+    if together:
+        if first_alone and second_alone:
+            return None
+        if first_ref_unmeasured and first_alone:
+            return None
+        if second_ref_unmeasured and second_alone:
+            return None
         return True
-    if first_alone and second_alone and not together:
+    if first_alone and second_alone:
         return False
     return None
 
 
 def variant_order_key(variant):
-    """Return the deterministic literal-allele ordering key.
+    """Return a deterministic ordering key for literal and structural variants.
 
     Parameters
     ----------
-    variant : varcode.Variant
-        Literal allele and its declared reference identity.
+    variant : varcode.Variant or varcode.StructuralVariant
+        Variant to order without changing coordinates or normalizing alleles.
 
     Returns
     -------
     tuple
-        Contig, start, REF and ALT, without changing coordinates or normalizing alleles.
+        Contig, start, REF, ALT, structural flag, and description tie-breaker.
     """
+    contig = getattr(variant, "contig", None)
+    start = getattr(variant, "start", None)
+    ref = getattr(variant, "ref", None)
+    alt = getattr(variant, "alt", None)
+    if (
+        not getattr(variant, "is_structural", False)
+        and contig is not None
+        and start is not None
+        and ref is not None
+        and alt is not None
+    ):
+        return (str(contig), int(start), str(ref), str(alt), 0, "")
     return (
-        variant.contig,
-        variant.start,
-        variant.ref,
-        variant.alt,
+        "" if contig is None else str(contig),
+        -1 if start is None else int(start),
+        "" if ref is None else str(ref),
+        "" if alt is None else str(alt),
+        1 if getattr(variant, "is_structural", False) else 0,
+        str(getattr(variant, "short_description", "") or ""),
     )
 
 
@@ -691,7 +734,9 @@ def annotate_phased_variants(
                 phasing_error_rate=phasing_error_rate,
                 max_p_value_for_phasing=max_p_value_for_phasing,
                 first_error_rates=locus_error_rates(v1, phasing_error_rates, phasing_error_rate),
-                second_error_rates=locus_error_rates(v2, phasing_error_rates, phasing_error_rate))
+                second_error_rates=locus_error_rates(v2, phasing_error_rates, phasing_error_rate),
+                first_ref_unmeasured=has_unmeasured_ref_reads(by_variant[v1]),
+                second_ref_unmeasured=has_unmeasured_ref_reads(by_variant[v2]))
         return calls[key] is True
 
     settings = dict(
