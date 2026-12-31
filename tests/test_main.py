@@ -62,22 +62,22 @@ def test_run_isovar_defers_predicted_effect_for_zero_alt_read_variants(monkeypat
     import pytest
     from pyensembl import ensembl_grch38
     from varcode import Variant
-    import isovar.main as main_mod
     import isovar.ncorf_catalog as ncorf_mod
+    import isovar.nomination_runner as runner_mod
     from isovar.filtering import apply_filters
 
     # Variant on chr12 with zero alt reads in the tiny B16 mouse/chr12 BAM.
     zero_alt_variant = Variant("12", 65857041, "A", "T", genome=ensembl_grch38)
     bam = data_path("data/cancer-wgs-primary.chr12.bam")
 
-    real_top_effect = main_mod.top_varcode_effect
+    real_top_effect = runner_mod.top_varcode_effect
     calls = []
 
     def counting_top_effect(*args, **kwargs):
         calls.append(kwargs.get("variant") or args[0])
         return real_top_effect(*args, **kwargs)
 
-    monkeypatch.setattr(main_mod, "top_varcode_effect", counting_top_effect)
+    monkeypatch.setattr(runner_mod, "top_varcode_effect", counting_top_effect)
 
     results = run_isovar([zero_alt_variant], bam, nc_orf_catalog=False)
     assert len(results) == 1

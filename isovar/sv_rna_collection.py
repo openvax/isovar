@@ -60,6 +60,14 @@ class PooledIndexedAlignments:
         else:
             self.references = (variant.contig,)
             self.lengths = (self.resolve(variant.contig, variant),)
+        self._length_by_name = dict(zip(self.references, self.lengths))
+
+    def get_reference_length(self, contig):
+        if contig in self._length_by_name:
+            return self._length_by_name[contig]
+        length = self.resolve(contig)
+        self._length_by_name[contig] = length
+        return length
 
     def resolve(self, contig, variant=None):
         names, lengths = [], set()

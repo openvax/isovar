@@ -134,8 +134,15 @@ def test_1300bp_insertion_full_representational_equivalence(tmp_path):
 
     assert variant_allele_key(v_lit) is not None
     assert variant_allele_key(v_lit) == variant_allele_key(v_sv)
-    noms, _ = nominate_variants([v_lit, v_sv], genome=genome)
-    assert noms[0].allele_key == noms[1].allele_key == variant_allele_key(v_lit)
+    from isovar.variant_nomination import VariantNomination
+    assert (
+        VariantNomination.from_variant(v_lit).allele_key
+        == VariantNomination.from_variant(v_sv).allele_key
+        == variant_allele_key(v_lit)
+    )
+    deduped_noms, _ = nominate_variants([v_lit, v_sv], genome=genome)
+    assert len(deduped_noms) == 1
+    assert deduped_noms[0].allele_key == variant_allele_key(v_lit)
 
     # Cis somatic SNV 9 bp upstream (17:7674229) and matched germline SNV 6 bp downstream (17:7674214)
     snv_pos1 = 7674229
@@ -261,35 +268,37 @@ def test_1300bp_insertion_full_representational_equivalence(tmp_path):
     assert r_lit.normal_rna == r_sv.normal_rna
     assert r_sv.normal_rna.alt == 0 and r_sv.normal_rna.ref == 5
 
-    # 2. Combined run: [v_lit, v_sv, cis_snv] — BOTH representations returned,
-    #    NEITHER self-phases with the other, and all 3 get the exact same refined haplotype effect!
+    # 2. Combined run: [v_lit, v_sv, cis_snv] deduplicates biologically identical
+    #    representations to 1 insertion + 1 cis SNV (regardless of input order).
     combined = run_isovar([v_lit, v_sv, cis_snv], **common_kwargs)
     by_comb = {r.variant: r for r in combined}
-    assert set(by_comb) == {v_lit, v_sv, cis_snv}
-    c_lit, c_sv, c_snv = by_comb[v_lit], by_comb[v_sv], by_comb[cis_snv]
+    assert set(by_comb) == {v_lit, cis_snv}
+    c_lit, c_snv = by_comb[v_lit], by_comb[cis_snv]
     assert c_lit.phased_variants_in_supporting_reads == {cis_snv}
-    assert c_sv.phased_variants_in_supporting_reads == {cis_snv}
-    assert v_sv not in c_lit.phased_variants_in_supporting_reads
-    assert v_lit not in c_sv.phased_variants_in_supporting_reads
     assert c_lit.predicted_effect.mutant_protein_sequence == r_lit.predicted_effect.mutant_protein_sequence
-    assert c_sv.predicted_effect.mutant_protein_sequence == r_lit.predicted_effect.mutant_protein_sequence
     assert c_snv.predicted_effect.mutant_protein_sequence == r_lit.predicted_effect.mutant_protein_sequence
     assert c_snv.protein_sequence_matches_predicted_mutation_effect is True
 
-    phasing = IsovarReadPhasing(combined)
+    combined_sv_first = run_isovar([v_sv, v_lit, cis_snv], **common_kwargs)
+    by_comb_sv = {r.variant: r for r in combined_sv_first}
+    assert set(by_comb_sv) == {v_sv, cis_snv}
+    assert by_comb_sv[v_sv].phased_variants_in_supporting_reads == {cis_snv}
+    assert by_comb_sv[v_sv].predicted_effect.mutant_protein_sequence == r_sv.predicted_effect.mutant_protein_sequence
+
+    # Direct IsovarReadPhasing over two separately reconstructed results never self-phases.
+    phasing = IsovarReadPhasing([r_lit, r_sv, snv_from_lit])
     assert phasing.in_cis(v_lit, v_sv) is None
     assert phasing.in_cis(v_sv, v_lit) is None
     assert phasing.in_cis(v_lit, cis_snv) is True
     assert phasing.in_cis(v_sv, cis_snv) is True
     assert phasing.in_cis(v_sv, germline_snv) is True
 
-    # 3. Duplicate encodings alone ([v_lit, v_sv]) never self-phase
+    # 3. Duplicate encodings alone ([v_lit, v_sv]) deduplicate to 1 result
     dup_only = run_isovar([v_lit, v_sv], tumor_bam, transcript_id_whitelist={tx.id}, nc_orf_catalog=False)
-    assert len(dup_only) == 2
+    assert len(dup_only) == 1
+    assert dup_only[0].variant == v_lit
     assert dup_only[0].phased_variants_in_supporting_reads == set()
-    assert dup_only[1].phased_variants_in_supporting_reads == set()
     assert dup_only[0].phase_group_from_supporting_reads is None
-    assert dup_only[1].phase_group_from_supporting_reads is None
 
     # 4. Germline-singleton refinement & exact germline overlap exclusion across representations
     sv_germ_only = run_isovar(
@@ -458,3 +467,190 @@ def test_mixed_snv_and_nonliteral_sv_custom_phasing_settings_work_in_read_phasin
     phasing = IsovarReadPhasing(results)
     assert phasing.min_shared_fragments_for_phasing == 3
     assert phasing.phasing_error_rate == 0.05
+
+
+def _assert_equivalent_isovar_results(r_lit, r_sv):
+    """Assert full biological and record-level parity except representation metadata."""
+    assert r_lit.allele_key is not None and r_lit.allele_key == r_sv.allele_key
+    assert r_lit.read_evidence.trimmed_base1_start == r_sv.read_evidence.trimmed_base1_start
+    assert r_lit.read_evidence.trimmed_ref == r_sv.read_evidence.trimmed_ref
+    assert r_lit.read_evidence.trimmed_alt == r_sv.read_evidence.trimmed_alt
+    assert r_lit.num_alt_reads == r_sv.num_alt_reads
+    assert r_lit.num_ref_reads == r_sv.num_ref_reads
+    assert r_lit.num_other_reads == r_sv.num_other_reads
+    assert r_lit.num_alt_fragments == r_sv.num_alt_fragments
+    assert r_lit.top_protein_sequence is not None and r_sv.top_protein_sequence is not None
+    assert r_lit.top_protein_sequence.amino_acids == r_sv.top_protein_sequence.amino_acids
+    assert r_lit.top_protein_sequence.mutation_start_idx == r_sv.top_protein_sequence.mutation_start_idx
+    assert r_lit.top_protein_sequence.mutation_end_idx == r_sv.top_protein_sequence.mutation_end_idx
+    assert (
+        r_lit.top_protein_sequence.num_supporting_fragments
+        == r_sv.top_protein_sequence.num_supporting_fragments
+    )
+    assert r_lit.num_co_somatic_variants_in_top_protein_sequence == 0
+    assert r_sv.num_co_somatic_variants_in_top_protein_sequence == 0
+    assert r_lit.nc_orf_result == r_sv.nc_orf_result
+    assert r_lit.phased_variants_in_supporting_reads == r_sv.phased_variants_in_supporting_reads
+    shared_filters = set(r_lit.filter_values) & set(r_sv.filter_values)
+    assert {k: r_lit.filter_values[k] for k in shared_filters} == {
+        k: r_sv.filter_values[k] for k in shared_filters
+    }
+    rep_metadata_keys = {
+        "variant",
+        "chr",
+        "pos",
+        "ref",
+        "alt",
+        "sv_rna_within_budget",
+        "sv_rna_event_id",
+        "sv_rna_sv_type",
+        "sv_rna_resolution_mode",
+        "sv_rna_status",
+        "sv_rna_budget_exceeded",
+    }
+    lit_rec = r_lit.to_record()
+    sv_rec = r_sv.to_record()
+    shared_cols = (set(lit_rec) & set(sv_rec)) - rep_metadata_keys
+    for col in sorted(shared_cols):
+        assert lit_rec[col] == sv_rec[col], f"Mismatch on to_record()[{col!r}]: {lit_rec[col]!r} != {sv_rec[col]!r}"
+
+
+def test_63bp_oea_insertion_and_200bp_deletion_exact_equivalence_and_vcf_dedup(tmp_path):
+    """#1085 PR A: Literal vs symbolic INS (INSSEQ, SVINSSEQ, alt_assembly) and 200 bp DEL
+    run through the exact same local+rescue path, never self-count co-somatic edits, and
+    deduplicate to 1 result when combined in one VCF."""
+    genome, tx, exon_start, exon_end, exon_seq = _tp53_exon_fixture()
+    ins_anchor1 = 7674220
+    anchor_base = exon_seq[ins_anchor1 - exon_start]
+    # 63 bp in-frame insertion (21 codons; no stop codons on '-' strand)
+    ins_seq = "GCTTGGGAT" * 7
+    assert len(ins_seq) == 63
+
+    v_lit = Variant("17", ins_anchor1, anchor_base, anchor_base + ins_seq, genome=genome)
+    v_sv_asm = StructuralVariant(
+        "17", ins_anchor1, "INS", ref=anchor_base, alt="<INS>", alt_assembly=ins_seq, genome=genome
+    )
+    v_sv_insseq = StructuralVariant(
+        "17", ins_anchor1, "INS", ref=anchor_base, alt="<INS>", info={"INSSEQ": ins_seq}, genome=genome
+    )
+    v_sv_svinsseq = StructuralVariant(
+        "17", ins_anchor1, "INS", ref=anchor_base, alt="<INS>", info={"SVINSSEQ": ins_seq}, genome=genome
+    )
+
+    # Build BAM with ONLY OEA unmapped mates carrying the 63 bp insertion (mapped R1 sits upstream,
+    # never spanning the insertion) so BOTH literal Variant and symbolic <INS> use unified OEA rescue!
+    left_len = ins_anchor1 - exon_start + 1
+    mut_span = exon_seq[:left_len] + ins_seq + exon_seq[left_len:]
+    header = {
+        "HD": {"VN": "1.6", "SO": "coordinate"},
+        "SQ": [{"SN": "17", "LN": 84_000_000}],
+        "RG": [{"ID": "rg1", "SM": "tumor"}],
+    }
+    unsorted = tmp_path / "oea63.unsorted.bam"
+    bam_path = tmp_path / "oea63.bam"
+    with pysam.AlignmentFile(unsorted, "wb", header=header) as out:
+        for i in range(4):
+            qname = f"oea63_{i}"
+            r1 = pysam.AlignedSegment(out.header)
+            r1.query_name = qname
+            r1.flag = 65 | 8
+            r1.reference_id = 0
+            r1.reference_start = exon_start - 1
+            r1.next_reference_id = 0
+            r1.next_reference_start = exon_start - 1
+            r1.mapping_quality = 60
+            r1.cigarstring = "20M"
+            r1.query_sequence = exon_seq[:20]
+            r1.query_qualities = pysam.qualitystring_to_array("I" * 20)
+            r1.set_tag("RG", "rg1")
+            out.write(r1)
+
+            r2 = pysam.AlignedSegment(out.header)
+            r2.query_name = qname
+            r2.flag = 129 | 4
+            r2.reference_id = 0
+            r2.reference_start = exon_start - 1
+            r2.next_reference_id = 0
+            r2.next_reference_start = exon_start - 1
+            r2.mapping_quality = 0
+            r2.query_sequence = mut_span
+            r2.query_qualities = pysam.qualitystring_to_array("I" * len(mut_span))
+            r2.set_tag("RG", "rg1")
+            out.write(r2)
+    pysam.sort("-o", str(bam_path), str(unsorted))
+    pysam.index(str(bam_path))
+    unsorted.unlink()
+
+    nc_catalog = _make_custom_nc_orf_catalog(exon_start, exon_end, exon_seq)
+    run_kwargs = dict(
+        alignment_file=str(bam_path),
+        transcript_id_whitelist={tx.id},
+        nc_orf_catalog=nc_catalog,
+    )
+    r_lit, = run_isovar([v_lit], **run_kwargs)
+    for sv_variant in (v_sv_asm, v_sv_insseq, v_sv_svinsseq):
+        r_sv, = run_isovar([sv_variant], **run_kwargs)
+        assert r_sv.sv_rna_result["resolution_mode"] == "literal_alt_assembly"
+        assert r_sv.sv_rna_result["unmapped_rescue"]["oea"]["rescued_fragment_count"] == 4
+        _assert_equivalent_isovar_results(r_lit, r_sv)
+
+    # Combined VCF containing literal + INSSEQ + SVINSSEQ deduplicates to 1 result.
+    combined_vcf = tmp_path / "combined_ins.vcf"
+    combined_vcf.write_text(
+        "##fileformat=VCFv4.2\n"
+        "##reference=GRCh38\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        f"17\t{ins_anchor1}\tlit_ins\t{anchor_base}\t{anchor_base}{ins_seq}\t.\tPASS\t.\n"
+        f"17\t{ins_anchor1}\tsym_insseq\t{anchor_base}\t<INS>\t.\tPASS\tSVTYPE=INS;INSSEQ={ins_seq}\n"
+        f"17\t{ins_anchor1}\tsym_svinsseq\t{anchor_base}\t<INS>\t.\tPASS\tSVTYPE=INS;SVINSSEQ={ins_seq}\n"
+    )
+    vcf_calls = load_vcf(str(combined_vcf), genome=genome, parse_structural_variants=True)
+    dedup_results = run_isovar(vcf_calls, **run_kwargs)
+    assert len(dedup_results) == 1
+    assert dedup_results[0].num_alt_fragments == 4
+    assert dedup_results[0].num_co_somatic_variants_in_top_protein_sequence == 0
+    assert dedup_results[0].top_protein_sequence.amino_acids == r_lit.top_protein_sequence.amino_acids
+
+    # 200 bp bounded deletion (synthetic single-exon transcript for clean coding exon span)
+    from types import SimpleNamespace
+    from tests.test_sv_integration import _make_single_contig_multi_exon_genome
+
+    del_genome, first, _, last = _make_single_contig_multi_exon_genome()
+    del_tx = del_genome.transcript_by_id("ENST_MULTI1")
+    del_ref_bases = "GCT" * 66 + "GC"  # 200 bp deletion
+    assert len(del_ref_bases) == 200
+    del_tx.sequence = del_tx.coding_sequence = first + del_ref_bases + last
+    del_tx.end = 1000 + len(del_tx.sequence)
+    del_tx.exons = [SimpleNamespace(start=1001, end=del_tx.end)]
+    del_tx.start_codon_positions = [1001, 1002, 1003]
+    del_tx.stop_codon_positions = [del_tx.end - 2, del_tx.end - 1, del_tx.end]
+    del_tx.coding_sequence_position_ranges = [(1001, del_tx.end)]
+    del_tx.exon_intervals = [(1001, del_tx.end)]
+    del_tx.last_stop_codon_spliced_offset = len(del_tx.sequence) - 1
+    del_tx.stop_codon_spliced_offsets = list(range(len(del_tx.sequence) - 3, len(del_tx.sequence)))
+
+    del_anchor = first[-1]
+    del_lit = Variant("1", 1030, del_anchor + del_ref_bases, del_anchor, genome=del_genome)
+    del_sv = StructuralVariant(
+        "1",
+        1030,
+        "DEL",
+        end=1030 + 200,
+        affected_start=1031,
+        ref=del_anchor,
+        alt="<DEL>",
+        genome=del_genome,
+    )
+    del_bam = _write_indexed_bam(
+        tmp_path / "del200.bam",
+        "1",
+        10_000,
+        [
+            dict(qname=f"d{i}", pos0=1000, cigar=f"{len(first)}M200D{len(last)}M", seq=first + last)
+            for i in range(4)
+        ],
+    )
+    r_del_lit, = run_isovar([del_lit], del_bam, nc_orf_catalog=None)
+    r_del_sv, = run_isovar([del_sv], del_bam, nc_orf_catalog=None)
+    _assert_equivalent_isovar_results(r_del_lit, r_del_sv)
+    assert len(run_isovar([del_lit, del_sv], del_bam, nc_orf_catalog=None)) == 1

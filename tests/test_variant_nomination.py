@@ -121,21 +121,26 @@ def test_nominate_variants_uniform_routes_across_sizes(monkeypatch):
     assert n_ldel.local_variant is None and n_ldel.from_literal
     assert n_ldel.resolve_local_variant(genome, resolver) is None
 
-    assert not n_sdel.supports_local_assembly and n_sdel.supports_junction_reconstruction
-    assert not n_sdel.from_literal
+    assert n_sdel.supports_local_assembly and n_sdel.supports_junction_reconstruction
+    assert n_sdel.has_dual_routes and not n_sdel.from_literal
+    assert n_sdel.local_variant is not None
     resolved_sdel = n_sdel.resolve_local_variant(genome, resolver)
-    assert resolved_sdel is not None
+    assert resolved_sdel is n_sdel.local_variant
     assert resolved_sdel.start == 101
     assert resolved_sdel.ref == bases[100:200]
     assert resolved_sdel.alt == ""
 
+    assert n_sins.supports_local_assembly and n_sins.supports_junction_reconstruction
+    assert n_sins.has_dual_routes and not n_sins.from_literal
+    assert n_sins.local_variant is not None
     resolved_sins = n_sins.resolve_local_variant(genome, resolver)
-    assert resolved_sins is not None
+    assert resolved_sins is n_sins.local_variant
     assert resolved_sins.start == 250
     assert resolved_sins.ref == ""
     assert resolved_sins.alt == "ACGTACGTACGT"
 
-    assert n_imp.supports_junction_reconstruction
+    assert not n_imp.supports_local_assembly and n_imp.supports_junction_reconstruction
+    assert n_imp.local_variant is None
     assert n_imp.resolve_local_variant(genome, resolver) is None
 
 

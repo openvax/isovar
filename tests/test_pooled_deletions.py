@@ -76,9 +76,10 @@ def test_pooled_deletions_and_normal_across_local_limit(tmp_path, monkeypatch, s
     with pysam.AlignmentFile(a) as fa, pysam.AlignmentFile(b) as fb, pysam.AlignmentFile(normal) as fn:
         left, right = RecordingBam(fa), RecordingBam(fb)
         pool = PooledAlignmentFiles("tumor", [("a", left), ("b", right)])
-        results = run_isovar([literal, symbolic], pool, normal_bam=normal, nc_orf_catalog=None)
-        assert [r.variant for r in results] == [literal, symbolic]
-        for r in results:
+        r_lit, = run_isovar([literal], pool, normal_bam=normal, nc_orf_catalog=None)
+        r_sym, = run_isovar([symbolic], pool, normal_bam=normal, nc_orf_catalog=None)
+        assert r_lit.variant == literal and r_sym.variant == symbolic
+        for r in (r_lit, r_sym):
             assert r.num_alt_fragments == r.num_alt_reads == 6
             assert source_library_ids(r.read_evidence.alt_reads) == ("a", "b")
             assert r.top_protein_sequence.amino_acids == "MAEGSKVLDYINQK"
@@ -95,6 +96,9 @@ def test_pooled_deletions_and_normal_across_local_limit(tmp_path, monkeypatch, s
             for bam in (left, right):
                 assert all(end <= 11_025 or start >= 1024 + span - 10_000 for _, start, end in bam.queries)
                 assert bam.scanned <= 24  # two inputs, two breakpoints, discovery + OEA
+        # Combined literal + symbolic representation deduplicates to a single result.
+        deduped = run_isovar([literal, symbolic], pool, normal_bam=normal, nc_orf_catalog=None)
+        assert [r.variant for r in deduped] == [literal]
 
 
 def test_independent_normal_filters_aliases_and_limits(tmp_path, monkeypatch):

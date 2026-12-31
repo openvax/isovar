@@ -13,7 +13,6 @@
 
 """Top-level ``run_isovar`` pipeline entry point combining read collection, assembly, translation, and filtering."""
 
-import atexit
 from collections import OrderedDict
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack
@@ -29,15 +28,13 @@ from varcode import (
     StructuralVariant,
     Variant,
     VariantCollection,
-    as_literal_variant,
     load_vcf,
 )
-from varcode import DEFAULT_GERMLINE_OVERLAP, DEFAULT_GERMLINE_WINDOW_BP, DEFAULT_ONLY_PASSING, DEFAULT_RAISE_ON_ERROR
+from varcode import DEFAULT_GERMLINE_OVERLAP, DEFAULT_GERMLINE_WINDOW_BP, DEFAULT_ONLY_PASSING
 from varcode.germline import detect_germline_overlap
 
 from .alignment_open import (
     open_alignment_file,
-    open_worker_alignment,
     resolve_cram_reference,
     resolve_worker_alignment_spec,
 )
@@ -55,7 +52,6 @@ from .default_parameters import (
     MIN_SHARED_FRAGMENTS_FOR_PHASING,
     NUM_RNA_DECOMPRESSION_THREADS,
     PHASING_ERROR_RATE,
-    SV_BREAKPOINT_WINDOW,
 )
 from .dna_annotation import (
     DNAAnnotationOptions,
@@ -67,10 +63,7 @@ from .effect_prediction import (
     PhasingTaskResult,
     plan_phasing_refinement_tasks,
     reference_coding_transcripts_for_variant,
-    refine_germline_singleton_batch,
-    refine_germline_singleton_effect,
     refine_predicted_effects_with_phasing,
-    refine_somatic_cluster_effects,
     top_varcode_effect,
 )
 from .filtering import apply_filters
@@ -79,14 +72,24 @@ from .germline_evidence import (
     filter_read_evidence_by_fragments,
     germline_read_evidence,
 )
-from .isovar_result import IsovarResult
 from .known_variants import KnownVariants
 from .logging import get_logger
 from .ncorf_catalog import (
-    assess_variant_nc_orfs,
     is_nc_orf_catalog_disabled,
     resolve_nc_orf_catalog,
     subset_nc_orf_catalog_for_variants,
+)
+from .nomination_runner import (
+    LazyPredictedEffect,
+    alignment_contig_mapped_counts as alignment_contig_mapped_counts,
+    init_nomination_worker,
+    partition_variant_batches as partition_variant_batches,
+    precompute_shared_unmapped_tail_rescue,
+    reconstruct_local_nominations,
+    select_junction_nominations,
+    worker_collect_germline_batch,
+    worker_refine_phasing_task,
+    worker_run_local_batch,
 )
 from .phasing import (
     annotate_phased_variants,
@@ -94,18 +97,19 @@ from .phasing import (
     validate_phasing_rates,
 )
 from .protein_sequence_creator import ProteinSequenceCreator
-from .read_collector import (
-    ReadCollector,
-    WINDOWED_FETCH_MAX_BATCH,
-    WINDOWED_FETCH_MAX_GAP_BP,
-)
+from .read_collector import ReadCollector
 from .variant_helpers import (
     rebind_unpickled_genome,
     require_literal_variant,
     same_biological_allele,
     variant_allele_key,
 )
-from .variant_nomination import nominate_sv_inputs, nominate_variants
+from .variant_nomination import (
+    deduplicate_nominations,
+    nominate_sv_inputs,
+    nominate_variants,
+    resolve_nomination_local_variants,
+)
 from .worker_budget import (
     adaptive_worker_budget as adaptive_worker_budget,
     linux_worker_budget as linux_worker_budget,
@@ -114,269 +118,6 @@ from .worker_budget import (
 )
 
 logger = get_logger(__name__)
-
-
-class _LazyPredictedEffect:
-    """Picklable on-demand loader for ``top_varcode_effect`` on zero-alt variants."""
-
-    __slots__ = (
-        "variant",
-        "transcript_id_whitelist",
-        "germline",
-        "extra_orfs",
-        "annotator",
-        "raise_on_error",
-    )
-
-    def __init__(
-        self,
-        variant,
-        transcript_id_whitelist=None,
-        germline=None,
-        *,
-        extra_orfs=None,
-        annotator=None,
-        raise_on_error=DEFAULT_RAISE_ON_ERROR,
-    ):
-        self.variant = variant
-        self.transcript_id_whitelist = transcript_id_whitelist
-        self.germline = germline
-        self.extra_orfs = extra_orfs
-        self.annotator = annotator
-        self.raise_on_error = raise_on_error
-
-    def __call__(self):
-        kwargs = dict(
-            variant=self.variant,
-            transcript_id_whitelist=self.transcript_id_whitelist,
-            raise_on_error=self.raise_on_error,
-        )
-        if self.germline is not None:
-            kwargs["germline"] = self.germline
-        if self.extra_orfs is not None:
-            kwargs["extra_orfs"] = self.extra_orfs
-        if self.annotator is not None:
-            kwargs["annotator"] = self.annotator
-        return top_varcode_effect(**kwargs)
-
-
-def _assess_and_select(
-    creator,
-    variant,
-    read_evidence,
-    transcript_id_whitelist,
-    *,
-    annotator=None,
-    raise_on_error=DEFAULT_RAISE_ON_ERROR,
-    precomputed_effects=None,
-    coding_transcript_ids=None,
-):
-    """Keep legacy injected list-only creators authoritative about their output.
-
-    Standard creators assemble once. A caller that replaces either old list
-    hook still controls protein creation; no RNA assessment is invented for it.
-    New subclasses customize ``assess_variant_reads`` and
-    ``protein_sequences_from_assessment`` to retain the complete result.
-    """
-    effective_whitelist = (
-        frozenset(coding_transcript_ids)
-        if coding_transcript_ids is not None
-        else transcript_id_whitelist
-    )
-    standard_hooks = all(
-        getattr(getattr(creator, name, None), "__func__", None) is getattr(ProteinSequenceCreator, name)
-        for name in ("translate_variant_reads", "sorted_protein_sequences_for_variant"))
-    if not standard_hooks:
-        return None, creator.sorted_protein_sequences_for_variant(
-            variant=variant, read_evidence=read_evidence,
-            transcript_id_whitelist=effective_whitelist)
-    assess_fn = getattr(creator.assess_variant_reads, "__func__", None)
-    if assess_fn is ProteinSequenceCreator.assess_variant_reads:
-        assessment = creator.assess_variant_reads(
-            variant,
-            read_evidence.alt_reads,
-            transcript_id_whitelist,
-            annotator=annotator,
-            raise_on_error=raise_on_error,
-            precomputed_effects=precomputed_effects,
-            coding_transcript_ids=coding_transcript_ids,
-        )
-    else:
-        assessment = creator.assess_variant_reads(
-            variant, read_evidence.alt_reads, effective_whitelist
-        )
-    return assessment, creator.protein_sequences_from_assessment(assessment)
-
-
-def alignment_contig_mapped_counts(alignment_file):
-    """Return BAM/CRAM mapped read counts per contig from the index header, or ``{}``.
-
-    Uses ``get_index_statistics()`` (O(1) index footer read, zero alignment scan)
-    so dynamic worker batch scheduling can prioritize heavily expressed contigs
-    first (#922). Falls back cleanly to ``{}`` on unindexed or mock handles.
-    """
-    from .sample_manifest import PooledAlignmentFiles
-
-    handles = (
-        [lib_bam for _, lib_bam in alignment_file.libraries]
-        if isinstance(alignment_file, PooledAlignmentFiles)
-        else [alignment_file]
-    )
-    counts = {}
-    for handle in handles:
-        get_stats = getattr(handle, "get_index_statistics", None)
-        if not callable(get_stats):
-            continue
-        try:
-            stats = get_stats()
-        except Exception:
-            continue
-        for entry in stats:
-            contig = getattr(entry, "contig", None)
-            mapped = getattr(entry, "mapped", 0)
-            if contig is None:
-                continue
-            mapped_int = int(mapped or 0)
-            counts[contig] = counts.get(contig, 0) + mapped_int
-            stripped = contig.removeprefix("chr")
-            if stripped != contig:
-                counts[stripped] = counts.get(stripped, 0) + mapped_int
-    return counts
-
-
-def partition_variant_batches(
-    variants,
-    num_workers,
-    *,
-    max_batch_size=None,
-    contig_weights=None,
-):
-    """Partition ``variants`` into dynamic, locality-preserving work-stealing batches (#922).
-
-    Variants on each contig are sorted by genomic start so nearby variants
-    within ``WINDOWED_FETCH_MAX_GAP_BP`` stay in the same BAM fetch window,
-    while large contigs are split into small dynamic batches so hyper-expressed
-    loci never starve idle workers. Original indices are preserved for exact
-    order restoration.
-
-    Parameters
-    ----------
-    variants : sequence of varcode.Variant
-        Input variants.
-    num_workers : int
-        Number of worker processes.
-    max_batch_size : int or None
-        Maximum variants per dynamic batch (nearby variants sharing one BAM
-        window stay together up to ``WINDOWED_FETCH_MAX_BATCH``). Defaults to
-        a bounded size producing ~4+ dynamic batches per worker (at most 6).
-    contig_weights : mapping of str to int, optional
-        Optional per-contig mapped-read weights from the BAM/CRAM index used
-        to schedule heavier contigs first (LPT order).
-
-    Returns
-    -------
-    list[list[tuple[int, varcode.Variant]]]
-        Ordered list of ``(original_index, variant)`` batches.
-    """
-    n = len(variants)
-    k = min(num_workers, n)
-    if k <= 1:
-        return [list(enumerate(variants))]
-
-    if max_batch_size is None:
-        # Target >= 4 dynamic batches per worker (capped at 64) so heavy loci
-        # split cleanly across workers while avoiding tiny-batch IPC overhead (#1062).
-        max_batch_size = max(1, min(64, (n + k * 4 - 1) // (k * 4)))
-
-    by_contig = OrderedDict()
-    for idx, variant in enumerate(variants):
-        by_contig.setdefault(getattr(variant, "contig", None), []).append((idx, variant))
-
-    weights = contig_weights or {}
-    batches = []
-    for contig, entries in by_contig.items():
-        entries.sort(key=lambda item: (getattr(item[1], "start", 0), item[0]))
-        # First keep variants within one BAM fetch window together as atomic runs.
-        runs = []
-        current_run = [entries[0]]
-        run_end = getattr(entries[0][1], "start", 0)
-        for item in entries[1:]:
-            pos = getattr(item[1], "start", 0)
-            if (
-                pos - run_end <= WINDOWED_FETCH_MAX_GAP_BP
-                and len(current_run) < WINDOWED_FETCH_MAX_BATCH
-            ):
-                current_run.append(item)
-                if pos > run_end:
-                    run_end = pos
-            else:
-                runs.append(current_run)
-                current_run = [item]
-                run_end = pos
-        runs.append(current_run)
-
-        # Pack consecutive proximity runs on the same contig up to max_batch_size.
-        current_batch = []
-        for run in runs:
-            if current_batch and len(current_batch) + len(run) > max_batch_size:
-                batches.append((contig, current_batch))
-                current_batch = list(run)
-            else:
-                current_batch.extend(run)
-        if current_batch:
-            batches.append((contig, current_batch))
-
-    def _batch_priority(item):
-        contig, batch = item
-        contig_str = "" if contig is None else str(contig)
-        weight = weights.get(contig_str, weights.get(contig_str.removeprefix("chr"), 0))
-        return (-weight, -len(batch), batch[0][0])
-
-    batches.sort(key=_batch_priority)
-    return [batch for _, batch in batches]
-
-
-def _assess_nc_orf_for_run(
-    variant,
-    read_evidence,
-    resolved_nc_catalog,
-    resolved_nc_index,
-    protein_sequence_creator,
-    *,
-    sample_id,
-    source,
-    known_variants,
-    library_counts,
-):
-    """Run ncORF assessment and attach library-normalized support counts when provided."""
-    nc_orf_result = assess_variant_nc_orfs(
-        variant,
-        read_evidence,
-        resolved_nc_catalog,
-        resolved_nc_index,
-        protein_sequence_creator,
-        sample_id=sample_id,
-        source=source,
-        known_variants=known_variants,
-    )
-    if library_counts is not None and isinstance(nc_orf_result, dict):
-        nc_inner = nc_orf_result.get("result")
-        if isinstance(nc_inner, dict):
-            nc_inner = dict(nc_inner)
-            nc_inner["library_counts"] = library_counts.to_dict()
-            enriched_cands = []
-            for cand in nc_inner.get("protein_candidates", ()):
-                cand_copy = dict(cand)
-                sup = cand_copy.get("rna_support") or {}
-                cand_copy.update(
-                    library_counts.normalize_counts(
-                        reads=sup.get("reads"), fragments=sup.get("fragments")
-                    )
-                )
-                enriched_cands.append(cand_copy)
-            nc_inner["protein_candidates"] = enriched_cands
-            nc_orf_result = dict(nc_orf_result, result=nc_inner)
-    return nc_orf_result
 
 
 def _has_literal_read_evidence(read_evidence) -> bool:
@@ -392,26 +133,6 @@ def _has_literal_read_evidence(read_evidence) -> bool:
     )
 
 
-def _literal_variant_for_sv_result(result, nomination, genome, resolver):
-    """Resolve the equivalent literal ``Variant`` for a literal-assembled SV result, or ``None``."""
-    if not getattr(result.variant, "is_structural", False):
-        return result.variant
-    for protein in result.sorted_protein_sequences:
-        for translation in getattr(protein, "translations", ()):
-            context = getattr(translation, "reference_context", None)
-            candidate = getattr(context, "variant", None)
-            if candidate is not None and not getattr(candidate, "is_structural", False):
-                return candidate
-    if nomination is not None and genome is not None and resolver is not None:
-        candidate = nomination.resolve_local_variant(genome, resolver)
-        if candidate is not None:
-            return candidate
-    try:
-        return as_literal_variant(result.variant, max_ref_bases=SV_BREAKPOINT_WINDOW)
-    except Exception:
-        return None
-
-
 def _apply_filters_preserving_sv_budget(result, *, filter_thresholds, filter_flags):
     """Re-evaluate standard filters while retaining ``sv_rna_within_budget`` on SV results."""
     filtered = apply_filters(
@@ -424,373 +145,6 @@ def _apply_filters_preserving_sv_budget(result, *, filter_thresholds, filter_fla
     filter_values = OrderedDict(filtered.filter_values.items())
     filter_values["sv_rna_within_budget"] = not (result.sv_rna_result or {}).get("budget_exceeded")
     return filtered.clone_with_updates(filter_values=filter_values)
-
-
-def _run_phase1_for_variants(
-    indexed_variants,
-    alignment_file,
-    *,
-    transcript_id_whitelist,
-    read_collector,
-    protein_sequence_creator,
-    filter_thresholds,
-    filter_flags,
-    known_variants,
-    germline_context,
-    resolved_nc_catalog,
-    resolved_nc_index,
-    resolved_sample_id,
-    resolved_library_ids,
-    rna_source_name,
-    library_counts=None,
-    retain_rna_assessment=True,
-    dna_annotation_options=None,
-    precomputed_effects=None,
-    precomputed_coding_transcript_ids=None,
-    retain_varcode_effects=False,
-    defer_dna_effects=False,
-):
-    effective_sample_id = resolved_sample_id or "sample"
-    dna_opts = DNAAnnotationOptions.coerce(dna_annotation_options)
-    chunk_variants = [v for _, v in indexed_variants]
-    # Table exports need every DNA effect, including zero-ALT loci. With a
-    # matched normal, long-transcript haplotype enumeration has a large
-    # transient working set. Finish it before retaining the cohort's RNA.
-    table_effects = {}
-    if (
-        not defer_dna_effects
-        and precomputed_effects is None
-        and germline_context is not None
-        and not retain_rna_assessment
-    ):
-        import gc
-
-        table_effects = {
-            i: top_varcode_effect(
-                variant=v,
-                transcript_id_whitelist=transcript_id_whitelist,
-                germline=germline_context,
-                extra_orfs=dna_opts.extra_orfs,
-                annotator=dna_opts.annotator,
-                raise_on_error=dna_opts.raise_on_error,
-            )
-            for i, v in indexed_variants
-        }
-        # Release cycles in discarded alternative effects at the phase boundary.
-        gc.collect()
-    read_evidence_gen = read_collector.read_evidence_generator(
-        variants=chunk_variants,
-        alignment_file=alignment_file,
-    )
-    chunk_results = []
-    for (orig_idx, _), (variant, read_evidence) in zip(indexed_variants, read_evidence_gen):
-        variant_coding_transcript_ids = (
-            precomputed_coding_transcript_ids.get(orig_idx)
-            if precomputed_coding_transcript_ids is not None
-            else None
-        )
-        assessment, protein_sequences = _assess_and_select(
-            protein_sequence_creator,
-            variant,
-            read_evidence,
-            transcript_id_whitelist,
-            annotator=dna_opts.annotator,
-            raise_on_error=dna_opts.raise_on_error,
-            precomputed_effects=precomputed_effects,
-            coding_transcript_ids=variant_coding_transcript_ids,
-        )
-        # Table consumers never use the full assembly, including unselected
-        # translations and unmatched RNA. Release it before the next locus
-        # and before returning results across worker process boundaries.
-        if not retain_rna_assessment:
-            assessment = None
-        protein_sequences = [p.with_known_variants(known_variants) for p in protein_sequences]
-        nc_orf_result = _assess_nc_orf_for_run(
-            variant,
-            read_evidence,
-            resolved_nc_catalog,
-            resolved_nc_index,
-            protein_sequence_creator,
-            sample_id=effective_sample_id,
-            source=rna_source_name,
-            known_variants=known_variants,
-            library_counts=library_counts,
-        )
-        predicted_effect_loader = None
-        retained_effects = None
-        if defer_dna_effects:
-            predicted_effect = None
-        elif precomputed_effects is not None:
-            predicted_effect = top_varcode_effect(
-                variant=variant,
-                transcript_id_whitelist=transcript_id_whitelist,
-                germline=germline_context,
-                extra_orfs=dna_opts.extra_orfs,
-                annotator=dna_opts.annotator,
-                raise_on_error=dna_opts.raise_on_error,
-                precomputed_effects=precomputed_effects,
-            )
-            if retain_varcode_effects:
-                retained_effects = precomputed_effects.effects_for_variant(variant)
-        elif orig_idx in table_effects:
-            predicted_effect = table_effects.pop(orig_idx)
-        else:
-            predicted_effect_loader = _LazyPredictedEffect(
-                variant,
-                transcript_id_whitelist,
-                germline_context,
-                extra_orfs=dna_opts.extra_orfs,
-                annotator=dna_opts.annotator,
-                raise_on_error=dna_opts.raise_on_error,
-            )
-            predicted_effect = None
-            if read_evidence.alt_reads:
-                predicted_effect = predicted_effect_loader()
-                predicted_effect_loader = None
-        isovar_result = IsovarResult(
-            variant=variant,
-            predicted_effect=predicted_effect,
-            read_evidence=read_evidence,
-            sorted_protein_sequences=protein_sequences,
-            protein_sequence_settings=protein_sequence_creator.settings(),
-            rna_assessment=assessment,
-            nc_orf_result=nc_orf_result,
-            sample_id=resolved_sample_id,
-            library_ids=resolved_library_ids,
-            library_counts=library_counts,
-            _predicted_effect_loader=predicted_effect_loader,
-            varcode_effects=retained_effects,
-        )
-        if not defer_dna_effects:
-            isovar_result = apply_filters(
-                isovar_result,
-                filter_thresholds=filter_thresholds,
-                filter_flags=filter_flags,
-            )
-        chunk_results.append((orig_idx, isovar_result))
-    return chunk_results
-
-
-_WORKER_STATE: dict = {}
-
-
-def _close_isovar_worker():
-    stack = _WORKER_STATE.pop("stack", None)
-    _WORKER_STATE.clear()
-    if stack is not None:
-        stack.close()
-
-
-def _init_isovar_worker(config):
-    """Initialize persistent BAM/CRAM handle and ncORF catalog once per worker (#922)."""
-    _close_isovar_worker()
-    (
-        alignment_spec,
-        reference_filename,
-        genome,
-        transcript_id_whitelist,
-        read_collector,
-        protein_sequence_creator,
-        filter_thresholds,
-        filter_flags,
-        known_variants,
-        germline_context,
-        nc_orf_catalog,
-        resolved_sample_id,
-        resolved_library_ids,
-        rna_source_name,
-        library_counts,
-        retain_rna_assessment,
-        raise_on_error,
-        defer_dna_effects,
-        precomputed_coding_transcript_ids,
-    ) = config
-
-    resolved_nc_catalog, resolved_nc_index = resolve_nc_orf_catalog(
-        nc_orf_catalog, genome=genome
-    )
-    stack = ExitStack()
-    # Each worker uses 1 htslib decompression thread to avoid N*M oversubscription.
-    aln = open_worker_alignment(
-        alignment_spec,
-        stack=stack,
-        reference_filename=reference_filename,
-        threads=1,
-        alignment_file_cls=AlignmentFile,
-    )
-    _WORKER_STATE.update(
-        stack=stack,
-        alignment=aln,
-        genome=genome,
-        transcript_id_whitelist=transcript_id_whitelist,
-        read_collector=read_collector,
-        protein_sequence_creator=protein_sequence_creator,
-        filter_thresholds=filter_thresholds,
-        filter_flags=filter_flags,
-        known_variants=known_variants,
-        germline_context=germline_context,
-        resolved_nc_catalog=resolved_nc_catalog,
-        resolved_nc_index=resolved_nc_index,
-        resolved_sample_id=resolved_sample_id,
-        resolved_library_ids=resolved_library_ids,
-        rna_source_name=rna_source_name,
-        library_counts=library_counts,
-        retain_rna_assessment=retain_rna_assessment,
-        raise_on_error=raise_on_error,
-        defer_dna_effects=defer_dna_effects,
-        precomputed_coding_transcript_ids=precomputed_coding_transcript_ids,
-    )
-    atexit.register(_close_isovar_worker)
-
-
-def _worker_run_phase1_batch(indexed_variants):
-    """Run one dynamic Phase-1 batch on the worker's persistent handles (#922, #1036, #1062)."""
-    state = _WORKER_STATE
-    rebind_unpickled_genome(indexed_variants, state["genome"])
-    chunk_results = _run_phase1_for_variants(
-        indexed_variants,
-        state["alignment"],
-        transcript_id_whitelist=state["transcript_id_whitelist"],
-        read_collector=state["read_collector"],
-        protein_sequence_creator=state["protein_sequence_creator"],
-        filter_thresholds=state["filter_thresholds"],
-        filter_flags=state["filter_flags"],
-        known_variants=state["known_variants"],
-        germline_context=state["germline_context"],
-        resolved_nc_catalog=state["resolved_nc_catalog"],
-        resolved_nc_index=state["resolved_nc_index"],
-        resolved_sample_id=state["resolved_sample_id"],
-        resolved_library_ids=state["resolved_library_ids"],
-        rna_source_name=state["rna_source_name"],
-        library_counts=state["library_counts"],
-        retain_rna_assessment=state["retain_rna_assessment"],
-        dna_annotation_options=DNAAnnotationOptions(raise_on_error=state["raise_on_error"]),
-        precomputed_coding_transcript_ids=state["precomputed_coding_transcript_ids"],
-        defer_dna_effects=state["defer_dna_effects"],
-    )
-    # Strip cohort-wide KnownVariants and GermlineContext references before IPC
-    # pickling; the parent reattaches its own shared instances immediately (#1062).
-    for _, res in chunk_results:
-        for protein in res.sorted_protein_sequences:
-            protein.known_variants = None
-        loader = getattr(res, "_predicted_effect_loader", None)
-        if loader is not None:
-            loader.germline = None
-    return chunk_results
-
-
-def _worker_collect_germline_batch(indexed_qname_triples):
-    """Collect filtered germline read evidence on the worker's open BAM handle (#922, #1025, #1036)."""
-    state = _WORKER_STATE
-    rebind_unpickled_genome(indexed_qname_triples, state["genome"])
-    variants = [variant for _, variant, _ in indexed_qname_triples]
-    qnames_map = {variant: qnames for _, variant, qnames in indexed_qname_triples}
-    collected = list(
-        state["read_collector"].read_evidence_generator(
-            variants,
-            state["alignment"],
-            allowed_query_names_by_variant=qnames_map,
-            include_consensus_clips=False,
-        )
-    )
-    return [
-        (g_idx, ev)
-        for (g_idx, _, _), (_, ev) in zip(indexed_qname_triples, collected)
-    ]
-
-
-def _worker_reconstruct_sv_nomination(task):
-    """Run ``reconstruct_nomination`` on the warm ``run_isovar`` worker's open BAM handle (#1069)."""
-    from varcode import ContigResolver
-
-    from .sv_integration import reconstruct_nomination
-
-    (
-        slot,
-        nomination,
-        local_ev,
-        precomputed_literal_tail,
-        precomputed_junction_tail,
-        sample_id,
-        source,
-        sv_options,
-    ) = task
-    state = _WORKER_STATE
-    genome = state["genome"]
-    resolver = state.get("resolver")
-    if resolver is None:
-        resolver = ContigResolver(genome.contigs(), reference_name=genome.reference_name)
-        state["resolver"] = resolver
-    rebind_unpickled_genome(nomination, genome)
-    variant, read_evidence, protein_sequences, sv_rna_summary = reconstruct_nomination(
-        nomination,
-        state["alignment"],
-        genome=genome,
-        resolver=resolver,
-        read_collector=state["read_collector"],
-        protein_sequence_creator=state["protein_sequence_creator"],
-        transcript_id_whitelist=state["transcript_id_whitelist"],
-        sample_id=sample_id,
-        source=source,
-        local_evidence=local_ev,
-        precomputed_literal_tail=precomputed_literal_tail,
-        precomputed_junction_tail=precomputed_junction_tail,
-        **sv_options,
-    )
-    reused_local = local_ev is not None and read_evidence is local_ev
-    return (
-        slot,
-        variant,
-        None if reused_local else read_evidence,
-        protein_sequences,
-        sv_rna_summary,
-        reused_local,
-    )
-
-
-def _worker_refine_phasing_task(task):
-    """Refine one independent phased cluster or germline singleton batch on a warm worker (#922, #1023, #1036)."""
-    state = _WORKER_STATE
-    kind, indexed_payload, context_results = task
-    rebind_unpickled_genome(indexed_payload, state["genome"])
-    rebind_unpickled_genome(context_results, state["genome"])
-    if kind == "cluster":
-        stubs = [stub for _, stub in indexed_payload]
-        refined = refine_somatic_cluster_effects(
-            stubs,
-            transcript_id_whitelist=state["transcript_id_whitelist"],
-            germline=state["germline_context"],
-            raise_on_error=state["raise_on_error"],
-            context_results=context_results,
-        )
-        return [
-            (result_idx, refined[stub.variant])
-            for result_idx, stub in indexed_payload
-            if stub.variant in refined
-        ]
-    if kind == "singleton_batch":
-        stubs = [stub for _, stub in indexed_payload]
-        refined = refine_germline_singleton_batch(
-            stubs,
-            transcript_id_whitelist=state["transcript_id_whitelist"],
-            germline=state["germline_context"],
-            raise_on_error=state["raise_on_error"],
-            context_results=context_results,
-        )
-        return [
-            (result_idx, refined[stub.variant])
-            for result_idx, stub in indexed_payload
-            if stub.variant in refined
-        ]
-    result_idx, stub = indexed_payload
-    top = refine_germline_singleton_effect(
-        stub,
-        transcript_id_whitelist=state["transcript_id_whitelist"],
-        germline=state["germline_context"],
-        raise_on_error=state["raise_on_error"],
-        context_results=context_results,
-    )
-    return [] if top is None else [(result_idx, top)]
 
 
 def matched_germline_context(normal, variants, genome, *, window_bp, overlap_policy):
@@ -1250,25 +604,22 @@ def execute_isovar_run(
         )
     else:
         extra_sv_nominations, resolved_sv_genome = (), effective_sv_genome
-    nominations = primary_nominations + extra_sv_nominations
     sv_effective_genome = (
         resolved_sv_genome if resolved_sv_genome is not None else effective_sv_genome
     )
-
-    small_variants = tuple(
-        n.local_variant
-        for n in primary_nominations
-        if n.from_literal and n.local_variant is not None
-    )
-    small_genome = next(
+    combined_raw = primary_nominations + extra_sv_nominations
+    local_genome = next(
         (
-            getattr(v, "genome", None)
-            for v in small_variants
-            if getattr(v, "genome", None) is not None
+            getattr(n.local_variant, "genome", None)
+            for n in combined_raw
+            if n.local_variant is not None and getattr(n.local_variant, "genome", None) is not None
         ),
         None,
     )
-    genome = small_genome if small_genome is not None else sv_effective_genome
+    genome = local_genome if local_genome is not None else sv_effective_genome
+    nominations = deduplicate_nominations(
+        resolve_nomination_local_variants(combined_raw, genome)
+    )
     all_primary_variants = tuple(n.variant for n in primary_nominations)
 
     germline_context = matched_germline_context(
@@ -1296,7 +647,24 @@ def execute_isovar_run(
     )
     for variant in germline_variants:
         require_literal_variant(variant)
-    known_variants = KnownVariants(somatic=small_variants, germline=germline_variants)
+
+    germline_set = set(germline_variants)
+    germline_keys = {
+        key for g in germline_variants if (key := variant_allele_key(g)) is not None
+    }
+    known_somatic_variants = []
+    seen_somatic_keys = set()
+    for n in nominations:
+        lv = n.local_variant
+        if lv is None or lv in germline_set:
+            continue
+        lkey = variant_allele_key(lv)
+        if lkey is not None and (lkey in germline_keys or lkey in seen_somatic_keys):
+            continue
+        if lkey is not None:
+            seen_somatic_keys.add(lkey)
+        known_somatic_variants.append(lv)
+    known_variants = KnownVariants(somatic=known_somatic_variants, germline=germline_variants)
 
     dna_opts = DNAAnnotationOptions.coerce(dna_annotation_options).with_prepared_extra_orfs()
     if isinstance(variants, VariantCollection) and not extra_sv_nominations:
@@ -1417,19 +785,302 @@ def execute_isovar_run(
                 raw_bam_name = raw_bam_name.decode("utf-8", errors="replace")
             rna_source_name = str(raw_bam_name) if raw_bam_name else "rna"
 
-        results = None
+        run_phasing_settings = dict(
+            min_shared_fragments_for_phasing=min_shared_fragments_for_phasing,
+            phasing_error_rate=phasing_error_rate,
+            max_p_value_for_phasing=max_p_value_for_phasing,
+            phasing_error_rates=phasing_error_rates,
+        )
+        local_entries = [
+            (idx, nomination)
+            for idx, nomination in enumerate(nominations)
+            if nomination.local_variant is not None
+        ]
+        sv_opts_dict = dict(sv_options or {})
+
+        precomputed_literal_tails = {}
+        if (
+            sv_opts_dict.get("rescue_unmapped_tail", False)
+            and len(local_entries) > 1
+            and genome is not None
+            and callable(getattr(genome, "contigs", None))
+            and any(
+                getattr(n.local_variant, "is_insertion", False) for _, n in local_entries
+            )
+        ):
+            local_resolver = ContigResolver(
+                genome.contigs(), reference_name=genome.reference_name
+            )
+            tail_reports, _ = precompute_shared_unmapped_tail_rescue(
+                [n for _, n in local_entries],
+                alignment_file,
+                genome=genome,
+                resolver=local_resolver,
+                transcript_id_whitelist=transcript_id_whitelist,
+                sv_options=sv_opts_dict,
+                include_junction_targets=False,
+            )
+            for local_slot, (orig_idx, _) in enumerate(local_entries):
+                if (local_slot, "literal") in tail_reports:
+                    precomputed_literal_tails[orig_idx] = tail_reports[(local_slot, "literal")]
+
+        results_by_idx = {}
         refined_effects = {}
-        post_pool_done = False
-        pool_sv_payload = None
         resolved_nc_catalog = None
         resolved_nc_index = None
         nc_catalog_resolved = False
+
+        def _merge_junction_results(junction_entries, sv_results):
+            for (orig_idx, nomination), raw_result in zip(junction_entries, sv_results):
+                sv_raw = raw_result.sv_rna_result
+                if library_counts is not None and isinstance(sv_raw, dict):
+                    sv_raw = dict(sv_raw)
+                    sv_raw["library_counts"] = library_counts.to_dict()
+                result = raw_result.clone_with_updates(
+                    sample_id=(
+                        resolved_sample_id
+                        if resolved_sample_id is not None
+                        else raw_result.sample_id
+                    ),
+                    library_ids=(
+                        resolved_library_ids
+                        if resolved_library_ids is not None
+                        else raw_result.library_ids
+                    ),
+                    library_counts=library_counts,
+                    sv_rna_result=sv_raw,
+                    phasing_settings=(
+                        raw_result.phasing_settings
+                        if raw_result.phasing_settings is not None
+                        else run_phasing_settings
+                    ),
+                )
+                previous = results_by_idx.get(orig_idx)
+                if previous is None:
+                    results_by_idx[orig_idx] = result
+                    continue
+                if (
+                    result.read_evidence is previous.read_evidence
+                    and not result.sorted_protein_sequences
+                    and not (result.sv_rna_result or {}).get("budget_exceeded")
+                ):
+                    merged = previous.clone_with_updates(sv_rna_result=result.sv_rna_result)
+                    if not nomination.from_literal:
+                        fv = OrderedDict(merged.filter_values.items())
+                        fv["sv_rna_within_budget"] = True
+                        merged = merged.clone_with_updates(filter_values=fv)
+                    results_by_idx[orig_idx] = merged
+                elif not (result.sv_rna_result or {}).get("budget_exceeded"):
+                    results_by_idx[orig_idx] = result.clone_with_updates(
+                        nc_orf_result=previous.nc_orf_result,
+                        germline_read_evidence=previous.germline_read_evidence,
+                    )
+                else:
+                    results_by_idx[orig_idx] = result
+
+        def _run_post_reconstruction(results, *, pool=None, pool_workers=1, contig_weights=None):
+            if not results:
+                return results
+            phaseable_indices = [
+                i
+                for i, r in enumerate(results)
+                if not getattr(r.variant, "is_structural", False)
+                or _has_literal_read_evidence(r.read_evidence)
+            ]
+            if not phaseable_indices:
+                return results
+            phaseable = [results[i] for i in phaseable_indices]
+
+            if germline_variants:
+                use_inpool_germline = (
+                    pool is not None
+                    and hasattr(read_collector, "supports_windowed_evidence_fetch")
+                    and read_collector.supports_windowed_evidence_fetch()
+                )
+                if use_inpool_germline:
+                    covered_by_result, fragments_by_result, needed_qnames = (
+                        discover_covered_germline_variants(
+                            phaseable, germline_variants, alignment_file, read_collector
+                        )
+                    )
+                    if needed_qnames:
+                        unique_germline = sorted(
+                            needed_qnames,
+                            key=lambda v: (v.contig, v.start, v.ref, v.alt),
+                        )
+                        g_batches = partition_variant_batches(
+                            unique_germline,
+                            pool_workers,
+                            contig_weights=contig_weights,
+                        )
+                        g_tasks = [
+                            [(g_idx, v, needed_qnames[v]) for g_idx, v in g_batch]
+                            for g_batch in g_batches
+                        ]
+                        collected_germline = {}
+                        for g_res in run_adaptive_pool_tasks(
+                            pool,
+                            worker_collect_germline_batch,
+                            g_tasks,
+                            max_workers=pool_workers,
+                            budget_fn=adaptive_worker_budget,
+                        ):
+                            for g_idx, ev in g_res:
+                                collected_germline[unique_germline[g_idx]] = ev
+                        phaseable = [
+                            res.clone_with_updates(
+                                germline_read_evidence={
+                                    v: filter_read_evidence_by_fragments(
+                                        collected_germline[v], frags
+                                    )
+                                    for v in covered
+                                }
+                            )
+                            for res, covered, frags in zip(
+                                phaseable, covered_by_result, fragments_by_result
+                            )
+                        ]
+                    else:
+                        phaseable = [
+                            res.clone_with_updates(germline_read_evidence={})
+                            for res in phaseable
+                        ]
+                else:
+                    phaseable = [
+                        res.clone_with_updates(germline_read_evidence=evidence)
+                        for res, evidence in zip(
+                            phaseable,
+                            germline_read_evidence(
+                                phaseable, germline_variants, alignment_file, read_collector
+                            ),
+                        )
+                    ]
+
+            phaseable = annotate_phased_variants(
+                phaseable,
+                min_shared_fragments_for_phasing,
+                phasing_error_rate=phasing_error_rate,
+                max_p_value_for_phasing=max_p_value_for_phasing,
+                phasing_error_rates=phasing_error_rates,
+            )
+
+            refined_by_pos = {}
+            if pool is not None:
+                cluster_tasks, singleton_tasks = plan_phasing_refinement_tasks(
+                    phaseable, germline=germline_context
+                )
+                total_refine_tasks = len(cluster_tasks) + len(singleton_tasks)
+                pos_by_variant = {res.variant: pos for pos, res in enumerate(phaseable)}
+                if (
+                    total_refine_tasks > 1
+                    and dna_opts.extra_orfs is None
+                    and dna_opts.annotator is None
+                ):
+                    slim_cache = {}
+
+                    def _slim(res):
+                        stub = slim_cache.get(res.variant)
+                        if stub is None:
+                            stub = PhasingTaskResult.from_result(res)
+                            slim_cache[res.variant] = stub
+                        return stub
+
+                    refine_tasks = [
+                        (
+                            "cluster",
+                            [(pos_by_variant[r.variant], _slim(r)) for r in task],
+                            tuple(_slim(r) for r in context),
+                        )
+                        for task, context in cluster_tasks
+                    ]
+                    if singleton_tasks:
+                        n_chunks = min(pool_workers, len(singleton_tasks))
+                        chunks = [singleton_tasks[i::n_chunks] for i in range(n_chunks)]
+                        for chunk in chunks:
+                            chunk_indexed = [
+                                (pos_by_variant[res.variant], _slim(res))
+                                for res, _ in chunk
+                            ]
+                            chunk_variants = {stub.variant for _, stub in chunk_indexed}
+                            chunk_context_by_var = {}
+                            for _, ctx_items in chunk:
+                                for ctx_res in ctx_items:
+                                    if ctx_res.variant not in chunk_variants:
+                                        chunk_context_by_var.setdefault(
+                                            ctx_res.variant, _slim(ctx_res)
+                                        )
+                            refine_tasks.append(
+                                (
+                                    "singleton_batch",
+                                    chunk_indexed,
+                                    tuple(chunk_context_by_var.values()),
+                                )
+                            )
+                    for task_res in run_adaptive_pool_tasks(
+                        pool,
+                        worker_refine_phasing_task,
+                        refine_tasks,
+                        max_workers=pool_workers,
+                        budget_fn=adaptive_worker_budget,
+                    ):
+                        for pos_idx, effect in task_res:
+                            rebind_unpickled_genome(effect, genome)
+                            refined_by_pos[pos_idx] = effect
+                elif total_refine_tasks > 0:
+                    serial_refined = refine_predicted_effects_with_phasing(
+                        phaseable,
+                        transcript_id_whitelist=transcript_id_whitelist,
+                        germline=germline_context,
+                        extra_orfs=dna_opts.extra_orfs,
+                        annotator=dna_opts.annotator,
+                        raise_on_error=dna_opts.raise_on_error,
+                    )
+                    for variant, effect in serial_refined.items():
+                        if variant in pos_by_variant:
+                            refined_by_pos[pos_by_variant[variant]] = effect
+            else:
+                serial_refined = refine_predicted_effects_with_phasing(
+                    phaseable,
+                    transcript_id_whitelist=transcript_id_whitelist,
+                    germline=germline_context,
+                    extra_orfs=dna_opts.extra_orfs,
+                    annotator=dna_opts.annotator,
+                    raise_on_error=dna_opts.raise_on_error,
+                )
+                for pos_idx, res in enumerate(phaseable):
+                    if res.variant in serial_refined:
+                        refined_by_pos[pos_idx] = serial_refined[res.variant]
+
+            if refined_by_pos:
+                phaseable = [
+                    _apply_filters_preserving_sv_budget(
+                        res.clone_with_updates(
+                            predicted_effect=refined_by_pos[pos_idx],
+                            dna_predicted_effect=res.original_dna_predicted_effect,
+                        ),
+                        filter_thresholds=filter_thresholds,
+                        filter_flags=filter_flags,
+                    )
+                    if pos_idx in refined_by_pos
+                    else res
+                    for pos_idx, res in enumerate(phaseable)
+                ]
+                for pos_idx, effect in refined_by_pos.items():
+                    refined_effects[phaseable[pos_idx].variant] = effect
+
+            updated_results = list(results)
+            for idx, phased_res in zip(phaseable_indices, phaseable):
+                updated_results[idx] = phased_res
+            return updated_results
+
+        ran_in_pool = False
+        results = []
         if (
             num_workers > 1
-            and len(small_variants) > 1
+            and len(local_entries) > 1
             and worker_alignment_spec is not None
         ):
-            requested = min(num_workers, len(small_variants))
+            requested = min(num_workers, len(local_entries))
             workers = adaptive_worker_budget(requested)
             if workers < requested:
                 detail = worker_budget_decision(requested).describe_reduction()
@@ -1440,12 +1091,17 @@ def execute_isovar_run(
                     detail,
                 )
             contig_weights = alignment_contig_mapped_counts(alignment_file)
-            batches = partition_variant_batches(
-                small_variants,
+            local_noms_only = [n for _, n in local_entries]
+            raw_batches = partition_variant_batches(
+                local_noms_only,
                 workers,
                 contig_weights=contig_weights,
             )
-            if len(batches) > 1 and workers > 1:
+            nom_batches = [
+                [(local_entries[slot][0], nom) for slot, nom in batch]
+                for batch in raw_batches
+            ]
+            if len(nom_batches) > 1 and workers > 1:
                 defer_in_workers = (
                     precomputed_dna_effects is not None
                     or dna_opts.extra_orfs is not None
@@ -1455,18 +1111,32 @@ def execute_isovar_run(
                 if (
                     worker_precomputed_dna_effects is None
                     and dna_opts.annotator is not None
-                    and all(isinstance(v, (Variant, StructuralVariant)) for v in small_variants)
+                    and all(
+                        isinstance(n.local_variant, (Variant, StructuralVariant))
+                        for _, n in local_entries
+                    )
                 ):
-                    worker_precomputed_dna_effects = VariantCollection(small_variants).effects(
+                    annot_vars = list(
+                        dict.fromkeys(
+                            [n.local_variant for _, n in local_entries]
+                            + [
+                                n.variant
+                                for _, n in local_entries
+                                if not n.from_literal
+                                and isinstance(n.variant, (Variant, StructuralVariant))
+                            ]
+                        )
+                    )
+                    worker_precomputed_dna_effects = VariantCollection(annot_vars).effects(
                         **dna_opts.to_effect_kwargs(germline=germline_context)
                     )
                 precomputed_coding_transcript_ids = (
                     {
-                        i: tuple(
+                        orig_idx: tuple(
                             dict.fromkeys(
                                 t.id
                                 for t in reference_coding_transcripts_for_variant(
-                                    v,
+                                    n.local_variant,
                                     transcript_id_whitelist=transcript_id_whitelist,
                                     annotator=dna_opts.annotator,
                                     raise_on_error=dna_opts.raise_on_error,
@@ -1474,24 +1144,24 @@ def execute_isovar_run(
                                 )
                             )
                         )
-                        for i, v in enumerate(small_variants)
+                        for orig_idx, n in local_entries
                     }
                     if (worker_precomputed_dna_effects is not None or dna_opts.annotator is not None)
                     else None
                 )
-                # Resolve ncORF catalog once in the parent and forward only the
-                # tiny subset of ORF records overlapping ``small_variants`` so
-                # spawn workers never re-parse ~7,000 bundled JSON records each (#1100).
                 if not is_nc_orf_catalog_disabled(nc_orf_catalog):
                     resolved_nc_catalog, resolved_nc_index = resolve_nc_orf_catalog(
                         nc_orf_catalog, genome=genome
                     )
                     nc_catalog_resolved = True
                     worker_nc_orf_catalog = subset_nc_orf_catalog_for_variants(
-                        resolved_nc_catalog, resolved_nc_index, small_variants
+                        resolved_nc_catalog,
+                        resolved_nc_index,
+                        [n.local_variant for _, n in local_entries],
                     )
                 else:
                     worker_nc_orf_catalog = None
+
                 worker_config = (
                     worker_alignment_spec,
                     effective_reference_filename,
@@ -1512,10 +1182,21 @@ def execute_isovar_run(
                     dna_opts.raise_on_error,
                     defer_in_workers,
                     precomputed_coding_transcript_ids,
+                    sv_opts_dict,
                 )
+                batch_tasks = [
+                    (
+                        batch,
+                        {
+                            orig_idx: precomputed_literal_tails[orig_idx]
+                            for orig_idx, _ in batch
+                            if orig_idx in precomputed_literal_tails
+                        },
+                    )
+                    for batch in nom_batches
+                ]
                 try:
-                    # Verify picklability upfront before spawning worker processes.
-                    pickle.dumps((worker_config, batches[0]))
+                    pickle.dumps((worker_config, batch_tasks[0]))
                 except (pickle.PicklingError, TypeError, AttributeError) as error:
                     logger.warning(
                         "Falling back to num_workers=1 because inputs are not picklable: %s",
@@ -1527,59 +1208,81 @@ def execute_isovar_run(
                     )
                     pool_workers = min(
                         workers,
-                        max(len(batches), sv_candidate_count if sv_effective_genome == genome else 0),
+                        max(
+                            len(nom_batches),
+                            sv_candidate_count if sv_effective_genome == genome else 0,
+                        ),
                     )
                     mp_context = multiprocessing.get_context("spawn")
                     with ProcessPoolExecutor(
                         max_workers=pool_workers,
                         mp_context=mp_context,
-                        initializer=_init_isovar_worker,
+                        initializer=init_nomination_worker,
                         initargs=(worker_config,),
                     ) as pool:
                         ordered_pairs = []
                         for batch_pairs in run_adaptive_pool_tasks(
                             pool,
-                            _worker_run_phase1_batch,
-                            batches,
+                            worker_run_local_batch,
+                            batch_tasks,
                             max_workers=pool_workers,
                             budget_fn=adaptive_worker_budget,
                         ):
                             ordered_pairs.extend(batch_pairs)
-                        ordered_pairs.sort(key=lambda item: item[0])
-                        results = []
                         for orig_idx, res in ordered_pairs:
-                            parent_variant = small_variants[orig_idx]
+                            nomination = nominations[orig_idx]
                             rebind_unpickled_genome(res, genome)
-                            res.variant = parent_variant
+                            if res.variant == nomination.variant:
+                                res.variant = nomination.variant
                             for protein in res.sorted_protein_sequences:
                                 protein.known_variants = known_variants
                             loader = getattr(res, "_predicted_effect_loader", None)
                             if loader is not None:
-                                loader.variant = parent_variant
+                                loader.variant = res.variant
                                 loader.germline = germline_context
-                            results.append(res)
+                                if loader.literal_fallback is not None:
+                                    loader.literal_fallback = nomination.local_variant
+                            results_by_idx[orig_idx] = res
+
                         if defer_in_workers:
-                            completed_results = []
-                            for res in results:
+                            from .sv_integration import top_sv_effect
+
+                            for orig_idx, res in list(results_by_idx.items()):
+                                nomination = nominations[orig_idx]
                                 retained = None
                                 if worker_precomputed_dna_effects is not None:
-                                    effect = top_varcode_effect(
-                                        variant=res.variant,
-                                        transcript_id_whitelist=transcript_id_whitelist,
-                                        germline=germline_context,
-                                        extra_orfs=dna_opts.extra_orfs,
-                                        annotator=dna_opts.annotator,
-                                        raise_on_error=dna_opts.raise_on_error,
-                                        precomputed_effects=worker_precomputed_dna_effects,
-                                    )
+                                    if nomination.from_literal:
+                                        effect = top_varcode_effect(
+                                            variant=res.variant,
+                                            transcript_id_whitelist=transcript_id_whitelist,
+                                            germline=germline_context,
+                                            extra_orfs=dna_opts.extra_orfs,
+                                            annotator=dna_opts.annotator,
+                                            raise_on_error=dna_opts.raise_on_error,
+                                            precomputed_effects=worker_precomputed_dna_effects,
+                                        )
+                                    else:
+                                        effect = top_sv_effect(
+                                            res.variant,
+                                            transcript_id_whitelist=transcript_id_whitelist,
+                                            literal_fallback=nomination.local_variant,
+                                            germline=germline_context,
+                                            precomputed_effects=worker_precomputed_dna_effects,
+                                            dna_annotation_options=dna_opts,
+                                        )
                                     loader = None
                                     if retain_varcode_effects and precomputed_dna_effects is not None:
-                                        retained = precomputed_dna_effects.effects_for_variant(res.variant)
+                                        retained = precomputed_dna_effects.effects_for_variant(
+                                            res.variant
+                                        )
                                 else:
-                                    loader = _LazyPredictedEffect(
+                                    loader = LazyPredictedEffect(
                                         res.variant,
                                         transcript_id_whitelist,
                                         germline_context,
+                                        literal_fallback=(
+                                            None if nomination.from_literal else nomination.local_variant
+                                        ),
                                         extra_orfs=dna_opts.extra_orfs,
                                         annotator=dna_opts.annotator,
                                         raise_on_error=dna_opts.raise_on_error,
@@ -1593,240 +1296,75 @@ def execute_isovar_run(
                                     _predicted_effect_loader=loader,
                                     varcode_effects=retained,
                                 )
-                                completed_results.append(
-                                    apply_filters(
-                                        updated,
-                                        filter_thresholds=filter_thresholds,
-                                        filter_flags=filter_flags,
-                                    )
-                                )
-                            results = completed_results
-
-                        # Reuse the same warm worker pool for germline collection
-                        # and phasing effect refinement before shutting down (#922).
-                        if results:
-                            if germline_variants:
-                                use_inpool_germline = (
-                                    hasattr(read_collector, "supports_windowed_evidence_fetch")
-                                    and read_collector.supports_windowed_evidence_fetch()
-                                )
-                                if use_inpool_germline:
-                                    covered_by_result, fragments_by_result, needed_qnames = (
-                                        discover_covered_germline_variants(
-                                            results, germline_variants, alignment_file, read_collector
-                                        )
-                                    )
-                                    if needed_qnames:
-                                        unique_germline = sorted(
-                                            needed_qnames,
-                                            key=lambda v: (v.contig, v.start, v.ref, v.alt),
-                                        )
-                                        g_batches = partition_variant_batches(
-                                            unique_germline,
-                                            pool_workers,
-                                            contig_weights=contig_weights,
-                                        )
-                                        g_tasks = [
-                                            [(g_idx, v, needed_qnames[v]) for g_idx, v in g_batch]
-                                            for g_batch in g_batches
-                                        ]
-                                        collected_germline = {}
-                                        for g_res in run_adaptive_pool_tasks(
-                                            pool,
-                                            _worker_collect_germline_batch,
-                                            g_tasks,
-                                            max_workers=pool_workers,
-                                            budget_fn=adaptive_worker_budget,
-                                        ):
-                                            for g_idx, ev in g_res:
-                                                collected_germline[unique_germline[g_idx]] = ev
-                                        results = [
-                                            result.clone_with_updates(
-                                                germline_read_evidence={
-                                                    v: filter_read_evidence_by_fragments(
-                                                        collected_germline[v], frags
-                                                    )
-                                                    for v in covered
-                                                }
-                                            )
-                                            for result, covered, frags in zip(
-                                                results, covered_by_result, fragments_by_result
-                                            )
-                                        ]
-                                    else:
-                                        results = [
-                                            result.clone_with_updates(germline_read_evidence={})
-                                            for result in results
-                                        ]
-                                else:
-                                    results = [
-                                        result.clone_with_updates(germline_read_evidence=evidence)
-                                        for result, evidence in zip(results, germline_read_evidence(
-                                            results, germline_variants, alignment_file, read_collector))]
-
-                            results = annotate_phased_variants(
-                                results,
-                                min_shared_fragments_for_phasing,
-                                phasing_error_rate=phasing_error_rate,
-                                max_p_value_for_phasing=max_p_value_for_phasing,
-                                phasing_error_rates=phasing_error_rates)
-
-                            cluster_tasks, singleton_tasks = plan_phasing_refinement_tasks(
-                                results, germline=germline_context
-                            )
-                            total_refine_tasks = len(cluster_tasks) + len(singleton_tasks)
-                            result_idx_by_variant = {
-                                result.variant: idx for idx, result in enumerate(results)
-                            }
-                            refined_by_idx = {}
-                            if (
-                                total_refine_tasks > 1
-                                and dna_opts.extra_orfs is None
-                                and dna_opts.annotator is None
-                            ):
-                                slim_cache = {}
-
-                                def _slim(res):
-                                    stub = slim_cache.get(res.variant)
-                                    if stub is None:
-                                        stub = PhasingTaskResult.from_result(res)
-                                        slim_cache[res.variant] = stub
-                                    return stub
-
-                                refine_tasks = [
-                                    (
-                                        "cluster",
-                                        [
-                                            (result_idx_by_variant[r.variant], _slim(r))
-                                            for r in task
-                                        ],
-                                        tuple(_slim(r) for r in context),
-                                    )
-                                    for task, context in cluster_tasks
-                                ]
-                                if singleton_tasks:
-                                    n_chunks = min(pool_workers, len(singleton_tasks))
-                                    chunks = [singleton_tasks[i::n_chunks] for i in range(n_chunks)]
-                                    for chunk in chunks:
-                                        chunk_indexed = [
-                                            (result_idx_by_variant[res.variant], _slim(res))
-                                            for res, _ in chunk
-                                        ]
-                                        chunk_variants = {stub.variant for _, stub in chunk_indexed}
-                                        chunk_context_by_var = {}
-                                        for _, ctx_items in chunk:
-                                            for ctx_res in ctx_items:
-                                                if ctx_res.variant not in chunk_variants:
-                                                    chunk_context_by_var.setdefault(
-                                                        ctx_res.variant, _slim(ctx_res)
-                                                    )
-                                        refine_tasks.append(
-                                            (
-                                                "singleton_batch",
-                                                chunk_indexed,
-                                                tuple(chunk_context_by_var.values()),
-                                            )
-                                        )
-                                for task_res in run_adaptive_pool_tasks(
-                                    pool,
-                                    _worker_refine_phasing_task,
-                                    refine_tasks,
-                                    max_workers=pool_workers,
-                                    budget_fn=adaptive_worker_budget,
-                                ):
-                                    for result_idx, effect in task_res:
-                                        rebind_unpickled_genome(effect, genome)
-                                        refined_by_idx[result_idx] = effect
-                            elif total_refine_tasks > 0:
-                                serial_refined = refine_predicted_effects_with_phasing(
-                                    results,
-                                    transcript_id_whitelist=transcript_id_whitelist,
-                                    germline=germline_context,
-                                    extra_orfs=dna_opts.extra_orfs,
-                                    annotator=dna_opts.annotator,
-                                    raise_on_error=dna_opts.raise_on_error)
-                                for variant, effect in serial_refined.items():
-                                    if variant in result_idx_by_variant:
-                                        refined_by_idx[result_idx_by_variant[variant]] = effect
-                            if refined_by_idx:
-                                results = [
-                                    apply_filters(
-                                        result.clone_with_updates(
-                                            predicted_effect=refined_by_idx[idx],
-                                            dna_predicted_effect=result.original_dna_predicted_effect,
-                                        ),
-                                        filter_thresholds=filter_thresholds,
-                                        filter_flags=filter_flags)
-                                    if idx in refined_by_idx else result
-                                    for idx, result in enumerate(results)
-                                ]
-                                refined_effects = {
-                                    results[idx].variant: effect
-                                    for idx, effect in refined_by_idx.items()
-                                }
-                            post_pool_done = True
-
-                        # Reuse the same warm worker pool (and open BAM/CRAM handles)
-                        # for SV nominations instead of spawning a second pool (#1069).
-                        if sv_effective_genome == genome:
-                            pooled_input = isinstance(alignment_file, PooledAlignmentFiles)
-                            local_by_var_pool = {r.variant: r for r in results}
-                            pool_junction_noms = tuple(
-                                n
-                                for n in nominations
-                                if n.supports_junction_reconstruction
-                                and (
-                                    n.variant not in local_by_var_pool
-                                    or (
-                                        not local_by_var_pool[n.variant].sorted_protein_sequences
-                                        and (not pooled_input or n.variant.is_deletion)
-                                    )
-                                )
-                            )
-                            if pool_junction_noms:
-                                from .sv_integration import run_nomination_junctions
-
-                                pool_local_for_junctions = {
-                                    n.variant: local_by_var_pool[n.variant]
-                                    for n in pool_junction_noms
-                                    if n.variant in local_by_var_pool
-                                }
-                                pool_sv_results = run_nomination_junctions(
-                                    pool_junction_noms,
-                                    alignment_file,
-                                    genome=sv_effective_genome,
-                                    transcript_id_whitelist=transcript_id_whitelist,
-                                    read_collector=read_collector,
-                                    protein_sequence_creator=protein_sequence_creator,
+                                results_by_idx[orig_idx] = _apply_filters_preserving_sv_budget(
+                                    updated,
                                     filter_thresholds=filter_thresholds,
                                     filter_flags=filter_flags,
-                                    sample_id=effective_sample_id,
-                                    source=rna_source_name,
-                                    sv_options=sv_options,
-                                    local_evidence={
-                                        v: r.read_evidence for v, r in pool_local_for_junctions.items()
-                                    },
-                                    germline=germline_context,
-                                    precomputed_effects=precomputed_dna_effects,
-                                    dna_annotation_options=dna_opts,
-                                    retain_varcode_effects=retain_varcode_effects,
-                                    num_workers=pool_workers,
-                                    alignment_spec=worker_alignment_spec,
-                                    reference_filename=effective_reference_filename,
-                                    executor=pool,
-                                    executor_task_fn=_worker_reconstruct_sv_nomination,
                                 )
-                                pool_sv_payload = (pool_sv_results, pool_local_for_junctions)
 
-        if results is None:
-            if small_variants:
+                        # Stage B: Junction fallback reusing the exact same warm worker pool (#1069).
+                        junction_entries = select_junction_nominations(
+                            nominations, results_by_idx
+                        )
+                        if junction_entries:
+                            from .sv_integration import run_nomination_junctions
+
+                            junction_noms = tuple(n for _, n in junction_entries)
+                            local_ev_map = {
+                                n.variant: results_by_idx[orig_idx].read_evidence
+                                for orig_idx, n in junction_entries
+                                if orig_idx in results_by_idx
+                            }
+                            sv_results = run_nomination_junctions(
+                                junction_noms,
+                                alignment_file,
+                                genome=sv_effective_genome,
+                                transcript_id_whitelist=transcript_id_whitelist,
+                                read_collector=read_collector,
+                                protein_sequence_creator=protein_sequence_creator,
+                                filter_thresholds=filter_thresholds,
+                                filter_flags=filter_flags,
+                                sample_id=effective_sample_id,
+                                source=rna_source_name,
+                                sv_options=sv_options,
+                                local_evidence=local_ev_map,
+                                germline=germline_context,
+                                precomputed_effects=precomputed_dna_effects,
+                                dna_annotation_options=dna_opts,
+                                retain_varcode_effects=retain_varcode_effects,
+                                num_workers=pool_workers,
+                                alignment_spec=worker_alignment_spec,
+                                reference_filename=effective_reference_filename,
+                                executor=pool if sv_effective_genome == genome else None,
+                                skip_local=True,
+                            )
+                            _merge_junction_results(junction_entries, sv_results)
+
+                        ordered_indices = [
+                            i for i, n in enumerate(nominations) if n.from_literal
+                        ] + [
+                            i for i, n in enumerate(nominations) if not n.from_literal
+                        ]
+                        results = [results_by_idx[i] for i in ordered_indices]
+                        results = _run_post_reconstruction(
+                            results,
+                            pool=pool,
+                            pool_workers=pool_workers,
+                            contig_weights=contig_weights,
+                        )
+                        ran_in_pool = True
+
+        if not ran_in_pool:
+            if local_entries:
                 if not nc_catalog_resolved:
                     resolved_nc_catalog, resolved_nc_index = resolve_nc_orf_catalog(
-                        nc_orf_catalog, genome=genome)
+                        nc_orf_catalog, genome=genome
+                    )
                     nc_catalog_resolved = True
-                ordered_pairs = _run_phase1_for_variants(
-                    list(enumerate(small_variants)),
+                ordered_pairs = reconstruct_local_nominations(
+                    local_entries,
                     alignment_file,
+                    genome=genome,
                     transcript_id_whitelist=transcript_id_whitelist,
                     read_collector=read_collector,
                     protein_sequence_creator=protein_sequence_creator,
@@ -1844,8 +1382,11 @@ def execute_isovar_run(
                     dna_annotation_options=dna_opts,
                     precomputed_effects=precomputed_dna_effects,
                     retain_varcode_effects=retain_varcode_effects,
+                    sv_options=sv_opts_dict,
+                    precomputed_literal_tails=precomputed_literal_tails,
                 )
-                results = [res for _, res in ordered_pairs]
+                for orig_idx, res in ordered_pairs:
+                    results_by_idx[orig_idx] = res
             else:
                 if (
                     not nc_catalog_resolved
@@ -1856,70 +1397,19 @@ def execute_isovar_run(
                         nc_orf_catalog, genome=genome
                     )
                     nc_catalog_resolved = True
-                results = []
-        if results and not post_pool_done:
-            if germline_variants:
-                results = [
-                    result.clone_with_updates(germline_read_evidence=evidence)
-                    for result, evidence in zip(results, germline_read_evidence(
-                        results, germline_variants, alignment_file, read_collector))]
-            results = annotate_phased_variants(
-                results,
-                min_shared_fragments_for_phasing,
-                phasing_error_rate=phasing_error_rate,
-                max_p_value_for_phasing=max_p_value_for_phasing,
-                phasing_error_rates=phasing_error_rates)
-            refined_effects = refine_predicted_effects_with_phasing(
-                results,
-                transcript_id_whitelist=transcript_id_whitelist,
-                germline=germline_context,
-                extra_orfs=dna_opts.extra_orfs,
-                annotator=dna_opts.annotator,
-                raise_on_error=dna_opts.raise_on_error)
-            if refined_effects:
-                results = [
-                    apply_filters(
-                        result.clone_with_updates(
-                            predicted_effect=refined_effects[result.variant],
-                            dna_predicted_effect=result.original_dna_predicted_effect,
-                        ),
-                        filter_thresholds=filter_thresholds,
-                        filter_flags=filter_flags)
-                    if result.variant in refined_effects else result
-                    for result in results
-                ]
-        nomination_info = {n.variant: n.vcf_info for n in nominations if n.vcf_info}
-        if pool_sv_payload is not None:
-            sv_results, local_for_junctions = pool_sv_payload
-            has_sv_results = True
-        else:
-            pooled = isinstance(alignment_file, PooledAlignmentFiles)
-            local_by_variant = {r.variant: r for r in results}
-            junction_nominations = tuple(
-                n
-                for n in nominations
-                if n.supports_junction_reconstruction
-                and (
-                    n.variant not in local_by_variant
-                    or (
-                        not local_by_variant[n.variant].sorted_protein_sequences
-                        and (not pooled or n.variant.is_deletion)
-                    )
-                )
-            )
-            sv_results = []
-            local_for_junctions = {}
-            has_sv_results = bool(junction_nominations)
-            if junction_nominations:
+
+            junction_entries = select_junction_nominations(nominations, results_by_idx)
+            if junction_entries:
                 from .sv_integration import run_nomination_junctions
 
-                local_for_junctions = {
-                    n.variant: local_by_variant[n.variant]
-                    for n in junction_nominations
-                    if n.variant in local_by_variant
+                junction_noms = tuple(n for _, n in junction_entries)
+                local_ev_map = {
+                    n.variant: results_by_idx[orig_idx].read_evidence
+                    for orig_idx, n in junction_entries
+                    if orig_idx in results_by_idx
                 }
                 sv_results = run_nomination_junctions(
-                    junction_nominations,
+                    junction_noms,
                     alignment_file,
                     genome=sv_effective_genome,
                     transcript_id_whitelist=transcript_id_whitelist,
@@ -1930,7 +1420,7 @@ def execute_isovar_run(
                     sample_id=effective_sample_id,
                     source=rna_source_name,
                     sv_options=sv_options,
-                    local_evidence={v: r.read_evidence for v, r in local_for_junctions.items()},
+                    local_evidence=local_ev_map,
                     germline=germline_context,
                     precomputed_effects=precomputed_dna_effects,
                     dna_annotation_options=dna_opts,
@@ -1938,201 +1428,19 @@ def execute_isovar_run(
                     num_workers=num_workers,
                     alignment_spec=worker_alignment_spec,
                     reference_filename=effective_reference_filename,
+                    skip_local=True,
                 )
-        if has_sv_results:
-            run_phasing_settings = dict(
-                min_shared_fragments_for_phasing=min_shared_fragments_for_phasing,
-                phasing_error_rate=phasing_error_rate,
-                max_p_value_for_phasing=max_p_value_for_phasing,
-                phasing_error_rates=phasing_error_rates,
-            )
-            updated_sv_results = []
-            for r in sv_results:
-                sv_raw = r.sv_rna_result
-                if library_counts is not None and isinstance(sv_raw, dict):
-                    sv_raw = dict(sv_raw)
-                    sv_raw["library_counts"] = library_counts.to_dict()
-                updated_sv_results.append(
-                    r.clone_with_updates(
-                        sample_id=resolved_sample_id if resolved_sample_id is not None else r.sample_id,
-                        library_ids=resolved_library_ids if resolved_library_ids is not None else r.library_ids,
-                        library_counts=library_counts,
-                        sv_rna_result=sv_raw,
-                        phasing_settings=(
-                            r.phasing_settings
-                            if r.phasing_settings is not None
-                            else run_phasing_settings
-                        ),
-                    )
-                )
-            sv_results = updated_sv_results
-            # Each nomination contributes one result. A successful junction
-            # replaces its local attempt in place, never summing evidence.
-            positions = {r.variant: i for i, r in enumerate(results) if r.variant in local_for_junctions}
-            nomination_by_variant = {n.variant: n for n in nominations}
-            nomination_by_key = {
-                key: n for n in nominations if (key := n.allele_key) is not None
-            }
-            sv_resolver = (
-                ContigResolver(
-                    sv_effective_genome.contigs(),
-                    reference_name=sv_effective_genome.reference_name,
-                )
-                if sv_effective_genome is not None
-                else None
-            )
-            literal_sv_entries = []
-            for result in sv_results:
-                previous = local_for_junctions.get(result.variant)
-                if previous is None:
-                    result_idx = len(results)
-                    results.append(result)
-                    evidence_updated = True
-                else:
-                    result_idx = positions[result.variant]
-                    if result.read_evidence is previous.read_evidence and not result.sorted_protein_sequences:
-                        # No new evidence. Preserve the phased local assessment,
-                        # including any noncanonical ORFs, and the junction audit.
-                        result = previous.clone_with_updates(sv_rna_result=result.sv_rna_result)
-                        evidence_updated = False
-                    elif not (result.sv_rna_result or {}).get("budget_exceeded"):
-                        result = result.clone_with_updates(
-                            nc_orf_result=previous.nc_orf_result,
-                            germline_read_evidence=previous.germline_read_evidence,
-                        )
-                        evidence_updated = result.read_evidence is not previous.read_evidence
-                    else:
-                        evidence_updated = False
-                    results[result_idx] = result
+                _merge_junction_results(junction_entries, sv_results)
 
-                if evidence_updated and _has_literal_read_evidence(result.read_evidence):
-                    nom = nomination_by_variant.get(result.variant)
-                    if nom is None and (r_key := result.allele_key) is not None:
-                        nom = nomination_by_key.get(r_key)
-                    literal_var = _literal_variant_for_sv_result(
-                        result, nom, sv_effective_genome, sv_resolver
-                    )
-                    if literal_var is not None:
-                        literal_sv_entries.append((result_idx, literal_var))
+            ordered_indices = [
+                i for i, n in enumerate(nominations) if n.from_literal
+            ] + [
+                i for i, n in enumerate(nominations) if not n.from_literal
+            ]
+            results = [results_by_idx[i] for i in ordered_indices]
+            results = _run_post_reconstruction(results)
 
-            # Bring literal-assembled SV results (e.g. sequence-resolved <INS>
-            # or bounded <DEL>) through the exact same known_variants, ncORF,
-            # germline-evidence, phasing, and effect-refinement pipeline (#1092).
-            if literal_sv_entries:
-                germline_keys = {
-                    key for g in germline_variants
-                    if (key := variant_allele_key(g)) is not None
-                }
-                known_somatic_keys = {
-                    key for v in known_variants.somatic
-                    if (key := variant_allele_key(v)) is not None
-                }
-                extra_somatic = []
-                for _idx, literal_var in literal_sv_entries:
-                    l_key = variant_allele_key(literal_var)
-                    if l_key is not None and (l_key in germline_keys or l_key in known_somatic_keys):
-                        continue
-                    if literal_var in known_variants.somatic or literal_var in germline_variants:
-                        continue
-                    extra_somatic.append(literal_var)
-                    if l_key is not None:
-                        known_somatic_keys.add(l_key)
-                effective_known_variants = (
-                    KnownVariants(
-                        somatic=(*known_variants.somatic, *extra_somatic),
-                        germline=known_variants.germline,
-                    )
-                    if extra_somatic
-                    else known_variants
-                )
-                phaseable_indices = [
-                    i for i, r in enumerate(results)
-                    if not getattr(r.variant, "is_structural", False)
-                    or _has_literal_read_evidence(r.read_evidence)
-                ]
-                rebind_indices = (
-                    phaseable_indices
-                    if effective_known_variants != known_variants
-                    else [idx for idx, _ in literal_sv_entries]
-                )
-                for idx in rebind_indices:
-                    res = results[idx]
-                    if res.sorted_protein_sequences:
-                        results[idx] = res.clone_with_updates(
-                            sorted_protein_sequences=[
-                                p.with_known_variants(effective_known_variants)
-                                for p in res.sorted_protein_sequences
-                            ]
-                        )
-
-                if not is_nc_orf_catalog_disabled(nc_orf_catalog):
-                    if not nc_catalog_resolved:
-                        resolved_nc_catalog, resolved_nc_index = resolve_nc_orf_catalog(
-                            nc_orf_catalog,
-                            genome=sv_effective_genome if sv_effective_genome is not None else genome,
-                        )
-                        nc_catalog_resolved = True
-                    for idx, literal_var in literal_sv_entries:
-                        res = results[idx]
-                        nc_orf = _assess_nc_orf_for_run(
-                            literal_var,
-                            res.read_evidence,
-                            resolved_nc_catalog,
-                            resolved_nc_index,
-                            protein_sequence_creator,
-                            sample_id=effective_sample_id,
-                            source=rna_source_name,
-                            known_variants=effective_known_variants,
-                            library_counts=library_counts,
-                        )
-                        results[idx] = res.clone_with_updates(nc_orf_result=nc_orf)
-
-                if germline_variants:
-                    literal_sv_results = [results[idx] for idx, _ in literal_sv_entries]
-                    collected_sv_germline = germline_read_evidence(
-                        literal_sv_results,
-                        germline_variants,
-                        alignment_file,
-                        read_collector,
-                    )
-                    for (idx, _), evidence in zip(literal_sv_entries, collected_sv_germline):
-                        results[idx] = results[idx].clone_with_updates(
-                            germline_read_evidence=evidence
-                        )
-
-                phased_subset = annotate_phased_variants(
-                    [results[i] for i in phaseable_indices],
-                    min_shared_fragments_for_phasing,
-                    phasing_error_rate=phasing_error_rate,
-                    max_p_value_for_phasing=max_p_value_for_phasing,
-                    phasing_error_rates=phasing_error_rates,
-                )
-                for idx, phased_res in zip(phaseable_indices, phased_subset):
-                    results[idx] = phased_res
-
-                sv_refined = refine_predicted_effects_with_phasing(
-                    [results[i] for i in phaseable_indices],
-                    transcript_id_whitelist=transcript_id_whitelist,
-                    germline=germline_context,
-                    extra_orfs=dna_opts.extra_orfs,
-                    annotator=dna_opts.annotator,
-                    raise_on_error=dna_opts.raise_on_error,
-                )
-                if sv_refined:
-                    for idx in phaseable_indices:
-                        res = results[idx]
-                        if res.variant not in sv_refined:
-                            continue
-                        new_effect = sv_refined[res.variant]
-                        results[idx] = _apply_filters_preserving_sv_budget(
-                            res.clone_with_updates(
-                                predicted_effect=new_effect,
-                                dna_predicted_effect=res.original_dna_predicted_effect,
-                            ),
-                            filter_thresholds=filter_thresholds,
-                            filter_flags=filter_flags,
-                        )
-                        refined_effects[res.variant] = new_effect
+        nomination_info = {n.variant: n.vcf_info for n in nominations if n.vcf_info}
         if output_phase_refined_effects is not None or (
             capture_dna_annotation and refined_effects
         ):

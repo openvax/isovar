@@ -558,8 +558,8 @@ def test_persistent_pool_with_varcode_genome_fasta_preserves_variant_identity_an
 
 
 def test_worker_phase1_batch_strips_cohort_refs_and_parent_reattaches_1062(monkeypatch):
-    """#1062: _worker_run_phase1_batch strips KnownVariants/GermlineContext before IPC pickling and parent shares one instance."""
-    from isovar import main as main_mod
+    """#1062: worker_run_local_batch strips KnownVariants/GermlineContext before IPC pickling and parent shares one instance."""
+    from isovar import nomination_runner
     from isovar.known_variants import KnownVariants
 
     kv = KnownVariants(somatic=(), germline=())
@@ -567,18 +567,22 @@ def test_worker_phase1_batch_strips_cohort_refs_and_parent_reattaches_1062(monke
     prot = SimpleNamespace(known_variants=kv)
     fake_res = SimpleNamespace(sorted_protein_sequences=[prot], _predicted_effect_loader=loader)
 
-    monkeypatch.setitem(main_mod._WORKER_STATE, "genome", None)
+    monkeypatch.setitem(nomination_runner._NOMINATION_WORKER_STATE, "genome", None)
     for k in (
-        "alignment", "transcript_id_whitelist", "read_collector", "protein_sequence_creator",
+        "alignment", "resolver", "transcript_id_whitelist", "read_collector", "protein_sequence_creator",
         "filter_thresholds", "filter_flags", "known_variants", "germline_context",
         "resolved_nc_catalog", "resolved_nc_index", "resolved_sample_id", "resolved_library_ids",
         "rna_source_name", "library_counts", "retain_rna_assessment", "raise_on_error",
-        "precomputed_coding_transcript_ids", "defer_dna_effects",
+        "precomputed_coding_transcript_ids", "defer_dna_effects", "sv_options",
     ):
-        monkeypatch.setitem(main_mod._WORKER_STATE, k, None)
-    monkeypatch.setattr(main_mod, "_run_phase1_for_variants", lambda *a, **kw: [(0, fake_res)])
+        monkeypatch.setitem(nomination_runner._NOMINATION_WORKER_STATE, k, None)
+    monkeypatch.setattr(
+        nomination_runner, "reconstruct_local_nominations", lambda *a, **kw: [(0, fake_res)]
+    )
 
-    out = main_mod._worker_run_phase1_batch([(0, SimpleNamespace(contig="1", start=1, ref="A", alt="G"))])
+    out = nomination_runner.worker_run_local_batch(
+        [(0, SimpleNamespace(contig="1", start=1, ref="A", alt="G"))]
+    )
     assert out[0][1].sorted_protein_sequences[0].known_variants is None
     assert out[0][1]._predicted_effect_loader.germline is None
 
