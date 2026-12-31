@@ -21,7 +21,7 @@ import sys
 import pytest
 
 from isovar.cli import commands
-from isovar.cli.completion import completing_subcommand, is_completing
+from isovar.cli.completion import completing_option_first, completing_subcommand, is_completing
 from isovar.cli.help import HelpArgumentParser, color_enabled, style_help, style_table_header
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -132,8 +132,16 @@ def test_subcommand_parser_loading_avoids_heavy_runtime_modules(subcommand):
     [
         ("isovar ", set(commands.COMMANDS)),
         ("isovar sv-", {"sv-source", "sv-rna", "sv-audit"}),
-        ("isovar --", {"--help", "--version"}),
+        ("isovar --", {"--help", "--version", "--vcf", "--bam", "--output"}),
+        ("isovar --v", {"--version", "--vcf", "--variant"}),
+        ("isovar --vc", {"--vcf"}),
+        ("isovar --vcf a --", {"--help", "--version", "--bam", "--output", "--soft-clips"}),
+        ("isovar --vcf=a --", {"--help", "--version", "--bam", "--output"}),
+        ("isovar --output run --", {"--vcf", "--bam", "--min-alt-rna-reads"}),
+        ("isovar --output isoforms --", {"--vcf", "--bam", "--min-alt-rna-reads"}),
+        ("isovar --soft-clips ", {"auto", "none", "raw"}),
         ("isovar run --", {"--vcf", "--bam", "--output", "--min-alt-rna-reads", "--log-level", "--quiet"}),
+        ("isovar run --v", {"--vcf", "--variant"}),
         ("isovar fusion-rna --", {"--input", "--output", "--peptide-lengths", "--min-fragments", "--output-dir", "--dpi"}),
         ("isovar sv-rna --", {"--input", "--output", "--bam", "--min-anchor-bases", "--dense-support", "--scratch-dir"}),
         ("isovar sv-audit --", {"--manifest", "--output-dir", "--resume", "--event-id", "--library-cache"}),
@@ -189,6 +197,84 @@ def test_completion_helpers():
         )
         is None
     )
+    assert not completing_option_first({})
+    assert not completing_option_first(
+        {"_ARGCOMPLETE": "1", "COMP_LINE": "isovar ", "COMP_POINT": "7"}
+    )
+    assert not completing_option_first(
+        {"_ARGCOMPLETE": "1", "COMP_LINE": "isovar sv-", "COMP_POINT": "10"}
+    )
+    assert not completing_option_first(
+        {"_ARGCOMPLETE": "1", "COMP_LINE": "isovar run --v", "COMP_POINT": "14"}
+    )
+    assert not completing_option_first(
+        {"_ARGCOMPLETE": "1", "COMP_LINE": "isovar --help ", "COMP_POINT": "14"}
+    )
+    assert completing_option_first(
+        {"_ARGCOMPLETE": "1", "COMP_LINE": "isovar --v", "COMP_POINT": "10"}
+    )
+    assert completing_option_first(
+        {"_ARGCOMPLETE": "1", "COMP_LINE": "isovar --vc", "COMP_POINT": "11"}
+    )
+    assert completing_option_first(
+        {"_ARGCOMPLETE": "1", "COMP_LINE": "isovar --vcf a --", "COMP_POINT": "17"}
+    )
+    assert completing_option_first(
+        {"_ARGCOMPLETE": "1", "COMP_LINE": "isovar --output isoforms --", "COMP_POINT": "27"}
+    )
+    assert (
+        completing_subcommand(
+            commands.COMMANDS,
+            {"_ARGCOMPLETE": "1", "COMP_LINE": "isovar --output isoforms --", "COMP_POINT": "27"},
+        )
+        is None
+    )
+
+
+def test_option_first_completion_keeps_option_values_equal_to_subcommands_as_values(tmp_path):
+    """An option value equal to a command name stays a value and does not switch to that subcommand (#1143)."""
+    out_file = tmp_path / "argcomplete_out.txt"
+    comp_line = "isovar --output isoforms "
+    env = _subprocess_env(
+        _ARGCOMPLETE="1",
+        _ARGCOMPLETE_IFS="\n",
+        _ARGCOMPLETE_STDOUT_FILENAME=str(out_file),
+        COMP_LINE=comp_line,
+        COMP_POINT=str(len(comp_line)),
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", "from isovar.cli.commands import run; run()"],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    completions = {
+        line.strip()
+        for line in out_file.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    }
+    assert "reconstruct" not in completions
+    assert "quantify" not in completions
+
+    # Bare command-prefix completion still avoids loading varcode / heavy modules.
+    code = (
+        "import sys\n"
+        "from isovar.cli import commands\n"
+        "commands.build_completion_parser({'_ARGCOMPLETE': '1', 'COMP_LINE': 'isovar sv-', 'COMP_POINT': '10'})\n"
+        "assert 'varcode' not in sys.modules\n"
+    )
+    light_result = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=str(REPO_ROOT),
+        env=_subprocess_env(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert light_result.returncode == 0, light_result.stdout + light_result.stderr
 
 
 def test_all_subcommand_parsers_use_help_argument_parser():

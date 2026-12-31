@@ -11,7 +11,7 @@ import textwrap
 import argcomplete
 
 from ..logging import configure_cli_logging, get_logger
-from .completion import completing_subcommand, is_completing
+from .completion import completing_option_first, completing_subcommand, is_completing
 from .help import HelpArgumentParser
 from .output_args import write_dataframe
 from .validation import CommandInputError, check_outputs, input_error
@@ -170,11 +170,31 @@ def build_parser(subcommand_parsers=None):
     return parser
 
 
+def build_option_first_completion_parser():
+    """Build the option-first completion parser (``isovar --vcf ...``) with global ``--version``."""
+    from .. import __version__
+
+    main = import_module(".isovar_main", __package__)
+    parser = main.make_parser("isovar")
+    if "--version" not in parser._option_string_actions:
+        parser.add_argument(
+            "--version",
+            action="version",
+            version="%(prog)s " + __version__,
+            help="Show the isovar version number and exit",
+        )
+    return parser
+
+
 def build_completion_parser(environ=None):
     """Build the import-light parser that answers a shell completion request.
 
     When a known subcommand is already present on ``COMP_LINE``, only that
-    subcommand's module is imported and attached so its flags complete.
+    subcommand's module is imported and attached so its flags complete. When
+    the line uses the documented option-first syntax (such as ``isovar --v`` or
+    ``isovar --vcf a --``), the same ``isovar_main`` parser used for runtime
+    option-first dispatch is returned alongside global ``--help``/``--version``
+    (#1143). Bare command completion stays lightweight with no heavy imports.
 
     Parameters
     ----------
@@ -189,6 +209,8 @@ def build_completion_parser(environ=None):
     selected = completing_subcommand(COMMANDS, environ)
     if selected is not None:
         return build_parser({selected: load_subcommand_parser(selected)})
+    if completing_option_first(environ):
+        return build_option_first_completion_parser()
     return build_parser({})
 
 
