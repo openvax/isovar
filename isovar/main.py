@@ -133,20 +133,6 @@ def _has_literal_read_evidence(read_evidence) -> bool:
     )
 
 
-def _apply_filters_preserving_sv_budget(result, *, filter_thresholds, filter_flags):
-    """Re-evaluate standard filters while retaining ``sv_rna_within_budget`` on SV results."""
-    filtered = apply_filters(
-        result,
-        filter_thresholds=filter_thresholds,
-        filter_flags=filter_flags,
-    )
-    if result.sv_rna_result is None:
-        return filtered
-    filter_values = OrderedDict(filtered.filter_values.items())
-    filter_values["sv_rna_within_budget"] = not (result.sv_rna_result or {}).get("budget_exceeded")
-    return filtered.clone_with_updates(filter_values=filter_values)
-
-
 def matched_germline_context(normal, variants, genome, *, window_bp, overlap_policy):
     """Resolve the patient baseline for annotation without flattening VCF metadata.
 
@@ -825,6 +811,7 @@ def execute_isovar_run(
                     precomputed_literal_tails[orig_idx] = tail_reports[(local_slot, "literal")]
 
         results_by_idx = {}
+        locus_activities_by_idx = {}
         refined_effects = {}
         resolved_nc_catalog = None
         resolved_nc_index = None
@@ -865,11 +852,9 @@ def execute_isovar_run(
                     and not (result.sv_rna_result or {}).get("budget_exceeded")
                 ):
                     merged = previous.clone_with_updates(sv_rna_result=result.sv_rna_result)
-                    if not nomination.from_literal:
-                        fv = OrderedDict(merged.filter_values.items())
-                        fv["sv_rna_within_budget"] = True
-                        merged = merged.clone_with_updates(filter_values=fv)
-                    results_by_idx[orig_idx] = merged
+                    results_by_idx[orig_idx] = (
+                        merged if nomination.from_literal else apply_filters(merged)
+                    )
                 elif not (result.sv_rna_result or {}).get("budget_exceeded"):
                     results_by_idx[orig_idx] = result.clone_with_updates(
                         nc_orf_result=previous.nc_orf_result,
@@ -1053,7 +1038,7 @@ def execute_isovar_run(
 
             if refined_by_pos:
                 phaseable = [
-                    _apply_filters_preserving_sv_budget(
+                    apply_filters(
                         res.clone_with_updates(
                             predicted_effect=refined_by_pos[pos_idx],
                             dna_predicted_effect=res.original_dna_predicted_effect,
@@ -1204,7 +1189,9 @@ def execute_isovar_run(
                     )
                 else:
                     sv_candidate_count = sum(
-                        1 for n in nominations if n.supports_junction_reconstruction
+                        1
+                        for n in nominations
+                        if n.structural_record is not None and n.supports_junction_reconstruction
                     )
                     pool_workers = min(
                         workers,
@@ -1229,7 +1216,7 @@ def execute_isovar_run(
                             budget_fn=adaptive_worker_budget,
                         ):
                             ordered_pairs.extend(batch_pairs)
-                        for orig_idx, res in ordered_pairs:
+                        for orig_idx, res, activity in ordered_pairs:
                             nomination = nominations[orig_idx]
                             rebind_unpickled_genome(res, genome)
                             if res.variant == nomination.variant:
@@ -1243,6 +1230,7 @@ def execute_isovar_run(
                                 if loader.literal_fallback is not None:
                                     loader.literal_fallback = nomination.local_variant
                             results_by_idx[orig_idx] = res
+                            locus_activities_by_idx[orig_idx] = activity
 
                         if defer_in_workers:
                             from .sv_integration import top_sv_effect
@@ -1296,7 +1284,7 @@ def execute_isovar_run(
                                     _predicted_effect_loader=loader,
                                     varcode_effects=retained,
                                 )
-                                results_by_idx[orig_idx] = _apply_filters_preserving_sv_budget(
+                                results_by_idx[orig_idx] = apply_filters(
                                     updated,
                                     filter_thresholds=filter_thresholds,
                                     filter_flags=filter_flags,
@@ -1304,7 +1292,7 @@ def execute_isovar_run(
 
                         # Stage B: Junction fallback reusing the exact same warm worker pool (#1069).
                         junction_entries = select_junction_nominations(
-                            nominations, results_by_idx
+                            nominations, results_by_idx, locus_activities_by_idx
                         )
                         if junction_entries:
                             from .sv_integration import run_nomination_junctions
@@ -1385,8 +1373,9 @@ def execute_isovar_run(
                     sv_options=sv_opts_dict,
                     precomputed_literal_tails=precomputed_literal_tails,
                 )
-                for orig_idx, res in ordered_pairs:
+                for orig_idx, res, activity in ordered_pairs:
                     results_by_idx[orig_idx] = res
+                    locus_activities_by_idx[orig_idx] = activity
             else:
                 if (
                     not nc_catalog_resolved
@@ -1398,7 +1387,9 @@ def execute_isovar_run(
                     )
                     nc_catalog_resolved = True
 
-            junction_entries = select_junction_nominations(nominations, results_by_idx)
+            junction_entries = select_junction_nominations(
+                nominations, results_by_idx, locus_activities_by_idx
+            )
             if junction_entries:
                 from .sv_integration import run_nomination_junctions
 

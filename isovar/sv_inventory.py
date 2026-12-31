@@ -17,11 +17,12 @@ from pathlib import Path
 from typing import Any, Literal, Sequence
 
 from .file_identity import file_sha256
-from .variant_helpers import MIN_INDEL_JUNCTION_SIZE, LiteralVariantLocus
+from .variant_helpers import LiteralVariantLocus
 from .sv_callset_support import normalize_sv_event_class
 from .sv_sources import SVSourceRecord, SourceProfile, read_sv_source
 
 SCHEMA = "isovar.sv_inventory_reconciliation.v1"
+MIN_INVENTORY_LITERAL_INDEL_SIZE = 50
 
 EvidenceClass = Literal[
     "dna_benchmark",
@@ -371,7 +372,7 @@ def _literal_sv_adjacency(rec: SVSourceRecord) -> SVAdjacency | None:
     if len(ref) == len(alt):
         return None
     kind = "DEL" if len(ref) > len(alt) else "INS"
-    if info_svtype != kind and abs(len(ref) - len(alt)) < MIN_INDEL_JUNCTION_SIZE:
+    if info_svtype != kind and abs(len(ref) - len(alt)) < MIN_INVENTORY_LITERAL_INDEL_SIZE:
         return None
     locus = LiteralVariantLocus.from_fields(pos, ref, alt)
     if locus.start < 1:

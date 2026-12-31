@@ -105,17 +105,24 @@ def test_nominate_variants_uniform_routes_across_sizes(monkeypatch):
     assert n_snv.supports_local_assembly and not n_snv.supports_junction_reconstruction
     assert not n_snv.has_dual_routes and n_snv.local_variant is snv and n_snv.from_literal
 
-    assert n_short.supports_local_assembly and not n_short.supports_junction_reconstruction
-    assert n_short.local_variant is short_del
+    # Bounded literal indels of any length carry dual-route capability without a 50 bp cliff;
+    # structural_record/geometry materialize lazily on demand via ensure_junction_geometry().
+    assert n_short.has_dual_routes and n_short.local_variant is short_del
+    assert n_short.structural_record is None and n_short.geometry is None
+    short_mat = n_short.ensure_junction_geometry()
+    assert short_mat is not None and short_mat.structural_record is not None
+    assert short_mat.structural_record.literal_variant is short_del
 
     assert n_bdel.has_dual_routes and n_bdel.local_variant is bounded_del
-    assert n_bdel.structural_record is not None
-    assert n_bdel.structural_record.literal_variant is bounded_del
+    bdel_mat = n_bdel.ensure_junction_geometry()
+    assert bdel_mat is not None and bdel_mat.structural_record is not None
+    assert bdel_mat.structural_record.literal_variant is bounded_del
     assert n_bdel.resolve_local_variant(genome, resolver) is bounded_del
 
     assert n_bins.has_dual_routes and n_bins.local_variant is bounded_ins
-    assert n_bins.geometry is not None
-    assert n_bins.geometry.literal_insertion_sequence == "G" * 60
+    bins_mat = n_bins.ensure_junction_geometry()
+    assert bins_mat is not None and bins_mat.geometry is not None
+    assert bins_mat.geometry.literal_insertion_sequence == "G" * 60
 
     assert not n_ldel.supports_local_assembly and n_ldel.supports_junction_reconstruction
     assert n_ldel.local_variant is None and n_ldel.from_literal
@@ -290,10 +297,11 @@ def test_compound_literal_indels_match_varcode_allele_junctions_and_routes():
     long_compound_indel = Variant(
         "1", 600, bases[599:2000], bases[599] + ("ACGTAC" * 4), genome=genome
     )
-    # Short compound indel (<50 bp): stays strictly on local assembly.
+    # Short compound indel (<50 bp): also eligible for evidence-gated junction fallback (no 50 bp cliff).
     short_compound_indel = Variant(
         "1", 120, bases[119:135], bases[119] + "GCTAGCTA", genome=genome
     )
+    snv = Variant("1", 100, bases[99], "T" if bases[99] != "T" else "A", genome=genome)
     # Position-1 compound indel without retained left anchor is not junction-eligible.
     no_left_anchor = Variant("1", 1, bases[:60], "G" * 15, genome=genome)
     # Ambiguous N-containing alt never interpolates "None" into the breakend string.
@@ -302,9 +310,9 @@ def test_compound_literal_indels_match_varcode_allele_junctions_and_routes():
         genome=genome, allow_extended_nucleotides=True,
     )
 
-    assert literal_indel_for_junction(short_compound_indel) is None
+    assert literal_indel_for_junction(snv) is None
     assert literal_indel_for_junction(no_left_anchor) is None
-    for variant in (bounded_del_indel, bounded_ins_indel, long_compound_indel):
+    for variant in (short_compound_indel, bounded_del_indel, bounded_ins_indel, long_compound_indel):
         assert literal_indel_for_junction(variant) is not None
         sv = indel_structural_variant(variant)
         assert sv.sv_type == "BND"
@@ -318,19 +326,21 @@ def test_compound_literal_indels_match_varcode_allele_junctions_and_routes():
         [short_compound_indel, bounded_del_indel, bounded_ins_indel, long_compound_indel]
     )
     n_short, n_bdel, n_bins, n_long = nominations
-    assert n_short.supports_local_assembly and not n_short.supports_junction_reconstruction
+    assert n_short.has_dual_routes and n_short.local_variant is short_compound_indel and n_short.from_literal
     assert n_bdel.has_dual_routes and n_bdel.local_variant is bounded_del_indel and n_bdel.from_literal
     assert n_bins.has_dual_routes and n_bins.local_variant is bounded_ins_indel and n_bins.from_literal
     assert not n_long.supports_local_assembly and n_long.supports_junction_reconstruction
     assert n_long.local_variant is None and n_long.from_literal
 
     # Prepared SV views carry forward and reverse-complemented inserted_sequence.
+    bdel_mat = n_bdel.ensure_junction_geometry()
+    assert bdel_mat is not None and bdel_mat.structural_record is not None
     prepared = prepare_sv_source_record(
-        n_bdel.structural_record,
+        bdel_mat.structural_record,
         genome,
         resolver,
         annotation="test",
-        geometry=n_bdel.geometry,
+        geometry=bdel_mat.geometry,
         include_hypotheses=False,
     )
     assert [v.inserted_sequence for v in prepared.views] == [
@@ -422,7 +432,9 @@ def test_group_equivalent_translations_and_limit_protein_sequences_unify_local_a
     assert grouped[0].num_supporting_fragments == 2
 
     ranked = group_and_rank_sv_proteins([sv_a1, sv_a2, sv_a_secondary, sv_b], max_protein_sequences=0)
-    assert [p.amino_acids for p in ranked] == ["MPEK", "MPEKL", "MPRQ"]
+    # Unified sort_protein_sequences places distinct reading-frame leaders ("MPEK", "MPRQ")
+    # ahead of secondary same-frame hypotheses ("MPEKL").
+    assert [p.amino_acids for p in ranked] == ["MPEK", "MPRQ", "MPEKL"]
 
     # limit=1 still preserves both distinct reading frames ("MPEK" frame 0 and "MPRQ" frame 1).
     limited_1 = limit_protein_sequences(ranked, 1)

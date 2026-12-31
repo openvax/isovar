@@ -308,11 +308,12 @@ class VariantNomination:
       or insertion-site geometry eligible for breakpoint-window RNA path
       reconstruction (:func:`isovar.reconstruct_sv_rna`).
 
-    Bounded literal indels (pure or compound) ``>= 50 bp`` carry both
-    strategies so local assembly runs first and breakpoint-window
-    reconstruction runs if local assembly yields no protein. Exact bounded
-    symbolic deletions and sequence-resolved insertions resolve their local
-    equivalent on demand via :meth:`resolve_local_variant`.
+    Bounded literal indels (pure or compound, of any length with retained
+    flanks) carry both strategies: local assembly runs first and
+    breakpoint-window reconstruction runs when edit geometry or observed RNA
+    breakpoint evidence warrants fallback. Exact bounded symbolic deletions
+    and sequence-resolved insertions resolve their local equivalent up front
+    and on demand via :meth:`resolve_local_variant`.
     """
 
     record_id: str
@@ -350,12 +351,28 @@ class VariantNomination:
 
     @property
     def supports_junction_reconstruction(self) -> bool:
-        """Whether this nomination carries actionable breakpoint-window RNA geometry."""
+        """Whether this nomination carries or can lazily materialize breakpoint-window RNA geometry."""
+        if self.structural_record is not None and self.geometry is not None:
+            return self.geometry.is_actionable
         return (
-            self.structural_record is not None
-            and self.geometry is not None
-            and self.geometry.is_actionable
+            self.from_literal
+            and self.local_variant is not None
+            and literal_indel_for_junction(self.local_variant) is not None
         )
+
+    def ensure_junction_geometry(self) -> VariantNomination | None:
+        """Return a nomination with concrete ``structural_record`` and ``geometry``, or ``None``."""
+        if self.structural_record is not None and self.geometry is not None:
+            return self if self.geometry.is_actionable else None
+        if not self.from_literal or self.local_variant is None:
+            return None
+        if literal_indel_for_junction(self.local_variant) is None:
+            return None
+        wrapped = wrap_structural_variant(self.local_variant, 1, record_id=self.record_id)
+        geometry = resolve_sv_adjacencies(wrapped.variant, vcf_info=self.vcf_info)
+        if not geometry.is_actionable:
+            return None
+        return replace(self, structural_record=wrapped, geometry=geometry)
 
     @property
     def has_dual_routes(self) -> bool:
@@ -523,7 +540,11 @@ def deduplicate_nominations(
         updates: dict[str, Any] = {}
         if kept.local_variant is None and nomination.local_variant is not None:
             updates["local_variant"] = nomination.local_variant
-        if not kept.supports_junction_reconstruction and nomination.supports_junction_reconstruction:
+        if (
+            kept.structural_record is None
+            and nomination.structural_record is not None
+            and not kept.from_literal
+        ):
             updates["structural_record"] = nomination.structural_record
             updates["geometry"] = nomination.geometry
         if not kept.vcf_info and nomination.vcf_info:
@@ -763,23 +784,39 @@ def nominate_variants(
         edit = literal_indel_for_junction(item)
         if edit is not None:
             item_info = primary_info.get(item)
-            wrapped = wrap_structural_variant(item, idx, record_id=primary_ids.get(item))
-            geometry = resolve_sv_adjacencies(wrapped.variant, vcf_info=item_info)
-            bounded_local = item if (edit.end0 - edit.start0) <= SV_BREAKPOINT_WINDOW else None
-            if bounded_local is not None:
-                require_literal_variant(item)
             resolved_genome, ref_name = infer_variant_genome(item, resolved_genome, ref_name)
-            nominations.append(
-                VariantNomination(
-                    record_id=wrapped.record_id,
-                    variant=item,
-                    local_variant=bounded_local,
-                    structural_record=wrapped if geometry.is_actionable else None,
-                    geometry=geometry if geometry.is_actionable else None,
-                    vcf_info=item_info or _EMPTY_INFO,
-                    from_literal=True,
+            if (edit.end0 - edit.start0) > SV_BREAKPOINT_WINDOW:
+                wrapped = wrap_structural_variant(item, idx, record_id=primary_ids.get(item))
+                geometry = resolve_sv_adjacencies(wrapped.variant, vcf_info=item_info)
+                nominations.append(
+                    VariantNomination(
+                        record_id=wrapped.record_id,
+                        variant=item,
+                        local_variant=None,
+                        structural_record=wrapped if geometry.is_actionable else None,
+                        geometry=geometry if geometry.is_actionable else None,
+                        vcf_info=item_info or _EMPTY_INFO,
+                        from_literal=True,
+                    )
                 )
-            )
+            else:
+                require_literal_variant(item)
+                item_id = (
+                    primary_ids.get(item)
+                    or getattr(item, "short_description", None)
+                    or f"variant_{idx}"
+                )
+                nominations.append(
+                    VariantNomination(
+                        record_id=item_id,
+                        variant=item,
+                        local_variant=item,
+                        structural_record=None,
+                        geometry=None,
+                        vcf_info=item_info or _EMPTY_INFO,
+                        from_literal=True,
+                    )
+                )
             continue
 
         require_literal_variant(item)

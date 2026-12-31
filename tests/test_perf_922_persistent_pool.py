@@ -561,6 +561,7 @@ def test_worker_phase1_batch_strips_cohort_refs_and_parent_reattaches_1062(monke
     """#1062: worker_run_local_batch strips KnownVariants/GermlineContext before IPC pickling and parent shares one instance."""
     from isovar import nomination_runner
     from isovar.known_variants import KnownVariants
+    from isovar.read_evidence import LocusReadActivity
 
     kv = KnownVariants(somatic=(), germline=())
     loader = SimpleNamespace(variant="v", germline="BIG_GERMLINE")
@@ -577,7 +578,9 @@ def test_worker_phase1_batch_strips_cohort_refs_and_parent_reattaches_1062(monke
     ):
         monkeypatch.setitem(nomination_runner._NOMINATION_WORKER_STATE, k, None)
     monkeypatch.setattr(
-        nomination_runner, "reconstruct_local_nominations", lambda *a, **kw: [(0, fake_res)]
+        nomination_runner,
+        "reconstruct_local_nominations",
+        lambda *a, **kw: [(0, fake_res, LocusReadActivity())],
     )
 
     out = nomination_runner.worker_run_local_batch(

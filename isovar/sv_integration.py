@@ -52,6 +52,7 @@ from .protein_sequence import ProteinSequence
 from .protein_sequence_helpers import (
     group_equivalent_translations,
     limit_protein_sequences,
+    sort_protein_sequences,
 )
 from .read_evidence import ReadEvidence
 from .rescue_paths import (
@@ -337,17 +338,19 @@ def limit_sv_proteins(ranked: list[ProteinSequence], limit: int) -> list[Protein
 def group_and_rank_sv_proteins(
     sv_translations: list[SVTranslation],
     max_protein_sequences: int,
+    *,
+    protein_sequence_creator=None,
 ) -> list[ProteinSequence]:
     """Group equivalent SV translations into ranked, frame-diverse ``ProteinSequence`` objects."""
-    protein_sequences = group_equivalent_translations(sv_translations)
-    protein_sequences.sort(
-        key=lambda p: (
-            -p.num_supporting_fragments,
-            -p.num_supporting_reads,
-            -len(p.amino_acids),
-            p.amino_acids,
+    if protein_sequence_creator is not None and hasattr(
+        protein_sequence_creator, "rank_translations"
+    ):
+        return protein_sequence_creator.rank_translations(
+            sv_translations,
+            max_protein_sequences=max_protein_sequences,
         )
-    )
+    protein_sequences = group_equivalent_translations(sv_translations)
+    protein_sequences = sort_protein_sequences(protein_sequences)
     return limit_protein_sequences(protein_sequences, max_protein_sequences)
 
 
@@ -458,10 +461,20 @@ def reconstruct_nomination(
     """
     from .sample_manifest import PooledAlignmentFiles
 
+    materialized = nomination.ensure_junction_geometry()
+    if materialized is not None:
+        nomination = materialized
     record = nomination.structural_record
     geometry = nomination.geometry
     if record is None or geometry is None:
         raise ValueError(f"Nomination {nomination.record_id!r} has no actionable junction geometry")
+
+    # Bounded literal-indel junction fallback runs event-linked direct breakpoint
+    # matching ONLY so unrelated wild-type retained-intron reads never produce
+    # false-positive sv_rna_retained_intron proteins (#1085).
+    if nomination.from_literal and nomination.local_variant is not None:
+        include_regional_candidates = False
+        include_retained_introns = False
 
     annotation = annotation_label(genome)
     variant = sv_variant_for_result(record, genome, resolver)
@@ -685,7 +698,11 @@ def reconstruct_nomination(
             return unassessed(error)
 
     max_prots = getattr(protein_sequence_creator, "max_protein_sequences_per_variant", 0)
-    protein_sequences = group_and_rank_sv_proteins(sv_translations, max_prots)
+    protein_sequences = group_and_rank_sv_proteins(
+        sv_translations,
+        max_prots,
+        protein_sequence_creator=protein_sequence_creator,
+    )
 
     if not all_event_reads and not protein_sequences and literal_read_evidence is not None:
         read_evidence = literal_read_evidence
@@ -832,9 +849,7 @@ def run_nomination_junctions(
             filter_thresholds=filter_thresholds,
             filter_flags=filter_flags,
         )
-        filter_values = OrderedDict(isovar_result.filter_values.items())
-        filter_values["sv_rna_within_budget"] = not summary_with_thresholds.get("budget_exceeded")
-        results.append(isovar_result.clone_with_updates(filter_values=filter_values))
+        results.append(isovar_result)
     return results
 
 

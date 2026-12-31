@@ -40,7 +40,7 @@ from .alignment_open import (
 )
 from .allele_read import AlleleRead
 from .contig_resolution import resolve_reference_contig
-from .default_parameters import SV_BREAKPOINT_WINDOW, SV_MAX_SCANNED_RECORDS
+from .default_parameters import SV_BREAKPOINT_WINDOW, SV_MAX_SCANNED_RECORDS, SV_MIN_ANCHOR_BASES
 from .dna import reverse_complement_dna
 from .dna_annotation import DNAAnnotationOptions
 from .effect_prediction import (
@@ -61,7 +61,7 @@ from .read_collector import (
     WINDOWED_FETCH_MAX_BATCH,
     WINDOWED_FETCH_MAX_GAP_BP,
 )
-from .read_evidence import ReadEvidence
+from .read_evidence import LocusReadActivity, ReadEvidence
 from .rescue_paths import (
     insertion_rescue_targets,
     rescued_insertion_to_allele_read,
@@ -72,7 +72,7 @@ from .sv_rna_collection import PooledIndexedAlignments
 from .sv_source_preparation import breakend_to_fusion_breakpoint, prepare_sv_source_record
 from .translation import SVTranslation
 from .unmapped_rescue import RescueTarget, UnmappedRescueReport, rescue_unmapped_tail_by_group
-from .variant_helpers import rebind_unpickled_genome
+from .variant_helpers import literal_indel_for_junction, rebind_unpickled_genome
 from .variant_nomination import VariantNomination
 from .worker_budget import adaptive_worker_budget, run_adaptive_pool_tasks, worker_budget_decision
 
@@ -559,6 +559,59 @@ def reconstruct_local_nomination_standalone(
     return read_evidence, rescue_reports, (result_variant, read_evidence, protein_sequences, summary)
 
 
+def should_attempt_local_insertion_rescue(
+    nomination: VariantNomination,
+    locus_activity: LocusReadActivity | None,
+    *,
+    has_precomputed_tail: bool = False,
+) -> bool:
+    """Decide whether a local insertion with zero proteins warrants unmapped-mate rescue."""
+    local_variant = nomination.local_variant
+    if local_variant is None or not getattr(local_variant, "is_insertion", False):
+        return False
+    if not nomination.from_literal or has_precomputed_tail:
+        return True
+    if locus_activity is not None and locus_activity.has_breakpoint_signal:
+        return True
+    alt_len = len(getattr(local_variant, "alt", "") or "")
+    if locus_activity is not None and locus_activity.max_read_length > 0:
+        return 2 * alt_len > locus_activity.max_read_length
+    return alt_len >= 2 * SV_MIN_ANCHOR_BASES
+
+
+def should_attempt_indel_junction_fallback(
+    nomination: VariantNomination,
+    local_result: IsovarResult | None,
+    locus_activity: LocusReadActivity | None,
+) -> bool:
+    """Decide whether a nomination with no local protein should enter junction reconstruction.
+
+    Explicit structural variants and unbounded literal indels (exceeding
+    ``SV_BREAKPOINT_WINDOW``) remain unconditionally junction-eligible. Bounded
+    literal indels (simple or compound, of any length) fall back ONLY when local
+    locus inspection observed breakpoint evidence (unconsumed biological
+    soft-clips, split/``SA`` alignments, ``OEA`` unmapped mates, or
+    event-matching CIGAR ``N`` skips) OR the edit span exceeds single-CIGAR
+    reach relative to observed read length. Single-base SNVs and quiet or
+    unexpressed short-indel loci perform zero extra BAM seeks.
+    """
+    if local_result is not None and local_result.sorted_protein_sequences:
+        return False
+    if not nomination.supports_junction_reconstruction:
+        return False
+    if not nomination.from_literal or nomination.local_variant is None:
+        return True
+    edit = literal_indel_for_junction(nomination.local_variant)
+    if edit is None:
+        return False
+    if locus_activity is not None and locus_activity.has_breakpoint_signal:
+        return True
+    edit_span = max(edit.end0 - edit.start0, len(edit.alt))
+    if locus_activity is not None and locus_activity.max_read_length > 0:
+        return 2 * edit_span > locus_activity.max_read_length
+    return edit_span >= 2 * SV_MIN_ANCHOR_BASES
+
+
 def reconstruct_local_nominations(
     indexed_nominations: Sequence[tuple[int, VariantNomination]],
     alignment_file,
@@ -586,7 +639,7 @@ def reconstruct_local_nominations(
     sv_options=None,
     precomputed_literal_tails: dict[int, tuple[UnmappedRescueReport, int]] | None = None,
     resolver: ContigResolver | None = None,
-) -> list[tuple[int, IsovarResult]]:
+) -> list[tuple[int, IsovarResult, LocusReadActivity]]:
     """Run unified local read collection, optional insertion rescue, translation, and ncORF assessment."""
     from .sv_integration import top_sv_effect
 
@@ -640,12 +693,23 @@ def reconstruct_local_nominations(
                 )
         gc.collect()
 
-    read_evidence_gen = read_collector.read_evidence_generator(
-        variants=chunk_local_variants,
-        alignment_file=alignment_file,
-    )
-    chunk_results: list[tuple[int, IsovarResult]] = []
-    for (orig_idx, nomination), (_, read_evidence) in zip(indexed_nominations, read_evidence_gen):
+    if hasattr(read_collector, "read_evidence_and_activity_generator"):
+        evidence_stream = read_collector.read_evidence_and_activity_generator(
+            variants=chunk_local_variants,
+            alignment_file=alignment_file,
+        )
+    else:
+        evidence_stream = (
+            (variant, ev, LocusReadActivity())
+            for variant, ev in read_collector.read_evidence_generator(
+                variants=chunk_local_variants,
+                alignment_file=alignment_file,
+            )
+        )
+    chunk_results: list[tuple[int, IsovarResult, LocusReadActivity]] = []
+    for (orig_idx, nomination), (_, read_evidence, locus_activity) in zip(
+        indexed_nominations, evidence_stream
+    ):
         local_variant = nomination.local_variant
         assert local_variant is not None
         result_variant = resolve_nomination_result_variant(nomination, genome, resolver)
@@ -667,8 +731,12 @@ def reconstruct_local_nominations(
         rescue_reports = None
         if (
             not protein_sequences
-            and getattr(local_variant, "is_insertion", False)
             and (rescue_unmapped_oea or rescue_unmapped_tail)
+            and should_attempt_local_insertion_rescue(
+                nomination,
+                locus_activity,
+                has_precomputed_tail=orig_idx in tails_by_idx,
+            )
         ):
             try:
                 updated_ev, rescue_reports = rescue_local_insertion_reads(
@@ -794,26 +862,27 @@ def reconstruct_local_nominations(
                 filter_thresholds=filter_thresholds,
                 filter_flags=filter_flags,
             )
-            if sv_rna_result is not None:
-                fv = OrderedDict(isovar_result.filter_values.items())
-                fv["sv_rna_within_budget"] = True
-                isovar_result = isovar_result.clone_with_updates(filter_values=fv)
-        chunk_results.append((orig_idx, isovar_result))
+        chunk_results.append((orig_idx, isovar_result, locus_activity))
     return chunk_results
 
 
 def select_junction_nominations(
     nominations: Sequence[VariantNomination],
     local_results_by_idx: dict[int, IsovarResult],
+    locus_activities_by_idx: dict[int, LocusReadActivity] | None = None,
 ) -> tuple[tuple[int, VariantNomination], ...]:
     """Return ``(orig_idx, nomination)`` entries requiring breakpoint-junction reconstruction."""
+    activities = locus_activities_by_idx or {}
     selected: list[tuple[int, VariantNomination]] = []
     for idx, nomination in enumerate(nominations):
-        if not nomination.supports_junction_reconstruction:
-            continue
         local_result = local_results_by_idx.get(idx)
-        if local_result is None or not local_result.sorted_protein_sequences:
-            selected.append((idx, nomination))
+        if not should_attempt_indel_junction_fallback(
+            nomination, local_result, activities.get(idx)
+        ):
+            continue
+        materialized = nomination.ensure_junction_geometry()
+        if materialized is not None and materialized.supports_junction_reconstruction:
+            selected.append((idx, materialized))
     return tuple(selected)
 
 
@@ -1268,7 +1337,7 @@ def worker_run_local_batch(task):
         precomputed_literal_tails=batch_literal_tails,
         resolver=state["resolver"],
     )
-    for _, res in chunk_results:
+    for _, res, _activity in chunk_results:
         for protein in res.sorted_protein_sequences:
             protein.known_variants = None
         loader = getattr(res, "_predicted_effect_loader", None)

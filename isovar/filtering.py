@@ -286,6 +286,25 @@ def evaluate_boolean_filters(isovar_result, filter_flags):
     return filter_values
 
 
+def effective_filter_flags(isovar_result, filter_flags):
+    """Return filter flags including native ``sv_rna_within_budget`` when SV budget applies."""
+    flags = list(filter_flags) if filter_flags is not None else []
+    if "sv_rna_within_budget" in flags or "not_sv_rna_within_budget" in flags:
+        return flags
+    if getattr(isovar_result, "sv_rna_result", None) is None:
+        return flags
+    is_sv = bool(getattr(getattr(isovar_result, "variant", None), "is_structural", False))
+    already_tracked = "sv_rna_within_budget" in (getattr(isovar_result, "filter_values", None) or ())
+    if (
+        is_sv
+        or not isovar_result.sv_rna_within_budget
+        or already_tracked
+        or bool(getattr(isovar_result, "sorted_protein_sequences", None))
+    ):
+        flags.append("sv_rna_within_budget")
+    return flags
+
+
 def evaluate_filters(
         isovar_result,
         filter_thresholds,
@@ -309,9 +328,8 @@ def evaluate_filters(
     Dictionary of filter names mapped to boolean value indicating
     whether this locus passed the filter.
     """
-    if filter_flags is None:
-        filter_flags = []
-    filter_values_dict = evaluate_boolean_filters(isovar_result, filter_flags)
+    effective_flags = effective_filter_flags(isovar_result, filter_flags)
+    filter_values_dict = evaluate_boolean_filters(isovar_result, effective_flags)
     filter_values_dict.update(
         evaluate_threshold_filters(isovar_result, filter_thresholds))
     return filter_values_dict
@@ -339,8 +357,7 @@ def apply_filters(
     """
     if filter_thresholds is None:
         filter_thresholds = {}
-    if filter_flags is None:
-        filter_flags = []
+    effective_flags = effective_filter_flags(isovar_result, filter_flags)
     if getattr(isovar_result, "_has_deferred_predicted_effect", False):
         existing = isovar_result.filter_values
         if isinstance(existing, _DeferredFilterValues):
@@ -351,7 +368,7 @@ def apply_filters(
         else:
             filter_values = _DeferredFilterValues(
                 isovar_result, existing.items() if existing else ())
-        for boolean_filter_name in filter_flags:
+        for boolean_filter_name in effective_flags:
             if boolean_filter_name.startswith("not_"):
                 boolean_field_name = boolean_filter_name[4:]
                 negate = True
