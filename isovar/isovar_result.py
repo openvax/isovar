@@ -1032,6 +1032,18 @@ class IsovarResult:
         sequences = {mutant for mutant, _ in self._trimmed_predicted_protein_pairs}
         return sequences.pop() if len(sequences) == 1 else None
 
+    @property
+    def sv_rna_within_budget(self):
+        """
+        Whether SV RNA reconstruction completed within its resource budget.
+
+        Returns ``True`` unless ``sv_rna_result`` reports a ``budget_exceeded``
+        reason.
+
+        Returns bool
+        """
+        return not bool((self.sv_rna_result or {}).get("budget_exceeded"))
+
     @cached_property
     def has_mutant_protein_sequence_from_rna(self):
         """

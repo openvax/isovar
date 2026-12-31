@@ -1236,7 +1236,7 @@ def test_local_indel_equivalence(tmp_path, monkeypatch, op, length):
                                  alt_assembly=alt or None, genome=genome)
     local, junctions = reconstruction_inputs([literal, symbolic])
     assert local == (literal,)
-    assert junctions == ((literal, symbolic) if length >= 50 else (symbolic,))
+    assert junctions == (literal, symbolic)
     bam = _indel_bam(tmp_path, f"30M{length}{op}27M", first + alt + last)
     a, = run_isovar([literal], str(bam), nc_orf_catalog=None)
     b, = run_isovar([symbolic], str(bam), nc_orf_catalog=None)
@@ -1289,7 +1289,9 @@ def test_indel_junction_equivalence(tmp_path, monkeypatch, cigar):
                 assert {j["relation"] for v in views for p in v["paths"] for j in p["junctions"]} == {
                     "splice_ambiguous_event_junction"
                 }
+        assert a.sv_rna_within_budget is True
         assert "sv_rna_within_budget" not in a.filter_values  # unchanged local evidence
+        assert b.filter_values["sv_rna_within_budget"] is True
         assert not a.num_alt_fragments
         assert a.top_protein_sequence is b.top_protein_sequence is None
     else:

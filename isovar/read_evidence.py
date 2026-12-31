@@ -16,9 +16,77 @@ Collect AlleleReads overlapping each variant grouped by whether
 they support the reference, somatic allele, or some other allele.
 """
 
+from dataclasses import dataclass
+
 from .allele_read_helpers import split_reads_into_ref_alt_other
 from .variant_helpers import trim_variant
 from .value_object import ValueObject
+
+
+@dataclass(frozen=True, slots=True)
+class LocusReadActivity:
+    """Lightweight alignment-activity summary collected during local read extraction.
+
+    Captures observed read length and unconsumed breakpoint signals from the
+    single local BAM/CRAM fetch without performing any extra alignment seeks.
+    """
+
+    max_read_length: int = 0
+    has_unconsumed_soft_clips: bool = False
+    has_split_alignments: bool = False
+    has_unmapped_mate_reads: bool = False
+    has_event_splice_skip: bool = False
+
+    @property
+    def has_breakpoint_signal(self) -> bool:
+        """Whether local inspection observed soft-clips, split/SA, OEA, or event-matching N-skips."""
+        return (
+            self.has_unconsumed_soft_clips
+            or self.has_split_alignments
+            or self.has_unmapped_mate_reads
+            or self.has_event_splice_skip
+        )
+
+    def merged_with(self, other: "LocusReadActivity") -> "LocusReadActivity":
+        """Combine activity summaries across multiple libraries at the same locus."""
+        return LocusReadActivity(
+            max_read_length=max(self.max_read_length, other.max_read_length),
+            has_unconsumed_soft_clips=(
+                self.has_unconsumed_soft_clips or other.has_unconsumed_soft_clips
+            ),
+            has_split_alignments=self.has_split_alignments or other.has_split_alignments,
+            has_unmapped_mate_reads=self.has_unmapped_mate_reads or other.has_unmapped_mate_reads,
+            has_event_splice_skip=self.has_event_splice_skip or other.has_event_splice_skip,
+        )
+
+
+class LocusActivityAccumulator:
+    """Mutable per-locus builder converted to :class:`LocusReadActivity` after a fetch loop."""
+
+    __slots__ = (
+        "max_read_length",
+        "has_unconsumed_soft_clips",
+        "has_split_alignments",
+        "has_unmapped_mate_reads",
+        "has_event_splice_skip",
+    )
+
+    def __init__(self) -> None:
+        self.max_read_length = 0
+        self.has_unconsumed_soft_clips = False
+        self.has_split_alignments = False
+        self.has_unmapped_mate_reads = False
+        self.has_event_splice_skip = False
+
+    def freeze(self) -> LocusReadActivity:
+        """Return an immutable :class:`LocusReadActivity` snapshot."""
+        return LocusReadActivity(
+            max_read_length=self.max_read_length,
+            has_unconsumed_soft_clips=self.has_unconsumed_soft_clips,
+            has_split_alignments=self.has_split_alignments,
+            has_unmapped_mate_reads=self.has_unmapped_mate_reads,
+            has_event_splice_skip=self.has_event_splice_skip,
+        )
 
 
 class ReadEvidence(ValueObject):

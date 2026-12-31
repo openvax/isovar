@@ -35,7 +35,7 @@ from .default_parameters import (
     USE_READS_WITHOUT_BASE_QUALITIES,
     MERGE_OVERLAPPING_FRAGMENTS,
     INFER_READ_ENDS, TRIM_ADAPTERS, TRIM_POLY_A, READ_END_PROFILE, MATCH_MITOCHONDRION_BY_LENGTH,
-    RNA_PATH_READ_COLLECTOR_DEFAULTS,
+    RNA_PATH_READ_COLLECTOR_DEFAULTS, SV_MAX_BREAKPOINT_SHIFT,
 )
 from .soft_clip_screening import (
     MIN_CLIP_CONSENSUS_BASES,
@@ -54,7 +54,7 @@ from .logging import get_logger
 from .allele_read import AlleleRead
 from .allele_read_helpers import allele_reads_from_locus_reads
 from .variant_helpers import LiteralVariantLocus, base0_interval_for_variant, require_literal_variant
-from .read_evidence import ReadEvidence
+from .read_evidence import LocusActivityAccumulator, LocusReadActivity, ReadEvidence
 from .read_identity import read_group, source_alignments_from_pysam
 from .read_merging import (
     CompactLocusRead,
@@ -2628,6 +2628,160 @@ class ReadCollector:
             indel_reference_resolver=indel_reference_resolver,
         )
 
+    def observe_unmapped_activity(
+        self,
+        accumulator: LocusActivityAccumulator,
+        aligned_segment,
+    ) -> None:
+        """Record OEA unmapped-mate signal from an unmapped record placed at a locus."""
+        if accumulator.has_unmapped_mate_reads:
+            return
+        flag = getattr(aligned_segment, "flag", 0)
+        if (
+            (flag & 0x4)
+            and (flag & 0x1)
+            and not (flag & 0x8)
+            and not (flag & 0x200)
+            and (self.use_duplicate_reads or not (flag & 0x400))
+        ):
+            accumulator.has_unmapped_mate_reads = True
+
+    def observe_mapped_activity(
+        self,
+        accumulator: LocusActivityAccumulator,
+        aligned_segment,
+        base0_start_inclusive: int,
+        base0_end_exclusive: int,
+        *,
+        already_filtered: bool = False,
+        sequence: str | None = None,
+        base_qualities=None,
+        splice_junctions=None,
+    ) -> None:
+        """Record read length and breakpoint signals from one overlapping mapped alignment."""
+        flag = getattr(aligned_segment, "flag", 0)
+        if not already_filtered:
+            reject_mask = (
+                0x4
+                | 0x200
+                | (0 if self.use_duplicate_reads else 0x400)
+                | (0 if self.use_secondary_alignments else 0x100)
+            )
+            if flag & reject_mask:
+                return
+            mapq = getattr(aligned_segment, "mapping_quality", None)
+            if mapq is not None and mapq < self.min_mapping_quality:
+                return
+            if self.read_filter is not None and not self.read_filter(aligned_segment):
+                return
+
+        qlen = getattr(aligned_segment, "query_length", None)
+        if not isinstance(qlen, int) or qlen <= 0:
+            seq_val = sequence if sequence is not None else getattr(aligned_segment, "query_sequence", None)
+            qlen = len(seq_val) if seq_val else 0
+        if qlen > accumulator.max_read_length:
+            accumulator.max_read_length = qlen
+
+        if not accumulator.has_unmapped_mate_reads and (flag & 0x9) == 0x9:
+            accumulator.has_unmapped_mate_reads = True
+
+        if not accumulator.has_split_alignments:
+            if (flag & 0x800) or (
+                hasattr(aligned_segment, "has_tag") and aligned_segment.has_tag("SA")
+            ):
+                accumulator.has_split_alignments = True
+
+        if not accumulator.has_event_splice_skip and base0_end_exclusive > base0_start_inclusive:
+            junctions = splice_junctions
+            if junctions is None:
+                cigar = getattr(aligned_segment, "cigartuples", None)
+                ref_start = getattr(aligned_segment, "reference_start", None)
+                if cigar and isinstance(ref_start, int) and ref_start >= 0:
+                    r_pos = ref_start
+                    for op, length in cigar:
+                        if op == 3:
+                            r_end = r_pos + length
+                            if (
+                                abs(r_pos - base0_start_inclusive) <= SV_MAX_BREAKPOINT_SHIFT
+                                and abs(r_end - base0_end_exclusive) <= SV_MAX_BREAKPOINT_SHIFT
+                            ):
+                                accumulator.has_event_splice_skip = True
+                                break
+                            r_pos = r_end
+                        elif op in (0, 2, 7, 8):
+                            r_pos += length
+            elif junctions:
+                for r_pos, r_end in junctions:
+                    if (
+                        abs(r_pos - base0_start_inclusive) <= SV_MAX_BREAKPOINT_SHIFT
+                        and abs(r_end - base0_end_exclusive) <= SV_MAX_BREAKPOINT_SHIFT
+                    ):
+                        accumulator.has_event_splice_skip = True
+                        break
+
+        if not accumulator.has_unconsumed_soft_clips and qlen >= MIN_CLIP_CONSENSUS_BASES:
+            q_aln_start = getattr(aligned_segment, "query_alignment_start", 0)
+            q_aln_end = getattr(aligned_segment, "query_alignment_end", qlen)
+            ref_start = getattr(aligned_segment, "reference_start", None)
+            ref_end = getattr(aligned_segment, "reference_end", None)
+            lo_bp = base0_start_inclusive - SV_MAX_BREAKPOINT_SHIFT
+            hi_bp = base0_end_exclusive + SV_MAX_BREAKPOINT_SHIFT
+            left_near = (
+                isinstance(q_aln_start, int)
+                and q_aln_start >= MIN_CLIP_CONSENSUS_BASES
+                and isinstance(ref_start, int)
+                and lo_bp <= ref_start <= hi_bp
+            )
+            right_near = (
+                isinstance(q_aln_end, int)
+                and (qlen - q_aln_end) >= MIN_CLIP_CONSENSUS_BASES
+                and isinstance(ref_end, int)
+                and lo_bp <= ref_end <= hi_bp
+            )
+            if left_near or right_near:
+                seq = sequence if sequence is not None else getattr(aligned_segment, "query_sequence", None)
+                if isinstance(seq, bytes):
+                    seq = seq.decode("ascii")
+                if seq:
+                    quals = base_qualities if base_qualities is not None else getattr(aligned_segment, "query_qualities", None)
+                    if quals is None:
+                        quals = [None] * len(seq)
+                    is_rev = bool(getattr(aligned_segment, "is_reverse", False))
+                    calibration = self.calibration_for_read(aligned_segment)
+                    extra_adapters = self._extra_adapter_sequences(aligned_segment)
+                    if left_near:
+                        s_lo, s_hi = screen_terminal_soft_clip(
+                            seq,
+                            quals,
+                            0,
+                            q_aln_start,
+                            side="left",
+                            extra_adapters=extra_adapters,
+                            clip_reference=self.clip_reference,
+                            trim_adapters=self.trim_adapters,
+                            trim_poly_a=self.trim_poly_a,
+                            is_reverse=is_rev,
+                            calibration=calibration,
+                        )
+                        if s_hi - s_lo >= MIN_CLIP_CONSENSUS_BASES:
+                            accumulator.has_unconsumed_soft_clips = True
+                    if right_near and not accumulator.has_unconsumed_soft_clips:
+                        s_lo, s_hi = screen_terminal_soft_clip(
+                            seq,
+                            quals,
+                            q_aln_end,
+                            len(seq),
+                            side="right",
+                            extra_adapters=extra_adapters,
+                            clip_reference=self.clip_reference,
+                            trim_adapters=self.trim_adapters,
+                            trim_poly_a=self.trim_poly_a,
+                            is_reverse=is_rev,
+                            calibration=calibration,
+                        )
+                        if s_hi - s_lo >= MIN_CLIP_CONSENSUS_BASES:
+                            accumulator.has_unconsumed_soft_clips = True
+
     def collect_locus_reads_with_optional_compaction(
         self,
         alignment_file,
@@ -2643,6 +2797,7 @@ class ReadCollector:
         variant_clip_target=None,
         records=None,
         indel_reference_resolver=None,
+        locus_activity_accumulator: LocusActivityAccumulator | None = None,
     ):
         """
         Collect public LocusReads or compact internal equivalents.
@@ -2689,6 +2844,7 @@ class ReadCollector:
                 variant_clip_target=variant_clip_target,
                 records=records,
                 indel_reference_resolver=indel_reference_resolver,
+                locus_activity_accumulator=locus_activity_accumulator,
             )
         logger.debug(
             "Gathering reads at locus %s:%d-%d",
@@ -2736,6 +2892,11 @@ class ReadCollector:
             records = alignment_file.fetch(chromosome, base0_pos_before_start, base0_pos_after_end)
         for aligned_segment in records:
             total_count += 1
+            if locus_activity_accumulator is not None and (
+                getattr(aligned_segment, "flag", 0) & 0x4
+            ):
+                self.observe_unmapped_activity(locus_activity_accumulator, aligned_segment)
+                continue
             if (
                 has_stock_fast_filter
                 and type(aligned_segment) is AlignedSegment
@@ -2756,6 +2917,14 @@ class ReadCollector:
                 == 0
             ):
                 continue
+            if locus_activity_accumulator is not None:
+                self.observe_mapped_activity(
+                    locus_activity_accumulator,
+                    aligned_segment,
+                    base0_start_inclusive,
+                    base0_end_exclusive,
+                    already_filtered=has_stock_fast_filter and type(aligned_segment) is AlignedSegment,
+                )
             if use_direct_compact:
                 read = self._compact_locus_read_from_pysam_aligned_segment(
                     aligned_segment,
@@ -2876,7 +3045,13 @@ class ReadCollector:
         )
 
     def _locus_reads_overlapping_variant(
-            self, alignment_file, variant, chromosome=None, compact=False, library_id=None):
+            self,
+            alignment_file,
+            variant,
+            chromosome=None,
+            compact=False,
+            library_id=None,
+            locus_activity_accumulator: LocusActivityAccumulator | None = None):
         """
         Find reads in the given SAM/BAM file which overlap the given variant and
         return them as a list of LocusRead objects.
@@ -2922,7 +3097,17 @@ class ReadCollector:
                     variant, clip_reference=self.clip_reference
                 )
         if compact:
-            return self.collect_locus_reads_with_optional_compaction(compact=True, **kwargs)
+            return self.collect_locus_reads_with_optional_compaction(
+                compact=True,
+                locus_activity_accumulator=locus_activity_accumulator,
+                **kwargs,
+            )
+        if locus_activity_accumulator is not None and has_stock_get_locus_reads:
+            return self.collect_locus_reads_with_optional_compaction(
+                compact=False,
+                locus_activity_accumulator=locus_activity_accumulator,
+                **kwargs,
+            )
         return self.get_locus_reads(**kwargs)
 
     def _can_use_compact_evidence_path(self):
@@ -2999,6 +3184,62 @@ class ReadCollector:
                 library_id=library_id,
             )
         return allele_reads_from_locus_reads(locus_reads)
+
+    def read_evidence_and_activity_for_variant(
+        self, variant: Variant, alignment_file: AlignmentFile, *, library_id: str | None = None
+    ) -> tuple[ReadEvidence, LocusReadActivity]:
+        """Collect ``ReadEvidence`` and ``LocusReadActivity`` for one variant in a single BAM fetch."""
+        from .sample_manifest import PooledAlignmentFiles
+
+        if isinstance(alignment_file, PooledAlignmentFiles):
+            pooled_reads = []
+            combined_activity = LocusReadActivity()
+            for lib_id, lib_bam in alignment_file.libraries:
+                ev, act = self.read_evidence_and_activity_for_variant(
+                    variant=variant,
+                    alignment_file=lib_bam,
+                    library_id=lib_id,
+                )
+                pooled_reads.extend(ev.ref_reads)
+                pooled_reads.extend(ev.alt_reads)
+                pooled_reads.extend(ev.other_reads)
+                combined_activity = combined_activity.merged_with(act)
+            return ReadEvidence.from_variant_and_allele_reads(variant, pooled_reads), combined_activity
+
+        if self.read_end_profile == "auto":
+            return self.resolve_for_alignment(alignment_file).read_evidence_and_activity_for_variant(
+                variant=variant,
+                alignment_file=alignment_file,
+                library_id=library_id,
+            )
+
+        if not self.supports_windowed_evidence_fetch():
+            evidence = (
+                self.read_evidence_for_variant(variant, alignment_file)
+                if library_id is None
+                else self.read_evidence_for_variant(
+                    variant=variant, alignment_file=alignment_file, library_id=library_id
+                )
+            )
+            max_len = max(
+                (
+                    len(r.prefix) + len(r.allele) + len(r.suffix)
+                    for r in (*evidence.ref_reads, *evidence.alt_reads, *evidence.other_reads)
+                ),
+                default=0,
+            )
+            return evidence, LocusReadActivity(max_read_length=max_len)
+
+        accumulator = LocusActivityAccumulator()
+        locus_reads = self._locus_reads_overlapping_variant(
+            alignment_file=alignment_file,
+            variant=variant,
+            compact=True,
+            library_id=library_id,
+            locus_activity_accumulator=accumulator,
+        )
+        allele_reads = allele_reads_from_locus_reads(locus_reads)
+        return ReadEvidence.from_variant_and_allele_reads(variant, allele_reads), accumulator.freeze()
 
     def read_evidence_for_variant(
         self, variant: Variant, alignment_file: AlignmentFile, *, library_id: str | None = None
@@ -3316,14 +3557,18 @@ class ReadCollector:
         library_id=None,
         allowed_query_names_by_variant=None,
         include_consensus_clips: bool = True,
+        collect_activity: bool = False,
     ):
-        """Fetch one BAM window covering ``batch`` and yield ``(variant, ReadEvidence)``.
+        """Fetch one BAM window covering ``batch`` and yield ``(variant, ReadEvidence)`` or with activity.
 
         Decodes per-read filtering, CIGAR blocks, sequence, qualities, and
         ``source_alignments`` once per fetched BAM record across all variants
         in ``batch`` (#89, #922).
         """
         per_variant_reads = [[] for _ in batch]
+        per_variant_activity = (
+            [LocusActivityAccumulator() for _ in batch] if collect_activity else None
+        )
         collect_consensus_clips = include_consensus_clips and self.soft_clips == "auto"
         per_variant_pending_clips = (
             [[] for _ in batch] if collect_consensus_clips else [None] * len(batch)
@@ -3361,6 +3606,14 @@ class ReadCollector:
             if batch_qnames is not None and aligned_segment.query_name not in batch_qnames:
                 continue
             seg_start = getattr(aligned_segment, "reference_start", None)
+            if per_variant_activity is not None and (getattr(aligned_segment, "flag", 0) & 0x4):
+                if seg_start is not None:
+                    for idx, (_variant, v_before, v_after, _args) in enumerate(batch):
+                        if v_before <= seg_start < v_after:
+                            self.observe_unmapped_activity(
+                                per_variant_activity[idx], aligned_segment
+                            )
+                continue
             seg_end = getattr(aligned_segment, "reference_end", None)
             overlapping = []
             for idx, (_variant, v_before, v_after, args) in enumerate(batch):
@@ -3391,6 +3644,13 @@ class ReadCollector:
                 cigartuples = getattr(aligned_segment, "cigartuples", None)
                 if not cigartuples or seg_start is None or seg_start < 0:
                     for idx, v_before, v_after, args in overlapping:
+                        if per_variant_activity is not None:
+                            self.observe_mapped_activity(
+                                per_variant_activity[idx],
+                                aligned_segment,
+                                args["base0_start_inclusive"],
+                                args["base0_end_exclusive"],
+                            )
                         read = self._compact_locus_read_from_pysam_aligned_segment(
                             aligned_segment,
                             library_id=library_id,
@@ -3442,6 +3702,17 @@ class ReadCollector:
             clip_screen_cache = {} if (collect_consensus_clips and len(overlapping) > 1) else None
 
             for idx, v_before, v_after, args in overlapping:
+                if per_variant_activity is not None:
+                    self.observe_mapped_activity(
+                        per_variant_activity[idx],
+                        aligned_segment,
+                        args["base0_start_inclusive"],
+                        args["base0_end_exclusive"],
+                        already_filtered=True,
+                        sequence=sequence,
+                        base_qualities=base_qualities,
+                        splice_junctions=splice_junctions,
+                    )
                 read = self._compact_locus_read_from_predecoded(
                     aligned_segment,
                     name=name,
@@ -3464,15 +3735,19 @@ class ReadCollector:
                 if read is not None:
                     per_variant_reads[idx].append(read)
 
-        for (variant, _v_before, _v_after, _args), reads, pending_clips in zip(
-            batch, per_variant_reads, per_variant_pending_clips
+        for idx, ((variant, _v_before, _v_after, _args), reads, pending_clips) in enumerate(
+            zip(batch, per_variant_reads, per_variant_pending_clips)
         ):
             if self.merge_overlapping_fragments:
                 reads = self._merge_overlapping_locus_reads(reads)
             if pending_clips:
                 self._apply_consensus_soft_clips(reads, pending_clips)
             allele_reads = allele_reads_from_locus_reads(reads)
-            yield variant, ReadEvidence.from_variant_and_allele_reads(variant, allele_reads)
+            evidence = ReadEvidence.from_variant_and_allele_reads(variant, allele_reads)
+            if per_variant_activity is not None:
+                yield variant, evidence, per_variant_activity[idx].freeze()
+            else:
+                yield variant, evidence
 
     def read_evidence_generator(
             self,
@@ -3640,6 +3915,158 @@ class ReadCollector:
             yield from _flush(batch, batch_chrom, win_start, win_end)
 
 
+    def read_evidence_and_activity_generator(
+        self,
+        variants: Iterable[Variant],
+        alignment_file: AlignmentFile,
+        *,
+        library_id: str | None = None,
+        allowed_query_names_by_variant: Mapping[Variant, frozenset[str] | set[str]] | None = None,
+        include_consensus_clips: bool = True,
+    ) -> Iterator[tuple[Variant, ReadEvidence, LocusReadActivity]]:
+        """Yield ``(variant, ReadEvidence, LocusReadActivity)`` in one pass with zero extra seeks."""
+        from .sample_manifest import PooledAlignmentFiles
+
+        if isinstance(alignment_file, PooledAlignmentFiles):
+            variants_tuple = tuple(variants)
+            per_library_streams = [
+                self.read_evidence_and_activity_generator(
+                    variants=variants_tuple,
+                    alignment_file=lib_bam,
+                    library_id=lib_id,
+                    allowed_query_names_by_variant=allowed_query_names_by_variant,
+                    include_consensus_clips=include_consensus_clips,
+                )
+                for lib_id, lib_bam in alignment_file.libraries
+            ]
+            for entries in zip(*per_library_streams):
+                variant = entries[0][0]
+                combined_reads = []
+                combined_activity = LocusReadActivity()
+                for _, evidence, activity in entries:
+                    combined_reads.extend(evidence.ref_reads)
+                    combined_reads.extend(evidence.alt_reads)
+                    combined_reads.extend(evidence.other_reads)
+                    combined_activity = combined_activity.merged_with(activity)
+                yield (
+                    variant,
+                    ReadEvidence.from_variant_and_allele_reads(variant, combined_reads),
+                    combined_activity,
+                )
+            return
+
+        if self.read_end_profile == "auto":
+            yield from self.resolve_for_alignment(alignment_file).read_evidence_and_activity_generator(
+                variants=variants,
+                alignment_file=alignment_file,
+                library_id=library_id,
+                allowed_query_names_by_variant=allowed_query_names_by_variant,
+                include_consensus_clips=include_consensus_clips,
+            )
+            return
+
+        has_stock_generator = (
+            type(self).read_evidence_generator is _STOCK_READ_EVIDENCE_GENERATOR
+            and "read_evidence_generator" not in self.__dict__
+        )
+        if not (has_stock_generator and self.supports_windowed_evidence_fetch()):
+            for variant, evidence in self.read_evidence_generator(
+                variants=variants,
+                alignment_file=alignment_file,
+                library_id=library_id,
+                allowed_query_names_by_variant=allowed_query_names_by_variant,
+                include_consensus_clips=include_consensus_clips,
+            ):
+                max_len = max(
+                    (
+                        len(r.prefix) + len(r.allele) + len(r.suffix)
+                        for r in (*evidence.ref_reads, *evidence.alt_reads, *evidence.other_reads)
+                    ),
+                    default=0,
+                )
+                yield variant, evidence, LocusReadActivity(max_read_length=max_len)
+            return
+
+        effective_qnames = (
+            allowed_query_names_by_variant
+            if (
+                allowed_query_names_by_variant is not None
+                and (not include_consensus_clips or self.soft_clips != "auto")
+            )
+            else None
+        )
+
+        def _flush(batch, chrom, win_start, win_end):
+            if len(batch) == 1 and effective_qnames is None and include_consensus_clips:
+                variant = batch[0][0]
+                evidence, activity = self.read_evidence_and_activity_for_variant(
+                    variant=variant, alignment_file=alignment_file, library_id=library_id
+                )
+                yield variant, evidence, activity
+            else:
+                yield from self._collect_windowed_variant_batch(
+                    batch,
+                    chrom,
+                    win_start,
+                    win_end,
+                    alignment_file,
+                    library_id=library_id,
+                    allowed_query_names_by_variant=effective_qnames,
+                    include_consensus_clips=include_consensus_clips,
+                    collect_activity=True,
+                )
+
+        batch = []
+        batch_chrom = None
+        win_start = 0
+        win_end = 0
+
+        for variant in variants:
+            try:
+                require_literal_variant(variant)
+                resolution = self.resolve_variant_contig(variant, alignment_file)
+                chrom = require_resolved_contig(resolution, alignment_file)
+                locus = LiteralVariantLocus.from_variant(variant)
+                args = locus.collection_arguments()
+            except Exception:
+                if batch:
+                    yield from _flush(batch, batch_chrom, win_start, win_end)
+                    batch = []
+                raise
+
+            v_before = max(0, args["base0_start_inclusive"] - 1)
+            v_after = args["base0_end_exclusive"] + 1
+            entry = (variant, v_before, v_after, args)
+
+            if not batch:
+                batch = [entry]
+                batch_chrom = chrom
+                win_start, win_end = v_before, v_after
+                continue
+
+            new_start = min(win_start, v_before)
+            new_end = max(win_end, v_after)
+            can_extend = (
+                chrom == batch_chrom
+                and len(batch) < WINDOWED_FETCH_MAX_BATCH
+                and v_before <= win_end + WINDOWED_FETCH_MAX_GAP_BP
+                and v_after >= win_start - WINDOWED_FETCH_MAX_GAP_BP
+                and (new_end - new_start) <= WINDOWED_FETCH_MAX_SPAN_BP
+            )
+            if can_extend:
+                batch.append(entry)
+                win_start, win_end = new_start, new_end
+            else:
+                yield from _flush(batch, batch_chrom, win_start, win_end)
+                batch = [entry]
+                batch_chrom = chrom
+                win_start, win_end = v_before, v_after
+
+        if batch:
+            yield from _flush(batch, batch_chrom, win_start, win_end)
+
+
+_STOCK_READ_EVIDENCE_GENERATOR = ReadCollector.read_evidence_generator
 _STOCK_READ_EVIDENCE_FOR_VARIANT = ReadCollector.read_evidence_for_variant
 _STOCK_ALLELE_READS_OVERLAPPING_VARIANT = ReadCollector.allele_reads_overlapping_variant
 _STOCK_COLLECT_LOCUS_READS = ReadCollector.collect_locus_reads_with_optional_compaction

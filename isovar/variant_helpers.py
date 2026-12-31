@@ -108,22 +108,19 @@ class LiteralVariantLocus:
                     trimmed_base1_start=self.base1_position, trimmed_ref=self.ref, trimmed_alt=self.alt)
 
 
-# Match the existing SV inventory threshold. This nominates a second
-# reconstruction route, never a read or a supported junction.
-MIN_INDEL_JUNCTION_SIZE = 50
-
-
 def literal_indel_for_junction(variant):
     """Return a normalized literal indel with two retained flanking bases, if eligible.
 
-    Covers pure deletions, pure insertions, and compound indels (both ``ref``
-    and ``alt`` non-empty) of at least :data:`MIN_INDEL_JUNCTION_SIZE` bases
-    so large literal indels share the same dual-route local and
-    breakpoint-junction reconstruction path.
+    Covers pure deletions, pure insertions, and multi-base/compound indels
+    (excluding single-base SNVs and no-ops) regardless of length so fallback
+    routing is governed by edit geometry and observed RNA evidence rather than
+    an arbitrary base-pair cliff.
     """
     if not isinstance(variant, Variant) or getattr(variant, "is_structural", False):
         return None
-    if variant.ref == variant.alt or max(len(variant.ref), len(variant.alt)) < MIN_INDEL_JUNCTION_SIZE:
+    if variant.ref == variant.alt:
+        return None
+    if len(variant.ref) == 1 and len(variant.alt) == 1:
         return None
     # Varcode already normalized this literal. Revalidating all of REF at
     # each handoff would make even a two-base query scale with deletion size.

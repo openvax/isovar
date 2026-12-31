@@ -902,7 +902,7 @@ class ProteinSequenceCreator:
             variant_reads=read_evidence.alt_reads,
             transcript_id_whitelist=transcript_id_whitelist)
 
-        return self._rank_translations(translations)
+        return self.rank_translations(translations)
 
     def protein_sequences_from_assessment(
             self, assessment: VariantReadAssessment) -> list[ProteinSequence]:
@@ -911,10 +911,14 @@ class ProteinSequenceCreator:
         Selection uses this creator's preference, peptide length, support budget
         and protein-count cap. The assessment retains all RNA/frame alternatives.
         """
-        return self._rank_translations(assessment.translations)
+        return self.rank_translations(assessment.translations)
 
-    def _rank_translations(self, translations: Iterable[Translation]) -> list[ProteinSequence]:
-        """One selection policy for the list API and the assessment API."""
+    def rank_translations(
+            self,
+            translations: Iterable[Translation],
+            *,
+            max_protein_sequences: int | None = None) -> list[ProteinSequence]:
+        """Group, rank, and cap local or SV translations with one shared selection policy."""
         # group distinct cDNA translations into ProteinSequence objects
         # by their amino acid sequence
         protein_sequences = group_equivalent_translations(translations)
@@ -926,9 +930,12 @@ class ProteinSequenceCreator:
             peptide_length=self.protein_context_peptide_length,
             min_support_fraction=self.min_protein_sequence_support_fraction)
 
-        return limit_protein_sequences(
-            protein_sequences, self.max_protein_sequences_per_variant
+        limit = (
+            self.max_protein_sequences_per_variant
+            if max_protein_sequences is None
+            else max_protein_sequences
         )
+        return limit_protein_sequences(protein_sequences, limit)
 
     def protein_sequences_from_read_evidence_generator(
             self,

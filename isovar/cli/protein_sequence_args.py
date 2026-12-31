@@ -135,53 +135,100 @@ def protein_sequences_generator_from_args(args):
     """
     protein_sequence_creator = protein_sequence_creator_from_args(args)
     variants = variant_collection_from_args(args, allow_structural=True)
+    from ..nomination_runner import (
+        rescue_local_insertion_reads,
+        should_attempt_indel_junction_fallback,
+        should_attempt_local_insertion_rescue,
+    )
     from ..variant_nomination import nominate_variants
 
     nominations, resolved_genome = nominate_variants(variants)
-    small_variants = tuple(
-        n.local_variant
-        for n in nominations
-        if n.from_literal and not n.supports_junction_reconstruction and n.local_variant is not None
-    )
-    junction_nominations = tuple(n for n in nominations if n.supports_junction_reconstruction)
     read_collector = read_collector_from_args(args)
-
-    if not junction_nominations:
-        def _generate_small():
-            with alignment_file_from_args(args) as alignment_file:
-                read_evidence_gen = read_collector.read_evidence_generator(
-                    variants=small_variants,
-                    alignment_file=alignment_file,
-                )
-                yield from protein_sequence_creator.protein_sequences_from_read_evidence_generator(
-                    read_evidence_gen
-                )
-
-        return _generate_small()
-
-    from ..sv_integration import iter_nomination_proteins
-
     sv_kwargs = sv_kwargs_from_args(args, variants)
+    sv_options = sv_kwargs.get("sv_options") or {}
+    rescue_oea = bool(sv_options.get("rescue_unmapped_oea", True))
+    rescue_tail = bool(sv_options.get("rescue_unmapped_tail", False))
+
+    local_nominations = tuple(n for n in nominations if n.local_variant is not None)
+    junction_only = tuple(
+        n for n in nominations if n.local_variant is None and n.supports_junction_reconstruction
+    )
 
     def _generate():
         with alignment_file_from_args(args) as alignment_file:
-            if small_variants:
-                read_evidence_gen = read_collector.read_evidence_generator(
-                    variants=small_variants,
-                    alignment_file=alignment_file,
-                )
-                yield from protein_sequence_creator.protein_sequences_from_read_evidence_generator(
-                    read_evidence_gen
-                )
-            yield from iter_nomination_proteins(
-                junction_nominations,
-                alignment_file,
-                genome=resolved_genome,
-                read_collector=read_collector,
-                protein_sequence_creator=protein_sequence_creator,
-                source=getattr(args, "bam", "rna") or "rna",
-                sv_options=sv_kwargs.get("sv_options"),
-            )
+            fallback_nominations = []
+            fallback_local_evidence = {}
+            if local_nominations:
+                local_variants = [n.local_variant for n in local_nominations]
+                for nomination, (_lv, read_evidence, activity) in zip(
+                    local_nominations,
+                    read_collector.read_evidence_and_activity_generator(
+                        variants=local_variants,
+                        alignment_file=alignment_file,
+                    ),
+                ):
+                    local_variant = nomination.local_variant
+                    assert local_variant is not None
+                    proteins = protein_sequence_creator.sorted_protein_sequences_for_variant(
+                        variant=local_variant,
+                        read_evidence=read_evidence,
+                    )
+                    if (
+                        not proteins
+                        and (rescue_oea or rescue_tail)
+                        and should_attempt_local_insertion_rescue(nomination, activity)
+                    ):
+                        updated_ev, _ = rescue_local_insertion_reads(
+                            nomination,
+                            local_variant,
+                            read_evidence,
+                            alignment_file,
+                            genome=resolved_genome,
+                            read_collector=read_collector,
+                            rescue_unmapped_oea=rescue_oea,
+                            rescue_unmapped_tail=rescue_tail,
+                        )
+                        if updated_ev is not read_evidence:
+                            read_evidence = updated_ev
+                            proteins = protein_sequence_creator.sorted_protein_sequences_for_variant(
+                                variant=local_variant,
+                                read_evidence=read_evidence,
+                            )
+                    if proteins:
+                        yield nomination.variant, proteins
+                    elif should_attempt_indel_junction_fallback(nomination, None, activity):
+                        materialized = nomination.ensure_junction_geometry()
+                        if materialized is not None and materialized.supports_junction_reconstruction:
+                            fallback_nominations.append(materialized)
+                            fallback_local_evidence[materialized.variant] = read_evidence
+                        else:
+                            yield nomination.variant, []
+                    else:
+                        yield nomination.variant, []
+
+            all_junction = tuple(fallback_nominations) + junction_only
+            if all_junction:
+                from ..nomination_runner import iter_junction_reconstructions
+
+                for (
+                    nomination,
+                    variant,
+                    _read_evidence,
+                    protein_sequences,
+                    _summary,
+                    _creator,
+                ) in iter_junction_reconstructions(
+                    all_junction,
+                    alignment_file,
+                    genome=resolved_genome,
+                    read_collector=read_collector,
+                    protein_sequence_creator=protein_sequence_creator,
+                    source=getattr(args, "bam", "rna") or "rna",
+                    sv_options=sv_kwargs.get("sv_options"),
+                    local_evidence=fallback_local_evidence,
+                    skip_local=True,
+                ):
+                    yield (nomination.variant if nomination.from_literal else variant), protein_sequences
 
     return _generate()
 
