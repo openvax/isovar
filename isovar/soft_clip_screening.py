@@ -30,7 +30,13 @@ from collections import defaultdict
 from dataclasses import dataclass
 from functools import lru_cache
 import math
+import re
 from typing import Any, Sequence
+
+try:
+    import edlib as _edlib  # ty: ignore[import-not-found]
+except ImportError:
+    _edlib = None
 
 from .adapter_profile_inference import BUILTIN_ADAPTER_CATALOGUE
 from .default_parameters import (
@@ -142,10 +148,117 @@ def is_low_complexity_homopolymer(seq: str) -> bool:
     if not seq:
         return True
     if len(seq) >= MIN_POLY_A_CLIP_LENGTH:
-        max_count = max(seq.count(base) for base in ("A", "C", "G", "T"))
+        max_count = max(seq.count("A"), seq.count("C"), seq.count("G"), seq.count("T"))
         if max_count / len(seq) >= MAX_HOMOPOLYMER_FRACTION:
             return True
     return False
+
+
+@dataclass(frozen=True, slots=True)
+class HomopolymerScoringParams:
+    """Precomputed LLR + X-drop scoring constants for one ``(error_rate, background_freq)``."""
+
+    s_match: float
+    s_mismatch: float
+    default_xdrop: float
+    leading_probe_len: int
+
+
+@lru_cache(maxsize=64)
+def homopolymer_scoring_params(
+    error_rate: float,
+    background_freq: float,
+) -> HomopolymerScoringParams:
+    """Compute and cache LLR + X-drop scoring constants."""
+    s_match = math.log2((1.0 - error_rate) / background_freq)
+    s_mismatch = math.log2(error_rate / (1.0 - background_freq))
+    default_xdrop = max(8.0, 2.2 * abs(s_mismatch))
+    # Any edge lacking ``base`` in its first ``leading_probe_len`` positions is
+    # mathematically guaranteed to X-drop before recording any match.
+    leading_probe_len = int(math.floor(default_xdrop / (-s_mismatch))) + 2
+    return HomopolymerScoringParams(
+        s_match=s_match,
+        s_mismatch=s_mismatch,
+        default_xdrop=default_xdrop,
+        leading_probe_len=leading_probe_len,
+    )
+
+
+def scan_homopolymer_tail_upper(
+    edge_u: str,
+    base_u: str,
+    *,
+    s_match: float,
+    s_mismatch: float,
+    min_bits: float,
+    xdrop: float,
+    min_whole_clip_exact_length: int | None = None,
+    min_length: int | None = None,
+    max_err: float | None = None,
+) -> tuple[int, int, bool]:
+    """Core LLR + X-drop scan on already-validated uppercase ``edge_u`` and ``base_u``.
+
+    Returns ``(tail_length, errors, stopped_by_xdrop)``.
+    """
+    n = len(edge_u)
+    if n == 0:
+        return 0, 0, True
+    if (
+        min_whole_clip_exact_length is not None
+        and n >= min_whole_clip_exact_length
+        and edge_u[0] == base_u
+        and edge_u.count(base_u) == n
+    ):
+        return n, 0, False
+
+    if max_err == 0.0:
+        run = 0
+        while run < n and edge_u[run] == base_u:
+            run += 1
+        if (
+            run > 0
+            and (min_length is None or run >= min_length)
+            and run * s_match >= min_bits - 1e-12
+        ):
+            return run, 0, run < n
+        return 0, 0, run < n
+
+    leading_probe = int(math.floor(xdrop / (-s_mismatch))) + 2
+    if n >= leading_probe and base_u not in edge_u[:leading_probe]:
+        return 0, 0, True
+
+    score = 0.0
+    peak = 0.0
+    errors = 0
+    best_len = 0
+    best_err = 0
+    best_score = -math.inf
+    stopped_by_xdrop = False
+
+    for length, observed in enumerate(edge_u, 1):
+        is_match = observed == base_u
+        if is_match:
+            score += s_match
+            if score > peak:
+                peak = score
+        else:
+            score += s_mismatch
+            errors += 1
+            if peak - score > xdrop:
+                stopped_by_xdrop = True
+                break
+        if (
+            is_match
+            and score >= min_bits - 1e-12
+            and (min_length is None or length >= min_length)
+            and (max_err is None or errors <= length * max_err + 1e-12)
+            and score > best_score
+        ):
+            best_score = score
+            best_len = length
+            best_err = errors
+
+    return best_len, best_err, stopped_by_xdrop
 
 
 def homopolymer_tail_match(
@@ -260,62 +373,19 @@ def homopolymer_tail_match(
 
     if n == 0:
         return 0, 0
-    edge_u = edge.upper()
-    base_u = base.upper()
-    if (
-        min_whole_clip_exact_length is not None
-        and n >= min_whole_clip_exact_length
-        and edge_u.count(base_u) == n
-    ):
-        return n, 0
-
-    s_match = math.log2((1.0 - eff_err) / bg)
-    s_mismatch = math.log2(eff_err / (1.0 - bg))
-    if max_error_rate is not None and float(max_error_rate) == 0.0:
-        run = 0
-        while run < n and edge_u[run] == base_u:
-            run += 1
-        if (
-            run > 0
-            and (min_length is None or run >= min_length)
-            and run * s_match >= float(min_llr_bits) - 1e-12
-        ):
-            return run, 0
-        return 0, 0
-
-    xdrop = max(8.0, 2.2 * abs(s_mismatch)) if xdrop_bits is None else float(xdrop_bits)
-    min_bits = float(min_llr_bits)
-    max_err = None if max_error_rate is None else float(max_error_rate)
-
-    score = 0.0
-    peak = 0.0
-    errors = 0
-    best_len = 0
-    best_err = 0
-    best_score = -math.inf
-
-    for length, observed in enumerate(edge_u, 1):
-        is_match = observed == base_u
-        if is_match:
-            score += s_match
-            if score > peak:
-                peak = score
-        else:
-            score += s_mismatch
-            errors += 1
-            if peak - score > xdrop:
-                break
-        if (
-            is_match
-            and score >= min_bits - 1e-12
-            and (min_length is None or length >= min_length)
-            and (max_err is None or errors <= length * max_err + 1e-12)
-            and score > best_score
-        ):
-            best_score = score
-            best_len = length
-            best_err = errors
-
+    params = homopolymer_scoring_params(eff_err, bg)
+    xdrop = params.default_xdrop if xdrop_bits is None else float(xdrop_bits)
+    best_len, best_err, _ = scan_homopolymer_tail_upper(
+        edge.upper(),
+        base.upper(),
+        s_match=params.s_match,
+        s_mismatch=params.s_mismatch,
+        min_bits=float(min_llr_bits),
+        xdrop=xdrop,
+        min_whole_clip_exact_length=min_whole_clip_exact_length,
+        min_length=min_length,
+        max_err=None if max_error_rate is None else float(max_error_rate),
+    )
     return best_len, best_err
 
 
@@ -418,11 +488,63 @@ def trim_poly_at_tail(
 ) -> tuple[int, int]:
     """Return retained bounds after screening the outer A or T tail."""
     n = len(clip)
-    edge = clip if side == "left" else clip[::-1]
-    best = max(
-        poly_a_tail_length(edge, "A", calibration=calibration),
-        poly_a_tail_length(edge, "T", calibration=calibration),
+    if n < MIN_EXACT_TAIL_BASES:
+        return 0, n
+    err = DEFAULT_TAIL_ERROR_RATE if calibration is None else calibration.empirical_error_rate
+    params_a = homopolymer_scoring_params(
+        err, 0.25 if calibration is None else calibration.background_freq("A")
     )
+    params_t = homopolymer_scoring_params(
+        err, 0.25 if calibration is None else calibration.background_freq("T")
+    )
+    probe_len = max(params_a.leading_probe_len, params_t.leading_probe_len)
+    if n >= probe_len:
+        probe = (clip[:probe_len] if side == "left" else clip[-probe_len:]).upper()
+        check_a = "A" in probe
+        check_t = "T" in probe
+        if not check_a and not check_t:
+            return 0, n
+    else:
+        check_a = True
+        check_t = True
+
+    # For long reads, scan a bounded 256-bp outer window first and only
+    # materialize the full (reversed) sequence if the scan does not X-drop
+    # within that window, preserving exact results in O(1) on long reads.
+    window = 256
+    if n > window:
+        edge_win = (clip[:window] if side == "left" else clip[-window:][::-1]).upper()
+    else:
+        edge_win = (clip if side == "left" else clip[::-1]).upper()
+    edge_full: str | None = None
+
+    best = 0
+    for base, do_check, params in (("A", check_a, params_a), ("T", check_t, params_t)):
+        if not do_check:
+            continue
+        length, _errs, xdropped = scan_homopolymer_tail_upper(
+            edge_win,
+            base,
+            s_match=params.s_match,
+            s_mismatch=params.s_mismatch,
+            min_bits=SOFT_CLIP_POLY_A_MIN_LLR_BITS,
+            xdrop=params.default_xdrop,
+            min_whole_clip_exact_length=MIN_EXACT_TAIL_BASES if n <= window else None,
+        )
+        if n > window and not xdropped:
+            if edge_full is None:
+                edge_full = (clip if side == "left" else clip[::-1]).upper()
+            length, _errs, _ = scan_homopolymer_tail_upper(
+                edge_full,
+                base,
+                s_match=params.s_match,
+                s_mismatch=params.s_mismatch,
+                min_bits=SOFT_CLIP_POLY_A_MIN_LLR_BITS,
+                xdrop=params.default_xdrop,
+                min_whole_clip_exact_length=MIN_EXACT_TAIL_BASES,
+            )
+        if length > best:
+            best = length
     return (best, n) if side == "left" else (0, n - best)
 
 
@@ -482,12 +604,17 @@ def prepare_adapter_entries(
         adapter_rev = adapter[::-1]
         full_budget = int(alen * max_error_rate)
         n_full = full_budget + 1
-        step = max(1, alen // n_full)
-        full_seeds = tuple(
-            adapter[i * step : (i + 1) * step]
-            for i in range(n_full)
-            if (i + 1) * step <= alen
-        ) or (adapter,)
+        if n_full <= alen:
+            base_len, rem = divmod(alen, n_full)
+            seeds: list[str] = []
+            pos = 0
+            for j in range(n_full):
+                clen = base_len + (1 if j < rem else 0)
+                seeds.append(adapter[pos : pos + clen])
+                pos += clen
+            full_seeds = tuple(seeds)
+        else:
+            full_seeds = ()
 
         bands: list[AdapterOverlapBand] = []
         ov = MIN_ADAPTER_FUZZY_OVERLAP
@@ -538,25 +665,358 @@ def prepare_adapter_entries(
     return tuple(entries)
 
 
-@lru_cache(maxsize=8192)
-def _trim_adapter_from_clip_right(
-    clip: str,
+@dataclass(frozen=True, slots=True)
+class PreparedAdapterCatalogue:
+    """Compiled multi-adapter seed and positional index for fast exact screening."""
+
+    entries: tuple[PreparedAdapter, ...]
+    seed_regex: re.Pattern[str] | None
+    seed_word_masks: dict[str, tuple[int, int]]
+    always_full_mask: int
+    ov_budgets: tuple[int, ...]
+    max_tail_window: int
+    tail_pos6: tuple[tuple[int, dict[str, tuple[tuple[int, int], ...]]], ...]
+    tail_pos5: tuple[tuple[int, dict[str, tuple[tuple[int, int], ...]]], ...]
+    tail_pos4: tuple[tuple[int, dict[str, tuple[tuple[int, int], ...]]], ...]
+    tail_unindexed_ov: tuple[tuple[int, int], ...]
+    max_left_head: int
+    left_pos5: tuple[tuple[int, dict[str, tuple[tuple[int, int], ...]]], ...]
+    left_unindexed_entries: tuple[int, ...]
+
+
+def build_trie_regex_pattern(words: Sequence[str]) -> str:
+    """Compile a prefix-shared trie regex that greedily matches the longest word at a position."""
+    trie: dict[str, Any] = {}
+    for word in words:
+        node = trie
+        for ch in word:
+            node = node.setdefault(ch, {})
+        node[""] = None
+
+    def emit(node: dict[str, Any]) -> str:
+        if "" in node and len(node) == 1:
+            return ""
+        parts = [re.escape(ch) + emit(node[ch]) for ch in sorted(k for k in node if k != "")]
+        res = parts[0] if len(parts) == 1 else "(?:" + "|".join(parts) + ")"
+        return "(?:" + res + ")?" if "" in node else res
+
+    return emit(trie)
+
+
+@lru_cache(maxsize=256)
+def prepare_adapter_catalogue(
     adapters: tuple[str, ...],
     max_error_rate: float,
+) -> PreparedAdapterCatalogue:
+    """Build cached trie and positional seed indexes across ``adapters``."""
+    entries = prepare_adapter_entries(adapters, max_error_rate)
+    if not entries:
+        return PreparedAdapterCatalogue(
+            entries=(),
+            seed_regex=None,
+            seed_word_masks={},
+            always_full_mask=0,
+            ov_budgets=(),
+            max_tail_window=0,
+            tail_pos6=(),
+            tail_pos5=(),
+            tail_pos4=(),
+            tail_unindexed_ov=(),
+            max_left_head=0,
+            left_pos5=(),
+            left_unindexed_entries=(),
+        )
+
+    raw_exact: dict[str, int] = {}
+    raw_full: dict[str, int] = {}
+    always_full_mask = 0
+    for idx, entry in enumerate(entries):
+        bit = 1 << idx
+        raw_exact[entry.exact_seed] = raw_exact.get(entry.exact_seed, 0) | bit
+        if entry.full_seeds:
+            for seed in entry.full_seeds:
+                raw_full[seed] = raw_full.get(seed, 0) | bit
+        else:
+            always_full_mask |= bit
+
+    all_words = sorted(set(raw_exact) | set(raw_full))
+    # Prefix closure: when two words share a prefix (e.g. a 5-mer and a 6-mer),
+    # the greedy lookahead returns the longest match at each position, so fold
+    # every shorter prefix's masks into the longer word.
+    seed_word_masks: dict[str, tuple[int, int]] = {}
+    for word in all_words:
+        em = 0
+        fm = 0
+        for prefix_len in range(1, len(word) + 1):
+            pref = word[:prefix_len]
+            if pref in raw_exact:
+                em |= raw_exact[pref]
+            if pref in raw_full:
+                fm |= raw_full[pref]
+        seed_word_masks[word] = (em, fm)
+    seed_regex = (
+        re.compile("(?=(" + build_trie_regex_pattern(all_words) + "))")
+        if all_words
+        else None
+    )
+
+    max_alen = max(len(e.sequence) for e in entries)
+    ov_budgets = tuple(int(ov * max_error_rate) for ov in range(max_alen + 1))
+
+    # Positional per-overlap reverse-tail index covering only the last ``max_tail_window`` bases.
+    # Each overlap ``ov`` partitions ``adapter[:ov]`` into ``budget + 1`` disjoint chunks;
+    # at least one chunk must land at ``pos in [max(0, ov - c_end - budget), ov - c_end + budget]``
+    # inside ``tail_rev``. Indexing by exact ``ov`` bitmask uses 6-mers wherever ``clen >= 6``
+    # and eliminates per-ov ``str.find`` scanning.
+    max_tail_window = max(len(e.sequence) + e.full_edit_budget for e in entries)
+    tbl6: list[dict[str, dict[int, int]]] = [{} for _ in range(max_tail_window)]
+    tbl5: list[dict[str, dict[int, int]]] = [{} for _ in range(max_tail_window)]
+    tbl4: list[dict[str, dict[int, int]]] = [{} for _ in range(max_tail_window)]
+    unindexed_by_entry: dict[int, int] = {}
+    for e_idx, entry in enumerate(entries):
+        adapter = entry.sequence
+        alen = len(adapter)
+        for ov in range(MIN_ADAPTER_FUZZY_OVERLAP, alen + 1):
+            budget = ov_budgets[ov]
+            n_chunks = budget + 1
+            ov_bit = 1 << ov
+            if n_chunks > ov:
+                unindexed_by_entry[e_idx] = unindexed_by_entry.get(e_idx, 0) | ov_bit
+                continue
+            base_len, rem = divmod(ov, n_chunks)
+            if base_len < 4:
+                unindexed_by_entry[e_idx] = unindexed_by_entry.get(e_idx, 0) | ov_bit
+                continue
+            cpos = 0
+            for j in range(n_chunks):
+                clen = base_len + (1 if j < rem else 0)
+                c_start = cpos
+                c_end = cpos + clen
+                cpos = c_end
+                c_rev = adapter[c_start:c_end][::-1]
+                w_lo = max(0, ov - c_end - budget)
+                if clen >= 6:
+                    klen = 6
+                    target_tbl = tbl6
+                elif clen == 5:
+                    klen = 5
+                    target_tbl = tbl5
+                else:
+                    klen = 4
+                    target_tbl = tbl4
+                key = c_rev[:klen]
+                w_hi = min(max_tail_window - klen, ov - c_end + budget)
+                for pos in range(w_lo, w_hi + 1):
+                    slot = target_tbl[pos].setdefault(key, {})
+                    slot[e_idx] = slot.get(e_idx, 0) | ov_bit
+
+    tail_pos6 = tuple(
+        (pos, {k: tuple(v.items()) for k, v in d.items()})
+        for pos, d in enumerate(tbl6)
+        if d
+    )
+    tail_pos5 = tuple(
+        (pos, {k: tuple(v.items()) for k, v in d.items()})
+        for pos, d in enumerate(tbl5)
+        if d
+    )
+    tail_pos4 = tuple(
+        (pos, {k: tuple(v.items()) for k, v in d.items()})
+        for pos, d in enumerate(tbl4)
+        if d
+    )
+
+    # Positional 5-mer left-edge index for offsets 0..4 (matching full adapter length).
+    max_left_offset = 4
+    max_left_head = max_alen + max_left_offset
+    left_tbl: list[dict[str, list[tuple[int, int]]]] = [{} for _ in range(max_left_head)]
+    left_unindexed: list[int] = []
+    for e_idx, entry in enumerate(entries):
+        adapter = entry.sequence
+        alen = len(adapter)
+        left_budget = 0 if alen < MIN_ADAPTER_FUZZY_OVERLAP else int(alen * max_error_rate)
+        n_chunks = left_budget + 1
+        base_len, rem = divmod(alen, n_chunks)
+        if base_len < 5:
+            left_unindexed.append(e_idx)
+            continue
+        pos = 0
+        for j in range(n_chunks):
+            clen = base_len + (1 if j < rem else 0)
+            key = adapter[pos : pos + 5]
+            for off in range(max_left_offset + 1):
+                left_tbl[off + pos].setdefault(key, []).append((e_idx, off))
+            pos += clen
+
+    left_pos5 = tuple(
+        (pos, {k: tuple(dict.fromkeys(v)) for k, v in d.items()})
+        for pos, d in enumerate(left_tbl)
+        if d
+    )
+
+    return PreparedAdapterCatalogue(
+        entries=entries,
+        seed_regex=seed_regex,
+        seed_word_masks=seed_word_masks,
+        always_full_mask=always_full_mask,
+        ov_budgets=ov_budgets,
+        max_tail_window=max_tail_window,
+        tail_pos6=tail_pos6,
+        tail_pos5=tail_pos5,
+        tail_pos4=tail_pos4,
+        tail_unindexed_ov=tuple(unindexed_by_entry.items()),
+        max_left_head=max_left_head,
+        left_pos5=left_pos5,
+        left_unindexed_entries=tuple(left_unindexed),
+    )
+
+
+def scan_adapter_seeds(
+    sub: str,
+    catalogue: PreparedAdapterCatalogue,
 ) -> tuple[int, int]:
-    """Cached right-edge adapter trimmer using band-bounded pigeonhole prefiltering and SHW."""
+    """Return ``(exact_entry_mask, full_entry_mask)`` for all seeds present in ``sub``."""
+    exact_mask = 0
+    full_mask = catalogue.always_full_mask
+    regex = catalogue.seed_regex
+    if regex is not None:
+        word_masks = catalogue.seed_word_masks
+        for hit in regex.finditer(sub):
+            e_bit, f_bit = word_masks[hit.group(1)]
+            exact_mask |= e_bit
+            full_mask |= f_bit
+    return exact_mask, full_mask
+
+
+def scan_tail_overlap_candidates(
+    tail_rev: str,
+    catalogue: PreparedAdapterCatalogue,
+) -> tuple[int, dict[int, int]]:
+    """Return ``(entry_mask, entry_to_ov_mask)`` for candidate overlap lengths in ``tail_rev``."""
+    n_tail = len(tail_rev)
+    entry_mask = 0
+    ov_masks: dict[int, int] = {}
+    for pos, tbl in catalogue.tail_pos6:
+        if pos + 6 > n_tail:
+            break
+        hits = tbl.get(tail_rev[pos : pos + 6])
+        if hits is not None:
+            for e_idx, ob in hits:
+                entry_mask |= 1 << e_idx
+                ov_masks[e_idx] = ov_masks.get(e_idx, 0) | ob
+    for pos, tbl in catalogue.tail_pos5:
+        if pos + 5 > n_tail:
+            break
+        hits = tbl.get(tail_rev[pos : pos + 5])
+        if hits is not None:
+            for e_idx, ob in hits:
+                entry_mask |= 1 << e_idx
+                ov_masks[e_idx] = ov_masks.get(e_idx, 0) | ob
+    for pos, tbl in catalogue.tail_pos4:
+        if pos + 4 > n_tail:
+            break
+        hits = tbl.get(tail_rev[pos : pos + 4])
+        if hits is not None:
+            for e_idx, ob in hits:
+                entry_mask |= 1 << e_idx
+                ov_masks[e_idx] = ov_masks.get(e_idx, 0) | ob
+    for e_idx, ob in catalogue.tail_unindexed_ov:
+        entry_mask |= 1 << e_idx
+        ov_masks[e_idx] = ov_masks.get(e_idx, 0) | ob
+    return entry_mask, ov_masks
+
+
+def trim_left_edge_adapter(
+    sequence: str,
+    adapters: tuple[str, ...],
+    *,
+    max_error_rate: float = MAX_ADAPTER_ERROR_RATE,
+) -> int:
+    """Return left-edge cut position if a known adapter starts within the first 4 bases.
+
+    Used for full unmapped reads where 5' adapters anchor near the left edge
+    (offsets ``0..4``), avoiding mistaking an internal 3' adapter for a 5' adapter.
+    """
+    n = len(sequence)
+    if n < MIN_ADAPTER_EXACT_EDGE or not adapters:
+        return 0
+    catalogue = prepare_adapter_catalogue(adapters, max_error_rate)
+    entries = catalogue.entries
+    if not entries:
+        return 0
+
+    max_offsets = min(5, n - MIN_ADAPTER_EXACT_EDGE + 1)
+    head = sequence[: catalogue.max_left_head]
+    head_len = len(head)
+    candidates: set[tuple[int, int]] | None = None
+    for pos, tbl in catalogue.left_pos5:
+        if pos + 5 > head_len:
+            break
+        hit = tbl.get(head[pos : pos + 5])
+        if hit is not None:
+            if candidates is None:
+                candidates = set(hit)
+            else:
+                candidates.update(hit)
+
+    best_cut = 0
+
+    def _check_entry_offset(adapter: str, offset: int) -> None:
+        nonlocal best_cut
+        cmp_len = min(len(adapter), n - offset)
+        if cmp_len < MIN_ADAPTER_EXACT_EDGE or offset + cmp_len <= best_cut:
+            return
+        max_err = 0 if cmp_len < MIN_ADAPTER_FUZZY_OVERLAP else int(cmp_len * max_error_rate)
+        mismatches = 0
+        for a, b in zip(sequence[offset : offset + cmp_len], adapter[:cmp_len]):
+            if a != b:
+                mismatches += 1
+                if mismatches > max_err:
+                    return
+        best_cut = offset + cmp_len
+
+    if candidates:
+        for e_idx, offset in candidates:
+            if offset < max_offsets:
+                _check_entry_offset(entries[e_idx].sequence, offset)
+
+    for e_idx in catalogue.left_unindexed_entries:
+        adapter = entries[e_idx].sequence
+        for offset in range(max_offsets):
+            _check_entry_offset(adapter, offset)
+
+    # Reads shorter than ``alen + 4`` can match a truncated adapter prefix whose
+    # trailing pigeonhole chunk falls past the read end; verify those entries directly.
+    if n < catalogue.max_left_head:
+        unindexed_set = set(catalogue.left_unindexed_entries)
+        for e_idx, entry in enumerate(entries):
+            if e_idx in unindexed_set:
+                continue
+            if len(entry.sequence) + 4 > n:
+                adapter = entry.sequence
+                for offset in range(max_offsets):
+                    _check_entry_offset(adapter, offset)
+
+    return best_cut
+
+
+def trim_right_edge_adapter(
+    clip: str,
+    adapters: tuple[str, ...],
+    max_error_rate: float = MAX_ADAPTER_ERROR_RATE,
+) -> tuple[int, int]:
+    """Uncached right-edge adapter trimmer using compiled trie/tail prefiltering and SHW."""
     n = len(clip)
     if n < MIN_ADAPTER_EXACT_EDGE:
         return 0, n
 
-    try:
-        import edlib  # ty: ignore[import-not-found]
-    except ImportError:
-        edlib = None
-
-    entries = prepare_adapter_entries(adapters, max_error_rate)
+    edlib = _edlib
+    catalogue = prepare_adapter_catalogue(adapters, max_error_rate)
+    entries = catalogue.entries
     if not entries:
         return 0, n
+    max_tail_window = catalogue.max_tail_window
+    ov_budgets = catalogue.ov_budgets
 
     cut = n
     for _ in range(4):
@@ -564,9 +1024,16 @@ def _trim_adapter_from_clip_right(
             break
         start_cut = cut
         sub = clip[:cut]
+        exact_mask, full_mask = scan_adapter_seeds(sub, catalogue)
+
         # 1. Exact prefix of an adapter at/before the right edge (>= 8 bp)
         #    covering from match_pos to the right end (or full adapter inside clip).
-        for entry in entries:
+        remaining_exact = exact_mask
+        while remaining_exact:
+            lsb = remaining_exact & -remaining_exact
+            idx = lsb.bit_length() - 1
+            remaining_exact ^= lsb
+            entry = entries[idx]
             adapter = entry.sequence
             pos = sub.find(entry.exact_seed)
             while pos != -1 and pos < cut:
@@ -580,22 +1047,30 @@ def _trim_adapter_from_clip_right(
                 )
                 if mismatches <= max_err:
                     cut = pos
+                    if cut < MIN_ADAPTER_EXACT_EDGE:
+                        return 0, cut
                     sub = clip[:cut]
+                    exact_mask, full_mask = scan_adapter_seeds(sub, catalogue)
+                    remaining_exact = exact_mask & ~((1 << (idx + 1)) - 1)
                     break
                 pos = sub.find(entry.exact_seed, pos + 1)
-            if cut < MIN_ADAPTER_EXACT_EDGE:
-                return 0, cut
 
         # 2. Error-tolerant partial/full adapter match on the surviving clip using edlib.
         if edlib is not None and cut >= MIN_ADAPTER_FUZZY_OVERLAP:
-            sub_rev = sub[::-1]
-            sub_rev_find = sub_rev.find
-            for entry in entries:
+            tail_rev = sub[-max_tail_window:][::-1]
+            tail_entry_mask, tail_ov_masks = scan_tail_overlap_candidates(tail_rev, catalogue)
+            remaining_active = full_mask | tail_entry_mask
+            while remaining_active:
+                lsb = remaining_active & -remaining_active
+                idx = lsb.bit_length() - 1
+                remaining_active ^= lsb
+                entry = entries[idx]
                 adapter = entry.sequence
                 adapter_rev = entry.reversed_sequence
                 full_budget = entry.full_edit_budget
                 alen = len(adapter)
-                if len(sub) >= alen and any(s in sub for s in entry.full_seeds):
+
+                if ((full_mask >> idx) & 1) and len(sub) >= alen:
                     dist_res = edlib.align(adapter, sub, mode="HW", task="distance", k=full_budget)
                     if dist_res["editDistance"] >= 0:
                         res = edlib.align(adapter, sub, mode="HW", task="locations", k=full_budget)
@@ -622,92 +1097,82 @@ def _trim_adapter_from_clip_right(
                             if start_pos < cut:
                                 cut = start_pos
                                 sub = clip[:cut]
-                                sub_rev = sub[::-1]
-                                sub_rev_find = sub_rev.find
                                 if cut < MIN_ADAPTER_FUZZY_OVERLAP:
                                     break
-                # Partial adapter prefix anchored at the right edge of sub via band-bounded
-                # pigeonhole prefiltering + reversed SHW (maximizing ov - 3*errors).
-                max_ov = len(sub) if len(sub) < alen else alen
+                                _, full_mask = scan_adapter_seeds(sub, catalogue)
+                                tail_rev = sub[-max_tail_window:][::-1]
+                                tail_entry_mask, tail_ov_masks = scan_tail_overlap_candidates(
+                                    tail_rev, catalogue
+                                )
+                                remaining_active = (full_mask | tail_entry_mask) & ~(
+                                    (1 << (idx + 1)) - 1
+                                )
+
+                # Partial adapter prefix anchored at the right edge of sub via exact per-ov
+                # pigeonhole lookup + distance-first reversed SHW (maximizing ov - 3*errors).
+                ov_mask = tail_ov_masks.get(idx, 0)
+                if not ov_mask:
+                    continue
+                sub_len = len(sub)
+                max_ov = sub_len if sub_len < alen else alen
                 best_score: tuple[int, int, int] | None = None
                 best_consumed = 0
-                for band in entry.overlap_bands:
-                    lo_ov = band.min_overlap
-                    if max_ov < lo_ov:
+                while ov_mask:
+                    ov_lsb = ov_mask & -ov_mask
+                    ov = ov_lsb.bit_length() - 1
+                    ov_mask ^= ov_lsb
+                    if ov > max_ov:
                         break
-                    hi_ov = band.max_overlap
-                    budget = band.edit_budget
-                    band_chunks = band.seed_chunks
-                    eff_hi = hi_ov if hi_ov <= max_ov else max_ov
-                    if band_chunks:
-                        band_hit = False
-                        for chunk in band_chunks:
-                            w_lo = lo_ov - chunk.end - budget
-                            if w_lo < 0:
-                                w_lo = 0
-                            if (
-                                sub_rev_find(
-                                    chunk.reversed_sequence, w_lo, eff_hi - chunk.start + budget
-                                )
-                                != -1
-                            ):
-                                band_hit = True
-                                break
-                        if not band_hit:
-                            continue
+                    budget = ov_budgets[ov]
                     if budget == 0:
-                        for ov in range(lo_ov, eff_hi + 1):
-                            if adapter_rev[alen - ov :] == sub_rev[:ov]:
-                                score = (ov, 0, ov)
-                                if best_score is None or score > best_score:
-                                    best_score = score
-                                    best_consumed = ov
+                        if adapter_rev[alen - ov :] == tail_rev[:ov]:
+                            score = (ov, 0, ov)
+                            if best_score is None or score > best_score:
+                                best_score = score
+                                best_consumed = ov
                         continue
-                    for ov in range(lo_ov, eff_hi + 1):
-                        if band_chunks:
-                            ov_hit = False
-                            for chunk in band_chunks:
-                                w_lo = ov - chunk.end - budget
-                                if w_lo < 0:
-                                    w_lo = 0
-                                if (
-                                    sub_rev_find(
-                                        chunk.reversed_sequence, w_lo, ov - chunk.start + budget
-                                    )
-                                    != -1
-                                ):
-                                    ov_hit = True
-                                    break
-                            if not ov_hit:
-                                continue
-                        res = edlib.align(
-                            adapter_rev[alen - ov :],
-                            sub_rev[: ov + budget],
-                            mode="SHW",
-                            task="locations",
-                            k=budget,
-                        )
-                        dist = res["editDistance"]
-                        if 0 <= dist <= budget and res["locations"]:
-                            # Pick shortest consumed suffix on tie so we never over-cut into biology.
-                            consumed = min(
-                                loc[1] for loc in res["locations"] if loc[1] is not None
-                            ) + 1
-                            if consumed <= len(sub):
-                                score = (ov - 3 * dist, -dist, ov)
-                                if best_score is None or score > best_score:
-                                    best_score = score
-                                    best_consumed = consumed
+                    query_ov = adapter_rev[alen - ov :]
+                    target_ov = tail_rev[: ov + budget]
+                    dist_res = edlib.align(query_ov, target_ov, mode="SHW", task="distance", k=budget)
+                    dist = dist_res["editDistance"]
+                    if dist < 0 or dist > budget:
+                        continue
+                    score = (ov - 3 * dist, -dist, ov)
+                    if best_score is not None and score <= best_score:
+                        continue
+                    res = edlib.align(query_ov, target_ov, mode="SHW", task="locations", k=dist)
+                    if res["locations"]:
+                        # Pick shortest consumed suffix on tie so we never over-cut into biology.
+                        consumed = min(
+                            loc[1] for loc in res["locations"] if loc[1] is not None
+                        ) + 1
+                        if consumed <= sub_len:
+                            best_score = score
+                            best_consumed = consumed
                 if best_consumed:
-                    cut = len(sub) - best_consumed
+                    cut = sub_len - best_consumed
                     sub = clip[:cut]
-                    sub_rev = sub[::-1]
-                    sub_rev_find = sub_rev.find
                     if cut < MIN_ADAPTER_FUZZY_OVERLAP:
                         break
+                    _, full_mask = scan_adapter_seeds(sub, catalogue)
+                    tail_rev = sub[-max_tail_window:][::-1]
+                    tail_entry_mask, tail_ov_masks = scan_tail_overlap_candidates(
+                        tail_rev, catalogue
+                    )
+                    remaining_active = (full_mask | tail_entry_mask) & ~((1 << (idx + 1)) - 1)
         if cut >= start_cut:
             break
     return 0, cut
+
+
+@lru_cache(maxsize=8192)
+def _trim_adapter_from_clip_right(
+    clip: str,
+    adapters: tuple[str, ...],
+    max_error_rate: float,
+) -> tuple[int, int]:
+    """Cached right-edge adapter trimmer for short soft clips."""
+    return trim_right_edge_adapter(clip, adapters, max_error_rate)
 
 
 def trim_adapter_from_clip(

@@ -875,3 +875,210 @@ def test_infix_alignment_checks_all_locations_and_both_strands_for_anchor_1062()
     assert t_start == len(query) + len(spacer)
     assert t_end == len(query) + len(spacer) + len(rc_query)
     assert span_mode == "full_interval"
+
+
+class _QualityAccessSpy:
+    """Wrap a pysam.AlignedSegment to count ``query_qualities`` accesses (#1110)."""
+
+    def __init__(self, inner: pysam.AlignedSegment) -> None:
+        self._inner = inner
+        self.qual_accesses = 0
+
+    @property
+    def query_qualities(self):
+        self.qual_accesses += 1
+        return self._inner.query_qualities
+
+    def __getattr__(self, name: str):
+        return getattr(self._inner, name)
+
+
+class _SpyTailBam:
+    """Minimal BAM wrapper yielding spy-wrapped records from ``fetch('*')`` (#1110)."""
+
+    def __init__(self, records: list[_QualityAccessSpy]) -> None:
+        self._records = records
+        self.nocoordinate = len(records)
+        self.unmapped = len(records)
+        self.is_cram = False
+
+    def has_index(self) -> bool:
+        return True
+
+    def fetch(self, contig: str = "*"):
+        assert contig == "*"
+        return iter(self._records)
+
+
+def test_unmapped_rescue_defers_query_qualities_until_kmer_hit_1110():
+    """#1110: K-mer rejected reads never copy query_qualities across OEA, tail, and grouped tail."""
+    from isovar.unmapped_rescue import rescue_unmapped_tail_by_group
+
+    rng = random.Random(11101)
+    target_seq = "".join(rng.choice("ACGT") for _ in range(120))
+    target = RescueTarget(target_id="VIR1", kind="viral", sequence=target_seq)
+    header = pysam.AlignmentHeader.from_dict(dict(SQ=[dict(SN="chr1", LN=5000)], RG=[dict(ID="a")]))
+
+    noise_seqs = ["".join(rng.choice("ACGT") for _ in range(80)) for _ in range(25)]
+    hit_seq = target_seq[20:90]
+    # Add low-Q padding to confirm qualities are still read and trimmed on k-mer hits.
+    hit_lowq_seq = "GGGG" + hit_seq + "CCCC"
+    hit_lowq_quals = "!!!!" + ("I" * len(hit_seq)) + "!!!!"
+
+    # 1. Tier 1 OEA
+    oea_noise = [_QualityAccessSpy(_oea_unmapped_mate(header, f"n{i}", "chr1", 100, s)) for i, s in enumerate(noise_seqs)]
+    oea_hit_raw = _oea_unmapped_mate(header, "hit1", "chr1", 100, hit_lowq_seq)
+    oea_hit_raw.query_qualities = pysam.qualitystring_to_array(hit_lowq_quals)
+    oea_hit = _QualityAccessSpy(oea_hit_raw)
+    oea_dup = _QualityAccessSpy(_oea_unmapped_mate(header, "hit1", "chr1", 100, hit_seq))
+
+    oea_rep = rescue_oea_unmapped_mates([*oea_noise, oea_hit, oea_dup], [target])
+    assert len(oea_rep.rescued_reads) == 1
+    assert oea_rep.rescued_reads[0].screened_sequence == hit_seq
+    assert all(r.qual_accesses == 0 for r in oea_noise)
+    assert oea_hit.qual_accesses == 1
+    assert oea_dup.qual_accesses == 0
+
+    # 2. Tier 2 single-group tail
+    tail_noise = [_QualityAccessSpy(_tail_unmapped(header, f"tn{i}", s, flag=4)) for i, s in enumerate(noise_seqs)]
+    tail_hit_raw = _tail_unmapped(header, "thit1", hit_lowq_seq, flag=4)
+    tail_hit_raw.query_qualities = pysam.qualitystring_to_array(hit_lowq_quals)
+    tail_hit = _QualityAccessSpy(tail_hit_raw)
+    tail_dup = _QualityAccessSpy(_tail_unmapped(header, "thit1", hit_seq, flag=4))
+
+    tail_rep = rescue_unmapped_tail(_SpyTailBam([*tail_noise, tail_hit, tail_dup]), [target])
+    assert len(tail_rep.rescued_reads) == 1
+    assert tail_rep.rescued_reads[0].screened_sequence == hit_seq
+    assert all(r.qual_accesses == 0 for r in tail_noise)
+    assert tail_hit.qual_accesses == 1
+    assert tail_dup.qual_accesses == 0
+
+    # 3. Tier 2 grouped tail
+    grp_noise = [_QualityAccessSpy(_tail_unmapped(header, f"gn{i}", s, flag=4)) for i, s in enumerate(noise_seqs)]
+    grp_hit_raw = _tail_unmapped(header, "ghit1", hit_lowq_seq, flag=4)
+    grp_hit_raw.query_qualities = pysam.qualitystring_to_array(hit_lowq_quals)
+    grp_hit = _QualityAccessSpy(grp_hit_raw)
+    grp_dup = _QualityAccessSpy(_tail_unmapped(header, "ghit1", hit_seq, flag=4))
+
+    grp_reps, total_iterated = rescue_unmapped_tail_by_group(
+        _SpyTailBam([*grp_noise, grp_hit, grp_dup]), {"g1": [target]}
+    )
+    assert total_iterated == len(grp_noise) + 2
+    assert len(grp_reps["g1"].rescued_reads) == 1
+    assert grp_reps["g1"].rescued_reads[0].screened_sequence == hit_seq
+    assert all(r.qual_accesses == 0 for r in grp_noise)
+    assert grp_hit.qual_accesses == 1
+    assert grp_dup.qual_accesses == 0
+
+    # 4. min_base_quality == 0 skips query_qualities even on k-mer hits.
+    no_q_hit = _QualityAccessSpy(_tail_unmapped(header, "noq", hit_seq, flag=4))
+    no_q_rep = rescue_unmapped_tail(_SpyTailBam([no_q_hit]), [target], min_base_quality=0)
+    assert len(no_q_rep.rescued_reads) == 1
+    assert no_q_hit.qual_accesses == 0
+
+
+def test_screen_unmapped_read_indexed_adapters_and_polya_equivalence_1110():
+    """#1110: Indexed left/right adapter & bounded poly-A trimming match exact screening semantics."""
+    from isovar.soft_clip_screening import (
+        _trim_adapter_from_clip_right,
+        normalize_adapter_sequences,
+        poly_a_tail_length,
+        trim_left_edge_adapter,
+        trim_poly_at_tail,
+        trim_right_edge_adapter,
+    )
+
+    adapters = normalize_adapter_sequences()
+    truseq = adapters[0]
+    nextera = "CTGTCTCTTATACACATCT"
+    rng = random.Random(11102)
+    bio = "".join(rng.choice("ACGT") for _ in range(70))
+
+    # Reference brute-force left-edge adapter matcher (offsets 0..4, <=15% mismatch for len>=10).
+    def ref_left_edge(seq: str, cat: tuple[str, ...]) -> int:
+        if len(seq) < 8:
+            return 0
+        best = 0
+        for ad in cat:
+            alen = len(ad)
+            for off in range(min(5, len(seq) - 7)):
+                clen = min(alen, len(seq) - off)
+                if clen < 8:
+                    continue
+                mm = sum(1 for a, b in zip(seq[off : off + clen], ad[:clen]) if a != b)
+                max_err = 0 if clen < 10 else int(clen * 0.15)
+                if mm <= max_err:
+                    best = max(best, off + clen)
+        return best
+
+    # 1. Left-edge adapter at offset 0..4 with substitutions, short truncated reads, and custom adapters.
+    custom_cat = normalize_adapter_sequences(["ACGTACGT", "GCTAGCTAG", "TGCATGCATGCATG", "ACGT" * 12 + "GG"])
+    mut_truseq = truseq[:5] + ("T" if truseq[5] != "T" else "A") + truseq[6:15] + ("G" if truseq[15] != "G" else "C") + truseq[16:]
+    left_cases = [
+        truseq + bio,
+        "GTC" + mut_truseq + bio,
+        "ACGT" + nextera + bio,
+        truseq[:12],
+        "GT" + truseq[:12],
+        "A" * 6 + truseq,
+        "GCTAGCTAG" + bio,
+        "TT" + "TGCATGCATGCATG" + bio,
+        bio,
+    ]
+    for case in left_cases:
+        assert trim_left_edge_adapter(case, adapters) == ref_left_edge(case, adapters)
+        assert trim_left_edge_adapter(case, custom_cat) == ref_left_edge(case, custom_cat)
+
+    # 2. Stacked 5' low-Q + poly-T + bio + stacked 3' adapters + poly-A + low-Q.
+    stacked = "GGGG" + "T" * 14 + bio + nextera + mut_truseq + "A" * 16 + "CCCC"
+    stacked_quals = [2] * 4 + [35] * (len(stacked) - 8) + [2] * 4
+    screened, trim_l, trim_r, reason = screen_unmapped_read(stacked, stacked_quals)
+    assert reason is None
+    assert screened == bio
+    assert trim_l == 4 + 14
+    assert trim_r == len(nextera) + len(mut_truseq) + 16 + 4
+
+    # Exposed whole-clip 6-bp poly-A after right-edge adapter removal preserves exact trim_l/trim_r.
+    exposed = "A" * 6 + truseq
+    s_exp, tl_exp, tr_exp, r_exp = screen_unmapped_read(exposed, min_length=10)
+    assert s_exp is None
+    assert r_exp == "adapter_or_polya_only"
+    assert tl_exp == 6
+    assert tr_exp == len(truseq)
+
+    # Bounded 256-bp poly-A window expands cleanly for >256-bp tails and handles leading mismatches.
+    for poly_case in (
+        "G" + "A" * 14 + bio,
+        bio + "A" * 14 + "C",
+        bio * 5 + "A" * 300,
+        "T" * 300 + bio * 5,
+        bio * 5 + "G" + "A" * 280,
+    ):
+        for side in ("left", "right"):
+            edge = poly_case if side == "left" else poly_case[::-1]
+            expected_len = max(poly_a_tail_length(edge, "A"), poly_a_tail_length(edge, "T"))
+            expected_bounds = (expected_len, len(poly_case)) if side == "left" else (0, len(poly_case) - expected_len)
+            assert trim_poly_at_tail(poly_case, side=side) == expected_bounds
+
+    # 3. Right-edge partial overlap around ov=14 (4-mer chunk band) with 2 interior mismatches & 1-bp deletion.
+    ov14 = truseq[:14]
+    ov14_2mm = (
+        ov14[:2]
+        + ("T" if ov14[2] != "T" else "G")
+        + ov14[3:9]
+        + ("T" if ov14[9] != "T" else "G")
+        + ov14[10:]
+    )
+    ov14_del = truseq[:6] + truseq[7:15]
+    assert trim_right_edge_adapter(bio + ov14_2mm, adapters) == (0, len(bio))
+    assert trim_right_edge_adapter(bio + ov14_del, adapters) == (0, len(bio))
+
+    # 4. screen_unmapped_read must not populate/thrash the short-clip LRU cache (#1110).
+    _trim_adapter_from_clip_right.cache_clear()
+    before_info = _trim_adapter_from_clip_right.cache_info()
+    for i in range(20):
+        unique_read = "".join(rng.choice("ACGT") for _ in range(120))
+        screen_unmapped_read(unique_read)
+    after_info = _trim_adapter_from_clip_right.cache_info()
+    assert after_info.currsize == before_info.currsize == 0
+    assert after_info.misses == before_info.misses == 0
