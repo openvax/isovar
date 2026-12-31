@@ -116,7 +116,7 @@
     }
   },
   "expected": {
-    "paths": 7,
+    "paths": 6,
     "target_fragments": 23,
     "target_rna_sha256": "6d0ea9cd27f96aa0a60221aeea6de5e58694c242995044fb1f0a59e9ad187af8",
     "target_rna_length": 344,

@@ -437,7 +437,7 @@ class ProjectedObservation:
     alt_nlog10_errs: np.ndarray  # float64, shape (len(obs.sequence),): -log10(p/3)
     extra_bases: tuple[tuple[int, str, float, float], ...]  # (b_idx, ch, llr, alt_nlog10)
     del_spans: tuple[tuple[int, int, float, float], ...]  # (d0, d1, del_llr, del_alt_nlog10)
-    insertions: dict[int, tuple[str, float]]  # b_idx -> (ins_seq, ins_nlog10_err)
+    insertions: dict[int, tuple[str, float, float]]  # b_idx -> (ins_seq, cal_nlog10, raw_nlog10)
     gap_bridges: tuple[tuple[int, int], ...]
     cross_bridges: tuple[tuple[int, int], ...]
     sequence: str
@@ -478,6 +478,38 @@ class ProjectedObservation:
                 return b0 <= b_idx < b1
             return False
         return any(b0 <= b_idx < b1 for _q0, _q1, b0, b1 in self.run_slices)
+
+    def flank_raw_nlog10_at(self, b_idx: int) -> float:
+        """Return raw Phred ``-log10(p_err)`` confidence across the ``(b_idx, b_idx+1)`` junction."""
+        if self.monotonic:
+            r_idx = bisect_right(self.run_b_starts, b_idx) - 1
+            if r_idx >= 0:
+                q0, q1, b0, b1 = self.run_slices[r_idx]
+                if b0 <= b_idx < b1:
+                    q_a = q0 + (b_idx - b0)
+                    if b_idx + 1 < b1:
+                        return 0.5 * (
+                            float(self.alt_nlog10_errs[q_a])
+                            + float(self.alt_nlog10_errs[q_a + 1])
+                        )
+                    if r_idx + 1 < len(self.run_slices):
+                        q_b = self.run_slices[r_idx + 1][0]
+                        return 0.5 * (
+                            float(self.alt_nlog10_errs[q_a])
+                            + float(self.alt_nlog10_errs[q_b])
+                        )
+                    return float(self.alt_nlog10_errs[q_a])
+            return 0.0
+        for q0, q1, b0, b1 in self.run_slices:
+            if b0 <= b_idx < b1:
+                q_a = q0 + (b_idx - b0)
+                if b_idx + 1 < b1:
+                    return 0.5 * (
+                        float(self.alt_nlog10_errs[q_a])
+                        + float(self.alt_nlog10_errs[q_a + 1])
+                    )
+                return float(self.alt_nlog10_errs[q_a])
+        return 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -606,6 +638,7 @@ class TiledSpliceGroup:
     observations: tuple[RnaObservation, ...]
     distinct_fragments: int
     sort_key: tuple[Any, ...]
+    shared_core_keys: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -727,8 +760,12 @@ def observation_contig_strand(positions: Sequence[Position | None]) -> tuple[str
 
 
 def _same_segment_alt_placement(obs_a: RnaObservation, obs_b: RnaObservation) -> bool:
-    """Return True if two observations are distinct placements of the exact same segment."""
-    return obs_a.identity == obs_b.identity and obs_a.key[:-1] != obs_b.key[:-1]
+    """Return True if two observations are distinct-span placements of the same segment."""
+    if obs_a.identity != obs_b.identity or obs_a.key[:-1] == obs_b.key[:-1]:
+        return False
+    return tuple(
+        (r[2], r[3], r[4], r[5]) for r in position_runs(obs_a.positions)
+    ) != tuple((r[2], r[3], r[4], r[5]) for r in position_runs(obs_b.positions))
 
 
 def split_overlapping_components(
@@ -1294,11 +1331,18 @@ def tile_splice_components(
             else:
                 ambiguous_partials.append(cid_idx)
 
+        core_usage = Counter(nid for s in maximal_structs for nid in s[5])
+        shared_core_nodes = {nid for nid, cnt in core_usage.items() if cnt >= 2}
+
         for m_idx, (m_chain, _m_introns, m_lo, m_hi, _m_exons, _core) in enumerate(maximal_structs):
             obs_list: list[RnaObservation] = []
             seen_keys: set[str] = set()
+            shared_keys: set[str] = set()
             for nid in sorted(recruited_nodes[m_idx]):
+                is_shared_core = nid in shared_core_nodes
                 for o in comps[nid].observations:
+                    if is_shared_core:
+                        shared_keys.add(o.key)
                     if o.key not in seen_keys:
                         seen_keys.add(o.key)
                         obs_list.append(o)
@@ -1311,6 +1355,7 @@ def tile_splice_components(
                     observations=tuple(obs_list),
                     distinct_fragments=distinct_frags,
                     sort_key=(contig, strand, m_chain, m_lo, m_hi),
+                    shared_core_keys=frozenset(shared_keys),
                 )
             )
 
@@ -1559,7 +1604,7 @@ def project_observation(
         None if monotonic else merge_intervals((b0, b1) for _q0, _q1, b0, b1 in run_slices)
     )
 
-    insertions: dict[int, tuple[str, float]] = {}
+    insertions: dict[int, tuple[str, float, float]] = {}
     gap_bridges: list[tuple[int, int]] = []
     cross_bridges: list[tuple[int, int]] = []
     del_spans: list[tuple[int, int, float, float]] = []
@@ -1580,13 +1625,13 @@ def project_observation(
             obs_break_kinds.append((idx_a, idx_b, kind))
         if q_b > q_a + 1:
             ins_seq = seq[q_a + 1 : q_b]
-            raw_ins_p = (
+            raw_ins_p = _clamp_error_rate(
                 float(p_err[q_a + 1])
                 if q_b == q_a + 2
                 else float(p_err[q_a + 1 : q_b].mean())
             )
             ins_p = _clamp_error_rate(max(raw_ins_p, cal_indel_floor * 0.5))
-            insertions[idx_a] = (ins_seq, -log10(ins_p))
+            insertions[idx_a] = (ins_seq, -log10(ins_p), -log10(raw_ins_p))
         if c_a != c_b or s_a != s_b:
             continue
         genomic_gap = (lo_b - hi_a) if s_a == "+" else (lo_a - hi_b)
@@ -1649,6 +1694,44 @@ def project_observation(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class FragmentSiteResolution:
+    """Per-fragment resolved base and insertion calls for multi-observation fragments (#1121)."""
+
+    f_lo: int
+    win_codes: np.ndarray  # int8, shape (span,), -1 for abstained/uncovered, 0..4 for winning code
+    extra_resolved: dict[int, str]
+    ins_resolved: dict[int, str | None]  # idx -> winning ins_seq, "" for no-ins, None for tie
+    span_right: np.ndarray  # bool_, shape (span,)
+
+    def allele_at(self, b_idx: int) -> str | None:
+        if b_idx < self.f_lo or b_idx >= self.f_lo + self.win_codes.size:
+            return None
+        extra = self.extra_resolved.get(b_idx)
+        if extra is not None:
+            return extra
+        code = int(self.win_codes[b_idx - self.f_lo])
+        return None if code < 0 else CODE_TO_ALLELE[code]
+
+    def insertion_at(self, b_idx: int) -> str | None:
+        if b_idx in self.ins_resolved:
+            return self.ins_resolved[b_idx]
+        if self.f_lo <= b_idx < self.f_lo + self.span_right.size and bool(
+            self.span_right[b_idx - self.f_lo]
+        ):
+            return ""
+        return None
+
+
+@dataclass(frozen=True, slots=True)
+class PhasedHaplotypeGroup:
+    """One phased or explicitly unphased subset of observations ready for polishing."""
+
+    members: tuple[ProjectedObservation, ...]
+    masked_base_indices: frozenset[int] = frozenset()
+    masked_ins_indices: frozenset[int] = frozenset()
+
+
 @dataclass(slots=True)
 class ColumnarVotes:
     """Vectorized per-position fragment counts, calibrated LLR scores, and sparse indels."""
@@ -1665,6 +1748,7 @@ class ColumnarVotes:
     extra_frags: dict[int, dict[str, set[int]]]
     extra_llrs: dict[int, dict[str, float]]
     extra_alt_errs: dict[int, dict[str, float]]
+    multi_frag_resolutions: dict[int, FragmentSiteResolution] = field(default_factory=dict)
 
 
 def _expand_runs(
@@ -1814,17 +1898,6 @@ def accumulate_cluster_votes(
 
     for m in members:
         fid = m.fid
-        if m.insertions:
-            for idx, (ins_seq, ins_err) in m.insertions.items():
-                imap = ins_frags.get(idx)
-                if imap is None:
-                    ins_frags[idx] = {ins_seq: {fid: ins_err}}
-                else:
-                    fmap = imap.get(ins_seq)
-                    if fmap is None:
-                        imap[ins_seq] = {fid: ins_err}
-                    elif ins_err > fmap.get(fid, -1.0):
-                        fmap[fid] = ins_err
         if need_gaps and m.gap_bridges:
             for pair in m.gap_bridges:
                 gset = gap_frags.get(pair)
@@ -1844,6 +1917,18 @@ def accumulate_cluster_votes(
         if frag_obs_count[fid] > 1 or not m.monotonic:
             multi_by_fid[fid].append(m)
             continue
+
+        if m.insertions:
+            for idx, (ins_seq, cal_err, _raw_err) in m.insertions.items():
+                imap = ins_frags.get(idx)
+                if imap is None:
+                    ins_frags[idx] = {ins_seq: {fid: cal_err}}
+                else:
+                    fmap = imap.get(ins_seq)
+                    if fmap is None:
+                        imap[ins_seq] = {fid: cal_err}
+                    elif cal_err > fmap.get(fid, -1.0):
+                        fmap[fid] = cal_err
 
         single_end_his.append(m.hi)
         q_idx, b_idx = _expand_runs(m.run_slices)
@@ -1892,7 +1977,9 @@ def accumulate_cluster_votes(
         span_right_covering -= end_counts
 
     # Multi-observation fragments (overlapping mates or alternative placements):
-    # each fragment contributes at most ONE allele vote and ONE max confidence weight per site.
+    # each fragment contributes at most ONE allele vote and ONE max confidence weight per site
+    # for both base calls and insertions (#1121).
+    multi_frag_resolutions: dict[int, FragmentSiteResolution] = {}
     for fid, f_members in multi_by_fid.items():
         f_lo = min(m.lo for m in f_members)
         f_hi = max(m.hi for m in f_members) + 1
@@ -1958,6 +2045,8 @@ def accumulate_cluster_votes(
         n_winners = is_max.sum(axis=1)
         unambiguous = np.asarray(n_winners == 1, dtype=np.bool_)
 
+        win_codes_arr = np.full(span, -1, dtype=np.int8)
+        extra_resolved: dict[int, str] = {}
         if frag_extra:
             for b_pos, ed in frag_extra.items():
                 rel_i = b_pos - f_lo
@@ -1976,6 +2065,7 @@ def accumulate_cluster_votes(
                         _record_extra(b_pos, ch_win, ed[ch_win][0], ed[ch_win][1], fid)
                         covering[b_pos] += 1
                         non_del_covering[b_pos] += 1
+                        extra_resolved[b_pos] = ch_win
                 elif best_l > ext_max_l and len(winners_std) == 1:
                     k_win = winners_std[0]
                     counts[b_pos, k_win] += 1
@@ -1984,6 +2074,7 @@ def accumulate_cluster_votes(
                     covering[b_pos] += 1
                     if k_win != CODE_DEL:
                         non_del_covering[b_pos] += 1
+                    win_codes_arr[rel_i] = k_win
 
         win_rows = np.flatnonzero(unambiguous)
         if win_rows.size:
@@ -1994,6 +2085,50 @@ def accumulate_cluster_votes(
             alt_nlog10_errs[abs_rows, win_cols] += frag_err[win_rows, win_cols]
             covering[abs_rows] += 1
             non_del_covering[abs_rows] += (win_cols != CODE_DEL)
+            win_codes_arr[win_rows] = win_cols.astype(np.int8)
+
+        # Resolve per-fragment insertions across mates/placements identically to base calls (#1121):
+        # highest raw confidence wins; exact ties between conflicting sequences (or ins vs no-ins)
+        # abstain and cast zero votes (and do not increment span_right_covering as a negative).
+        ins_resolved: dict[int, str | None] = {}
+        ins_sites = {idx for m in f_members for idx in m.insertions}
+        for idx in ins_sites:
+            cand_raw: dict[str, float] = {}
+            cand_cal: dict[str, float] = {}
+            for m in f_members:
+                if idx in m.insertions:
+                    ins_seq, cal_e, raw_e = m.insertions[idx]
+                    if raw_e > cand_raw.get(ins_seq, -1.0):
+                        cand_raw[ins_seq] = raw_e
+                    if cal_e > cand_cal.get(ins_seq, -1.0):
+                        cand_cal[ins_seq] = cal_e
+                elif m.hi > idx and m.has_non_del_base_at(idx):
+                    no_ins_raw = m.flank_raw_nlog10_at(idx)
+                    if no_ins_raw > cand_raw.get("", -1.0):
+                        cand_raw[""] = no_ins_raw
+            if not cand_raw:
+                continue
+            rounded_ins = {s: round(v, 6) for s, v in cand_raw.items()}
+            best_ins_r = max(rounded_ins.values())
+            ins_winners = [s for s, r in rounded_ins.items() if r == best_ins_r]
+            if len(ins_winners) == 1:
+                win_ins = ins_winners[0]
+                ins_resolved[idx] = win_ins
+                if win_ins != "":
+                    cal_w = cand_cal[win_ins]
+                    imap = ins_frags.get(idx)
+                    if imap is None:
+                        ins_frags[idx] = {win_ins: {fid: cal_w}}
+                    else:
+                        fmap = imap.get(win_ins)
+                        if fmap is None:
+                            imap[win_ins] = {fid: cal_w}
+                        elif cal_w > fmap.get(fid, -1.0):
+                            fmap[fid] = cal_w
+            else:
+                ins_resolved[idx] = None
+                if f_lo <= idx < f_hi:
+                    frag_span_right[idx - f_lo] = False
 
         # Count this fragment once at each position where an observation spanned
         # across (idx, idx+1) and deletion did not win or tie for top confidence.
@@ -2003,7 +2138,15 @@ def accumulate_cluster_votes(
                 rel_i = b_pos - f_lo
                 if del_blocks[rel_i] and max(round(v[0], 6) for v in ed.values()) > float(max_llr[rel_i]):
                     del_blocks[rel_i] = False
-        span_right_covering[f_lo:f_hi] += (frag_span_right & ~del_blocks)
+        effective_span_right = frag_span_right & ~del_blocks
+        span_right_covering[f_lo:f_hi] += effective_span_right
+        multi_frag_resolutions[fid] = FragmentSiteResolution(
+            f_lo=f_lo,
+            win_codes=win_codes_arr,
+            extra_resolved=extra_resolved,
+            ins_resolved=ins_resolved,
+            span_right=effective_span_right,
+        )
 
     return ColumnarVotes(
         counts=counts,
@@ -2018,6 +2161,7 @@ def accumulate_cluster_votes(
         extra_frags=extra_frags,
         extra_llrs=extra_llrs,
         extra_alt_errs=extra_alt_errs,
+        multi_frag_resolutions=multi_frag_resolutions,
     )
 
 
@@ -2048,56 +2192,268 @@ def _append_out_run(
     out_runs.append((q_start, q_end, contig, low, high, strand))
 
 
+def _expand_marginal_sub_signatures(
+    seed_site: int,
+    seed_allele: str,
+    seed_fids: set[int],
+    frag_sigs: Mapping[int, tuple[str | None, ...]],
+    n_sites: int,
+    min_allele_support: int,
+    max_results: int = 64,
+) -> list[tuple[str | None, ...]]:
+    """Expand maximal supported sub-signatures containing ``(seed_site, seed_allele)`` (#1122, #1129)."""
+    results: list[tuple[str | None, ...]] = []
+    seen_subs: set[tuple[tuple[int, str], ...]] = set()
+    stack: list[tuple[dict[int, str], set[int]]] = [({seed_site: seed_allele}, set(seed_fids))]
+
+    while stack and len(results) < max_results:
+        sub, cur_fids = stack.pop()
+        changed = True
+        while changed:
+            changed = False
+            for j in range(n_sites):
+                if j in sub:
+                    continue
+                by_val: dict[str, set[int]] = defaultdict(set)
+                for fid in cur_fids:
+                    v = frag_sigs[fid][j]
+                    if v is not None:
+                        by_val[v].add(fid)
+                if len(by_val) == 1:
+                    only_v, v_fids = next(iter(by_val.items()))
+                    if len(v_fids) >= min_allele_support:
+                        sub = dict(sub)
+                        sub[j] = only_v
+                        cur_fids = v_fids
+                        changed = True
+
+        sub_key = tuple(sorted(sub.items()))
+        if sub_key in seen_subs:
+            continue
+        seen_subs.add(sub_key)
+
+        best_j = -1
+        best_max_c = 0
+        best_branches: list[tuple[str, set[int]]] = []
+        for j in range(n_sites):
+            if j in sub:
+                continue
+            by_val = defaultdict(set)
+            for fid in cur_fids:
+                v = frag_sigs[fid][j]
+                if v is not None:
+                    by_val[v].add(fid)
+            supported_vals = [
+                (v, fset) for v, fset in sorted(by_val.items()) if len(fset) >= min_allele_support
+            ]
+            if supported_vals:
+                max_c = max(len(fset) for _, fset in supported_vals)
+                if max_c > best_max_c:
+                    best_max_c = max_c
+                    best_j = j
+                    best_branches = supported_vals
+
+        if best_j >= 0:
+            for v, fset in reversed(best_branches):
+                next_sub = dict(sub)
+                next_sub[best_j] = v
+                stack.append((next_sub, fset))
+        else:
+            results.append(tuple(sub.get(i) for i in range(n_sites)))
+    return results
+
+
+def _detect_conflicting_phase_sites(
+    frag_sigs: Mapping[int, tuple[str | None, ...]],
+    segregating_sites: Sequence[tuple[str, int, set[str]]],
+    votes: ColumnarVotes | None,
+    min_allele_support: int,
+    max_sites: int = 32,
+) -> set[int]:
+    """Identify segregating sites with real mutually-exclusive phase structure (#1129).
+
+    When no complete signature reaches ``min_allele_support`` (e.g. a few
+    phased SNPs mixed with a third variable site or dozens of noisy long-read
+    error positions), detects site pairs ``(i, j)`` where either:
+
+    - the independent-site majority pair ``(maj[i], maj[j])`` has zero
+      supporting spanning fragments while at least two other pairs each have
+      ``>= min_allele_support`` fragments, or
+    - two allele-disjoint pairs ``(a1, b1)`` and ``(a2, b2)`` each have
+      ``>= min_allele_support`` fragments while both recombinants ``(a1, b2)``
+      and ``(a2, b1)`` have zero spanning fragments.
+
+    Uncorrelated random long-read error sites have strongly supported
+    ``(Ref, Ref)`` majority pairs and return an empty set so noisy single-isoform
+    clusters polish cleanly without shattering.
+    """
+    n_sites = len(segregating_sites)
+    if n_sites < 2:
+        return set()
+
+    # Determine the independent-site consensus allele (matching polish_haplotype_cluster)
+    # and minor-allele support per site to bound pairwise checks on long noisy clusters.
+    site_counts: list[dict[str, int]] = []
+    maj_alleles: list[str | None] = []
+    minor_support: list[tuple[int, int]] = []
+    for k, (kind, idx, _valid) in enumerate(segregating_sites):
+        ac: dict[str, int] = defaultdict(int)
+        for sig in frag_sigs.values():
+            v = sig[k]
+            if v is not None:
+                ac[v] += 1
+        site_counts.append(ac)
+        if len(ac) < 2:
+            maj_alleles.append(next(iter(ac), None))
+            continue
+        counts_sorted = sorted(ac.values(), reverse=True)
+        if counts_sorted[1] < min_allele_support:
+            maj_alleles.append(max(ac, key=lambda a: (ac[a], a != "-", a)))
+            continue
+        minor_support.append((counts_sorted[1], k))
+        if votes is not None and kind == "base":
+            def _base_key(a: str) -> tuple[float, int, bool, str]:
+                if a in ("-", "A", "C", "G", "T"):
+                    code = CODE_TO_ALLELE.index(a)
+                    return (
+                        round(float(votes.llr_scores[idx, code]), 6),
+                        int(votes.counts[idx, code]),
+                        a != "-",
+                        a,
+                    )
+                return (
+                    round(float(votes.extra_llrs.get(idx, {}).get(a, 0.0)), 6),
+                    ac[a],
+                    True,
+                    a,
+                )
+            maj_alleles.append(max(ac, key=_base_key))
+        else:
+            maj_alleles.append(max(ac, key=lambda a: (ac[a], a != "-", a)))
+
+    if len(minor_support) < 2:
+        return set()
+    minor_support.sort(key=lambda item: (-item[0], item[1]))
+    cand_sites = sorted(k for _, k in minor_support[:max_sites])
+
+    phase_sites: set[int] = set()
+    for pos_a in range(len(cand_sites)):
+        i = cand_sites[pos_a]
+        maj_i = maj_alleles[i]
+        for pos_b in range(pos_a + 1, len(cand_sites)):
+            j = cand_sites[pos_b]
+            maj_j = maj_alleles[j]
+            pair_counts: dict[tuple[str, str], int] = defaultdict(int)
+            for sig in frag_sigs.values():
+                va, vb = sig[i], sig[j]
+                if va is not None and vb is not None:
+                    pair_counts[(va, vb)] += 1
+            supported_pairs = [
+                pair for pair, cnt in pair_counts.items() if cnt >= min_allele_support
+            ]
+            if len(supported_pairs) < 2:
+                continue
+            if maj_i is not None and maj_j is not None and pair_counts.get((maj_i, maj_j), 0) == 0:
+                phase_sites.add(i)
+                phase_sites.add(j)
+                continue
+            for p_idx, (a1, b1) in enumerate(supported_pairs):
+                for a2, b2 in supported_pairs[p_idx + 1 :]:
+                    if (
+                        a1 != a2
+                        and b1 != b2
+                        and pair_counts.get((a1, b2), 0) == 0
+                        and pair_counts.get((a2, b1), 0) == 0
+                    ):
+                        phase_sites.add(i)
+                        phase_sites.add(j)
+                        break
+                if i in phase_sites and j in phase_sites:
+                    break
+    return phase_sites
+
+
 def partition_phased_haplotypes(
     projected: Sequence[ProjectedObservation],
     segregating_sites: Sequence[tuple[str, int, set[str]]],
     *,
     min_allele_support: int,
-) -> list[list[ProjectedObservation]]:
-    """Separate reads into phased haplotype groups without fabricating unlinked cis links.
+    votes: ColumnarVotes | None = None,
+    shared_core_keys: frozenset[str] = frozenset(),
+    notes: set[str] | None = None,
+) -> list[PhasedHaplotypeGroup]:
+    """Separate fragments into phased haplotype groups without fabricating unlinked cis links.
 
-    Supported complete signatures (spanning every segregating site) form phased
-    haplotypes. Any supported partial signature (``>= min_allele_support``
-    fragments) that is NOT compatibly subsumed by an existing haplotype is
-    promoted as its own unphased partial group instead of hijacking or fusing
-    with an unrelated haplotype.
+    Enforces four evidence-integrity invariants:
+
+    1. **Per-fragment resolved signatures (#1121)**: overlapping mates or
+       alternative placements belonging to one fragment yield ONE resolved
+       signature from ``votes.multi_frag_resolutions`` (tied/abstained calls
+       become ``None``) and are always assigned together so canceling calls
+       remain together during polishing.
+    2. **Supported sub-signatures & rescued alleles (#1122, #1129)**: when full
+       signatures split a supported allele among unassigned fragments, or when
+       no full signature survives while spanning reads show mutually-exclusive
+       phase structure contradicting the independent-site majority, maximal
+       supported sub-signatures are promoted, unresolved sites are masked during
+       polishing, and ``"unresolved_haplotype_phase"`` is recorded in ``notes``.
+    3. **Shared-core splice-fork guard (#1123)**: alleles observed exclusively
+       in ``shared_core_keys`` with zero branch-linking fragments are kept as
+       unphased stem partials rather than cloned onto every downstream splice arm.
     """
+    obs_by_fid: dict[int, list[ProjectedObservation]] = {}
+    for m in projected:
+        obs_by_fid.setdefault(m.fid, []).append(m)
+    fid_order = list(obs_by_fid.keys())
+
+    multi_res = votes.multi_frag_resolutions if votes is not None else {}
+    n_sites = len(segregating_sites)
     full_frags: dict[tuple[str | None, ...], set[int]] = defaultdict(set)
     partial_frags: dict[tuple[str | None, ...], set[int]] = defaultdict(set)
-    read_sigs: list[tuple[str | None, ...]] = []
+    frag_sigs: dict[int, tuple[str | None, ...]] = {}
+    site_allele_fids: dict[tuple[int, str], set[int]] = defaultdict(set)
 
-    for m in projected:
+    for fid in fid_order:
+        f_members = obs_by_fid[fid]
+        res = multi_res.get(fid)
         sig_parts: list[str | None] = []
-        for kind, idx, valid in segregating_sites:
+        for k, (kind, idx, valid) in enumerate(segregating_sites):
+            val: str | None
             if kind == "base":
-                val = m.allele_at(idx)
+                val = res.allele_at(idx) if res is not None else f_members[0].allele_at(idx)
             elif kind == "left_clip":
-                val = m.left_clip if m.lo == idx else None
+                clips = {m.left_clip for m in f_members if m.lo == idx}
+                val = next(iter(clips)) if len(clips) == 1 else None
             elif kind == "right_clip":
-                val = m.right_clip if m.hi == idx else None
+                clips = {m.right_clip for m in f_members if m.hi == idx}
+                val = next(iter(clips)) if len(clips) == 1 else None
             else:
-                if idx in m.insertions:
-                    val = m.insertions[idx][0]
-                elif m.hi > idx and m.allele_at(idx) is not None:
-                    val = ""
+                if res is not None:
+                    val = res.insertion_at(idx)
                 else:
-                    val = None
-            sig_parts.append(val if val in valid else None)
+                    m0 = f_members[0]
+                    if idx in m0.insertions:
+                        val = m0.insertions[idx][0]
+                    elif m0.hi > idx and m0.has_non_del_base_at(idx):
+                        val = ""
+                    else:
+                        val = None
+            resolved_v = val if val in valid else None
+            sig_parts.append(resolved_v)
+            if resolved_v is not None:
+                site_allele_fids[(k, resolved_v)].add(fid)
         sig = tuple(sig_parts)
-        read_sigs.append(sig)
+        frag_sigs[fid] = sig
         if None not in sig:
-            full_frags[sig].add(m.fid)
+            full_frags[sig].add(fid)
         elif any(v is not None for v in sig):
-            partial_frags[sig].add(m.fid)
+            partial_frags[sig].add(fid)
 
-    haplotypes: list[tuple[str | None, ...]] = sorted(
+    primary_haplotypes: list[tuple[str | None, ...]] = sorted(
         (sig for sig, fset in full_frags.items() if len(fset) >= min_allele_support),
         key=lambda s: (-len(full_frags[s]), _haplotype_sig_sort_key(s)),
     )
 
-    # Promote supported partial signatures that cannot be explained cleanly by
-    # any already-selected haplotype (preserving unlinked segregating sites as
-    # unphased partials rather than fabricating cis combinations).
     candidate_partials = sorted(
         (sig for sig, fset in partial_frags.items() if len(fset) >= min_allele_support),
         key=lambda s: (
@@ -2109,45 +2465,243 @@ def partition_phased_haplotypes(
     for psig in candidate_partials:
         subsumed = any(
             all(h[k] == val for k, val in enumerate(psig) if val is not None)
-            for h in haplotypes
+            for h in primary_haplotypes
         )
         if not subsumed:
+            primary_haplotypes.append(psig)
+
+    buckets: dict[tuple[str | None, ...], list[ProjectedObservation]] = {
+        h: [] for h in primary_haplotypes
+    }
+    bucket_fids: dict[tuple[str | None, ...], set[int]] = {
+        h: set() for h in primary_haplotypes
+    }
+    assigned_fids: set[int] = set()
+
+    if primary_haplotypes:
+        hap_items = [(_haplotype_sig_sort_key(h), h) for h in primary_haplotypes]
+        for fid in fid_order:
+            sig = frag_sigs[fid]
+            f_members = obs_by_fid[fid]
+            has_any_called = any(v is not None for v in sig)
+            scored = []
+            for h_key, h in hap_items:
+                mismatches = 0
+                matches = 0
+                for a, b in zip(sig, h):
+                    if a is None or b is None:
+                        continue
+                    if a == b:
+                        matches += 1
+                    else:
+                        mismatches += 1
+                scored.append((mismatches, -matches, h_key, h))
+            scored.sort()
+            best_mm, best_neg_m, _, _ = scored[0]
+            if best_mm > 0 and (-best_neg_m) <= best_mm:
+                continue
+            if has_any_called and (-best_neg_m) == 0:
+                continue
+            assigned_fids.add(fid)
+            for mm, neg_m, _, h in scored:
+                if mm == best_mm and neg_m == best_neg_m:
+                    buckets[h].extend(f_members)
+                    bucket_fids[h].add(fid)
+
+    haplotypes: list[tuple[str | None, ...]] = list(primary_haplotypes)
+    promoted_marginal: list[tuple[tuple[str | None, ...], set[int]]] = []
+
+    if primary_haplotypes:
+        # #1122: Check whether any supported site-level allele was left stranded
+        # among unassigned fragments (never stealing noisy reads already assigned
+        # cleanly to a primary haplotype with strictly more matches than mismatches).
+        unassigned_fids = [fid for fid in fid_order if fid not in assigned_fids]
+        if len(unassigned_fids) >= min_allele_support:
+            unassigned_site_fids: dict[tuple[int, str], set[int]] = defaultdict(set)
+            for fid in unassigned_fids:
+                sig = frag_sigs[fid]
+                for k, v in enumerate(sig):
+                    if v is not None:
+                        unassigned_site_fids[(k, v)].add(fid)
+            uncovered = sorted(
+                (
+                    (k, val)
+                    for (k, val), fset in unassigned_site_fids.items()
+                    if len(fset) >= min_allele_support
+                    and not any(h[k] == val for h in haplotypes)
+                ),
+                key=lambda kv: (-len(unassigned_site_fids[kv]), kv[0], kv[1]),
+            )
+            if uncovered:
+                if notes is not None:
+                    notes.add("unresolved_haplotype_phase")
+                unassigned_sigs = {fid: frag_sigs[fid] for fid in unassigned_fids}
+                for k0, v0 in uncovered:
+                    if any(h[k0] == v0 for h in haplotypes):
+                        continue
+                    for msig in _expand_marginal_sub_signatures(
+                        k0,
+                        v0,
+                        unassigned_site_fids[(k0, v0)],
+                        unassigned_sigs,
+                        n_sites,
+                        min_allele_support,
+                    ):
+                        subsumed = any(
+                            all(h[k] == val for k, val in enumerate(msig) if val is not None)
+                            for h in haplotypes
+                        )
+                        if not subsumed:
+                            haplotypes.append(msig)
+                            mfids = {
+                                fid
+                                for fid in unassigned_fids
+                                if all(
+                                    frag_sigs[fid][k] == val
+                                    for k, val in enumerate(msig)
+                                    if val is not None
+                                )
+                            }
+                            promoted_marginal.append((msig, mfids))
+    else:
+        # #1129: No complete or observed partial signature reached min_allele_support.
+        # Check for real mutually-exclusive phase structure (or a contradicted majority
+        # pair) before falling back to single-cluster consensus.
+        phase_sites = _detect_conflicting_phase_sites(
+            frag_sigs, segregating_sites, votes, min_allele_support
+        )
+        if not phase_sites:
+            return [PhasedHaplotypeGroup(members=tuple(projected))]
+
+        if notes is not None:
+            notes.add("unresolved_haplotype_phase")
+        # Project fragments onto the conflicting phase sites to recover supported
+        # sub-signatures (e.g. AC and CA in ["ACA", "ACC", "CAA", "CAC"]).
+        phase_frags: dict[tuple[str | None, ...], set[int]] = defaultdict(set)
+        for fid in fid_order:
+            sig = frag_sigs[fid]
+            psig = tuple(sig[k] if k in phase_sites else None for k in range(n_sites))
+            if any(v is not None for v in psig):
+                phase_frags[psig].add(fid)
+        for psig in sorted(
+            (s for s, fset in phase_frags.items() if len(fset) >= min_allele_support),
+            key=lambda s: (-len(phase_frags[s]), _haplotype_sig_sort_key(s)),
+        ):
             haplotypes.append(psig)
+            promoted_marginal.append((psig, set(phase_frags[psig])))
 
-    if not haplotypes:
-        return [list(projected)]
-
-    hap_items = [(_haplotype_sig_sort_key(h), h) for h in haplotypes]
-    buckets: dict[tuple[str | None, ...], list[ProjectedObservation]] = {h: [] for h in haplotypes}
-    for m, sig in zip(projected, read_sigs):
-        has_any_called = any(v is not None for v in sig)
-        scored = []
-        for h_key, h in hap_items:
-            mismatches = 0
-            matches = 0
-            for a, b in zip(sig, h):
-                if a is None or b is None:
+        # Also preserve site-level alleles on remaining non-phase sites that are
+        # unresolved inside the phase buckets (split below min_allele_support).
+        for k in range(n_sites):
+            if k in phase_sites:
+                continue
+            for val in sorted(segregating_sites[k][2]):
+                fset = site_allele_fids.get((k, val), set())
+                if len(fset) < min_allele_support:
                     continue
-                if a == b:
-                    matches += 1
-                else:
-                    mismatches += 1
-            scored.append((mismatches, -matches, h_key, h))
-        scored.sort()
-        best_mm, best_neg_m, _, _ = scored[0]
-        if best_mm > 0 and (-best_neg_m) <= best_mm:
-            # Do not let a discordant read with no net matching phased sites
-            # contaminate an incompatible haplotype.
-            continue
-        if has_any_called and (-best_neg_m) == 0:
-            # Read carries calls only at sites outside every haplotype's defined
-            # sites; never fuse it into an unrelated partial haplotype.
-            continue
-        for mm, neg_m, _, h in scored:
-            if mm == best_mm and neg_m == best_neg_m:
-                buckets[h].append(m)
+                if any(
+                    len(mfids & fset) >= min_allele_support for _, mfids in promoted_marginal
+                ):
+                    continue
+                msig = tuple(val if i == k else None for i in range(n_sites))
+                haplotypes.append(msig)
+                promoted_marginal.append((msig, set(fset)))
 
-    return [buckets[h] for h in haplotypes if buckets[h]]
+        if not haplotypes:
+            return [PhasedHaplotypeGroup(members=tuple(projected))]
+
+    for msig, mfids in promoted_marginal:
+        buckets[msig] = [m for fid in fid_order if fid in mfids for m in obs_by_fid[fid]]
+        bucket_fids[msig] = set(mfids)
+
+    # Guard against cloning unlinked shared-core stem/tail alleles onto every
+    # downstream splice branch (#1123).
+    raw_groups: list[tuple[tuple[str | None, ...] | None, list[ProjectedObservation]]] = [
+        (h, buckets[h]) for h in haplotypes if buckets.get(h)
+    ]
+    if shared_core_keys:
+        branch_obs = [m for m in projected if m.obs_key not in shared_core_keys]
+        branch_fids = {m.fid for m in branch_obs}
+        shared_only_fids = {
+            m.fid for m in projected if m.obs_key in shared_core_keys
+        } - branch_fids
+        if branch_fids and shared_only_fids:
+            branch_alleles = [
+                {
+                    frag_sigs[fid][k]
+                    for fid in branch_fids
+                    if frag_sigs[fid][k] is not None
+                }
+                for k in range(n_sites)
+            ]
+            shared_only_alleles = [
+                {
+                    frag_sigs[fid][k]
+                    for fid in shared_only_fids
+                    if frag_sigs[fid][k] is not None
+                }
+                for k in range(n_sites)
+            ]
+            guarded_groups: list[
+                tuple[tuple[str | None, ...] | None, list[ProjectedObservation]]
+            ] = []
+            any_kept_branch = False
+            for h, members_h in raw_groups:
+                has_unlinked_shared_allele = h is not None and any(
+                    val is not None
+                    and val not in branch_alleles[k]
+                    and val in shared_only_alleles[k]
+                    for k, val in enumerate(h)
+                )
+                if has_unlinked_shared_allele:
+                    restricted = [
+                        m
+                        for m in members_h
+                        if m.obs_key in shared_core_keys
+                    ]
+                    if restricted:
+                        guarded_groups.append((h, restricted))
+                    if notes is not None:
+                        notes.add("unresolved_haplotype_phase")
+                else:
+                    if any(m.obs_key not in shared_core_keys for m in members_h):
+                        any_kept_branch = True
+                    guarded_groups.append((h, members_h))
+            if not any_kept_branch and branch_obs:
+                guarded_groups.append((None, branch_obs))
+            raw_groups = guarded_groups
+
+    # Compute unresolved-site masks per group so polishing never fabricates a
+    # contradicted cis allele across an unphased segregating site (#1122, #1129).
+    final_groups: list[PhasedHaplotypeGroup] = []
+    for h, members_h in raw_groups:
+        masked_bases: set[int] = set()
+        masked_ins: set[int] = set()
+        if h is not None and None in h:
+            g_fids = {m.fid for m in members_h}
+            for k, (kind, idx, _valid) in enumerate(segregating_sites):
+                if h[k] is not None:
+                    continue
+                val_fids: dict[str, set[int]] = defaultdict(set)
+                for fid in g_fids:
+                    v = frag_sigs[fid][k]
+                    if v is not None:
+                        val_fids[v].add(fid)
+                if len(val_fids) >= 2 and max(len(fs) for fs in val_fids.values()) < min_allele_support:
+                    if kind == "base":
+                        masked_bases.add(idx)
+                    elif kind == "ins":
+                        masked_ins.add(idx)
+                    if notes is not None:
+                        notes.add("unresolved_haplotype_phase")
+        final_groups.append(
+            PhasedHaplotypeGroup(
+                members=tuple(members_h),
+                masked_base_indices=frozenset(masked_bases),
+                masked_ins_indices=frozenset(masked_ins),
+            )
+        )
+    return final_groups
 
 
 def polish_haplotype_cluster(
@@ -2156,11 +2710,14 @@ def polish_haplotype_cluster(
     *,
     min_allele_support: int,
     precomputed_votes: ColumnarVotes | None = None,
+    masked_base_indices: frozenset[int] = frozenset(),
+    masked_ins_indices: frozenset[int] = frozenset(),
 ) -> list[PolishedIsoformPath]:
     """Build contiguous polished consensus path(s) over observed positions of ``members``.
 
     Uses vectorized ``(L, 5)`` NumPy voting and never stitches across zero-depth
-    gaps lacking any directly bridging read.
+    gaps lacking any directly bridging read or across explicitly masked
+    unresolved phasing sites (``masked_base_indices``, ``masked_ins_indices``).
     """
     if not members:
         return []
@@ -2175,7 +2732,14 @@ def polish_haplotype_cluster(
         if precomputed_votes is None
         else precomputed_votes
     )
-    covered_indices = np.flatnonzero(votes.covering > 0)
+    if masked_base_indices:
+        cov_mask = votes.covering > 0
+        for m_idx in masked_base_indices:
+            if 0 <= m_idx < backbone.length:
+                cov_mask[m_idx] = False
+        covered_indices = np.flatnonzero(cov_mask)
+    else:
+        covered_indices = np.flatnonzero(votes.covering > 0)
     if covered_indices.size == 0:
         return []
 
@@ -2208,6 +2772,10 @@ def polish_haplotype_cluster(
             extra_override[idx] = best_extra
 
     bridged = np.cumsum(votes.bridge_diff[:-1]) > 0
+    if masked_ins_indices:
+        for m_idx in masked_ins_indices:
+            if 0 <= m_idx < bridged.size:
+                bridged[m_idx] = False
     if covered_indices.size == 1:
         seg_ranges = [(int(covered_indices[0]), int(covered_indices[0]) + 1)]
     else:
@@ -2226,6 +2794,8 @@ def polish_haplotype_cluster(
     if votes.ins_frags:
         min_ins_req = min(min_allele_support, max(1, cluster_frags))
         for idx, icounts in votes.ins_frags.items():
+            if idx in masked_ins_indices:
+                continue
             if best_k[idx] == CODE_DEL and idx not in extra_override:
                 continue
             best_ins = max(
@@ -2668,19 +3238,27 @@ def _expand_segment_placement_choices(
     for obs in group.observations:
         by_seg[obs.identity][obs.key[:-1]].append(obs)
 
+    def _has_distinct_spans(placements: Mapping[str, list[RnaObservation]]) -> bool:
+        spans = {
+            tuple((r[2], r[3], r[4], r[5]) for o in obs_list for r in position_runs(o.positions))
+            for obs_list in placements.values()
+        }
+        return len(spans) > 1
+
     multi_segs = [
         (seg_id, sorted(placements.items()))
         for seg_id, placements in sorted(by_seg.items())
-        if len(placements) > 1
+        if len(placements) > 1 and _has_distinct_spans(placements)
     ]
     if not multi_segs:
         return [group]
 
     notes.add("incompatible_segment_placements_retained_as_alternatives")
+    multi_seg_ids = {seg_id for seg_id, _ in multi_segs}
     fixed_obs = [
         obs
         for seg_id, placements in by_seg.items()
-        if len(placements) == 1
+        if seg_id not in multi_seg_ids
         for obs_list in placements.values()
         for obs in obs_list
     ]
@@ -2716,6 +3294,7 @@ def _expand_segment_placement_choices(
                     observations=tuple(comp_obs),
                     distinct_fragments=len({o.identity[:2] for o in comp_obs}),
                     sort_key=(group.sort_key, c_idx, comp_idx),
+                    shared_core_keys=group.shared_core_keys & key_set,
                 )
             )
     return expanded
@@ -3023,21 +3602,39 @@ def assemble_consensus_rna_paths(
                     segregating_sites.append(("right_clip", idx, all_at_hi))
 
         if not segregating_sites:
-            haplotype_groups: list[list[ProjectedObservation]] = [projected]
+            haplotype_groups: list[PhasedHaplotypeGroup] = [
+                PhasedHaplotypeGroup(members=tuple(projected))
+            ]
+            reuse_votes = True
         else:
             haplotype_groups = partition_phased_haplotypes(
-                projected, segregating_sites, min_allele_support=seg_min_support
+                projected,
+                segregating_sites,
+                min_allele_support=seg_min_support,
+                votes=votes,
+                shared_core_keys=group.shared_core_keys,
+                notes=notes,
             )
+            reuse_votes = False
 
-        for hap_group in haplotype_groups:
+        for hap in haplotype_groups:
+            hap_group = hap.members
             if seed_keys is not None and not any(m.obs_key in seed_keys for m in hap_group):
                 continue
-            group_votes = votes if hap_group is projected else None
+            group_votes = (
+                votes
+                if reuse_votes
+                and not hap.masked_base_indices
+                and not hap.masked_ins_indices
+                else None
+            )
             for polished in polish_haplotype_cluster(
                 hap_group,
                 backbone,
                 min_allele_support=seg_min_support,
                 precomputed_votes=group_votes,
+                masked_base_indices=hap.masked_base_indices,
+                masked_ins_indices=hap.masked_ins_indices,
             ):
                 key = (polished.sequence, polished.positions)
                 if len(polished_by_key) >= max_paths and key not in polished_by_key:
