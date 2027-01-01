@@ -26,6 +26,7 @@ from collections.abc import Sequence
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack
 from copy import deepcopy
+from dataclasses import dataclass, field
 import multiprocessing
 import pickle
 from typing import Any
@@ -42,6 +43,7 @@ from .allele_read import AlleleRead
 from .contig_resolution import resolve_reference_contig
 from .default_parameters import (
     DEFAULT_SV_SOURCE_PROFILE,
+    NUM_RNA_DECOMPRESSION_THREADS,
     SV_BREAKPOINT_WINDOW,
     SV_MAX_PATHS,
     SV_MAX_QUERIES,
@@ -89,7 +91,12 @@ from .translation import SVTranslation
 from .unmapped_rescue import RescueTarget, UnmappedRescueReport, rescue_unmapped_tail_by_group
 from .variant_helpers import literal_indel_for_junction, rebind_unpickled_genome
 from .variant_nomination import VariantNomination, nominate_sv_inputs
-from .worker_budget import adaptive_worker_budget, run_adaptive_pool_tasks, worker_budget_decision
+from .worker_budget import (
+    adaptive_worker_budget,
+    resolve_worker_decompression_threads,
+    run_adaptive_pool_tasks,
+    worker_budget_decision,
+)
 
 logger = get_logger(__name__)
 
@@ -699,6 +706,33 @@ def top_sv_effect(
     return effect
 
 
+def unassessed_rna_result(
+    variant, reason, *, transcript_id_whitelist, germline_context, dna_opts,
+    precomputed_dna_effects, retain_varcode_effects, protein_sequence_creator,
+    sample_id, library_ids, library_counts, phasing_settings, filter_thresholds, filter_flags,
+):
+    """Keep annotation and sample provenance for a deliberately unfetched literal allele."""
+    loader = effect = retained = None
+    annotation = dict(
+        transcript_id_whitelist=transcript_id_whitelist, germline=germline_context,
+        extra_orfs=dna_opts.extra_orfs, annotator=dna_opts.annotator, raise_on_error=dna_opts.raise_on_error,
+    )
+    if precomputed_dna_effects is None:
+        loader = LazyPredictedEffect(variant, **annotation)
+    else:
+        effect = top_varcode_effect(variant, precomputed_effects=precomputed_dna_effects, **annotation)
+        if retain_varcode_effects:
+            retained = precomputed_dna_effects.effects_for_variant(variant)
+    result = IsovarResult(
+        variant=variant, read_evidence=ReadEvidence.from_variant_and_allele_reads(variant, []),
+        predicted_effect=effect, _predicted_effect_loader=loader, varcode_effects=retained,
+        rna_fetch_skip_reason=reason, protein_sequence_settings=protein_sequence_creator.settings(),
+        sample_id=sample_id, library_ids=library_ids, library_counts=library_counts,
+        phasing_settings=phasing_settings,
+    )
+    return apply_filters(result, filter_thresholds=filter_thresholds, filter_flags=filter_flags)
+
+
 def reconstruct_local_nominations(
     indexed_nominations: Sequence[tuple[int, VariantNomination]],
     alignment_file,
@@ -961,6 +995,9 @@ def select_junction_nominations(
     selected: list[tuple[int, VariantNomination]] = []
     for idx, nomination in enumerate(nominations):
         local_result = local_results_by_idx.get(idx)
+        if local_result is not None and nomination.local_variant is None:
+            # Already reconstructed concurrently with the local batches.
+            continue
         if not should_attempt_indel_junction_fallback(
             nomination, local_result, activities.get(idx)
         ):
@@ -1316,7 +1353,7 @@ def close_nomination_worker() -> None:
         stack.close()
 
 
-def init_nomination_worker(config) -> None:
+def init_nomination_worker(config, worker_decompression_threads: int) -> None:
     """Initialize persistent BAM/CRAM handle, contig resolver, and optional ncORF catalog once per worker."""
     close_nomination_worker()
     (
@@ -1354,7 +1391,7 @@ def init_nomination_worker(config) -> None:
         alignment_spec,
         stack=stack,
         reference_filename=reference_filename,
-        threads=1,
+        threads=worker_decompression_threads,
         alignment_file_cls=AlignmentFile,
     )
     resolver = (
@@ -1603,6 +1640,47 @@ def worker_reconstruct_junction(task):
     )
 
 
+def worker_reconstruct_nomination_task(task):
+    """Run one local batch or one independent junction on the same worker."""
+    kind, payload = task
+    if kind == "junction":
+        return kind, worker_reconstruct_junction(payload)
+    if kind == "local":
+        return kind, worker_run_local_batch(payload)
+    raise ValueError(f"Unknown reconstruction task {kind!r}")
+
+
+@dataclass(slots=True)
+class LocalReconstructionBatches:
+    """Share one adaptive concurrency limit with sorted independent junction tasks."""
+
+    tasks: list
+    results: list = field(default_factory=list)
+
+    def run(self, executor, max_workers, junctions=()):
+        """Dispatch the heaviest junction first, reserving initial slots for local work."""
+        # Interleave the queues so neither a large SV callset nor many small
+        # batches can occupy the whole pool while the other queue waits.
+        tasks = []
+        for index in range(max(len(junctions), len(self.tasks))):
+            if index < len(junctions):
+                tasks.append(("junction", junctions[index]))
+            if index < len(self.tasks):
+                tasks.append(("local", self.tasks[index]))
+        completed = run_adaptive_pool_tasks(
+            executor, worker_reconstruct_nomination_task, tasks,
+            max_workers=max_workers, budget_fn=adaptive_worker_budget,
+        )
+        self.tasks.clear()
+        sv_results = []
+        for kind, result in completed:
+            if kind == "local":
+                self.results.extend(result)
+            else:
+                sv_results.append(result)
+        return sv_results
+
+
 def iter_junction_reconstructions(
     nominations: Sequence[VariantNomination],
     alignment_file,
@@ -1616,9 +1694,11 @@ def iter_junction_reconstructions(
     sv_options=None,
     local_evidence=None,
     num_workers: int = 1,
+    decompression_threads: int | str = NUM_RNA_DECOMPRESSION_THREADS,
     alignment_spec=None,
     reference_filename=None,
     executor=None,
+    local_batches: LocalReconstructionBatches | None = None,
     skip_local: bool = False,
 ):
     """Yield reconstruction outputs for each junction-capable ``VariantNomination``."""
@@ -1732,7 +1812,7 @@ def iter_junction_reconstructions(
                 sv_rna_summary,
             )
 
-    if executor is not None and len(unique_nominations) > 1:
+    if executor is not None and (len(unique_nominations) > 1 or local_batches is not None):
         shared_tasks = build_pool_tasks()
         try:
             pickle.dumps(shared_tasks[0])
@@ -1746,13 +1826,16 @@ def iter_junction_reconstructions(
                 shared_tasks,
                 key=lambda item: sv_nomination_priority_key(item[0], item[1]),
             )
-            completed = run_adaptive_pool_tasks(
-                executor,
-                worker_reconstruct_junction,
-                dispatched,
-                max_workers=max(1, num_workers),
-                budget_fn=adaptive_worker_budget,
-            )
+            if local_batches is not None:
+                completed = local_batches.run(executor, num_workers, dispatched)
+            else:
+                completed = run_adaptive_pool_tasks(
+                    executor,
+                    worker_reconstruct_junction,
+                    dispatched,
+                    max_workers=max(1, num_workers),
+                    budget_fn=adaptive_worker_budget,
+                )
             store_completed(completed)
             yield from emit_ordered()
             return
@@ -1762,7 +1845,7 @@ def iter_junction_reconstructions(
         if alignment_spec is not None
         else (resolve_worker_alignment_spec(alignment_file) if num_workers > 1 else None)
     )
-    if num_workers > 1 and len(unique_nominations) > 1 and worker_spec is not None:
+    if executor is None and num_workers > 1 and len(unique_nominations) > 1 and worker_spec is not None:
         from .sample_manifest import SampleGroup
 
         requested = min(num_workers, len(unique_nominations))
@@ -1788,6 +1871,9 @@ def iter_junction_reconstructions(
                 else:
                     effective_ref = resolve_cram_reference(worker_spec, genome=genome)
 
+            worker_decompression_threads = resolve_worker_decompression_threads(
+                decompression_threads, workers
+            )
             worker_config = (
                 worker_spec,
                 effective_ref,
@@ -1829,7 +1915,7 @@ def iter_junction_reconstructions(
                     max_workers=workers,
                     mp_context=mp_context,
                     initializer=init_nomination_worker,
-                    initargs=(worker_config,),
+                    initargs=(worker_config, worker_decompression_threads),
                 ) as pool:
                     completed = run_adaptive_pool_tasks(
                         pool,
@@ -2343,9 +2429,11 @@ def run_nomination_junctions(
     dna_annotation_options=None,
     retain_varcode_effects=False,
     num_workers: int = 1,
+    decompression_threads: int | str = NUM_RNA_DECOMPRESSION_THREADS,
     alignment_spec=None,
     reference_filename=None,
     executor=None,
+    local_batches: LocalReconstructionBatches | None = None,
     skip_local: bool = False,
 ) -> list[IsovarResult]:
     """Reconstruct junctions for pre-normalized :class:`VariantNomination` objects."""
@@ -2369,9 +2457,11 @@ def run_nomination_junctions(
         sv_options=sv_options,
         local_evidence=local_evidence,
         num_workers=num_workers,
+        decompression_threads=decompression_threads,
         alignment_spec=alignment_spec,
         reference_filename=reference_filename,
         executor=executor,
+        local_batches=local_batches,
         skip_local=skip_local,
     ):
         literal_fallback = None
@@ -2420,6 +2510,7 @@ def iter_nomination_proteins(
     source="rna",
     sv_options=None,
     num_workers: int = 1,
+    decompression_threads: int | str = NUM_RNA_DECOMPRESSION_THREADS,
     alignment_spec=None,
     reference_filename=None,
 ):
@@ -2437,6 +2528,7 @@ def iter_nomination_proteins(
         source=source,
         sv_options=sv_options,
         num_workers=num_workers,
+        decompression_threads=decompression_threads,
         alignment_spec=alignment_spec,
         reference_filename=reference_filename,
     ):
@@ -2462,6 +2554,7 @@ def run_sv_variants(
     record_info=None,
     local_evidence=None,
     num_workers: int = 1,
+    decompression_threads: int | str = NUM_RNA_DECOMPRESSION_THREADS,
     reference_filename=None,
 ) -> list[IsovarResult]:
     """Reconstruct junctions and return one ``IsovarResult`` per resolved SV nomination."""
@@ -2487,6 +2580,7 @@ def run_sv_variants(
         sv_options=sv_options,
         local_evidence=local_evidence,
         num_workers=num_workers,
+        decompression_threads=decompression_threads,
         reference_filename=reference_filename,
     )
 
@@ -2507,6 +2601,7 @@ def sv_protein_sequences_generator(
     record_ids=None,
     record_info=None,
     num_workers: int = 1,
+    decompression_threads: int | str = NUM_RNA_DECOMPRESSION_THREADS,
     reference_filename=None,
 ):
     """Yield ``(variant, list[ProteinSequence])`` pairs for ``protein-sequences``."""
@@ -2529,5 +2624,6 @@ def sv_protein_sequences_generator(
         source=source,
         sv_options=sv_options,
         num_workers=num_workers,
+        decompression_threads=decompression_threads,
         reference_filename=reference_filename,
     )

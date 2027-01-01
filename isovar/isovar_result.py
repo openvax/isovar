@@ -79,6 +79,7 @@ class IsovarResult:
     phasing_settings = None
     # Older results were not assessed for unframed RNA, ncORFs, or SVs.
     rna_assessment = None
+    rna_fetch_skip_reason = None
     nc_orf_result = None
     sv_rna_result = None
     sample_id = None
@@ -197,7 +198,8 @@ class IsovarResult:
             _predicted_effect_loader=None,
             normal_rna=None,
             dna_predicted_effect=None,
-            varcode_effects=None):
+            varcode_effects=None,
+            rna_fetch_skip_reason=None):
         """
         Parameters
         ----------
@@ -245,6 +247,10 @@ class IsovarResult:
             `sorted_protein_sequences`, recorded by `run_isovar`. None when
             unknown, as for a result built by hand.
 
+        rna_fetch_skip_reason : str or None
+            Reason RNA was left unassessed. Empty read lists on skipped rows
+            do not measure coverage.
+
         rna_assessment : VariantReadAssessment or None
             Observed ALT RNA, including unframed paths and explicit frame states.
             None means not assessed, including results from older versions.
@@ -260,6 +266,7 @@ class IsovarResult:
             variant's alt allele, for telling cis from trans.
         """
         self.rna_assessment = rna_assessment
+        self.rna_fetch_skip_reason = rna_fetch_skip_reason
         self.nc_orf_result = nc_orf_result
         self.sv_rna_result = sv_rna_result
         self.sample_id = sample_id
@@ -373,6 +380,7 @@ class IsovarResult:
             "germline_read_evidence",
             "phasing_settings",
             "rna_assessment",
+            "rna_fetch_skip_reason",
             "nc_orf_result",
             "sv_rna_result",
             "sample_id",
@@ -444,7 +452,7 @@ class IsovarResult:
 
         Returns dict
         """
-        optional_omit_when_none = {"normal_rna", "dna_predicted_effect", "varcode_effects"}
+        optional_omit_when_none = {"normal_rna", "dna_predicted_effect", "varcode_effects", "rna_fetch_skip_reason"}
         return OrderedDict([
             (k, getattr(self, k))
             for k in self.fields
@@ -579,6 +587,8 @@ class IsovarResult:
         ########################################################################
         # filters
         ########################################################################
+        if self.rna_fetch_skip_reason is not None:
+            d["rna_fetch_skip_reason"] = self.rna_fetch_skip_reason
         if self.normal_rna is not None:
             d.update(self.normal_rna.to_record())
         if self.sv_rna_result is not None:

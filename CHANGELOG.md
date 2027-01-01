@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.47.0
+
+- Honor requested BAM and CRAM decompression threads in worker processes.
+  Each handle uses its pool's CPU share at most, with a minimum of one.
+  The default remains one thread. `auto` requests up to four (#1151).
+- Add `--skip-non-coding-bam-fetch` and optional gene-level TPM filtering in
+  Python. Skipped rows retain DNA annotation and report
+  `rna_fetch_skip_reason`. Their read counts do not measure coverage (#1152).
+- Start independent structural variants alongside local batches. Deep
+  long-read searches can now explore fewer regional seeds and extenders.
+  Check `long_read_segment_limit` and `regional_seed_base_limit` in the
+  search limitations when comparing results across versions (#1153).
+
 ## 2.41.0
 
 - Generate a searchable reference for every CLI workflow. Correct the B16

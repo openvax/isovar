@@ -21,7 +21,10 @@ and/or breakpoint-junction reconstruction strategies.
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections.abc import Mapping, Sequence
+import math
+from numbers import Real
 from dataclasses import dataclass, field, replace
 import os
 from pathlib import Path
@@ -40,6 +43,7 @@ from .logging import get_logger
 from .sv_source_preparation import ResolvedSVGeometry, resolve_sv_adjacencies
 from .sv_sources import SVSourceRecord, SourceProfile, parse_vcf_info, read_sv_source
 from .variant_helpers import (
+    base0_interval_for_variant,
     bounded_deletion_reference,
     literal_indel_for_junction,
     precise_deletion_interval,
@@ -482,6 +486,89 @@ def resolve_nomination_local_variants(
                 nomination = replace(nomination, local_variant=local_var)
         resolved.append(nomination)
     return tuple(resolved)
+
+
+def rna_fetch_skip_reasons(
+    variants, genome, *, skip_non_coding_bam_fetch=False, gene_tpm=None, nc_orf_index=None
+):
+    """Identify small variants that can bypass local RNA collection by request.
+
+    Parameters
+    ----------
+    variants : iterable of varcode.Variant
+        Literal small variants on the same reference.
+    genome : pyensembl.Genome
+        Annotation providing GTF coding intervals.
+    skip_non_coding_bam_fetch : bool
+        Skip changes outside annotated coding blocks.
+    gene_tpm : mapping of str to float, optional
+        Skip coding changes only when all overlapping coding genes have
+        explicit zero TPM. Missing gene IDs retain their intervals.
+    nc_orf_index : optional
+        Resolved ncORF index. Overlaps always retain RNA collection.
+
+    Returns
+    -------
+    dict
+        Skipped variants mapped to "non_coding" or "zero_expression".
+    """
+    from .ncorf_catalog import variant_nc_orf_overlap_keys
+    from .rna_path_geometry import merge_intervals
+
+    if gene_tpm is not None:
+        if not isinstance(gene_tpm, Mapping):
+            raise TypeError("gene_tpm must map gene IDs to nonnegative TPM values")
+        for gene, tpm in gene_tpm.items():
+            if (not isinstance(gene, str) or not gene.strip() or isinstance(tpm, bool)
+                    or not isinstance(tpm, Real) or not math.isfinite(tpm) or tpm < 0):
+                raise ValueError(f"Invalid gene_tpm entry {gene!r} = {tpm!r}")
+    if not skip_non_coding_bam_fetch and not gene_tpm:
+        return {}
+    db = getattr(genome, "db", None)
+    if db is None or not db.column_exists("CDS", "seqname"):
+        raise ValueError("RNA fetch filtering requires a PyEnsembl annotation with CDS features")
+    resolver = ContigResolver(genome.contigs(), reference_name=genome.reference_name)
+    by_contig = {}
+    skipped = {}
+
+    def overlaps(intervals, start, end):
+        i = bisect_left(intervals, (end,)) - 1
+        return i >= 0 and intervals[i][1] > start
+
+    for variant in variants:
+        if getattr(variant, "is_structural", False):
+            continue
+        start, end = base0_interval_for_variant(variant)
+        if max(end - start, len(variant.alt)) > SV_BREAKPOINT_WINDOW:
+            continue
+        if start == end:
+            # An insertion adjacent to either coding base can change the frame.
+            start, end = max(0, start - 1), end + 1
+        contig = resolve_reference_contig(resolver, variant.contig).resolved_name
+        if contig is None or (nc_orf_index is not None and variant_nc_orf_overlap_keys(nc_orf_index, variant)):
+            continue
+        if contig not in by_contig:
+            # GTF endpoints are one-based inclusive. Stop codons can be
+            # separate from CDS rows. Query each feature once per contig.
+            blocks = []
+            expressed = []
+            for feature in ("CDS", "start_codon", "stop_codon"):
+                columns = ["start", "end"]
+                if gene_tpm and db.column_exists(feature, "gene_id"):
+                    columns.append("gene_id")
+                for row in db.query(columns, "seqname", contig, feature):
+                    interval = (row[0] - 1, row[1])
+                    blocks.append(interval)
+                    if gene_tpm and (len(row) < 3 or gene_tpm.get(row[2]) != 0):
+                        expressed.append(interval)
+            by_contig[contig] = merge_intervals(blocks), merge_intervals(expressed)
+        coding, active = by_contig[contig]
+        if not overlaps(coding, start, end):
+            if skip_non_coding_bam_fetch:
+                skipped[variant] = "non_coding"
+        elif gene_tpm and not overlaps(active, start, end):
+            skipped[variant] = "zero_expression"
+    return skipped
 
 
 def nomination_local_allele_key(nomination: VariantNomination):

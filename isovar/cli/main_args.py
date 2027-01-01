@@ -21,6 +21,7 @@ from ..default_parameters import (
     DEFAULT_NC_ORF_CATALOG,
     DEFAULT_NUM_WORKERS,
     MAX_P_VALUE_FOR_PHASING,
+    NUM_RNA_DECOMPRESSION_THREADS,
     PHASING_ERROR_RATE,
     PROTEIN_SEQUENCE_DEFAULTS,
 )
@@ -243,6 +244,12 @@ def add_execution_args(
              "assembly, and translation (default %(default)s, serial; preserves exact "
              "input order and cross-variant phasing). Automatically reduced when "
              "available memory, OS memory pressure, swap, or CPU load indicate host strain.",
+    )
+    target.add_argument(
+        "--skip-non-coding-bam-fetch",
+        action="store_true",
+        help="Skip RNA collection for small variants outside coding blocks and enabled ncORFs. "
+             "Keep unassessed rows with an explicit rna_fetch_skip_reason.",
     )
     if include_decompression_threads:
         add_decompression_threads_arg(parser, group=target)
@@ -545,6 +552,13 @@ def run_isovar_from_parsed_args(
     try:
         num_workers = getattr(args, "num_workers", DEFAULT_NUM_WORKERS)
         extra = {"num_workers": num_workers} if num_workers != DEFAULT_NUM_WORKERS else {}
+        decompression_threads = getattr(
+            args, "num_rna_decompression_threads", NUM_RNA_DECOMPRESSION_THREADS
+        )
+        if getattr(args, "skip_non_coding_bam_fetch", False):
+            extra["skip_non_coding_bam_fetch"] = True
+        if decompression_threads != NUM_RNA_DECOMPRESSION_THREADS:
+            extra["decompression_threads"] = decompression_threads
         catalog = nc_orf_catalog_from_args(args)
         if catalog != DEFAULT_NC_ORF_CATALOG:
             extra["nc_orf_catalog"] = catalog

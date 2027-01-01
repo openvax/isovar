@@ -5,8 +5,30 @@ parts of the pipeline:
 
 | Control | Scope | What it parallelizes | What it does **not** parallelize |
 | --- | --- | --- | --- |
-| `decompression_threads` / `--num-rna-decompression-threads` | Single process (htslib) | BGZF / CRAM block decompression during BAM/CRAM I/O | Python read filtering, mate merging, cDNA assembly, translation, [Varcode](https://github.com/openvax/varcode) effects, and phasing |
+| `decompression_threads` / `--num-rna-decompression-threads` | Per BAM/CRAM handle (htslib; positive integer or `"auto"`) | BGZF / CRAM block decompression during BAM/CRAM I/O (bounded per worker when `num_workers > 1`) | Python read filtering, mate merging, cDNA assembly, translation, [Varcode](https://github.com/openvax/varcode) effects, and phasing |
 | `num_workers` / `--num-workers` (default `1`, opt-in) | Bounded `ProcessPoolExecutor` | Phase 1 per-variant read collection, assembly, translation, ncORF assessment, and filtering across contig-aware chunks, plus multi-event structural variant RNA reconstruction | Global germline evidence, cross-variant phasing, and final result assembly (kept global so output is identical across worker counts) |
+
+## Skip RNA collection at selected small variants
+
+By default Isovar collects reads at every small variant. Use
+`isovar run --skip-non-coding-bam-fetch` or
+`run_isovar(..., skip_non_coding_bam_fetch=True)` to restrict collection to
+coding sequence, start and stop codons, and enabled noncanonical open reading
+frames (ncORFs). The index merges [PyEnsembl](https://github.com/openvax/pyensembl)
+intervals once per contig per run, using the
+[Ensembl GTF coordinate convention](https://www.ensembl.org/info/website/upload/gff.html).
+Insertions touching either coding flank remain eligible. Unresolved contigs,
+explicit structural variants and edits larger than the breakpoint window
+retain the usual collection policy.
+
+Python callers can independently pass `gene_tpm`, a mapping of annotation gene
+IDs to transcripts per million. A coding locus is skipped only when **every**
+overlapping coding gene has explicit zero TPM. An enabled ncORF overlap
+always retains collection. Each skipped row keeps its input position and DNA
+annotation and reports `rna_fetch_skip_reason` as `non_coding` or
+`zero_expression`. Its empty read lists represent unassessed RNA. Skipping
+can remove evidence for phasing, splice changes and matched-normal comparisons.
+Leave both options off when those observations matter.
 
 ## Exact semantics under worker parallelism
 
@@ -15,9 +37,16 @@ When `num_workers > 1`:
 - Variants are partitioned into at most `min(num_workers, len(variants))`
   chunks, grouping same-contig variants together so windowed BAM fetches stay
   local while tagging each variant with its original input index.
-- Each worker opens its own read-only BAM/CRAM handle with
-  `decompression_threads=1` to prevent `num_workers × decompression_threads`
-  CPU oversubscription.
+- Each worker opens its own read-only BAM/CRAM handle with CPU-bounded htslib
+  decompression threads (`max(1, min(decompression_threads, available_cpus // pool_workers))`,
+  or `max(1, min(4, available_cpus // pool_workers))` when `decompression_threads="auto"`)
+  via `isovar.resolve_worker_decompression_threads`. This limit is set when the pool
+  opens and applies per handle. A pool with more workers than CPUs still uses one
+  thread per handle.
+- Independent structural variants on the same genome share the first
+  dispatch with small-variant batches. The pool starts the heaviest junction
+  first and alternates between the two queues. Reciprocal breakends share
+  reconstruction. Indels that need local evidence wait for that evidence.
 - Original input order is restored before Phase 2 (`germline_read_evidence`,
   `annotate_phased_variants`, and `refine_predicted_effects_with_phasing`),
   preserving cross-variant phasing, `PhaseGroup`s, fragment identities, and
@@ -31,6 +60,24 @@ When `num_workers > 1`:
   Linux cgroup v2 limits), OS memory pressure (`kern.memorystatus_vm_pressure_level`
   on macOS or Linux memory PSI), swap saturation, or 1-minute CPU load average
   indicate host strain.
+
+## Long-read junction discovery
+
+In a budgeted structural variant search, a window with more eligible read
+groups than `max_extension_segments` and a median read length above 1 kb
+uses a smaller pool of candidate extenders when needed. The limit is the
+query-base budget divided by the path limit and median read length, rounded
+down and bounded by the fragment threshold and requested segment cap.
+Inspect `effective_max_extension_segments` in the result parameters and
+`long_read_segment_limit` in the limitations. These limits can change which
+paths are explored. Direct junction support still includes eligible original
+alignments that establish the join.
+
+Deferred regional seeds share an allowance of `max_query_bases` estimated
+from their segment counts and the median read length. Isovar marks remaining
+regional seeds as unexplored with `regional_seed_base_limit`. The nominated
+event and competing splice junctions retain priority. Time, record and
+query-base limits still apply to the entire search.
 
 ## High-depth repeated-work optimizations
 

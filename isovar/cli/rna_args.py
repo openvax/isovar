@@ -316,15 +316,23 @@ def add_rna_input_args(
     return target
 
 
+def decompression_threads_argument(value):
+    """Parse ``--num-rna-decompression-threads`` as a positive int or ``"auto"``."""
+    if isinstance(value, str) and value.strip().lower() == "auto":
+        return "auto"
+    return positive_int(value)
+
+
 def add_decompression_threads_arg(parser, *, group=None):
     """Add ``--num-rna-decompression-threads`` to ``group`` or ``parser``."""
     target = group if group is not None else parser
     target.add_argument(
         "--num-rna-decompression-threads",
-        type=positive_int,
+        type=decompression_threads_argument,
         help=(
-            "Number of threads to use for decompression of BAM/CRAM files "
-            "(default %(default)s)."),
+            "Number of htslib decompression threads for BAM/CRAM files "
+            "(positive integer or 'auto'; per-worker threads are CPU-bounded "
+            "when --num-workers > 1; default %(default)s)."),
         default=NUM_RNA_DECOMPRESSION_THREADS)
     return target
 

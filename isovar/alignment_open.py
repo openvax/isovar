@@ -101,7 +101,7 @@ def open_alignment_file(
     path: str | os.PathLike[str] | bytes,
     *,
     mode: str | None = None,
-    threads: int | None = None,
+    threads: int | str | None = None,
     reference_filename: str | os.PathLike[str] | None = None,
     alignment_file_cls: Any = None,
 ) -> Any:
@@ -120,7 +120,9 @@ def open_alignment_file(
 
     kwargs: dict[str, Any] = {}
     if threads is not None:
-        kwargs["threads"] = threads
+        from .worker_budget import resolve_decompression_threads
+
+        kwargs["threads"] = resolve_decompression_threads(threads)
     if reference_filename is not None:
         kwargs["reference_filename"] = os.fspath(reference_filename)
 
@@ -152,7 +154,7 @@ def open_worker_alignment(
     *,
     stack: Any,
     reference_filename: str | os.PathLike[str] | None = None,
-    threads: int = 1,
+    threads: int | str = 1,
     alignment_file_cls: Any = None,
 ) -> Any:
     """Open a persistent per-worker alignment handle registered on ``stack``."""

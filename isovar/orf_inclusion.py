@@ -10,20 +10,7 @@ from .default_parameters import (
     SV_INCLUSION_MIN_SPLICE_ANCHOR_BASES,
 )
 from .orf_start import summarize_orf_start_evidence
-
-
-def _runs(positions):
-    runs = []
-    for q, p in enumerate(positions):
-        if p is None:
-            continue
-        previous = positions[q - 1] if q else None
-        if (runs and runs[-1][1] == q and previous is not None
-                and p == (previous[0], previous[1] + (1 if p[2] == "+" else -1), previous[2])):
-            runs[-1][1] += 1
-        else:
-            runs.append([q, q + 1])
-    return runs
+from .rna_path_geometry import position_runs
 
 
 def _edges(positions, reference):
@@ -33,7 +20,7 @@ def _edges(positions, reference):
     starts = [a if reference.strand == "+" else b - 1 for a, b in exons]
     ends = [b - 1 if reference.strand == "+" else a for a, b in exons]
     edges = []
-    runs = _runs(positions)
+    runs = [[lo, hi] for lo, hi, *_ in position_runs(positions)]
     for (lo, a), (b, hi) in zip(runs, runs[1:]):
         left, right = positions[a - 1], positions[b]
         same = left[0] == right[0] == reference.contig and left[2] == right[2] == reference.strand
