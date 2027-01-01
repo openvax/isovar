@@ -329,7 +329,6 @@ def make_isovar_arg_parser(
     allow_multiple_bams=False,
     include_multi_bam=False,
     include_normal_rna=False,
-    include_sv_review=False,
     include_sample_scope=False,
     include_logging=False,
     **kwargs,
@@ -355,9 +354,6 @@ def make_isovar_arg_parser(
         multi-BAM grouping flags.
     include_normal_rna : bool, optional
         When ``True``, register matched-normal RNA flags.
-    include_sv_review : bool, optional
-        When ``True``, register ``--sv-review`` inside the Structural variants
-        group.
     include_sample_scope : bool, optional
         When ``True``, register optional ``--sample-id`` and ``--source`` flags.
     include_logging : bool, optional
@@ -408,7 +404,7 @@ def make_isovar_arg_parser(
         add_translation_args(parser, group=assembly_group)
         add_protein_sequence_args(parser, group=assembly_group)
 
-        add_sv_args(parser, include_sv_review=include_sv_review)
+        add_sv_args(parser)
         add_phasing_args(parser)
         add_filter_args(parser, group_title="Support filters")
         add_execution_args(
@@ -422,7 +418,7 @@ def make_isovar_arg_parser(
         add_variant_sequence_args(parser)
         add_translation_args(parser)
         add_protein_sequence_args(parser)
-        add_sv_args(parser, include_sv_review=include_sv_review)
+        add_sv_args(parser)
         add_filter_args(parser)
         add_nc_orf_catalog_arg(parser)
         add_dna_annotation_args(parser)
@@ -510,7 +506,14 @@ def phasing_parameters_from_args(args, variants):
                 phasing_error_rates=_phasing_error_rates_from_args(args, variants))
 
 
-def run_isovar_from_parsed_args(args, *, alignment_file=None, read_collector=None, retain_rna_assessment=True):
+def run_isovar_from_parsed_args(
+    args,
+    *,
+    alignment_file=None,
+    read_collector=None,
+    retain_rna_assessment=True,
+    library_counts=None,
+):
     """
     Extract parameters from parsed arguments and use them to run Isovar
     """
@@ -559,6 +562,8 @@ def run_isovar_from_parsed_args(args, *, alignment_file=None, read_collector=Non
         cram_ref = cram_reference_from_args(args)
         if cram_ref is not None:
             extra["reference_filename"] = cram_ref
+        if library_counts is not None:
+            extra["library_counts"] = library_counts
         if (
             dna_options.extra_orfs is not None
             or dna_options.annotator is not None

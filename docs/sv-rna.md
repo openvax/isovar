@@ -866,24 +866,40 @@ exceed the requested limit when several frames are supported.
   coding effects on sequence-resolved `INS` (`alt_assembly`) are tracked
   upstream in [openvax/varcode#879](https://github.com/openvax/varcode/issues/879).
 
-## Review a coding join when the DNA effect is unknown
+## RNA-resolved coding status on structural variants
 
-In Isovar 2.11.0, `isovar.sv_candidates_for_review(result)` returns a tuple
-of RNA candidates, one per qualifying path. Use `isovar run --sv-review`
-with the usual VCF and alignment arguments to write that view as a table.
-Each SV with no qualifying path gets a status row. A budget stop is
-`unassessed`. Use the native RNA results to inspect partial products.
+`IsovarResult` exposes first-class RNA-resolved coding properties across the
+standard `isovar run` table and `RNACandidateSet` exports (replacing the
+retired `--sv-review` flag):
 
-Only the protein-changing DNA filter may fail, and its prediction must be
-unresolved. A missing prediction or an unchanged product does not qualify.
-The RNA must have an annotated start, a stop and one fully placed coding
-departure without inserted bases. The configured read and fragment minima
-apply directly at that join, with at least one of each required. Varcode
-compares the complete product with every compatible coding anchor. All
-comparisons must show a change. Noncoding alternatives can still make a
-candidate ambiguous. Paths can share fragments, so never add counts across
-paths. The review leaves the DNA prediction, event filters and ranking
-unchanged. RNA alone cannot demonstrate translation or SV causation.
+- `result.rna_resolved_coding_candidates` (`isovar.rna_resolved_sv_coding_candidates(result)`)
+  returns a tuple of qualifying `RNACandidate` paths.
+- `result.has_rna_resolved_protein_change` (table column
+  `has_rna_resolved_protein_change`) is `True` when at least one path qualifies.
+- `result.rna_resolved_coding_status` (table column `sv_rna_coding_status` on
+  SV rows) reports `"rna_confirmed_protein_change"`,
+  `"no_confirmed_coding_change"`, `"unassessed"` (on a budget stop), or `None`
+  for non-SV and literal-assembled variants.
+- `RNACandidateSet` exports mark each SV candidate with
+  `origin["rna_resolved_coding_change"]` (`True` or `False`).
+
+Because `isovar run` keeps one schema for small variants and structural
+variants, `--library-cpm` and `--output-rna-candidates` work uniformly across
+all variant classes. For candidate-level multi-path tables and replayable JSON,
+use `isovar rna-candidates` or `isovar run --output-rna-candidates`.
+
+A path qualifies only under a strict direct-evidence bar: an annotated CDS
+reading frame (`exact_collinear_CDS_anchor` with complete 5' start), a stop
+codon, one fully placed direct adjacency join (`ADJACENCY_JOIN_RELATIONS`,
+without unplaced inserted bases; regional retained-intron and exploratory-ORF
+paths never qualify), direct read and fragment counts meeting the run's minima
+(at least one of each), and a Varcode `MutantTranscript` comparison confirming
+`modifies_protein_sequence is True` against every anchor transcript. Breakpoint
+transcripts are gathered symmetrically across both breakends so reciprocal
+breakend mates receive identical RNA-resolved coding status regardless of
+single-breakend DNA effect asymmetry. The DNA prediction, event filters, and
+protein ranking remain unchanged. RNA alone cannot demonstrate translation or
+SV causation.
 
 ## Assemble RNA across a complex interval
 

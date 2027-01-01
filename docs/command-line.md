@@ -23,7 +23,7 @@ options. Defaults can differ by command. See [options by command](cli-reference.
 
 | Command | Output |
 |---|---|
-| `isovar run` | Read evidence, top protein and filters per variant. Use `--sv-review` for [candidate-level SV review](sv-rna.md) |
+| `isovar run` | Read evidence, top protein, RNA-resolved SV coding status and filters per variant |
 
 ### Table exports
 

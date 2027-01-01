@@ -20,6 +20,7 @@ loading may reorder records and multiple breakends may describe one event.
 | `num_alt_reads`, `num_alt_fragments`, `fraction_ref_reads`, ... | Same names | Read evidence for the ref, alt and other alleles |
 | `predicted_effect` | `predicted_effect` | Varcode's selected comparison with its retained alternatives and supplied patient-baseline evidence |
 | `has_protein_changing_predicted_effect` | Same name | Whether any retained candidate predicts a protein change; unknown if unresolved and none is known to change |
+| `has_rna_resolved_protein_change`, `rna_resolved_coding_status` | `has_rna_resolved_protein_change`, `sv_rna_coding_status` | Whether RNA junction assembly confirmed a complete, directly supported, CDS-anchored SV coding change via `MutantTranscript` (symmetric across reciprocal breakend mates; never admits regional retained introns) |
 | `passes_all_filters`, `filter_values` | `passes_all_filters`, `filter:<name>` | Filter outcomes |
 
 By default Isovar aims for 49 residues of protein: 2K−1 for peptide size
