@@ -1620,3 +1620,23 @@ def test_deep_long_read_extension_limits_preserve_direct_counts(tmp_path):
     join, = spanning(result, "regional_novel_junction")
     assert join["direct_support"]["fragments"] == 15
     assert result["observation_counts"]["built_reads"] < 15
+
+
+def test_long_read_regional_seed_limit_records_unexplored_joins(tmp_path):
+    from isovar import SVSearchBudget
+
+    scenario = Scenario()
+    reads = [
+        record(f"regional{i}-{k}", "1", 1040, f"60M{1900 + i}N1440M", "ACGT" * 375)
+        for i in range(6) for k in range(3)
+    ]
+    result = scenario.run(
+        write_bam(tmp_path / "regional.bam", reads), references=[scenario.donor_ref],
+        budget=SVSearchBudget(flank=10000, max_query_bases=12000),
+        max_paths=10, max_extension_segments=10, assemble=False,
+    )
+    assert "regional_seed_base_limit" in result["limitations"]
+    unexplored = [s for s in result["seeds"] if s.get("unexplored")]
+    assert len(unexplored) == 2
+    assert all(s["reason"] == "regional_seed_base_limit" and s["fragments"] == 3 for s in unexplored)
+    assert result["observation_counts"]["built_reads"] == 8
