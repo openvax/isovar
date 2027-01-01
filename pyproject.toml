@@ -40,6 +40,7 @@ isovar = ["data/references/*.json"]
 
 [project.optional-dependencies]
 test = ["pypdf>=5,<7", "osteosarc>=0.15.18,<0.16"]  # PDF text inspection and Sid test reads in tests.
+parakeet = ["parakeet>=2.3,<3"]  # Optional Parakeet-compiled columnar alignment kernels (#1088).
 
 [dependency-groups]
 lint = [
