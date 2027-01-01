@@ -77,6 +77,7 @@ from .isovar_result_provider import IsovarResultProvider
 from .phasing import (
     FragmentAlleleIndex,
     assess_four_gamete,
+    has_unmeasured_ref_reads,
     locus_error_rates,
     phasing_support,
     reads_for_allele,
@@ -299,7 +300,9 @@ class IsovarReadPhasing(IsovarResultProvider):
                 phasing_error_rate=self.phasing_error_rate,
                 max_p_value_for_phasing=self.max_p_value_for_phasing,
                 first_error_rates=locus_error_rates(v1, self.phasing_error_rates, self.phasing_error_rate),
-                second_error_rates=locus_error_rates(v2, self.phasing_error_rates, self.phasing_error_rate))
+                second_error_rates=locus_error_rates(v2, self.phasing_error_rates, self.phasing_error_rate),
+                first_ref_unmeasured=has_unmeasured_ref_reads(r1),
+                second_ref_unmeasured=has_unmeasured_ref_reads(r2))
         if r1 is not None:
             result, germline = r1, v2
         else:

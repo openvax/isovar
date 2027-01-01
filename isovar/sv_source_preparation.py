@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
+from functools import lru_cache
 from typing import Any
 from weakref import WeakKeyDictionary
 
@@ -463,3 +464,86 @@ def prepare_sv_source_record(record: SVSourceRecord, genome: Genome,
                                   tuple(views), tuple(limitations), tuple(sorted(gene_names)),
                                   tuple(dict.fromkeys(f'{end.contig}:{end.position}-{end.position}' for end in ends)),
                                   annotation_flank)
+
+
+def annotation_label(genome) -> str:
+    """Return a concise reproducible annotation label for ``genome``."""
+    release = getattr(genome, "release", None)
+    if release is not None:
+        return f"Ensembl {release}"
+    ref_name = getattr(genome, "reference_name", None)
+    return str(ref_name) if ref_name else "unknown"
+
+
+@lru_cache(maxsize=64)
+def _cached_bam_contig_resolver(
+    references: tuple[str, ...],
+    reference_name: str | None,
+) -> ContigResolver:
+    return ContigResolver(references, reference_name=reference_name)
+
+
+def build_bam_contig_resolver(alignment_file, genome) -> ContigResolver | None:
+    """Build a ``ContigResolver`` over ``alignment_file.references`` when available."""
+    references = getattr(alignment_file, "references", None)
+    if not references:
+        return None
+    ref_tuple = tuple(str(ref) for ref in references)
+    return _cached_bam_contig_resolver(
+        ref_tuple,
+        getattr(genome, "reference_name", None),
+    )
+
+
+def resolve_bam_contig(contig: str, bam_resolver: ContigResolver | None) -> str | None:
+    """Resolve ``contig`` to a BAM header contig name, or None when absent."""
+    if bam_resolver is None:
+        return contig
+    return resolve_reference_contig(bam_resolver, contig).resolved_name
+
+
+def resolve_transcripts(transcript_ids, genome) -> tuple[Any, ...]:
+    """Resolve Ensembl transcript IDs against ``genome``, deduplicating version suffixes."""
+    transcripts = []
+    seen = set()
+    for tid in transcript_ids or ():
+        base_tid = str(tid).split(".")[0]
+        if base_tid in seen:
+            continue
+        seen.add(base_tid)
+        try:
+            transcripts.append(genome.transcript_by_id(base_tid))
+        except Exception:
+            continue
+    return tuple(transcripts)
+
+
+def sv_variant_for_result(record: SVSourceRecord, genome, resolver: ContigResolver):
+    """Return a genome-bound StructuralVariant for ``IsovarResult`` and ``DataFrameBuilder``."""
+    try:
+        return record.for_annotation(genome, resolver)
+    except Exception:
+        return record.variant
+
+
+def adapt_prepared_references(
+    prepared_references,
+    bam_resolver: ContigResolver | None,
+    transcript_id_whitelist=None,
+) -> list[FusionReference]:
+    """Resolve prepared reference transcript contigs to BAM header names once per event."""
+    refs: list[FusionReference] = []
+    contig_cache: dict[str, str | None] = {}
+    for model in prepared_references:
+        if transcript_id_whitelist is not None and model.transcript_id not in transcript_id_whitelist:
+            continue
+        model_contig = model.contig
+        if model_contig in contig_cache:
+            bam_contig = contig_cache[model_contig]
+        else:
+            bam_contig = resolve_bam_contig(model_contig, bam_resolver)
+            contig_cache[model_contig] = bam_contig
+        if bam_contig is None:
+            continue
+        refs.append(model.with_contig(bam_contig))
+    return refs
