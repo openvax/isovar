@@ -245,6 +245,12 @@ def add_execution_args(
              "input order and cross-variant phasing). Automatically reduced when "
              "available memory, OS memory pressure, swap, or CPU load indicate host strain.",
     )
+    target.add_argument(
+        "--skip-non-coding-bam-fetch",
+        action="store_true",
+        help="Skip RNA collection for small variants outside coding blocks and enabled ncORFs. "
+             "Keep unassessed rows with an explicit rna_fetch_skip_reason.",
+    )
     if include_decompression_threads:
         add_decompression_threads_arg(parser, group=target)
     if include_logging:
@@ -549,6 +555,8 @@ def run_isovar_from_parsed_args(
         decompression_threads = getattr(
             args, "num_rna_decompression_threads", NUM_RNA_DECOMPRESSION_THREADS
         )
+        if getattr(args, "skip_non_coding_bam_fetch", False):
+            extra["skip_non_coding_bam_fetch"] = True
         if decompression_threads != NUM_RNA_DECOMPRESSION_THREADS:
             extra["decompression_threads"] = decompression_threads
         catalog = nc_orf_catalog_from_args(args)

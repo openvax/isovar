@@ -8,6 +8,28 @@ parts of the pipeline:
 | `decompression_threads` / `--num-rna-decompression-threads` | Per BAM/CRAM handle (htslib; positive integer or `"auto"`) | BGZF / CRAM block decompression during BAM/CRAM I/O (bounded per worker when `num_workers > 1`) | Python read filtering, mate merging, cDNA assembly, translation, [Varcode](https://github.com/openvax/varcode) effects, and phasing |
 | `num_workers` / `--num-workers` (default `1`, opt-in) | Bounded `ProcessPoolExecutor` | Phase 1 per-variant read collection, assembly, translation, ncORF assessment, and filtering across contig-aware chunks, plus multi-event structural variant RNA reconstruction | Global germline evidence, cross-variant phasing, and final result assembly (kept global so output is identical across worker counts) |
 
+## Skip RNA collection at selected small variants
+
+By default Isovar collects reads at every small variant. Use
+`isovar run --skip-non-coding-bam-fetch` or
+`run_isovar(..., skip_non_coding_bam_fetch=True)` to restrict collection to
+coding sequence, start and stop codons, and enabled noncanonical open reading
+frames (ncORFs). The index merges [PyEnsembl](https://github.com/openvax/pyensembl)
+intervals once per contig per run, using the
+[Ensembl GTF coordinate convention](https://www.ensembl.org/info/website/upload/gff.html).
+Insertions touching either coding flank remain eligible. Unresolved contigs,
+explicit structural variants and edits larger than the breakpoint window
+retain the usual collection policy.
+
+Python callers can independently pass `gene_tpm`, a mapping of annotation gene
+IDs to transcripts per million. A coding locus is skipped only when **every**
+overlapping coding gene has explicit zero TPM. An enabled ncORF overlap
+always retains collection. Each skipped row keeps its input position and DNA
+annotation and reports `rna_fetch_skip_reason` as `non_coding` or
+`zero_expression`. Its empty read lists represent unassessed RNA. Skipping
+can remove evidence for phasing, splice changes and matched-normal comparisons.
+Leave both options off when those observations matter.
+
 ## Exact semantics under worker parallelism
 
 When `num_workers > 1`:

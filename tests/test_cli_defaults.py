@@ -566,9 +566,10 @@ def test_isovar_run_help_layout_uniqueness_and_completion():
     } <= set(group_map["RNA inputs"])
     assert "--sv-review" not in group_map["Structural variants"]
     assert "--include-sv-exploratory-orfs" in group_map["Structural variants"]
-    assert {"--num-workers", "--num-rna-decompression-threads", "--log-level", "-q", "--quiet"} == set(
-        group_map["Execution"]
-    )
+    assert {
+        "--num-workers", "--num-rna-decompression-threads", "--skip-non-coding-bam-fetch",
+        "--log-level", "-q", "--quiet",
+    } == set(group_map["Execution"])
     assert {"-o", "--output", "--output-columns", "--output-rna-candidates"} == set(group_map["Outputs"])
 
     # Every option string appears exactly once across all groups.

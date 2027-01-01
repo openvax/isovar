@@ -169,6 +169,8 @@ def isovar_results_dataframe_from_args(args):
             dna_kwargs["output_varcode_effects"] = output_varcode_effects
         run_config = run_config_from_args(args, variants) if output_rna_candidates is not None else None
         extra_scope = {"source": source_arg} if source_arg is not None else {}
+        if args.skip_non_coding_bam_fetch:
+            extra_scope["skip_non_coding_bam_fetch"] = True
         try:
             results_by_sample = run_isovar_samples(
                 variants=variants,

@@ -705,6 +705,33 @@ def top_sv_effect(
     return effect
 
 
+def unassessed_rna_result(
+    variant, reason, *, transcript_id_whitelist, germline_context, dna_opts,
+    precomputed_dna_effects, retain_varcode_effects, protein_sequence_creator,
+    sample_id, library_ids, library_counts, phasing_settings, filter_thresholds, filter_flags,
+):
+    """Keep annotation and sample provenance for a deliberately unfetched literal allele."""
+    loader = effect = retained = None
+    annotation = dict(
+        transcript_id_whitelist=transcript_id_whitelist, germline=germline_context,
+        extra_orfs=dna_opts.extra_orfs, annotator=dna_opts.annotator, raise_on_error=dna_opts.raise_on_error,
+    )
+    if precomputed_dna_effects is None:
+        loader = LazyPredictedEffect(variant, **annotation)
+    else:
+        effect = top_varcode_effect(variant, precomputed_effects=precomputed_dna_effects, **annotation)
+        if retain_varcode_effects:
+            retained = precomputed_dna_effects.effects_for_variant(variant)
+    result = IsovarResult(
+        variant=variant, read_evidence=ReadEvidence.from_variant_and_allele_reads(variant, []),
+        predicted_effect=effect, _predicted_effect_loader=loader, varcode_effects=retained,
+        rna_fetch_skip_reason=reason, protein_sequence_settings=protein_sequence_creator.settings(),
+        sample_id=sample_id, library_ids=library_ids, library_counts=library_counts,
+        phasing_settings=phasing_settings,
+    )
+    return apply_filters(result, filter_thresholds=filter_thresholds, filter_flags=filter_flags)
+
+
 def reconstruct_local_nominations(
     indexed_nominations: Sequence[tuple[int, VariantNomination]],
     alignment_file,

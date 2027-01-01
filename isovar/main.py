@@ -88,6 +88,7 @@ from .nomination_runner import (
     precompute_shared_unmapped_tail_rescue,
     reconstruct_local_nominations,
     select_junction_nominations,
+    unassessed_rna_result,
     worker_collect_germline_batch,
     worker_refine_phasing_task,
     worker_run_local_batch,
@@ -110,6 +111,7 @@ from .variant_nomination import (
     nominate_sv_inputs,
     nominate_variants,
     resolve_nomination_local_variants,
+    rna_fetch_skip_reasons,
 )
 from .worker_budget import (
     adaptive_worker_budget as adaptive_worker_budget,
@@ -173,6 +175,8 @@ def run_isovar(
         germline_window_bp=DEFAULT_GERMLINE_WINDOW_BP,
         germline_overlap=DEFAULT_GERMLINE_OVERLAP,
         retain_rna_assessment=True,
+        skip_non_coding_bam_fetch=False,
+        gene_tpm=None,
         normal_bam=None,
         normal_cram_reference=None,
         source=None,
@@ -253,6 +257,16 @@ def run_isovar(
     max_p_value_for_phasing : float
         Maximum one-sided binomial p-value for an allele combination to count
         beyond errors. Downstream adapters inherit this value.
+
+    skip_non_coding_bam_fetch : bool, optional
+        Leave small variants outside annotated coding blocks and enabled
+        ncORFs unassessed. Skipped rows retain DNA annotation and report
+        a reason in the rna_fetch_skip_reason field. Default False.
+
+    gene_tpm : mapping of str to float, optional
+        Skip RNA collection where every overlapping coding gene has explicit
+        zero transcripts per million. Use gene IDs from the selected genome.
+        Missing measurements and enabled ncORF overlaps retain collection.
 
     decompression_threads : int or {"auto"}
         Number of threads used by htslib to decompress BAM/CRAM files opened
@@ -411,6 +425,8 @@ def run_isovar(
         germline_window_bp=germline_window_bp,
         germline_overlap=germline_overlap,
         retain_rna_assessment=retain_rna_assessment,
+        skip_non_coding_bam_fetch=skip_non_coding_bam_fetch,
+        gene_tpm=gene_tpm,
         normal_bam=normal_bam,
         normal_cram_reference=normal_cram_reference,
         source=source,
@@ -452,6 +468,8 @@ def execute_isovar_run(
         germline_window_bp=DEFAULT_GERMLINE_WINDOW_BP,
         germline_overlap=DEFAULT_GERMLINE_OVERLAP,
         retain_rna_assessment=True,
+        skip_non_coding_bam_fetch=False,
+        gene_tpm=None,
         normal_bam=None,
         normal_cram_reference=None,
         source=None,
@@ -743,15 +761,6 @@ def execute_isovar_run(
                 raise ValueError(f"--normal-bam requires an indexed BAM or CRAM: {paths['normal_bam']}")
             validate_compatible_references([*tumors, ("matched normal", normal_alignment)])
 
-        input_read_collector = ReadCollector() if read_collector is None else read_collector
-        if (
-            input_read_collector.read_end_profile == "auto"
-            and not isinstance(alignment_file, PooledAlignmentFiles)
-        ):
-            read_collector = input_read_collector.resolve_for_alignment(alignment_file)
-        else:
-            read_collector = input_read_collector
-
         if protein_sequence_creator is None:
             protein_sequence_creator = ProteinSequenceCreator()
 
@@ -771,6 +780,53 @@ def execute_isovar_run(
             max_p_value_for_phasing=max_p_value_for_phasing,
             phasing_error_rates=phasing_error_rates,
         )
+        resolved_nc_catalog = None
+        resolved_nc_index = None
+        nc_catalog_resolved = False
+        if not isinstance(skip_non_coding_bam_fetch, bool):
+            raise TypeError("skip_non_coding_bam_fetch must be a bool")
+        skipped = {}
+        original_literals = []
+        if (skip_non_coding_bam_fetch or gene_tpm is not None) and any(n.from_literal for n in nominations):
+            resolved_nc_catalog, resolved_nc_index = resolve_nc_orf_catalog(nc_orf_catalog, genome=genome)
+            nc_catalog_resolved = True
+            skip_reasons = rna_fetch_skip_reasons(
+                (n.local_variant for n in nominations if n.from_literal and n.local_variant is not None),
+                genome,
+                skip_non_coding_bam_fetch=skip_non_coding_bam_fetch,
+                gene_tpm=gene_tpm,
+                nc_orf_index=resolved_nc_index,
+            )
+            # Remove skipped rows before rescue, worker partitioning, phasing
+            # and matched-normal collection. Keep them in known DNA variants.
+            active = []
+            for n in nominations:
+                reason = skip_reasons.get(n.local_variant) if n.from_literal else None
+                if reason is None:
+                    active.append(n)
+                    continue
+                skipped[n.variant] = unassessed_rna_result(
+                    n.variant, reason, transcript_id_whitelist=transcript_id_whitelist,
+                    germline_context=germline_context, dna_opts=dna_opts,
+                    precomputed_dna_effects=precomputed_dna_effects,
+                    retain_varcode_effects=retain_varcode_effects,
+                    protein_sequence_creator=protein_sequence_creator,
+                    sample_id=resolved_sample_id, library_ids=resolved_library_ids,
+                    library_counts=library_counts, phasing_settings=run_phasing_settings,
+                    filter_thresholds=filter_thresholds, filter_flags=filter_flags,
+                )
+            original_literals = [n.variant for n in nominations if n.from_literal]
+            nominations = tuple(active)
+
+        input_read_collector = ReadCollector() if read_collector is None else read_collector
+        if (
+            nominations and input_read_collector.read_end_profile == "auto"
+            and not isinstance(alignment_file, PooledAlignmentFiles)
+        ):
+            read_collector = input_read_collector.resolve_for_alignment(alignment_file)
+        else:
+            read_collector = input_read_collector
+
         local_entries = [
             (idx, nomination)
             for idx, nomination in enumerate(nominations)
@@ -807,9 +863,6 @@ def execute_isovar_run(
         results_by_idx = {}
         locus_activities_by_idx = {}
         refined_effects = {}
-        resolved_nc_catalog = None
-        resolved_nc_index = None
-        nc_catalog_resolved = False
         sv_nc_catalog = None
         sv_nc_index = None
         sv_nc_catalog_resolved = False
@@ -1164,10 +1217,11 @@ def execute_isovar_run(
                     else None
                 )
                 if not is_nc_orf_catalog_disabled(nc_orf_catalog):
-                    resolved_nc_catalog, resolved_nc_index = resolve_nc_orf_catalog(
-                        nc_orf_catalog, genome=genome
-                    )
-                    nc_catalog_resolved = True
+                    if not nc_catalog_resolved:
+                        resolved_nc_catalog, resolved_nc_index = resolve_nc_orf_catalog(
+                            nc_orf_catalog, genome=genome
+                        )
+                        nc_catalog_resolved = True
                     worker_nc_orf_catalog = subset_nc_orf_catalog_for_variants(
                         resolved_nc_catalog,
                         resolved_nc_index,
@@ -1477,7 +1531,7 @@ def execute_isovar_run(
                 nc_orf_catalog=nc_orf_catalog,
                 output_effects_json=output_phase_refined_effects,
             )
-        if normal_alignment is not None:
+        if normal_alignment is not None and results:
             from .normal_rna import NormalRNAEvidence
 
             # Resolve auto read-end profiles against the matched normal BAM rather
@@ -1498,4 +1552,14 @@ def execute_isovar_run(
                 result.clone_with_updates(normal_rna=normal_rna)
                 for result, normal_rna in zip(results, normal_evidence)
             ]
+        if skipped:
+            if normal_alignment is not None:
+                from .normal_rna import NormalRNAEvidence
+
+                normal_source = os.path.basename(os.fsdecode(normal_alignment.filename))
+                for row in skipped.values():
+                    row.normal_rna = NormalRNAEvidence(normal_source, "unassessed")
+            assessed = iter(results)
+            results = [skipped[v] if v in skipped else next(assessed) for v in original_literals]
+            results.extend(assessed)
         return results, resolved_dna_annotation, phase_refined_annotation

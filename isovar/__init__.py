@@ -24,6 +24,7 @@ _LAZY_EXPORTS = {
     "protein_sequence_length_for_peptide_length": (".default_parameters", "protein_sequence_length_for_peptide_length"),
     "DEFAULT_NUM_WORKERS": (".default_parameters", "DEFAULT_NUM_WORKERS"),
     "NUM_RNA_DECOMPRESSION_THREADS": (".default_parameters", "NUM_RNA_DECOMPRESSION_THREADS"),
+    "rna_fetch_skip_reasons": (".variant_nomination", "rna_fetch_skip_reasons"),
     "resolve_worker_decompression_threads": (
         ".worker_budget",
         "resolve_worker_decompression_threads",
