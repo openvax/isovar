@@ -62,6 +62,7 @@ from .rna_candidates import (
     write_rna_candidates,
 )
 from .variant_library_counts import VariantLibraryCounts
+from .variant_nomination import validate_skip_non_coding_bam_fetch
 
 PHASING_CALIBRATION_SCHEMA = "isovar.phasing_calibration.v1"
 PHASING_CALIBRATION_FALLBACK_POLICY = "floor_with_phasing_error_rate"
@@ -656,6 +657,7 @@ class IsovarRunConfig:
     skip_non_coding_bam_fetch: bool = False
 
     def __post_init__(self) -> None:
+        validate_skip_non_coding_bam_fetch(self.skip_non_coding_bam_fetch)
         if not isinstance(self.filter_thresholds, MappingProxyType):
             object.__setattr__(
                 self,

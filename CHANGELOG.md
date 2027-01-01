@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.47.1
+
+- Preserve `rna_fetch_skip_reason` in full and compact protein hypotheses,
+  their tables and replayable RNA candidates. Skipped candidates report
+  `rna_fetch_skipped` with no measured allele support (#1162).
+- Require a boolean for `skip_non_coding_bam_fetch` in the Python helper
+  and run configuration. Strings such as `"false"` now raise `TypeError` (#1163).
+
 ## 2.47.0
 
 - Honor requested BAM and CRAM decompression threads in worker processes.

@@ -349,6 +349,8 @@ def _event(result, evidence, cell_labels, partial_read_support=False, support_ma
                         result.rna_assessment.to_dict(evidence, labels)),
         protein_hypotheses=protein_hypotheses)
 
+    if result.rna_fetch_skip_reason is not None:
+        row["rna_fetch_skip_reason"] = result.rna_fetch_skip_reason
     if getattr(result, "normal_rna", None) is not None:
         row["normal_rna"] = result.normal_rna.to_record()
     if partial_read_support:
@@ -610,9 +612,11 @@ def protein_hypotheses_tsv_columns(export):
     """
     filter_names = []
     seen = set()
-    normal_columns = {}
+    optional_columns = {}
     for event in export.get("events", ()):
-        normal_columns.update(event.get("normal_rna") or {})
+        if "rna_fetch_skip_reason" in event:
+            optional_columns["rna_fetch_skip_reason"] = None
+        optional_columns.update(event.get("normal_rna") or {})
         values = (event.get("filters") or {}).get("values") or {}
         for name in values:
             if name not in seen:
@@ -620,7 +624,7 @@ def protein_hypotheses_tsv_columns(export):
                 filter_names.append(name)
     score_columns = _SCORE_TSV_COLUMNS if export.get("partial_read_support") is not None else ()
     filter_columns = tuple("filter:" + name for name in filter_names) + ("passes_all_filters",)
-    return _TSV_COLUMNS + tuple(normal_columns) + score_columns + filter_columns
+    return _TSV_COLUMNS + tuple(optional_columns) + score_columns + filter_columns
 
 
 def event_tsv_fields(export, event):
@@ -652,6 +656,9 @@ def event_tsv_fields(export, event):
         protein_hypotheses_complete="" if complete is None else complete,
         passes_all_filters=filters.get("passes_all_filters", ""),
     )
+    if "rna_fetch_skip_reason" in event:
+        row["rna_fetch_skip_reason"] = event["rna_fetch_skip_reason"]
+        allele_support = {}
     for allele in ("ref", "alt", "other", "total"):
         counts = allele_support.get(allele) or {}
         row["num_%s_reads" % allele] = counts.get("reads", "")

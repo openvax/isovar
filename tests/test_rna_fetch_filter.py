@@ -12,16 +12,92 @@
 
 """Small variant fetch policy and result provenance."""
 
+import json
+
+import pysam
 import pytest
 from pyensembl import EnsemblRelease
 from varcode import Variant, load_vcf
 
-from isovar import ReadCollector, rna_fetch_skip_reasons, run_isovar
+from isovar import (
+    IsovarRunConfig,
+    ReadCollector,
+    candidates_from_result,
+    export_protein_hypotheses,
+    load_rna_candidates,
+    rna_fetch_skip_reasons,
+    run_isovar,
+)
+from isovar.live_export import build_live_candidate_set
+from isovar.protein_hypotheses import protein_hypotheses_tsv_columns, protein_hypotheses_tsv_rows
 from tests.testing_helpers import data_path
 
 
 BAM = data_path("data/b16.f10/b16.combined.sorted.bam")
 VCF = data_path("data/b16.f10/b16.vcf")
+
+
+@pytest.mark.parametrize("value", ["false", "true", 0, 1, None])
+def test_fetch_policy_rejects_non_booleans_before_coercion(value):
+    with pytest.raises(TypeError, match="skip_non_coding_bam_fetch"):
+        IsovarRunConfig(skip_non_coding_bam_fetch=value)
+    with pytest.raises(TypeError, match="skip_non_coding_bam_fetch"):
+        rna_fetch_skip_reasons([], None, skip_non_coding_bam_fetch=value)
+    with pytest.raises(TypeError, match="skip_non_coding_bam_fetch"):
+        run_isovar([], BAM, skip_non_coding_bam_fetch=value)
+
+
+def test_exports_distinguish_unassessed_loci_from_measured_zero(tmp_path):
+    coding = next(v for v in load_vcf(VCF) if v.contig == "4")
+    genome = coding.genome
+    gene, = genome.gene_ids_at_locus("4", coding.start)
+    intergenic = Variant("4", 101, "A", "T", genome=genome)
+    config = IsovarRunConfig(skip_non_coding_bam_fetch=True)
+    skipped = run_isovar(
+        [intergenic, coding], BAM, gene_tpm={gene: 0}, **config.to_run_isovar_kwargs()
+    )
+    measured, = run_isovar(
+        [intergenic], BAM, **IsovarRunConfig(skip_non_coding_bam_fetch=False).to_run_isovar_kwargs()
+    )
+    assert measured.num_total_reads == 0 and measured.rna_assessment is not None
+    reasons = ["non_coding", "zero_expression"]
+    scope = dict(sample_id="B16", source="rna")
+    for compact in (False, True):
+        export = export_protein_hypotheses(skipped, compact=compact, **scope)
+        events = json.loads(json.dumps(export))["events"]
+        assert [e["rna_fetch_skip_reason"] for e in events] == reasons
+        assert "rna_fetch_skip_reason" in protein_hypotheses_tsv_columns(export)
+        rows = list(protein_hypotheses_tsv_rows(export))
+        assert [r["rna_fetch_skip_reason"] for r in rows] == reasons
+        assert all(r["num_total_reads"] == r["num_alt_fragments"] == "" for r in rows)
+
+    candidates = build_live_candidate_set(skipped, config=config, **scope)
+    path = tmp_path / "skipped.json"
+    path.write_text(json.dumps(candidates.to_dict()))
+    outcomes = load_rna_candidates(path).unresolved
+    assert [row["rna_fetch_skip_reason"] for row in outcomes] == reasons
+    assert all(row["reason"] == "rna_fetch_skipped" and row["allele_support"] is None for row in outcomes)
+    control, = build_live_candidate_set([measured], **scope).unresolved
+    assert control["reason"] == "no_reconstructed_protein_hypotheses"
+    assert control["allele_support"]["total"]["reads"] == 0
+    assert "rna_fetch_skip_reason" not in control
+
+
+def test_skipped_protein_export_does_not_refetch_for_cell_labels():
+    class NoFetch(pysam.AlignmentFile):
+        def fetch(self, *args, **kwargs):
+            raise AssertionError("unexpected fetch for skipped locus")
+
+    variant = Variant("4", 101, "A", "T", genome=load_vcf(VCF)[0].genome)
+    skipped = run_isovar([variant], BAM, skip_non_coding_bam_fetch=True)
+    with NoFetch(BAM) as bam:
+        export = export_protein_hypotheses(
+            skipped, sample_id="B16", source="rna", cell_umi_alignment_file=bam
+        )
+    assert export["events"][0]["rna_fetch_skip_reason"] == "non_coding"
+    export["events"][0]["allele_support"]["total"].update(reads=1, fragments=1)
+    with pytest.raises(ValueError, match="rna_fetch_skip_reason"):
+        candidates_from_result(export)
 
 
 @pytest.mark.parametrize("workers", [1, 2])
@@ -98,6 +174,7 @@ def test_enabled_ncorf_retains_colo829_dorfs():
     assert any(c["orf_id"] == "c17norep133" for c in result.nc_orf_protein_candidates)
     disabled, = run_isovar([variant], bam, nc_orf_catalog=False, skip_non_coding_bam_fetch=True)
     assert disabled.rna_fetch_skip_reason == "non_coding"
+
 
 def test_cli_marks_skips_in_result_table(tmp_path):
     from isovar.cli.isovar_main import make_parser

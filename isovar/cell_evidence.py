@@ -95,9 +95,13 @@ class CellUmiAlleles:
         Logs a warning when some of the reads have no eligible record there,
         which usually means they were collected with a different ReadCollector.
         ``reference_name`` supplies assembly-specific spelling context, not
-        coordinate conversion. Unresolved contigs raise UnresolvedContigError.
+        coordinate conversion. Unresolved contigs raise UnresolvedContigError
+        when there are identities to look up.
         """
         identities = {tuple(identity) for identity in identities}
+        if not identities:
+            # An export with cell labels must not re-fetch a skipped locus.
+            return CellUmiEvidence({}, self.header, *self.scope, headers_by_library=self.headers_by_library)
         templates = {identity[:2] for identity in identities}
         groups = {}
         if self._pooled_libraries is not None:
