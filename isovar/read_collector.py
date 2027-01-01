@@ -3271,26 +3271,14 @@ class ReadCollector:
             )
             return evidence, LocusReadActivity(max_read_length=max_len)
 
-        accumulator = LocusActivityAccumulator()
         if self._should_try_parakeet_for_alignment(alignment_file):
-            require_literal_variant(variant)
-            resolution = self.resolve_variant_contig(variant, alignment_file)
-            chromosome = require_resolved_contig(resolution, alignment_file)
-            locus = LiteralVariantLocus.from_variant(variant)
-            args = locus.collection_arguments()
-            v_before = max(0, args["base0_start_inclusive"] - 1)
-            v_after = args["base0_end_exclusive"] + 1
-            for _v, evidence, activity in self._collect_windowed_variant_batch(
-                [(variant, v_before, v_after, args)],
-                chromosome,
-                v_before,
-                v_after,
-                alignment_file,
+            return self.collect_single_variant_evidence_with_optional_parakeet(
+                variant=variant,
+                alignment_file=alignment_file,
                 library_id=library_id,
-                include_consensus_clips=True,
                 collect_activity=True,
-            ):
-                return evidence, activity
+            )
+        accumulator = LocusActivityAccumulator()
         locus_reads = self._locus_reads_overlapping_variant(
             alignment_file=alignment_file,
             variant=variant,
@@ -3334,28 +3322,111 @@ class ReadCollector:
                     alignment_file=alignment_file,
                     library_id=library_id,
                 )
-            require_literal_variant(variant)
-            resolution = self.resolve_variant_contig(variant, alignment_file)
-            chromosome = require_resolved_contig(resolution, alignment_file)
-            locus = LiteralVariantLocus.from_variant(variant)
-            args = locus.collection_arguments()
-            v_before = max(0, args["base0_start_inclusive"] - 1)
-            v_after = args["base0_end_exclusive"] + 1
-            for _v, evidence in self._collect_windowed_variant_batch(
-                [(variant, v_before, v_after, args)],
-                chromosome,
-                v_before,
-                v_after,
-                alignment_file,
+            evidence, _ = self.collect_single_variant_evidence_with_optional_parakeet(
+                variant=variant,
+                alignment_file=alignment_file,
                 library_id=library_id,
-                include_consensus_clips=True,
                 collect_activity=False,
-            ):
-                return evidence
+            )
+            return evidence
         allele_reads = self.allele_reads_overlapping_variant(
             variant=variant, alignment_file=alignment_file, library_id=library_id
         )
         return ReadEvidence.from_variant_and_allele_reads(variant, allele_reads)
+
+    def collect_single_variant_evidence_with_optional_parakeet(
+        self,
+        *,
+        variant: Variant,
+        alignment_file: AlignmentFile,
+        library_id: str | None = None,
+        collect_activity: bool = False,
+    ) -> tuple[ReadEvidence, LocusReadActivity]:
+        """Collect single-variant ``ReadEvidence`` (and optional activity) with optional Parakeet."""
+        require_literal_variant(variant)
+        resolution = self.resolve_variant_contig(variant, alignment_file)
+        chromosome = require_resolved_contig(resolution, alignment_file)
+        logger.info(
+            "Gathering reads for %s",
+            getattr(variant, "short_description", None)
+            or "%s:%s %s>%s" % (variant.contig, variant.start, variant.ref, variant.alt),
+        )
+        locus = LiteralVariantLocus.from_variant(variant)
+        args = locus.collection_arguments()
+        v_before = max(0, args["base0_start_inclusive"] - 1)
+        v_after = args["base0_end_exclusive"] + 1
+        splice_clip_targets = (
+            _LazyClipTarget(_annotated_splice_clip_targets_for_variant, variant)
+            if self.soft_clips == "auto"
+            else None
+        )
+        variant_clip_target = (
+            _LazyClipTarget(variant_clip_target_for_variant, variant)
+            if self.soft_clips != "none"
+            else None
+        )
+        indel_reference_resolver = (
+            _reference_slice_resolver_for_variant(variant, clip_reference=self.clip_reference)
+            if len(args["trimmed_ref"]) != len(args["trimmed_alt"])
+            else None
+        )
+
+        reject_mask = (
+            0x4
+            | 0x200
+            | (0 if self.use_duplicate_reads else 0x400)
+            | (0 if self.use_secondary_alignments else 0x100)
+        )
+        min_mapq = self.min_mapping_quality
+        accumulator = LocusActivityAccumulator() if collect_activity else None
+        mapped_segments = []
+        for seg in alignment_file.fetch(chromosome, v_before, v_after):
+            seg_flag = getattr(seg, "flag", 0)
+            if seg_flag & 0x4:
+                if accumulator is not None:
+                    self.observe_unmapped_activity(accumulator, seg)
+                continue
+            if (seg_flag & reject_mask) or getattr(seg, "mapping_quality", 0) < min_mapq:
+                continue
+            mapped_segments.append(seg)
+
+        mode = getattr(self, "use_parakeet", "auto")
+        if mode is True or len(mapped_segments) >= PARAKEET_MIN_BATCH_READS:
+            references = tuple(getattr(alignment_file, "references", ()) or ()) or None
+            parakeet_out = collect_windowed_batch_with_parakeet(
+                self,
+                [(variant, v_before, v_after, args)],
+                mapped_segments,
+                references=references,
+                library_id=library_id,
+                per_variant_qnames=None,
+                per_variant_splice_targets=[splice_clip_targets],
+                per_variant_clip_targets=[variant_clip_target],
+                per_variant_indel_resolvers=[indel_reference_resolver],
+                per_variant_activity=[accumulator] if accumulator is not None else None,
+                include_consensus_clips=True,
+            )
+            if parakeet_out is not None:
+                entry = parakeet_out[0]
+                if accumulator is not None:
+                    return entry[1], entry[2]
+                return entry[1], LocusReadActivity()
+
+        locus_reads = self.collect_locus_reads_with_optional_compaction(
+            alignment_file=alignment_file,
+            chromosome=chromosome,
+            compact=True,
+            library_id=library_id,
+            splice_clip_targets=splice_clip_targets,
+            variant_clip_target=variant_clip_target,
+            records=mapped_segments,
+            indel_reference_resolver=indel_reference_resolver,
+            locus_activity_accumulator=accumulator,
+            **args,
+        )
+        allele_reads = allele_reads_from_locus_reads(locus_reads)
+        evidence = ReadEvidence.from_variant_and_allele_reads(variant, allele_reads)
+        return evidence, (accumulator.freeze() if accumulator is not None else LocusReadActivity())
 
     def allele_reads_supporting_variant(self, variant: Variant, alignment_file: AlignmentFile) -> list[AlleleRead]:
         """
@@ -4093,12 +4164,7 @@ class ReadCollector:
         )
 
         def _flush(batch, chrom, win_start, win_end):
-            if (
-                len(batch) == 1
-                and effective_qnames is None
-                and include_consensus_clips
-                and not self._should_try_parakeet_for_alignment(alignment_file)
-            ):
+            if len(batch) == 1 and effective_qnames is None and include_consensus_clips:
                 variant = batch[0][0]
                 yield variant, self.read_evidence_for_variant(
                     variant=variant, alignment_file=alignment_file, library_id=library_id
@@ -4253,12 +4319,7 @@ class ReadCollector:
         )
 
         def _flush(batch, chrom, win_start, win_end):
-            if (
-                len(batch) == 1
-                and effective_qnames is None
-                and include_consensus_clips
-                and not self._should_try_parakeet_for_alignment(alignment_file)
-            ):
+            if len(batch) == 1 and effective_qnames is None and include_consensus_clips:
                 variant = batch[0][0]
                 evidence, activity = self.read_evidence_and_activity_for_variant(
                     variant=variant, alignment_file=alignment_file, library_id=library_id
