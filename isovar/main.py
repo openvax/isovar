@@ -851,6 +851,13 @@ def execute_isovar_run(
                     and not result.sorted_protein_sequences
                     and not (result.sv_rna_result or {}).get("budget_exceeded")
                 ):
+                    if nomination.from_literal and nomination.local_variant is not None:
+                        from .sv_integration import sv_rna_has_matching_literal_junction
+                        from .variant_helpers import literal_indel_for_junction
+
+                        edit = literal_indel_for_junction(nomination.local_variant)
+                        if not sv_rna_has_matching_literal_junction(result.sv_rna_result, edit):
+                            continue
                     merged = previous.clone_with_updates(sv_rna_result=result.sv_rna_result)
                     results_by_idx[orig_idx] = (
                         merged if nomination.from_literal else apply_filters(merged)

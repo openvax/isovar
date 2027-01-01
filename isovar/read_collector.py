@@ -35,7 +35,7 @@ from .default_parameters import (
     USE_READS_WITHOUT_BASE_QUALITIES,
     MERGE_OVERLAPPING_FRAGMENTS,
     INFER_READ_ENDS, TRIM_ADAPTERS, TRIM_POLY_A, READ_END_PROFILE, MATCH_MITOCHONDRION_BY_LENGTH,
-    RNA_PATH_READ_COLLECTOR_DEFAULTS, SV_MAX_BREAKPOINT_SHIFT,
+    RNA_PATH_READ_COLLECTOR_DEFAULTS, SV_BREAKPOINT_WINDOW, SV_MAX_BREAKPOINT_SHIFT,
 )
 from .soft_clip_screening import (
     MIN_CLIP_CONSENSUS_BASES,
@@ -64,7 +64,7 @@ from .read_merging import (
     merge_overlapping_locus_reads,
     translate_read_interval,
 )
-from .chimeric_alignment import source_alignment_paths_from_pysam
+from .chimeric_alignment import sa_entries, source_alignment_paths_from_pysam
 from .read_end_inference import (
     ReadEndProfile, ReadEndInferenceCache, ReadSequenceView, infer_read_ends, read_sequence_view_from_alignment,
 )
@@ -2686,10 +2686,32 @@ class ReadCollector:
             accumulator.has_unmapped_mate_reads = True
 
         if not accumulator.has_split_alignments:
-            if (flag & 0x800) or (
-                hasattr(aligned_segment, "has_tag") and aligned_segment.has_tag("SA")
-            ):
-                accumulator.has_split_alignments = True
+            if hasattr(aligned_segment, "has_tag") and aligned_segment.has_tag("SA"):
+                own_contig = getattr(aligned_segment, "reference_name", None)
+                own_strand = "-" if getattr(aligned_segment, "is_reverse", False) else "+"
+                sa_lo = base0_start_inclusive - SV_BREAKPOINT_WINDOW
+                sa_hi = base0_end_exclusive + SV_BREAKPOINT_WINDOW
+                try:
+                    entries = sa_entries(aligned_segment.get_tag("SA"))
+                except ValueError:
+                    entries = ()
+                for sa_contig, sa_start, sa_strand, _cigar, _mapq, _nm in entries:
+                    if (
+                        sa_contig == own_contig
+                        and sa_strand == own_strand
+                        and sa_lo <= sa_start <= sa_hi
+                    ):
+                        accumulator.has_split_alignments = True
+                        break
+            elif flag & 0x800:
+                ref_start = getattr(aligned_segment, "reference_start", None)
+                ref_end = getattr(aligned_segment, "reference_end", None)
+                lo_bp = base0_start_inclusive - SV_MAX_BREAKPOINT_SHIFT
+                hi_bp = base0_end_exclusive + SV_MAX_BREAKPOINT_SHIFT
+                if (isinstance(ref_start, int) and lo_bp <= ref_start <= hi_bp) or (
+                    isinstance(ref_end, int) and lo_bp <= ref_end <= hi_bp
+                ):
+                    accumulator.has_split_alignments = True
 
         if not accumulator.has_event_splice_skip and base0_end_exclusive > base0_start_inclusive:
             junctions = splice_junctions
@@ -3970,12 +3992,17 @@ class ReadCollector:
             and "read_evidence_generator" not in self.__dict__
         )
         if not (has_stock_generator and self.supports_windowed_evidence_fetch()):
+            extra_kwargs: dict[str, Any] = {}
+            if library_id is not None:
+                extra_kwargs["library_id"] = library_id
+            if allowed_query_names_by_variant is not None:
+                extra_kwargs["allowed_query_names_by_variant"] = allowed_query_names_by_variant
+            if not include_consensus_clips:
+                extra_kwargs["include_consensus_clips"] = include_consensus_clips
             for variant, evidence in self.read_evidence_generator(
                 variants=variants,
                 alignment_file=alignment_file,
-                library_id=library_id,
-                allowed_query_names_by_variant=allowed_query_names_by_variant,
-                include_consensus_clips=include_consensus_clips,
+                **extra_kwargs,
             ):
                 max_len = max(
                     (

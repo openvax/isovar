@@ -34,6 +34,7 @@ from .default_parameters import (
     SV_MAX_SCANNED_RECORDS,
     SV_TIMEOUT_SECONDS,
 )
+from .dna import reverse_complement_dna
 from .dna_annotation import DNAAnnotationOptions
 from .effect_prediction import top_varcode_effect
 from .filtering import apply_filters
@@ -69,6 +70,7 @@ from .sv_source_preparation import prepare_sv_source_record
 from .sv_sources import SVSourceRecord
 from .translation import SVReferenceContext as SVReferenceContext, SVTranslation as SVTranslation
 from .unmapped_rescue import RescueTarget, UnmappedRescueReport
+from .variant_helpers import literal_indel_for_junction
 from .variant_nomination import (
     VariantNomination,
     extract_vcf_record_ids as extract_vcf_record_ids,
@@ -136,11 +138,104 @@ def observation_to_allele_read(obs_key: str, obs: dict[str, Any]) -> AlleleRead:
     )
 
 
+def junction_matches_literal_indel(
+    junction: dict[str, Any],
+    edit,
+    *,
+    allow_splice_ambiguous: bool = False,
+) -> bool:
+    """Return True when an observed SV RNA junction reproduces a bounded literal indel.
+
+    Requires a directly supported, both-sides-placed ``breakpoint_junction``
+    (or ``splice_ambiguous_event_junction`` when ``allow_splice_ambiguous=True``)
+    whose observed deletion span and inserted sequence match ``edit`` exactly.
+    Rejects unplaced soft clips (``breakpoint_clip_partner_unplaced``),
+    zero-direct-fragment paths, wrong-length indels, and homopolymer sequence
+    mismatches (#1155).
+    """
+    allowed = (
+        ("breakpoint_junction", "splice_ambiguous_event_junction")
+        if allow_splice_ambiguous
+        else ("breakpoint_junction",)
+    )
+    if junction.get("relation") not in allowed:
+        return False
+    direct_fragments = int((junction.get("direct_support") or {}).get("fragments") or 0)
+    if direct_fragments <= 0:
+        return False
+    left = junction.get("left")
+    right = junction.get("right")
+    if not left or not right or len(left) < 3 or len(right) < 3:
+        return False
+    if left[0] != right[0] or left[2] != right[2] or left[2] not in ("+", "-"):
+        return False
+    strand = left[2]
+    left_pos = int(left[1])
+    right_pos = int(right[1])
+    obs_del = (right_pos - left_pos - 1) if strand == "+" else (left_pos - right_pos - 1)
+    if obs_del < 0:
+        return False
+    raw_ins = (junction.get("unplaced_bases") or "").upper()
+    obs_ins = raw_ins if strand == "+" else reverse_complement_dna(raw_ins)
+    expected_del = edit.end0 - edit.start0
+    expected_ins = (edit.alt or "").upper()
+    if expected_del == 0:
+        return obs_del == 0 and obs_ins == expected_ins
+    if not expected_ins:
+        return obs_del >= expected_del and (obs_del - len(obs_ins)) == expected_del
+    if (len(obs_ins) - obs_del) != (len(expected_ins) - expected_del):
+        return False
+    if obs_del == expected_del:
+        return obs_ins == expected_ins
+    return True
+
+
+def sv_rna_has_matching_literal_junction(sv_rna_result: dict[str, Any] | None, edit) -> bool:
+    """Return True when ``sv_rna_result`` records an exact-edit splice-ambiguous/competing junction."""
+    if not isinstance(sv_rna_result, dict) or edit is None:
+        return False
+    expected_del = edit.end0 - edit.start0
+    expected_ins = (edit.alt or "").upper()
+    for view in sv_rna_result.get("views") or ():
+        for path in view.get("paths") or ():
+            for junction in path.get("junctions") or ():
+                if (
+                    junction.get("relation") == "splice_ambiguous_event_junction"
+                    and junction_matches_literal_indel(
+                        junction, edit, allow_splice_ambiguous=True
+                    )
+                ):
+                    return True
+        if expected_del > 0 and not expected_ins:
+            for comp in view.get("competing_annotated_junctions") or ():
+                left = comp.get("left")
+                right = comp.get("right")
+                if (
+                    int(comp.get("fragments") or 0) > 0
+                    and left
+                    and right
+                    and len(left) >= 3
+                    and len(right) >= 3
+                    and left[0] == right[0]
+                    and left[2] == right[2]
+                    and left[2] in ("+", "-")
+                ):
+                    obs_del = (
+                        int(right[1]) - int(left[1]) - 1
+                        if left[2] == "+"
+                        else int(left[1]) - int(right[1]) - 1
+                    )
+                    if obs_del == expected_del:
+                        return True
+    return False
+
+
 def witness_reads_from_path(
     path: dict[str, Any],
     observations: dict[str, Any],
     *,
     include_retained_introns: bool = False,
+    literal_edit=None,
 ) -> list[AlleleRead]:
     """Collect deduplicated supporting read proxies for an SV RNA path."""
     obs_keys: list[str] = []
@@ -151,11 +246,15 @@ def witness_reads_from_path(
         else set(EVENT_LINKED_RELATIONS)
     )
     for junction in path.get("junctions") or ():
-        if junction.get("relation") in allowed_relations:
-            for key in junction.get("direct_observations") or ():
-                if key not in seen_keys:
-                    seen_keys.add(key)
-                    obs_keys.append(key)
+        if literal_edit is not None:
+            if not junction_matches_literal_indel(junction, literal_edit):
+                continue
+        elif junction.get("relation") not in allowed_relations:
+            continue
+        for key in junction.get("direct_observations") or ():
+            if key not in seen_keys:
+                seen_keys.add(key)
+                obs_keys.append(key)
     for key in (path.get("sequence_evidence") or {}).get("voting_observations") or ():
         if key not in seen_keys:
             seen_keys.add(key)
@@ -272,16 +371,19 @@ def annotated_sv_translations(
     view_id: str,
     genome,
     include_retained_introns: bool,
+    *,
+    allowed_event_relations=EVENT_LINKED_RELATIONS,
 ):
     """Yield annotated ``SVTranslation`` objects from a mapped or rescued SV RNA path."""
+    event_rel_set = set(allowed_event_relations)
     admitted_relations = (
-        set(EVENT_LINKED_RELATIONS) | set(RETAINED_INTRON_RELATIONS)
+        event_rel_set | set(RETAINED_INTRON_RELATIONS)
         if include_retained_introns
-        else set(EVENT_LINKED_RELATIONS)
+        else event_rel_set
     )
     for tr in path.get("translations") or ():
         dep_rels = tr.get("departure_relations") or ()
-        is_event_linked = any(rel in EVENT_LINKED_RELATIONS for rel in dep_rels)
+        is_event_linked = any(rel in event_rel_set for rel in dep_rels)
         is_retained_intron = include_retained_introns and any(
             rel in RETAINED_INTRON_RELATIONS for rel in dep_rels
         )
@@ -321,7 +423,7 @@ def annotated_sv_translations(
             reading_frame_keys=[
                 (view_id, (fe["departure"] - t_start) % 3, 1)
                 for fe in tr.get("frame_evidence") or ()
-                if fe.get("departure_relation") in EVENT_LINKED_RELATIONS
+                if fe.get("departure_relation") in event_rel_set
                 and fe.get("departure") is not None
                 and path_reads
             ],
@@ -470,9 +572,17 @@ def reconstruct_nomination(
         raise ValueError(f"Nomination {nomination.record_id!r} has no actionable junction geometry")
 
     # Bounded literal-indel junction fallback runs event-linked direct breakpoint
-    # matching ONLY so unrelated wild-type retained-intron reads never produce
-    # false-positive sv_rna_retained_intron proteins (#1085).
-    if nomination.from_literal and nomination.local_variant is not None:
+    # matching ONLY so unrelated wild-type retained-intron reads, unplaced soft clips,
+    # and wrong-sequence indels never produce false-positive proteins (#1085, #1155).
+    is_bounded_literal_fallback = bool(
+        nomination.from_literal and nomination.local_variant is not None
+    )
+    literal_edit = (
+        literal_indel_for_junction(nomination.local_variant)
+        if is_bounded_literal_fallback
+        else None
+    )
+    if is_bounded_literal_fallback:
         include_regional_candidates = False
         include_retained_introns = False
 
@@ -634,6 +744,33 @@ def reconstruct_nomination(
         observations = res.get("observations") or {}
 
         for path in res.get("paths") or ():
+            if literal_edit is not None:
+                if not any(
+                    junction_matches_literal_indel(j, literal_edit)
+                    for j in (path.get("junctions") or ())
+                ):
+                    continue
+                path_reads = witness_reads_from_path(
+                    path,
+                    observations,
+                    include_retained_introns=False,
+                    literal_edit=literal_edit,
+                )
+                for rd in path_reads:
+                    all_event_reads.setdefault(rd.source_alignments, rd)
+                sv_translations.extend(
+                    annotated_sv_translations(
+                        path,
+                        path_reads,
+                        record.record_id,
+                        view.view_id,
+                        genome,
+                        False,
+                        allowed_event_relations=("breakpoint_junction",),
+                    )
+                )
+                continue
+
             path_reads = witness_reads_from_path(
                 path, observations, include_retained_introns=include_retained_introns
             )
@@ -703,8 +840,17 @@ def reconstruct_nomination(
         max_prots,
         protein_sequence_creator=protein_sequence_creator,
     )
+    if is_bounded_literal_fallback:
+        min_cov = getattr(protein_sequence_creator, "min_variant_sequence_coverage", 1)
+        if min_cov > 0:
+            protein_sequences = [
+                p for p in protein_sequences if p.num_supporting_reads >= min_cov
+            ]
 
-    if not all_event_reads and not protein_sequences and literal_read_evidence is not None:
+    if (
+        (not protein_sequences and is_bounded_literal_fallback and literal_read_evidence is not None)
+        or (not all_event_reads and not protein_sequences and literal_read_evidence is not None)
+    ):
         read_evidence = literal_read_evidence
     else:
         read_evidence = ReadEvidence(
