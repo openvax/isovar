@@ -570,7 +570,7 @@ def sv_path_seeds(observations, event, annotated, anchored, competing, key=None,
         -len(item[1]["fragments"]), item[0][0], repr(item[0][1])))
 
 
-def contains_seed(path, core):
+def contains_seed(path, core, *, offset=None):
     """Check whether an observed path contains an event seed.
 
     Parameters
@@ -578,6 +578,8 @@ def contains_seed(path, core):
     path, core : tuple[str, sequence]
         Path and core sequence/placements; unplaced core bases do not assert
         a genomic coordinate.
+    offset : int, optional
+        Check only this start offset when a placed base identifies it.
 
     Returns
     -------
@@ -585,6 +587,10 @@ def contains_seed(path, core):
         Exact seed bases with agreement at every placed core coordinate.
     """
     sequence, positions = path
+    if offset is not None:
+        if offset < 0 or not sequence.startswith(core[0], offset):
+            return False
+        return all(x is None or x == positions[offset + i] for i, x in enumerate(core[1]))
     start = sequence.find(core[0])
     while start >= 0:
         if all(x is None or x == y for x, y in zip(core[1], positions[start:start + len(core[0])])):

@@ -1966,10 +1966,21 @@ def test_mixed_small_and_sv_run_reuses_single_worker_pool_1069(tmp_path, monkeyp
     real_sv_pool = nomination_runner.ProcessPoolExecutor
     main_pools = []
     sv_pools = []
+    submitted = []
 
     def track_main_pool(*args, **kwargs):
         main_pools.append(kwargs.get("max_workers"))
-        return real_main_pool(*args, **kwargs)
+        executor = real_main_pool(*args, **kwargs)
+        submit = executor.submit
+
+        def track_submit(fn, task):
+            if fn is nomination_runner.worker_reconstruct_nomination_task:
+                kind, payload = task
+                submitted.append(payload[1].record_id if kind == "junction" else kind)
+            return submit(fn, task)
+
+        executor.submit = track_submit
+        return executor
 
     def track_sv_pool(*args, **kwargs):
         sv_pools.append(kwargs.get("max_workers"))
@@ -2008,6 +2019,8 @@ def test_mixed_small_and_sv_run_reuses_single_worker_pool_1069(tmp_path, monkeyp
 
     assert main_pools == [2]
     assert sv_pools == []
+    assert submitted[:2] == ["BND_DONOR1_ACC2", "local"]
+    assert submitted.count("BND_DONOR1_ACC2") == 1
     assert len(parallel) == len(serial) == 4
     # Zero-read small variants must retain lazy filter_values after rebind_unpickled_genome (#1074).
     for small_res in parallel[:2]:

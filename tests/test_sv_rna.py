@@ -1552,3 +1552,71 @@ def test_bounded_splice_priority_keeps_nearby_skip_ambiguous(tmp_path, strand):
     assert sorted(join["breakpoint_assignment"]) == [-4, 5]
     assert not path["translations"]
     assert any(s.get("unexplored") and s["fragments"] == 12 for s in result["seeds"])
+
+@pytest.mark.parametrize("strand", ["+", "-"])
+def test_seed_index_matches_exhaustive_search_with_repeats_and_unplaced_bases(strand):
+    from isovar.sv_rna import _SeedSearchState
+    from isovar.sv_rna_event import contains_seed
+
+    state = _SeedSearchState()
+    coords = tuple(("1", i, strand) for i in range(250, 270))
+    if strand == "-":
+        coords = coords[::-1]
+    paths = [
+        ("ACGT" * 5, coords),
+        ("ACGT" * 10, coords + coords),
+        ("GG" + "ACGT" * 5, (None, None) + coords),
+        ("ACGT" * 5, tuple(("2", i, strand) for i in range(20))),
+    ]
+    for path in paths:
+        state.paths[path] = ([], set())
+        state.reconstruction_scopes[path].add("regional")
+        state.end_reasons[path].add(("3prime", "observations_end"))
+        state.index_path(path)
+    for core in [
+        ("ACGT", coords[:4]), ("ACGT", (None,) + coords[1:4]), ("ACGT", (None,) * 4),
+        ("ACGT", coords[5:9]), ("GTAC", coords[-2:] + coords[:2]), ("GGAC", (None, None) + coords[:2]),
+    ]:
+        assert list(state.containing_paths(core)) == [p for p in paths if contains_seed(p, core)]
+    state.remove_path(paths[1])
+    assert list(state.containing_paths(("GTAC", coords[-2:] + coords[:2]))) == []
+
+
+def test_identical_junction_reads_avoid_second_extension_and_retain_support(tmp_path, monkeypatch):
+    from isovar import sv_rna
+
+    scenario = Scenario()
+    reads = [r for i in range(3)
+             for r in aligned(f"same{i}", scenario.sequence[200:300], scenario.positions[200:300])]
+    original = sv_rna.extend_path_both_directions
+    calls = []
+
+    def track(*args, **kwargs):
+        calls.append(type(args[2]))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(sv_rna, "extend_path_both_directions", track)
+    result = scenario.run(write_bam(tmp_path / "same.bam", reads), *scenario.exact)
+    path, = result["paths"]
+    assert path["sequence"] == scenario.sequence[200:300]
+    assert path["reconstruction_scopes"] == ["regional", "seed_spanning"]
+    assert path["junctions"][0]["direct_support"]["fragments"] == 3
+    assert calls == [sv_rna.SvObservationStore]
+
+
+def test_deep_long_read_extension_limits_preserve_direct_counts(tmp_path):
+    from isovar import SVSearchBudget
+
+    scenario = Scenario()
+    reads = [record(f"long{k}", "1", 1040, "60M1900N1440M", "ACGT" * 375) for k in range(15)]
+    result = scenario.run(
+        write_bam(tmp_path / "deep.bam", reads), references=[scenario.donor_ref],
+        budget=SVSearchBudget(flank=10000, max_query_bases=30000),
+        max_paths=5, max_extension_segments=10,
+    )
+    assert result["parameters"]["effective_max_extension_segments"] == 4
+    assert "long_read_segment_limit" in result["limitations"]
+    assert "seed_segment_limit" in result["limitations"]
+    join, = spanning(result, "regional_novel_junction")
+    assert join["direct_support"]["fragments"] == 15
+    assert result["observation_counts"]["built_reads"] < 15

@@ -82,6 +82,7 @@ from .ncorf_catalog import (
 )
 from .nomination_runner import (
     LazyPredictedEffect,
+    LocalReconstructionBatches,
     alignment_contig_mapped_counts as alignment_contig_mapped_counts,
     init_nomination_worker,
     partition_variant_batches as partition_variant_batches,
@@ -91,7 +92,6 @@ from .nomination_runner import (
     unassessed_rna_result,
     worker_collect_germline_batch,
     worker_refine_phasing_task,
-    worker_run_local_batch,
 )
 from .phasing import (
     annotate_phased_variants,
@@ -1140,14 +1140,56 @@ def execute_isovar_run(
 
             return phaseable
 
+        def run_junction_stage(junction_entries, pool=None, pool_workers=num_workers, local_batches=None):
+            if junction_entries:
+                from .sv_integration import run_nomination_junctions
+
+                junction_noms = tuple(n for _, n in junction_entries)
+                local_ev_map = {
+                    n.variant: results_by_idx[orig_idx].read_evidence
+                    for orig_idx, n in junction_entries
+                    if orig_idx in results_by_idx
+                }
+                sv_results = run_nomination_junctions(
+                    junction_noms,
+                    alignment_file,
+                    genome=sv_effective_genome,
+                    transcript_id_whitelist=transcript_id_whitelist,
+                    read_collector=read_collector,
+                    protein_sequence_creator=protein_sequence_creator,
+                    filter_thresholds=filter_thresholds,
+                    filter_flags=filter_flags,
+                    sample_id=effective_sample_id,
+                    source=rna_source_name,
+                    sv_options=sv_options,
+                    local_evidence=local_ev_map,
+                    germline=germline_context,
+                    precomputed_effects=precomputed_dna_effects,
+                    dna_annotation_options=dna_opts,
+                    retain_varcode_effects=retain_varcode_effects,
+                    num_workers=pool_workers,
+                    executor=pool if sv_effective_genome == genome else None,
+                    local_batches=local_batches,
+                    decompression_threads=decompression_threads,
+                    alignment_spec=worker_alignment_spec,
+                    reference_filename=effective_reference_filename,
+                    skip_local=True,
+                )
+                _merge_junction_results(junction_entries, sv_results)
+
+        independent_junctions = tuple(
+            (idx, n) for idx, n in enumerate(nominations)
+            if not n.from_literal and n.local_variant is None and n.supports_junction_reconstruction
+        ) if sv_effective_genome == genome and num_workers > 1 and local_entries else ()
+        initial_tasks = len(local_entries) + len(independent_junctions)
         ran_in_pool = False
         results = []
         if (
             num_workers > 1
-            and len(local_entries) > 1
+            and local_entries and initial_tasks > 1
             and worker_alignment_spec is not None
         ):
-            requested = min(num_workers, len(local_entries))
+            requested = min(num_workers, initial_tasks)
             workers = adaptive_worker_budget(requested)
             if workers < requested:
                 detail = worker_budget_decision(requested).describe_reduction()
@@ -1168,7 +1210,7 @@ def execute_isovar_run(
                 [(local_entries[slot][0], nom) for slot, nom in batch]
                 for batch in raw_batches
             ]
-            if len(nom_batches) > 1 and workers > 1:
+            if len(nom_batches) + len(independent_junctions) > 1 and workers > 1:
                 defer_in_workers = (
                     precomputed_dna_effects is not None
                     or dna_opts.extra_orfs is not None
@@ -1238,7 +1280,7 @@ def execute_isovar_run(
                 pool_workers = min(
                     workers,
                     max(
-                        len(nom_batches),
+                        len(nom_batches) + len(independent_junctions),
                         sv_candidate_count if sv_effective_genome == genome else 0,
                     ),
                 )
@@ -1293,16 +1335,13 @@ def execute_isovar_run(
                         initializer=init_nomination_worker,
                         initargs=(worker_config, worker_decompression_threads),
                     ) as pool:
-                        ordered_pairs = []
-                        for batch_pairs in run_adaptive_pool_tasks(
-                            pool,
-                            worker_run_local_batch,
-                            batch_tasks,
-                            max_workers=pool_workers,
-                            budget_fn=adaptive_worker_budget,
-                        ):
-                            ordered_pairs.extend(batch_pairs)
-                        for orig_idx, res, activity in ordered_pairs:
+                        local_batches = LocalReconstructionBatches(batch_tasks)
+                        if independent_junctions:
+                            run_junction_stage(independent_junctions, pool, pool_workers, local_batches)
+                        if local_batches.tasks:
+                            # Also covers serial SV fallback on unpicklable inputs.
+                            local_batches.run(pool, pool_workers)
+                        for orig_idx, res, activity in local_batches.results:
                             nomination = nominations[orig_idx]
                             rebind_unpickled_genome(res, genome)
                             if res.variant == nomination.variant:
@@ -1321,8 +1360,8 @@ def execute_isovar_run(
                         if defer_in_workers:
                             from .sv_integration import top_sv_effect
 
-                            for orig_idx, res in list(results_by_idx.items()):
-                                nomination = nominations[orig_idx]
+                            for orig_idx, nomination in local_entries:
+                                res = results_by_idx[orig_idx]
                                 retained = None
                                 if worker_precomputed_dna_effects is not None:
                                     if nomination.from_literal:
@@ -1376,44 +1415,11 @@ def execute_isovar_run(
                                     filter_flags=filter_flags,
                                 )
 
-                        # Stage B: Junction fallback reusing the exact same warm worker pool (#1069).
+                        # Only local-evidence-dependent junctions remain.
                         junction_entries = select_junction_nominations(
                             nominations, results_by_idx, locus_activities_by_idx
                         )
-                        if junction_entries:
-                            from .sv_integration import run_nomination_junctions
-
-                            junction_noms = tuple(n for _, n in junction_entries)
-                            local_ev_map = {
-                                n.variant: results_by_idx[orig_idx].read_evidence
-                                for orig_idx, n in junction_entries
-                                if orig_idx in results_by_idx
-                            }
-                            sv_results = run_nomination_junctions(
-                                junction_noms,
-                                alignment_file,
-                                genome=sv_effective_genome,
-                                transcript_id_whitelist=transcript_id_whitelist,
-                                read_collector=read_collector,
-                                protein_sequence_creator=protein_sequence_creator,
-                                filter_thresholds=filter_thresholds,
-                                filter_flags=filter_flags,
-                                sample_id=effective_sample_id,
-                                source=rna_source_name,
-                                sv_options=sv_options,
-                                local_evidence=local_ev_map,
-                                germline=germline_context,
-                                precomputed_effects=precomputed_dna_effects,
-                                dna_annotation_options=dna_opts,
-                                retain_varcode_effects=retain_varcode_effects,
-                                num_workers=pool_workers,
-                                decompression_threads=decompression_threads,
-                                alignment_spec=worker_alignment_spec,
-                                reference_filename=effective_reference_filename,
-                                executor=pool if sv_effective_genome == genome else None,
-                                skip_local=True,
-                            )
-                            _merge_junction_results(junction_entries, sv_results)
+                        run_junction_stage(junction_entries, pool, pool_workers)
 
                         ordered_indices = [
                             i for i, n in enumerate(nominations) if n.from_literal
@@ -1477,39 +1483,7 @@ def execute_isovar_run(
             junction_entries = select_junction_nominations(
                 nominations, results_by_idx, locus_activities_by_idx
             )
-            if junction_entries:
-                from .sv_integration import run_nomination_junctions
-
-                junction_noms = tuple(n for _, n in junction_entries)
-                local_ev_map = {
-                    n.variant: results_by_idx[orig_idx].read_evidence
-                    for orig_idx, n in junction_entries
-                    if orig_idx in results_by_idx
-                }
-                sv_results = run_nomination_junctions(
-                    junction_noms,
-                    alignment_file,
-                    genome=sv_effective_genome,
-                    transcript_id_whitelist=transcript_id_whitelist,
-                    read_collector=read_collector,
-                    protein_sequence_creator=protein_sequence_creator,
-                    filter_thresholds=filter_thresholds,
-                    filter_flags=filter_flags,
-                    sample_id=effective_sample_id,
-                    source=rna_source_name,
-                    sv_options=sv_options,
-                    local_evidence=local_ev_map,
-                    germline=germline_context,
-                    precomputed_effects=precomputed_dna_effects,
-                    dna_annotation_options=dna_opts,
-                    retain_varcode_effects=retain_varcode_effects,
-                    num_workers=num_workers,
-                    decompression_threads=decompression_threads,
-                    alignment_spec=worker_alignment_spec,
-                    reference_filename=effective_reference_filename,
-                    skip_local=True,
-                )
-                _merge_junction_results(junction_entries, sv_results)
+            run_junction_stage(junction_entries)
 
             ordered_indices = [
                 i for i, n in enumerate(nominations) if n.from_literal

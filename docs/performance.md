@@ -43,6 +43,10 @@ When `num_workers > 1`:
   via `isovar.resolve_worker_decompression_threads`. This limit is set when the pool
   opens and applies per handle. A pool with more workers than CPUs still uses one
   thread per handle.
+- Independent structural variants on the same genome share the first
+  dispatch with small-variant batches. The pool starts the heaviest junction
+  first and alternates between the two queues. Reciprocal breakends share
+  reconstruction. Indels that need local evidence wait for that evidence.
 - Original input order is restored before Phase 2 (`germline_read_evidence`,
   `annotate_phased_variants`, and `refine_predicted_effects_with_phasing`),
   preserving cross-variant phasing, `PhaseGroup`s, fragment identities, and
@@ -56,6 +60,24 @@ When `num_workers > 1`:
   Linux cgroup v2 limits), OS memory pressure (`kern.memorystatus_vm_pressure_level`
   on macOS or Linux memory PSI), swap saturation, or 1-minute CPU load average
   indicate host strain.
+
+## Long-read junction discovery
+
+In a budgeted structural variant search, a window with more eligible read
+groups than `max_extension_segments` and a median read length above 1 kb
+uses a smaller pool of candidate extenders when needed. The limit is the
+query-base budget divided by the path limit and median read length, rounded
+down and bounded by the fragment threshold and requested segment cap.
+Inspect `effective_max_extension_segments` in the result parameters and
+`long_read_segment_limit` in the limitations. These limits can change which
+paths are explored. Direct junction support still includes eligible original
+alignments that establish the join.
+
+Deferred regional seeds share an allowance of `max_query_bases` estimated
+from their segment counts and the median read length. Isovar marks remaining
+regional seeds as unexplored with `regional_seed_base_limit`. The nominated
+event and competing splice junctions retain priority. Time, record and
+query-base limits still apply to the entire search.
 
 ## High-depth repeated-work optimizations
 

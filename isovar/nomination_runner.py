@@ -26,6 +26,7 @@ from collections.abc import Sequence
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack
 from copy import deepcopy
+from dataclasses import dataclass, field
 import multiprocessing
 import pickle
 from typing import Any
@@ -994,6 +995,9 @@ def select_junction_nominations(
     selected: list[tuple[int, VariantNomination]] = []
     for idx, nomination in enumerate(nominations):
         local_result = local_results_by_idx.get(idx)
+        if local_result is not None and nomination.local_variant is None:
+            # Already reconstructed concurrently with the local batches.
+            continue
         if not should_attempt_indel_junction_fallback(
             nomination, local_result, activities.get(idx)
         ):
@@ -1636,6 +1640,47 @@ def worker_reconstruct_junction(task):
     )
 
 
+def worker_reconstruct_nomination_task(task):
+    """Run one local batch or one independent junction on the same worker."""
+    kind, payload = task
+    if kind == "junction":
+        return kind, worker_reconstruct_junction(payload)
+    if kind == "local":
+        return kind, worker_run_local_batch(payload)
+    raise ValueError(f"Unknown reconstruction task {kind!r}")
+
+
+@dataclass(slots=True)
+class LocalReconstructionBatches:
+    """Share one adaptive concurrency limit with sorted independent junction tasks."""
+
+    tasks: list
+    results: list = field(default_factory=list)
+
+    def run(self, executor, max_workers, junctions=()):
+        """Dispatch the heaviest junction first, reserving initial slots for local work."""
+        # Interleave the queues so neither a large SV callset nor many small
+        # batches can occupy the whole pool while the other queue waits.
+        tasks = []
+        for index in range(max(len(junctions), len(self.tasks))):
+            if index < len(junctions):
+                tasks.append(("junction", junctions[index]))
+            if index < len(self.tasks):
+                tasks.append(("local", self.tasks[index]))
+        completed = run_adaptive_pool_tasks(
+            executor, worker_reconstruct_nomination_task, tasks,
+            max_workers=max_workers, budget_fn=adaptive_worker_budget,
+        )
+        self.tasks.clear()
+        sv_results = []
+        for kind, result in completed:
+            if kind == "local":
+                self.results.extend(result)
+            else:
+                sv_results.append(result)
+        return sv_results
+
+
 def iter_junction_reconstructions(
     nominations: Sequence[VariantNomination],
     alignment_file,
@@ -1653,6 +1698,7 @@ def iter_junction_reconstructions(
     alignment_spec=None,
     reference_filename=None,
     executor=None,
+    local_batches: LocalReconstructionBatches | None = None,
     skip_local: bool = False,
 ):
     """Yield reconstruction outputs for each junction-capable ``VariantNomination``."""
@@ -1766,7 +1812,7 @@ def iter_junction_reconstructions(
                 sv_rna_summary,
             )
 
-    if executor is not None and len(unique_nominations) > 1:
+    if executor is not None and (len(unique_nominations) > 1 or local_batches is not None):
         shared_tasks = build_pool_tasks()
         try:
             pickle.dumps(shared_tasks[0])
@@ -1780,13 +1826,16 @@ def iter_junction_reconstructions(
                 shared_tasks,
                 key=lambda item: sv_nomination_priority_key(item[0], item[1]),
             )
-            completed = run_adaptive_pool_tasks(
-                executor,
-                worker_reconstruct_junction,
-                dispatched,
-                max_workers=max(1, num_workers),
-                budget_fn=adaptive_worker_budget,
-            )
+            if local_batches is not None:
+                completed = local_batches.run(executor, num_workers, dispatched)
+            else:
+                completed = run_adaptive_pool_tasks(
+                    executor,
+                    worker_reconstruct_junction,
+                    dispatched,
+                    max_workers=max(1, num_workers),
+                    budget_fn=adaptive_worker_budget,
+                )
             store_completed(completed)
             yield from emit_ordered()
             return
@@ -1796,7 +1845,7 @@ def iter_junction_reconstructions(
         if alignment_spec is not None
         else (resolve_worker_alignment_spec(alignment_file) if num_workers > 1 else None)
     )
-    if num_workers > 1 and len(unique_nominations) > 1 and worker_spec is not None:
+    if executor is None and num_workers > 1 and len(unique_nominations) > 1 and worker_spec is not None:
         from .sample_manifest import SampleGroup
 
         requested = min(num_workers, len(unique_nominations))
@@ -2384,6 +2433,7 @@ def run_nomination_junctions(
     alignment_spec=None,
     reference_filename=None,
     executor=None,
+    local_batches: LocalReconstructionBatches | None = None,
     skip_local: bool = False,
 ) -> list[IsovarResult]:
     """Reconstruct junctions for pre-normalized :class:`VariantNomination` objects."""
@@ -2411,6 +2461,7 @@ def run_nomination_junctions(
         alignment_spec=alignment_spec,
         reference_filename=reference_filename,
         executor=executor,
+        local_batches=local_batches,
         skip_local=skip_local,
     ):
         literal_fallback = None

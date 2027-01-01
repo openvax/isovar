@@ -20,12 +20,13 @@ from collections import defaultdict
 from dataclasses import asdict, dataclass, field, fields, replace
 from functools import cache
 from hashlib import sha256
+from statistics import median_low
 from typing import TYPE_CHECKING, Any
 
 from .rna_observation import ObservationIndex, admits_soft_clips
 from .rna_observation import RnaObservation as RnaObservation
 from .rna_path_assembly import extend_path_both_directions, supported_alternatives
-from .rna_path_geometry import interval_contains, merge_intervals
+from .rna_path_geometry import interval_contains, merge_intervals, position_runs
 from .sv_rna_witnesses import count_sv_junction_windows, splice_overlaps, sv_junction_windows
 from .sv_rna_collection import RecordDeduplicator, SVSearchBudget, collect_sv_records
 from .sv_rna_event import (
@@ -208,6 +209,40 @@ class _SeedSearchState:
     end_reasons: defaultdict[Any, set[Any]] = field(
         default_factory=lambda: defaultdict(set)
     )
+
+    # Bin collinear runs, not individual bases. Paths in a bin retain
+    # discovery order, including alternative sequences at the same placement.
+    bins: defaultdict = field(default_factory=lambda: defaultdict(dict))
+    bin_width = 256
+
+    def index_path(self, path):
+        """Index every possible location of a placed seed anchor."""
+        for q, _, contig, low, high, strand in position_runs(path[1]):
+            for b in range(low // self.bin_width, (high - 1) // self.bin_width + 1):
+                self.bins[contig, strand, b].setdefault(path, []).append((q, low, high))
+
+    def remove_path(self, path):
+        """Remove a dense candidate before replacing it with a pending path."""
+        for _, _, contig, low, high, strand in position_runs(path[1]):
+            for b in range(low // self.bin_width, (high - 1) // self.bin_width + 1):
+                self.bins[contig, strand, b].pop(path, None)
+        del self.paths[path], self.reconstruction_scopes[path], self.end_reasons[path]
+
+    def containing_paths(self, core):
+        """Route by the first placed base and verify every asserted base and placement."""
+        for i, pos in enumerate(core[1]):
+            if pos is None:
+                continue
+            contig, base, strand = pos
+            for path, runs in self.bins.get((contig, strand, base // self.bin_width), {}).items():
+                for q, low, high in runs:
+                    if low <= base < high:
+                        offset = q - i + (base - low if strand == "+" else high - 1 - base)
+                        if contains_seed(path, core, offset=offset):
+                            yield path
+                            break
+            return
+        yield from (path for path in self.paths if contains_seed(path, core))
 
 
 @dataclass(slots=True)
@@ -503,24 +538,45 @@ def _extend_seed_paths(
     """Extend one accepted seed across regional and/or seed-spanning scopes."""
     core_sequence, core_positions = core
     spanning = [o for o, _ in seed["observations"]]
-    mirrors = {o.key: m for o in spanning for m in store.built[o.identity]
-               if m.key[:-1] == o.key[:-1] and m.key != o.key}
-    pool = ObservationIndex(spanning + [mirrors[o.key] for o in spanning])
     # Regional assembly must not erase a seed-spanning reconstruction:
     # e.g. a 3' extender can occupy an upstream placement and the cycle
     # guard then prevents recovering the witnessed 5' sequence. Keep
     # both hypotheses when neither contains the other, without letting
     # one long junction read veto a well-supported regional isoform.
-    scopes = [("regional", store), ("seed_spanning", pool)] if config.assemble else [("seed_spanning", pool)]
-    for scope, index in scopes:
+    scopes = ("regional", "seed_spanning") if config.assemble else ("seed_spanning",)
+    for scope in scopes:
         config.check_budget()
+        if scope == "regional":
+            index = store
+        else:
+            # A single unambiguous geometry with identical flanks can only
+            # regenerate the observed read. A shared core alone is insufficient.
+            obs, start = seed["observations"][0]
+            end = start + len(core_sequence)
+            if (config.assemble and start > 0 and end < len(obs.sequence)
+                    and core_positions[0] is not None and core_positions[-1] is not None
+                    and all(i == start and o.comparison_key == obs.comparison_key
+                            for o, i in seed["observations"])
+                    and len({o.identity for o in spanning}) == len(spanning)):
+                placed = [p[:2] for p in obs.positions if p is not None]
+                if len(set(placed)) == len(placed):
+                    matches = list(state.containing_paths(obs.comparison_key))
+                    if matches:
+                        for existing in matches:
+                            state.paths[existing][0].append(row)
+                            state.paths[existing][1].update(o.key for o in spanning)
+                            state.reconstruction_scopes[existing].add(scope)
+                        continue
+            mirrors = {o.key: m for o in spanning for m in store.built[o.identity]
+                       if m.key[:-1] == o.key[:-1] and m.key != o.key}
+            index = ObservationIndex(spanning + [mirrors[o.key] for o in spanning])
         scope_pruned = []
         for sequence, positions, voters, ends in extend_path_both_directions(
                 core_sequence, core_positions, index, config.min_overlap, config.thresholds,
                 max(1, config.max_paths - len(state.paths)), scope_pruned, state.notes,
                 check_budget=config.budget.check if config.budget is not None else None):
             path = sequence, positions
-            represented = [existing for existing in state.paths if contains_seed(existing, path)]
+            represented = list(state.containing_paths(path))
             if represented:
                 for existing in represented:
                     state.paths[existing][0].append(row)
@@ -530,6 +586,7 @@ def _extend_seed_paths(
             if path not in state.paths and len(state.paths) >= config.max_paths:
                 state.notes.add("path_limit")
                 break
+            state.index_path(path)
             rows, contributors = state.paths.setdefault(path, ([], set()))
             rows.append(row)
             contributors.update(voters)
@@ -544,9 +601,11 @@ def _extend_seed_paths(
 
 def _deferred_seeds(collected, config, state, relation, key, ids):
     """Materialize a single supported junction in priority order."""
-    if len(ids) > config.max_extension_segments:
+    cap = (config.max_extension_segments if relation == "splice_ambiguous_event_junction"
+           else collected.store.cap)
+    if len(ids) > cap:
         state.notes.add("seed_segment_limit")
-    chosen = sorted(ids)[:config.max_extension_segments]
+    chosen = sorted(ids)[:cap]
     observations = [o for identity in chosen for o in collected.store.build(identity)]
     if relation == "regional_retained_intron":
         return retained_intron_seeds(observations, key)
@@ -557,6 +616,21 @@ def _deferred_seeds(collected, config, state, relation, key, ids):
 def _seed_and_extend_paths(collected: _SvCollected, config: _SvConfig) -> _SeedSearchState:
     """Seed candidate paths from event/regional junctions and extend through overlaps."""
     store = collected.store
+    # Limit repeated work on deep long-read windows. The shared budget
+    # charges each read once, but each extension may revisit it many times.
+    # Reserve one path's share for a ranked window. Never cap event seeds.
+    regional_bases_left = None
+    typical_length = 0
+    if config.budget is not None and len(store.groups) > config.max_extension_segments:
+        typical_length = median_low(
+            max(r.query_length or 0 for r in group) for group in store.groups.values()
+        )
+        if typical_length > 1000:
+            regional_bases_left = config.budget.max_query_bases
+            store.cap = min(store.cap, max(
+                config.min_alternative_fragments, 1,
+                regional_bases_left // config.max_paths // typical_length,
+            ))
     initial = [o for identity in sorted(collected.now) for o in store.build(identity)]
     first = sv_path_seeds(
         initial, collected.event, collected.annotated, collected.anchored, collected.competing,
@@ -600,8 +674,10 @@ def _seed_and_extend_paths(collected: _SvCollected, config: _SvConfig) -> _SeedS
 
     def batches():
         """(seeds, gated): event seeds first; other joins are built only if reached."""
+        remaining = regional_bases_left
         yield first, False
         for k, (relation, key, ids) in enumerate(queue):
+            config.check_budget()
             if len(state.paths) >= config.max_paths:
                 state.notes.add("path_limit")
                 for rel, join, seg_ids in queue[k:]:
@@ -612,6 +688,16 @@ def _seed_and_extend_paths(collected: _SvCollected, config: _SvConfig) -> _SeedS
                             and len(state.pending) < config.max_paths):
                         state.pending.append((row, join, seg_ids))
                 return
+            if remaining is not None and relation in ("regional_novel_junction", "regional_retained_intron"):
+                remaining -= min(len(ids), store.cap) * typical_length
+                if remaining < 0:
+                    state.notes.add("regional_seed_base_limit")
+                    state.seed_rows.append(dict(
+                        relation=relation, left=list(key[0]), right=list(key[1]),
+                        fragments=len({i[:2] for i in ids}), unexplored=True, paths=[],
+                        reason="regional_seed_base_limit",
+                    ))
+                    continue
             yield _deferred_seeds(collected, config, state, relation, key, ids), True
 
     thresholds = config.thresholds
@@ -658,7 +744,7 @@ def _seed_and_extend_paths(collected: _SvCollected, config: _SvConfig) -> _SeedS
                     row["minor_variant_of_seeded_junction"] = True
                     continue
             strongest.setdefault(variant, (fragments, core_positions))
-            if any(contains_seed(path, core) for path in state.paths):
+            if any(state.containing_paths(core)):
                 row["represented_by_earlier_path"] = True
                 continue
             if len(state.paths) >= config.max_paths:
@@ -668,6 +754,10 @@ def _seed_and_extend_paths(collected: _SvCollected, config: _SvConfig) -> _SeedS
             _extend_seed_paths(core, seed, row, store=store, config=config, state=state)
     if store.limited:
         state.notes.add("extension_segment_limit")
+    if store.cap < config.max_extension_segments and (
+        store.limited or "seed_segment_limit" in state.notes
+    ):
+        state.notes.add("long_read_segment_limit")
     return state
 
 
@@ -695,7 +785,7 @@ def _cover_pending_junctions(collected, state, config, results, max_read_length)
         core, seed = batch[0]
         if len(seed["fragments"]) < config.min_alternative_fragments:
             continue
-        if any(contains_seed(path, core) for path in state.paths):
+        if any(state.containing_paths(core)):
             continue
         # Do not give the assembler a one-path cap. That can stop a path
         # at a two-base fork and make it look fully witnessed.
@@ -706,11 +796,12 @@ def _cover_pending_junctions(collected, state, config, results, max_read_length)
         if path is None:
             continue
         removed = slots.pop()
-        del state.paths[removed], state.reconstruction_scopes[removed], state.end_reasons[removed]
+        state.remove_path(removed)
         row.pop("unexplored")
         row.update(left=list(core[1][0]), right=list(core[1][-1]), unplaced_bases=core[0][1:-1],
                    kinds=sorted(seed["kinds"]), fragments=len(seed["fragments"]),
                    reads=len({o.identity for o, _ in seed["observations"]}))
+        state.index_path(path)
         state.paths[path] = one.paths[path]
         state.reconstruction_scopes[path] = one.reconstruction_scopes[path]
         state.end_reasons[path] = one.end_reasons[path]
@@ -848,7 +939,11 @@ def _build_sv_result(
                                strand=r.strand, sequence_sha256=sha256(r.sequence.encode()).hexdigest())
                           for r in config.references],
         acquisition=collected.acquisition, limitations=sorted(state.notes),
-        parameters=config.parameters_dict(),
+        parameters={
+            **config.parameters_dict(),
+            **({"effective_max_extension_segments": store.cap}
+               if store.cap < config.max_extension_segments else {}),
+        },
         seeds=state.seed_rows,
         competing_annotated_junctions=[dict(left=list(left), right=list(right), fragments=len(fragments))
                                        for (left, right), fragments in sorted(collected.competing.items())],
@@ -940,6 +1035,9 @@ def reconstruct_sv_rna(bam, *, event_id, reference_name, donor, acceptor, region
     max_extension_segments : int
         Segments built to extend one path end; those reaching furthest are
         used. Reaching it is reported as ``extension_segment_limit``.
+        For budgeted windows deeper than this limit with median read length
+        above 1 kb, a path's share of query bases can reduce it further
+        (``long_read_segment_limit``).
     assemble : bool
         Extend through overlapping observations which do not span the seed.
         Also retain seed-spanning reconstructions not contained in a regional
