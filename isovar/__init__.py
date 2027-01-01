@@ -14,7 +14,7 @@
 
 from importlib import import_module
 
-__version__ = "2.45.0"
+__version__ = "2.46.0"
 
 # Lazily resolved top-level public API so importing ``isovar`` (or its CLI)
 # stays fast and avoids loading heavy runtime dependencies until needed.
@@ -163,6 +163,12 @@ _LAZY_EXPORTS = {
     "ProteinSequenceCreator": (".protein_sequence_creator", "ProteinSequenceCreator"),
     "limit_protein_sequences": (".protein_sequence_helpers", "limit_protein_sequences"),
     "ReadCollector": (".read_collector", "ReadCollector"),
+    "parakeet_alignment_available": (".parakeet_read_collection", "parakeet_alignment_available"),
+    "CoalescedCigarBlocks": (".parakeet_read_collection", "CoalescedCigarBlocks"),
+    "ParakeetLocusProjection": (".parakeet_read_collection", "ParakeetLocusProjection"),
+    "coalesce_cigar_blocks": (".parakeet_read_collection", "coalesce_cigar_blocks"),
+    "project_batch_to_isovar_loci": (".parakeet_read_collection", "project_batch_to_isovar_loci"),
+    "classify_projected_alleles": (".parakeet_read_collection", "classify_projected_alleles"),
     "SOFT_CLIP_MODES": (".default_parameters", "SOFT_CLIP_MODES"),
     "resolve_soft_clips": (".soft_clip_screening", "resolve_soft_clips"),
     "homopolymer_tail_match": (".soft_clip_screening", "homopolymer_tail_match"),
