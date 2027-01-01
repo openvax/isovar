@@ -459,6 +459,52 @@ class OwnLoadTracker:
 PROCESS_OWN_LOAD_TRACKER = OwnLoadTracker()
 
 
+def resolve_decompression_threads(requested_threads: int | str, *, available_cpus: int | None = None) -> int:
+    """Validate a single handle's thread count, resolving auto to at most four CPUs."""
+    if isinstance(requested_threads, str) and requested_threads.strip().lower() == "auto":
+        return min(4, available_cpus or probe_system_strain().cpu_count or os.cpu_count() or 1)
+    if isinstance(requested_threads, bool) or not isinstance(requested_threads, int) or requested_threads < 1:
+        raise ValueError(
+            f"decompression_threads must be a positive integer or 'auto', got {requested_threads!r}"
+        )
+    return requested_threads
+
+
+def resolve_worker_decompression_threads(
+    requested_threads: int | str,
+    pool_workers: int,
+    *,
+    available_cpus: int | None = None,
+) -> int:
+    """Share the available decompression budget across a fixed worker pool.
+
+    Parameters
+    ----------
+    requested_threads : int or {"auto"}
+        Requested threads per handle. Auto requests up to four.
+    pool_workers : int
+        Maximum concurrent processes using the pool.
+    available_cpus : int, optional
+        CPU budget. Defaults to the system probe including Linux cgroup limits.
+
+    Returns
+    -------
+    int
+        Threads per worker handle, with a minimum of one even on a saturated host.
+    """
+    if isinstance(pool_workers, bool) or not isinstance(pool_workers, int) or pool_workers < 1:
+        raise ValueError(f"pool_workers must be a positive integer, got {pool_workers!r}")
+    if available_cpus is not None and (
+        isinstance(available_cpus, bool) or not isinstance(available_cpus, int) or available_cpus < 1
+    ):
+        raise ValueError(f"available_cpus must be a positive integer, got {available_cpus!r}")
+    if type(requested_threads) is int and requested_threads == 1:
+        return 1
+    cpus = available_cpus or probe_system_strain().cpu_count or os.cpu_count() or 1
+    requested = resolve_decompression_threads(requested_threads, available_cpus=cpus)
+    return max(1, min(requested, cpus // pool_workers))
+
+
 def compute_worker_budget(
     requested: int,
     snapshot: SystemStrainSnapshot,

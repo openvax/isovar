@@ -21,6 +21,7 @@ from ..default_parameters import (
     DEFAULT_NC_ORF_CATALOG,
     DEFAULT_NUM_WORKERS,
     MAX_P_VALUE_FOR_PHASING,
+    NUM_RNA_DECOMPRESSION_THREADS,
     PHASING_ERROR_RATE,
     PROTEIN_SEQUENCE_DEFAULTS,
 )
@@ -545,6 +546,11 @@ def run_isovar_from_parsed_args(
     try:
         num_workers = getattr(args, "num_workers", DEFAULT_NUM_WORKERS)
         extra = {"num_workers": num_workers} if num_workers != DEFAULT_NUM_WORKERS else {}
+        decompression_threads = getattr(
+            args, "num_rna_decompression_threads", NUM_RNA_DECOMPRESSION_THREADS
+        )
+        if decompression_threads != NUM_RNA_DECOMPRESSION_THREADS:
+            extra["decompression_threads"] = decompression_threads
         catalog = nc_orf_catalog_from_args(args)
         if catalog != DEFAULT_NC_ORF_CATALOG:
             extra["nc_orf_catalog"] = catalog

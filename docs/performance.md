@@ -5,7 +5,7 @@ parts of the pipeline:
 
 | Control | Scope | What it parallelizes | What it does **not** parallelize |
 | --- | --- | --- | --- |
-| `decompression_threads` / `--num-rna-decompression-threads` | Single process (htslib) | BGZF / CRAM block decompression during BAM/CRAM I/O | Python read filtering, mate merging, cDNA assembly, translation, [Varcode](https://github.com/openvax/varcode) effects, and phasing |
+| `decompression_threads` / `--num-rna-decompression-threads` | Per BAM/CRAM handle (htslib; positive integer or `"auto"`) | BGZF / CRAM block decompression during BAM/CRAM I/O (bounded per worker when `num_workers > 1`) | Python read filtering, mate merging, cDNA assembly, translation, [Varcode](https://github.com/openvax/varcode) effects, and phasing |
 | `num_workers` / `--num-workers` (default `1`, opt-in) | Bounded `ProcessPoolExecutor` | Phase 1 per-variant read collection, assembly, translation, ncORF assessment, and filtering across contig-aware chunks, plus multi-event structural variant RNA reconstruction | Global germline evidence, cross-variant phasing, and final result assembly (kept global so output is identical across worker counts) |
 
 ## Exact semantics under worker parallelism
@@ -15,9 +15,12 @@ When `num_workers > 1`:
 - Variants are partitioned into at most `min(num_workers, len(variants))`
   chunks, grouping same-contig variants together so windowed BAM fetches stay
   local while tagging each variant with its original input index.
-- Each worker opens its own read-only BAM/CRAM handle with
-  `decompression_threads=1` to prevent `num_workers × decompression_threads`
-  CPU oversubscription.
+- Each worker opens its own read-only BAM/CRAM handle with CPU-bounded htslib
+  decompression threads (`max(1, min(decompression_threads, available_cpus // pool_workers))`,
+  or `max(1, min(4, available_cpus // pool_workers))` when `decompression_threads="auto"`)
+  via `isovar.resolve_worker_decompression_threads`. This limit is set when the pool
+  opens and applies per handle. A pool with more workers than CPUs still uses one
+  thread per handle.
 - Original input order is restored before Phase 2 (`germline_read_evidence`,
   `annotate_phased_variants`, and `refine_predicted_effects_with_phasing`),
   preserving cross-variant phasing, `PhaseGroup`s, fragment identities, and

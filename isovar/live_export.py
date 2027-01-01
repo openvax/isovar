@@ -648,7 +648,7 @@ class IsovarRunConfig:
     phasing_error_rates: Mapping[Any, tuple[float, float]] | None = None
     sv_source_profile: str = DEFAULT_SV_SOURCE_PROFILE
     sv_options: Mapping[str, Any] | None = None
-    decompression_threads: int = NUM_RNA_DECOMPRESSION_THREADS
+    decompression_threads: int | str = NUM_RNA_DECOMPRESSION_THREADS
     num_workers: int = DEFAULT_NUM_WORKERS
     germline_window_bp: int | None = DEFAULT_GERMLINE_WINDOW_BP
     germline_overlap: str = DEFAULT_GERMLINE_OVERLAP

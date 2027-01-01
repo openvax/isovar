@@ -424,7 +424,7 @@ class VariantLibraryCounts:
         alignment_file,
         sample_id: str,
         *,
-        threads: int = NUM_RNA_DECOMPRESSION_THREADS,
+        threads: int | str = NUM_RNA_DECOMPRESSION_THREADS,
         reference_filename: str | os.PathLike | None = None,
         allow_incomplete_pairs: bool = False,
         denominator_basis: str = "total",
@@ -458,8 +458,9 @@ class VariantLibraryCounts:
             are always recorded explicitly.
         """
         sample_id = _validate_sample_id(sample_id)
-        if isinstance(threads, bool) or not isinstance(threads, int) or threads < 1:
-            raise ValueError(f"threads must be a positive integer, got {threads!r}")
+        from .worker_budget import resolve_decompression_threads
+
+        threads = resolve_decompression_threads(threads)
         if denominator_basis not in _VALID_DENOMINATOR_BASES:
             raise ValueError(
                 f"denominator_basis must be one of {sorted(_VALID_DENOMINATOR_BASES)}, "
@@ -598,7 +599,7 @@ class VariantLibraryCounts:
         sample_id: str,
         *,
         method: str = "auto",
-        threads: int = NUM_RNA_DECOMPRESSION_THREADS,
+        threads: int | str = NUM_RNA_DECOMPRESSION_THREADS,
         reference_filename: str | os.PathLike | None = None,
         allow_incomplete_pairs: bool = False,
         require_policy_exact: bool = False,

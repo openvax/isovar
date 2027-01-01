@@ -450,7 +450,7 @@ class PooledAlignmentFiles:
 def _open_library_alignment(
     library: LibraryInput,
     *,
-    decompression_threads: int,
+    decompression_threads: int | str,
     reference_filename: str | os.PathLike[str] | None = None,
 ) -> tuple[Any, bool]:
     """Return ``(alignment_file, owned)`` for one :class:`LibraryInput`."""
@@ -552,7 +552,7 @@ class SampleGroup:
     def open_alignments(
         self,
         *,
-        decompression_threads: int = NUM_RNA_DECOMPRESSION_THREADS,
+        decompression_threads: int | str = NUM_RNA_DECOMPRESSION_THREADS,
         always_pool: bool = False,
         reference_filename: str | os.PathLike[str] | None = None,
     ):
@@ -1473,7 +1473,7 @@ def sample_allele_counts_to_dataframe(
     manifest: SampleManifest | str | os.PathLike[str],
     *,
     read_collector=None,
-    decompression_threads: int = NUM_RNA_DECOMPRESSION_THREADS,
+    decompression_threads: int | str = NUM_RNA_DECOMPRESSION_THREADS,
     reference_filename: str | os.PathLike[str] | None = None,
     base_quality_policy=None,
 ) -> pd.DataFrame:

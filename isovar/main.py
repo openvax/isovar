@@ -113,6 +113,8 @@ from .variant_nomination import (
 )
 from .worker_budget import (
     adaptive_worker_budget as adaptive_worker_budget,
+    resolve_decompression_threads,
+    resolve_worker_decompression_threads,
     linux_worker_budget as linux_worker_budget,
     run_adaptive_pool_tasks,
     worker_budget_decision,
@@ -252,19 +254,21 @@ def run_isovar(
         Maximum one-sided binomial p-value for an allele combination to count
         beyond errors. Downstream adapters inherit this value.
 
-    decompression_threads : int
+    decompression_threads : int or {"auto"}
         Number of threads used by htslib to decompress BAM/CRAM files opened
-        from a path. Accelerates BGZF/CRAM I/O decoding only, not Python read
-        filtering, assembly, translation, or phasing.
+        from a path and forwarded (CPU-bounded by
+        ``available_cpus // pool_workers``) to multiprocessing workers (#1151).
+        Pass ``"auto"`` to allocate spare CPU headroom per worker (capped at 4).
 
     num_workers : int
         Maximum worker processes used to parallelize independent per-variant
         read collection, assembly, and translation (default ``1``, serial).
         Cross-variant phasing, germline phasing, input ordering, fragment
         identities, and competing paths are preserved identically across worker
-        counts. Workers open BAM/CRAM handles with 1 htslib decompression
-        thread each to bound total CPU usage. On Linux the pool can be reduced
-        to fit available memory (including cgroup v2 limits).
+        counts. Workers open BAM/CRAM handles with CPU-bounded htslib
+        decompression threads (``max(1, min(decompression_threads,
+        available_cpus // pool_workers))``). On Linux the pool can be reduced to fit
+        available memory (including cgroup v2 limits).
 
     germline_variants : varcode.GermlineContext, varcode.VariantCollection, iterable of varcode.Variant, path-like, sequence of paths, or None
         Variants from a matched normal sample, a ``varcode.GermlineContext``,
@@ -696,9 +700,11 @@ def execute_isovar_run(
         resolve_worker_alignment_spec(alignment_file) if num_workers > 1 else None
     )
 
+    main_decompression_threads = resolve_decompression_threads(decompression_threads)
+
     with ExitStack() as stack:
         if isinstance(alignment_file, SampleGroup):
-            open_kwargs = {"decompression_threads": decompression_threads}
+            open_kwargs = {"decompression_threads": main_decompression_threads}
             if effective_reference_filename is not None:
                 open_kwargs["reference_filename"] = effective_reference_filename
             alignment_file = stack.enter_context(
@@ -707,7 +713,7 @@ def execute_isovar_run(
         elif isinstance(alignment_file, (str, os.PathLike)):
             alignment_file = open_alignment_file(
                 os.fspath(alignment_file),
-                threads=decompression_threads,
+                threads=main_decompression_threads,
                 reference_filename=effective_reference_filename,
                 alignment_file_cls=AlignmentFile,
             )
@@ -731,7 +737,7 @@ def execute_isovar_run(
                 paths["normal_bam"], reference_filename=paths.get("normal_cram_reference"), genome=genome,
             )
             normal_alignment = stack.enter_context(open_alignment_file(
-                paths["normal_bam"], threads=decompression_threads, reference_filename=reference,
+                paths["normal_bam"], threads=main_decompression_threads, reference_filename=reference,
             ))
             if not (normal_alignment.is_bam or normal_alignment.is_cram) or not normal_alignment.has_index():
                 raise ValueError(f"--normal-bam requires an indexed BAM or CRAM: {paths['normal_bam']}")
@@ -1170,6 +1176,21 @@ def execute_isovar_run(
                 else:
                     worker_nc_orf_catalog = None
 
+                sv_candidate_count = sum(
+                    1
+                    for n in nominations
+                    if n.structural_record is not None and n.supports_junction_reconstruction
+                )
+                pool_workers = min(
+                    workers,
+                    max(
+                        len(nom_batches),
+                        sv_candidate_count if sv_effective_genome == genome else 0,
+                    ),
+                )
+                worker_decompression_threads = resolve_worker_decompression_threads(
+                    decompression_threads, pool_workers
+                )
                 worker_config = (
                     worker_alignment_spec,
                     effective_reference_filename,
@@ -1211,24 +1232,12 @@ def execute_isovar_run(
                         error,
                     )
                 else:
-                    sv_candidate_count = sum(
-                        1
-                        for n in nominations
-                        if n.structural_record is not None and n.supports_junction_reconstruction
-                    )
-                    pool_workers = min(
-                        workers,
-                        max(
-                            len(nom_batches),
-                            sv_candidate_count if sv_effective_genome == genome else 0,
-                        ),
-                    )
                     mp_context = multiprocessing.get_context("spawn")
                     with ProcessPoolExecutor(
                         max_workers=pool_workers,
                         mp_context=mp_context,
                         initializer=init_nomination_worker,
-                        initargs=(worker_config,),
+                        initargs=(worker_config, worker_decompression_threads),
                     ) as pool:
                         ordered_pairs = []
                         for batch_pairs in run_adaptive_pool_tasks(
@@ -1344,6 +1353,7 @@ def execute_isovar_run(
                                 dna_annotation_options=dna_opts,
                                 retain_varcode_effects=retain_varcode_effects,
                                 num_workers=pool_workers,
+                                decompression_threads=decompression_threads,
                                 alignment_spec=worker_alignment_spec,
                                 reference_filename=effective_reference_filename,
                                 executor=pool if sv_effective_genome == genome else None,
@@ -1440,6 +1450,7 @@ def execute_isovar_run(
                     dna_annotation_options=dna_opts,
                     retain_varcode_effects=retain_varcode_effects,
                     num_workers=num_workers,
+                    decompression_threads=decompression_threads,
                     alignment_spec=worker_alignment_spec,
                     reference_filename=effective_reference_filename,
                     skip_local=True,

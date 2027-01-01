@@ -42,6 +42,7 @@ from .allele_read import AlleleRead
 from .contig_resolution import resolve_reference_contig
 from .default_parameters import (
     DEFAULT_SV_SOURCE_PROFILE,
+    NUM_RNA_DECOMPRESSION_THREADS,
     SV_BREAKPOINT_WINDOW,
     SV_MAX_PATHS,
     SV_MAX_QUERIES,
@@ -89,7 +90,12 @@ from .translation import SVTranslation
 from .unmapped_rescue import RescueTarget, UnmappedRescueReport, rescue_unmapped_tail_by_group
 from .variant_helpers import literal_indel_for_junction, rebind_unpickled_genome
 from .variant_nomination import VariantNomination, nominate_sv_inputs
-from .worker_budget import adaptive_worker_budget, run_adaptive_pool_tasks, worker_budget_decision
+from .worker_budget import (
+    adaptive_worker_budget,
+    resolve_worker_decompression_threads,
+    run_adaptive_pool_tasks,
+    worker_budget_decision,
+)
 
 logger = get_logger(__name__)
 
@@ -1316,7 +1322,7 @@ def close_nomination_worker() -> None:
         stack.close()
 
 
-def init_nomination_worker(config) -> None:
+def init_nomination_worker(config, worker_decompression_threads: int) -> None:
     """Initialize persistent BAM/CRAM handle, contig resolver, and optional ncORF catalog once per worker."""
     close_nomination_worker()
     (
@@ -1354,7 +1360,7 @@ def init_nomination_worker(config) -> None:
         alignment_spec,
         stack=stack,
         reference_filename=reference_filename,
-        threads=1,
+        threads=worker_decompression_threads,
         alignment_file_cls=AlignmentFile,
     )
     resolver = (
@@ -1616,6 +1622,7 @@ def iter_junction_reconstructions(
     sv_options=None,
     local_evidence=None,
     num_workers: int = 1,
+    decompression_threads: int | str = NUM_RNA_DECOMPRESSION_THREADS,
     alignment_spec=None,
     reference_filename=None,
     executor=None,
@@ -1788,6 +1795,9 @@ def iter_junction_reconstructions(
                 else:
                     effective_ref = resolve_cram_reference(worker_spec, genome=genome)
 
+            worker_decompression_threads = resolve_worker_decompression_threads(
+                decompression_threads, workers
+            )
             worker_config = (
                 worker_spec,
                 effective_ref,
@@ -1829,7 +1839,7 @@ def iter_junction_reconstructions(
                     max_workers=workers,
                     mp_context=mp_context,
                     initializer=init_nomination_worker,
-                    initargs=(worker_config,),
+                    initargs=(worker_config, worker_decompression_threads),
                 ) as pool:
                     completed = run_adaptive_pool_tasks(
                         pool,
@@ -2343,6 +2353,7 @@ def run_nomination_junctions(
     dna_annotation_options=None,
     retain_varcode_effects=False,
     num_workers: int = 1,
+    decompression_threads: int | str = NUM_RNA_DECOMPRESSION_THREADS,
     alignment_spec=None,
     reference_filename=None,
     executor=None,
@@ -2369,6 +2380,7 @@ def run_nomination_junctions(
         sv_options=sv_options,
         local_evidence=local_evidence,
         num_workers=num_workers,
+        decompression_threads=decompression_threads,
         alignment_spec=alignment_spec,
         reference_filename=reference_filename,
         executor=executor,
@@ -2420,6 +2432,7 @@ def iter_nomination_proteins(
     source="rna",
     sv_options=None,
     num_workers: int = 1,
+    decompression_threads: int | str = NUM_RNA_DECOMPRESSION_THREADS,
     alignment_spec=None,
     reference_filename=None,
 ):
@@ -2437,6 +2450,7 @@ def iter_nomination_proteins(
         source=source,
         sv_options=sv_options,
         num_workers=num_workers,
+        decompression_threads=decompression_threads,
         alignment_spec=alignment_spec,
         reference_filename=reference_filename,
     ):
@@ -2462,6 +2476,7 @@ def run_sv_variants(
     record_info=None,
     local_evidence=None,
     num_workers: int = 1,
+    decompression_threads: int | str = NUM_RNA_DECOMPRESSION_THREADS,
     reference_filename=None,
 ) -> list[IsovarResult]:
     """Reconstruct junctions and return one ``IsovarResult`` per resolved SV nomination."""
@@ -2487,6 +2502,7 @@ def run_sv_variants(
         sv_options=sv_options,
         local_evidence=local_evidence,
         num_workers=num_workers,
+        decompression_threads=decompression_threads,
         reference_filename=reference_filename,
     )
 
@@ -2507,6 +2523,7 @@ def sv_protein_sequences_generator(
     record_ids=None,
     record_info=None,
     num_workers: int = 1,
+    decompression_threads: int | str = NUM_RNA_DECOMPRESSION_THREADS,
     reference_filename=None,
 ):
     """Yield ``(variant, list[ProteinSequence])`` pairs for ``protein-sequences``."""
@@ -2529,5 +2546,6 @@ def sv_protein_sequences_generator(
         source=source,
         sv_options=sv_options,
         num_workers=num_workers,
+        decompression_threads=decompression_threads,
         reference_filename=reference_filename,
     )
