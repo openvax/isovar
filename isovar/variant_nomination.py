@@ -488,6 +488,12 @@ def resolve_nomination_local_variants(
     return tuple(resolved)
 
 
+def validate_skip_non_coding_bam_fetch(value: object) -> None:
+    """Require explicit boolean opt-in before interpreting the RNA fetch policy."""
+    if not isinstance(value, bool):
+        raise TypeError("skip_non_coding_bam_fetch must be a bool")
+
+
 def rna_fetch_skip_reasons(
     variants, genome, *, skip_non_coding_bam_fetch=False, gene_tpm=None, nc_orf_index=None
 ):
@@ -515,6 +521,7 @@ def rna_fetch_skip_reasons(
     from .ncorf_catalog import variant_nc_orf_overlap_keys
     from .rna_path_geometry import merge_intervals
 
+    validate_skip_non_coding_bam_fetch(skip_non_coding_bam_fetch)
     if gene_tpm is not None:
         if not isinstance(gene_tpm, Mapping):
             raise TypeError("gene_tpm must map gene IDs to nonnegative TPM values")

@@ -112,6 +112,7 @@ from .variant_nomination import (
     nominate_variants,
     resolve_nomination_local_variants,
     rna_fetch_skip_reasons,
+    validate_skip_non_coding_bam_fetch,
 )
 from .worker_budget import (
     adaptive_worker_budget as adaptive_worker_budget,
@@ -480,6 +481,7 @@ def execute_isovar_run(
         retain_varcode_effects=False,
         capture_dna_annotation=False):
     """Execute one Isovar run and return ``(results, dna_annotation, phase_refined_annotation)``."""
+    validate_skip_non_coding_bam_fetch(skip_non_coding_bam_fetch)
     validate_phasing_rates(phasing_error_rate, max_p_value_for_phasing)
     phasing_error_rates = validate_locus_error_rates(phasing_error_rates)
     if isinstance(num_workers, bool) or not isinstance(num_workers, int) or num_workers < 1:
@@ -783,8 +785,6 @@ def execute_isovar_run(
         resolved_nc_catalog = None
         resolved_nc_index = None
         nc_catalog_resolved = False
-        if not isinstance(skip_non_coding_bam_fetch, bool):
-            raise TypeError("skip_non_coding_bam_fetch must be a bool")
         skipped = {}
         original_literals = []
         if (skip_non_coding_bam_fetch or gene_tpm is not None) and any(n.from_literal for n in nominations):

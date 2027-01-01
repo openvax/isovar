@@ -1085,14 +1085,20 @@ def _from_protein_hypotheses(result: Mapping[str, Any]) -> RNACandidateSet:
         control = {"normal_rna": event["normal_rna"]} if "normal_rna" in event else {}
         locus_counts = locus_allele_support_counts(event.get("allele_support"))
         hyps = validate_json_rows(event.get("protein_hypotheses"), "protein_hypotheses")
+        skipped = event.get("rna_fetch_skip_reason")
+        if skipped is not None and (
+            skipped not in ("non_coding", "zero_expression") or hyps or any(locus_counts.values())
+        ):
+            raise ValueError("Expected a known rna_fetch_skip_reason and no RNA support or hypotheses")
         if not hyps:
             unresolved.append({
                 "kind": "variant",
                 "event_id": event["event_id"],
                 "variant": deepcopy(variant),
-                "reason": "no_reconstructed_protein_hypotheses",
+                "reason": "rna_fetch_skipped" if skipped else "no_reconstructed_protein_hypotheses",
+                **({"rna_fetch_skip_reason": skipped} if skipped else {}),
                 **control,
-                "allele_support": deepcopy(event.get("allele_support")),
+                "allele_support": None if skipped else deepcopy(event.get("allele_support")),
                 "filters": deepcopy(event.get("filters")),
                 **(
                     {"reference_prediction": deepcopy(event["reference_prediction"])}
