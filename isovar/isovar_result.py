@@ -171,6 +171,7 @@ class IsovarResult:
         "has_reference_protein_sequence_from_predicted_effect",
         "has_mutant_protein_sequence_from_predicted_effect",
         "has_mutant_protein_sequence_from_rna",
+        "has_rna_resolved_protein_change",
     )
 
     def __init__(
@@ -584,6 +585,7 @@ class IsovarResult:
             d["sv_event_id"] = self.sv_rna_result.get("event_id")
             d["sv_annotation_status"] = annotation_status
             d["sv_rna_budget_exceeded"] = self.sv_rna_result.get("budget_exceeded")
+            d["sv_rna_coding_status"] = self.rna_resolved_coding_status
         for filter_name, filter_value in self.filter_values.items():
             d["filter:%s" % filter_name] = filter_value
         d["passes_all_filters"] = self.passes_all_filters
@@ -1043,6 +1045,51 @@ class IsovarResult:
         Returns bool
         """
         return not bool((self.sv_rna_result or {}).get("budget_exceeded"))
+
+    @property
+    def rna_resolved_coding_candidates(self):
+        """Return complete, directly supported, CDS-anchored SV coding paths that change protein.
+
+        Evaluated symmetrically across reciprocal breakend mates without
+        triggering deferred DNA ``predicted_effect`` computation.
+
+        Returns tuple of RNACandidate
+        """
+        if not self.sv_rna_result or not self.sv_rna_result.get("views"):
+            return ()
+        from .rna_candidates import rna_resolved_sv_coding_candidates
+
+        return rna_resolved_sv_coding_candidates(self)
+
+    @property
+    def rna_resolved_coding_status(self):
+        """Return RNA-resolved coding status for a junction SV result, or ``None``.
+
+        One of ``"rna_confirmed_protein_change"``,
+        ``"no_confirmed_coding_change"``, ``"unassessed"`` (on budget stop), or
+        ``None`` for non-SV and literal-assembled variants.
+
+        Returns str or None
+        """
+        if not self.sv_rna_result:
+            return None
+        from .rna_candidates import rna_resolved_sv_coding_status
+
+        return rna_resolved_sv_coding_status(self)
+
+    @property
+    def has_rna_resolved_protein_change(self):
+        """Whether RNA junction assembly confirmed a complete, directly supported coding change.
+
+        Requires a single placed direct adjacency join (never regional
+        retained-intron or exploratory ORFs), an exact collinear CDS anchor,
+        a stop codon, configured read/fragment support, and a Varcode
+        ``MutantTranscript`` comparison confirming protein modification across
+        every anchor transcript.
+
+        Returns bool
+        """
+        return bool(self.rna_resolved_coding_candidates)
 
     @cached_property
     def has_mutant_protein_sequence_from_rna(self):

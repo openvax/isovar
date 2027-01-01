@@ -90,12 +90,7 @@ def isovar_results_dataframe_from_args(args):
         variant_collection_from_args,
     )
 
-    review = getattr(args, "sv_review", False)
-    if review:
-        from ..dataframe_helpers import sv_review_dataframe
     library_cpm = getattr(args, "library_cpm", None)
-    if review and library_cpm is not None:
-        raise CommandInputError("--sv-review reports direct junction counts and cannot use --library-cpm")
     sample_id_arg = getattr(args, "sample_id", None)
     if library_cpm is True:
         if not sample_id_arg:
@@ -207,8 +202,6 @@ def isovar_results_dataframe_from_args(args):
                     )
         except (OSError, ValueError) as error:
             raise CommandInputError(str(error)) from error
-        if review:
-            return sv_review_dataframe(r for group in results_by_sample.values() for r in group)
         return sample_results_to_dataframe(results_by_sample)
 
     if library_cpm is None:
@@ -228,7 +221,7 @@ def isovar_results_dataframe_from_args(args):
                     source=effective_source,
                     config=run_config_from_args(args, variants_for_cfg),
                 )
-            return sv_review_dataframe(results) if review else isovar_results_to_dataframe(results)
+            return isovar_results_to_dataframe(results)
         except (OSError, ValueError) as error:
             raise CommandInputError(str(error)) from error
 
@@ -262,6 +255,7 @@ def isovar_results_dataframe_from_args(args):
                 alignment_file=bam,
                 read_collector=collector,
                 retain_rna_assessment=bool(output_rna_candidates),
+                library_counts=counts,
             )
             if output_rna_candidates is not None:
                 effective_source = source_arg or (args.bam if isinstance(args.bam, str) else "rna")
@@ -277,7 +271,8 @@ def isovar_results_dataframe_from_args(args):
                 )
         except (ValueError, OSError) as error:
             raise CommandInputError(str(error)) from error
-    return counts.add_to_dataframe(isovar_results_to_dataframe(results))
+    frame = isovar_results_to_dataframe(results)
+    return frame if results else counts.add_to_dataframe(frame)
 
 
 def make_parser(prog=None):
@@ -289,7 +284,6 @@ def make_parser(prog=None):
         allow_multiple_bams=True,
         include_multi_bam=True,
         include_normal_rna=True,
-        include_sv_review=True,
         include_sample_scope=True,
         include_logging=True,
     )

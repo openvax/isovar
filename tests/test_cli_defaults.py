@@ -564,7 +564,7 @@ def test_isovar_run_help_layout_uniqueness_and_completion():
         "--rna-combine-alignment-files", "--pooled-sample-id", "--normal-bam",
         "--normal-cram-reference", "--sample-id", "--source",
     } <= set(group_map["RNA inputs"])
-    assert "--sv-review" in group_map["Structural variants"]
+    assert "--sv-review" not in group_map["Structural variants"]
     assert "--include-sv-exploratory-orfs" in group_map["Structural variants"]
     assert {"--num-workers", "--num-rna-decompression-threads", "--log-level", "-q", "--quiet"} == set(
         group_map["Execution"]

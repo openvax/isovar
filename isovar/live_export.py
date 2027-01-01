@@ -938,7 +938,6 @@ def write_live_exports(
     library_ids: Sequence[str] | None = None,
     library_counts: VariantLibraryCounts | None = None,
     output_columns: Sequence[str] | None = None,
-    sv_review: bool = False,
     alignment_header: Any = None,
     build_candidate_set: bool = False,
     build_dataframe: bool = False,
@@ -950,7 +949,7 @@ def write_live_exports(
     altering which hypotheses feed ranking.
     """
     from .cli.output_args import table_separator_for_path
-    from .dataframe_helpers import isovar_results_to_dataframe, sv_review_dataframe
+    from .dataframe_helpers import isovar_results_to_dataframe
 
     planned_paths = planned_live_export_paths(
         table_path=table_path,
@@ -983,8 +982,8 @@ def write_live_exports(
                 written[f"rna_candidates_{kind}"] = out_file
 
     if table_path is not None or build_dataframe:
-        dataframe = sv_review_dataframe(results) if sv_review else isovar_results_to_dataframe(results)
-        if library_counts is not None and not sv_review:
+        dataframe = isovar_results_to_dataframe(results)
+        if library_counts is not None and "library_sample_id" not in dataframe.columns:
             dataframe = library_counts.add_to_dataframe(dataframe)
         if output_columns is not None and len(output_columns) > 0:
             missing = [col for col in output_columns if col not in set(dataframe.columns)]
@@ -1046,7 +1045,6 @@ def run_isovar_with_exports(
     output_varcode_effects: str | os.PathLike[str] | None = None,
     output_phase_refined_effects: str | os.PathLike[str] | None = None,
     output_columns: Sequence[str] | None = None,
-    sv_review: bool = False,
     retain_rna_assessment: bool | None = None,
     build_candidate_set: bool | None = None,
     build_dataframe: bool = False,
@@ -1151,7 +1149,6 @@ def run_isovar_with_exports(
         library_ids=library_ids,
         library_counts=library_counts,
         output_columns=output_columns,
-        sv_review=sv_review,
         build_candidate_set=want_candidates,
         build_dataframe=build_dataframe,
     )

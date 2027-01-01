@@ -2078,6 +2078,181 @@ def _from_antigen_isoforms(result: Mapping[str, Any]) -> RNACandidateSet:
     )
 
 
+def breakpoint_transcripts_for_variant(variant: Any) -> dict[str, Any]:
+    """Collect transcripts overlapping any resolved breakpoint of ``variant``.
+
+    Queries both breakends of paired translocations and rearrangements so
+    reciprocal breakend mates resolve the exact same transcript pool.
+    """
+    from varcode import ContigResolver
+    from varcode.errors import InvalidContigError
+
+    from .contig_resolution import resolve_reference_contig
+    from .ncorf_catalog import sv_breakpoint_positions
+
+    transcripts: dict[str, Any] = {}
+    try:
+        for tx in getattr(variant, "transcripts", ()) or ():
+            transcripts[tx.id] = tx
+    except InvalidContigError:
+        pass
+
+    genome = getattr(variant, "genome", None)
+    transcripts_at_locus = getattr(genome, "transcripts_at_locus", None)
+    if not callable(transcripts_at_locus):
+        return transcripts
+
+    resolver: ContigResolver | None = None
+    contigs_fn = getattr(genome, "contigs", None)
+    if callable(contigs_fn):
+        try:
+            genome_contigs = tuple(str(c) for c in contigs_fn())
+        except Exception:
+            genome_contigs = ()
+        if genome_contigs:
+            resolver = ContigResolver(
+                genome_contigs,
+                reference_name=getattr(genome, "reference_name", None),
+            )
+
+    for contig, pos1 in sv_breakpoint_positions(variant):
+        target_contig = contig
+        if resolver is not None:
+            resolved = resolve_reference_contig(resolver, contig).resolved_name
+            if resolved is None:
+                continue
+            target_contig = resolved
+        try:
+            found = transcripts_at_locus(target_contig, pos1, pos1)
+        except (InvalidContigError, ValueError):
+            continue
+        for tx in found or ():
+            transcripts[tx.id] = tx
+    return transcripts
+
+
+def rna_resolved_sv_coding_candidates(result: IsovarResult) -> tuple[RNACandidate, ...]:
+    """Select complete, directly supported, CDS-anchored SV coding paths that change protein.
+
+    Parameters
+    ----------
+    result : IsovarResult
+        A result from ``run_isovar``. Evaluated symmetrically across reciprocal
+        breakend mates using all resolved breakpoint transcripts, independently
+        of DNA-only ``predicted_effect`` asymmetry.
+
+    Returns
+    -------
+    tuple of RNACandidate
+        One candidate per qualifying path carrying a single placed direct
+        adjacency join (``ADJACENCY_JOIN_RELATIONS``; never
+        ``regional_retained_intron`` or exploratory ORFs), an
+        ``exact_collinear_CDS_anchor`` start, a stop codon, direct read and
+        fragment counts meeting the run's minima, and a Varcode
+        ``MutantTranscript`` comparison confirming ``modifies_protein_sequence``
+        against every anchor transcript. Empty for partial, unassessed,
+        budget-stopped, literal-local, or non-qualifying events.
+    """
+    from varcode import MutantTranscript
+    from varcode.effects import StructuralVariantEffect
+
+    from .default_parameters import MIN_NUM_RNA_ALT_FRAGMENTS, MIN_NUM_RNA_ALT_READS
+    from .sv_rna_relations import ADJACENCY_JOIN_RELATIONS
+
+    summary = result.sv_rna_result
+    if not isinstance(summary, Mapping) or not summary.get("views") or summary.get("budget_exceeded"):
+        return ()
+
+    minima = summary.get("junction_thresholds") or {}
+    reads = max(1, minima.get("min_num_alt_reads", MIN_NUM_RNA_ALT_READS))
+    fragments = max(1, minima.get("min_num_alt_fragments", MIN_NUM_RNA_ALT_FRAGMENTS))
+    transcripts = breakpoint_transcripts_for_variant(result.variant)
+    if not transcripts:
+        return ()
+
+    selected: list[RNACandidate] = []
+    for view in summary["views"]:
+        for candidate in _from_sv_native(view):
+            if candidate.origin.get("sv_mode") != "annotated_frame" or candidate.completeness != "complete":
+                continue
+            # A single placed direct adjacency join makes direct counts
+            # attributable to this departure. Regional retained introns and
+            # unplaced inserted sequences do not qualify.
+            joins = candidate.origin.get("junctions") or ()
+            if len(joins) != 1:
+                continue
+            join = joins[0]
+            query_interval = join.get("query_interval")
+            if (
+                join.get("relation") not in ADJACENCY_JOIN_RELATIONS
+                or not join.get("left")
+                or not join.get("right")
+                or join.get("unplaced_bases")
+                or not query_interval
+                or (candidate.rna_support.reads or 0) < reads
+                or (candidate.rna_support.fragments or 0) < fragments
+            ):
+                continue
+            anchors = {
+                f["transcript_id"]
+                for f in candidate.origin.get("frame_evidence") or ()
+                if f.get("basis") == "exact_collinear_CDS_anchor"
+                and f.get("complete_5prime")
+                and f.get("departure_relation") == join.get("relation")
+                and f.get("departure") in query_interval
+            }
+            if not anchors or anchors != set(candidate.transcript_ids) or not anchors <= transcripts.keys():
+                continue
+            # Compare the complete RNA coding product separately against every
+            # coding anchor transcript without mutating DNA-only predictions.
+            for tid in candidate.transcript_ids:
+                tx = transcripts[tid]
+                if not getattr(tx, "protein_sequence", None):
+                    break
+                model = MutantTranscript.from_sequence(
+                    candidate.nucleotide_sequence,
+                    reference_transcript=tx,
+                    mutant_protein_sequence=candidate.amino_acids,
+                    annotator_name="isovar",
+                    evidence={
+                        "protein_completeness": "start_to_stop",
+                        "evidence_kind": "rna",
+                        "translation_observed": False,
+                    },
+                )
+                comparison = StructuralVariantEffect(result.variant, tx, mutant_transcript=model)
+                if comparison.modifies_protein_sequence is not True:
+                    break
+            else:
+                selected.append(candidate)
+    return tuple(selected)
+
+
+def rna_resolved_sv_coding_status(result: IsovarResult) -> str | None:
+    """Return RNA-resolved coding status for a junction SV result, or ``None``.
+
+    Returns
+    -------
+    str or None
+        ``None`` for non-SV variants and literal-assembled SVs
+        (``resolution_mode == "literal_alt_assembly"``); ``"unassessed"`` when
+        SV RNA reconstruction exceeded its resource budget;
+        ``"rna_confirmed_protein_change"`` when
+        :func:`rna_resolved_sv_coding_candidates` returns at least one
+        qualifying path; ``"no_confirmed_coding_change"`` otherwise.
+    """
+    summary = getattr(result, "sv_rna_result", None)
+    if not isinstance(summary, Mapping):
+        return None
+    if summary.get("resolution_mode") == "literal_alt_assembly":
+        return None
+    if summary.get("budget_exceeded"):
+        return "unassessed"
+    if rna_resolved_sv_coding_candidates(result):
+        return "rna_confirmed_protein_change"
+    return "no_confirmed_coding_change"
+
+
 def sv_candidates_for_review(result: IsovarResult) -> tuple[RNACandidate, ...]:
     """Select complete SV coding paths for review when the DNA effect is unknown.
 
@@ -2090,69 +2265,23 @@ def sv_candidates_for_review(result: IsovarResult) -> tuple[RNACandidate, ...]:
     Returns
     -------
     tuple of RNACandidate
-        One candidate per qualifying path. Paths can share witnesses. Keep
-        ambiguity and do not sum support. Empty for partial, unassessed or
-        unqualified events. The original result and filters are unchanged.
+        One candidate per qualifying path from
+        :func:`rna_resolved_sv_coding_candidates`. Paths can share witnesses.
+        Empty for partial, unassessed or unqualified events. The original
+        result and filters are unchanged.
     """
-    from varcode import MutantTranscript
-    from varcode.effects import StructuralVariantEffect
-
-    from .default_parameters import MIN_NUM_RNA_ALT_FRAGMENTS, MIN_NUM_RNA_ALT_READS
-    from .sv_rna_relations import ADJACENCY_JOIN_RELATIONS
-
     summary = result.sv_rna_result
     if not summary or not summary.get("views") or summary.get("budget_exceeded"):
         return ()
     failed = {name for name, passed in result.filter_values.items() if not passed}
-    if (failed != {"has_protein_changing_predicted_effect"}
-            or result.filter_values.get("sv_rna_within_budget") is not True
-            or result.predicted_effect is None or result.has_protein_changing_predicted_effect is not None):
+    if (
+        failed != {"has_protein_changing_predicted_effect"}
+        or result.filter_values.get("sv_rna_within_budget") is not True
+        or result.predicted_effect is None
+        or result.has_protein_changing_predicted_effect is not None
+    ):
         return ()
-
-    minima = summary.get("junction_thresholds", {})
-    reads = max(1, minima.get("min_num_alt_reads", MIN_NUM_RNA_ALT_READS))
-    fragments = max(1, minima.get("min_num_alt_fragments", MIN_NUM_RNA_ALT_FRAGMENTS))
-    transcripts = {t.id: t for t in result.variant.transcripts}
-    selected = []
-    for view in summary["views"]:
-        for candidate in _from_sv_native(view):
-            if candidate.origin.get("sv_mode") != "annotated_frame" or candidate.completeness != "complete":
-                continue
-            # A single placed join makes its direct counts attributable to
-            # this departure. Inserted sequences require allele-specific counts.
-            joins = candidate.origin["junctions"]
-            if len(joins) != 1:
-                continue
-            join = joins[0]
-            if (join["relation"] not in ADJACENCY_JOIN_RELATIONS
-                    or not join["left"] or not join["right"] or join["unplaced_bases"]
-                    or (candidate.rna_support.reads or 0) < reads
-                    or (candidate.rna_support.fragments or 0) < fragments):
-                continue
-            anchors = {
-                f["transcript_id"] for f in candidate.origin["frame_evidence"]
-                if f["basis"] == "exact_collinear_CDS_anchor" and f["complete_5prime"]
-                and f["departure_relation"] == join["relation"] and f["departure"] in join["query_interval"]
-            }
-            if not anchors or anchors != set(candidate.transcript_ids) or not anchors <= transcripts.keys():
-                continue
-            # Compare the RNA product separately against every coding anchor.
-            # Never attach it to the DNA-only prediction.
-            for tid in candidate.transcript_ids:
-                tx = transcripts[tid]
-                if not tx.protein_sequence:
-                    break
-                model = MutantTranscript.from_sequence(
-                    candidate.nucleotide_sequence, reference_transcript=tx,
-                    mutant_protein_sequence=candidate.amino_acids, annotator_name="isovar",
-                    evidence={"protein_completeness": "start_to_stop", "evidence_kind": "rna",
-                              "translation_observed": False})
-                comparison = StructuralVariantEffect(result.variant, tx, mutant_transcript=model)
-                if comparison.modifies_protein_sequence is not True:
-                    break
-            else:
-                selected.append(candidate)
-    return tuple(selected)
+    return rna_resolved_sv_coding_candidates(result)
 
 
 def _integrated_sv_sets(item, summary, sample_id, source):
@@ -2176,24 +2305,38 @@ def _integrated_sv_sets(item, summary, sample_id, source):
             ) for c in native),
         )
         return
+    coding_status = rna_resolved_sv_coding_status(item)
     if not summary["views"]:
+        unresolved_row = {
+            "kind": "sv", "event_id": summary["event_id"],
+            "status": summary.get("status", "unresolved"),
+            "reason": summary.get("budget_exceeded") or summary.get("resolution_mode") or "no_sv_views",
+            **control,
+        }
+        if coding_status is not None:
+            unresolved_row["sv_rna_coding_status"] = coding_status
         yield RNACandidateSet(
             candidates=(), sample_id=sample_id, source=source, limitations=limits,
-            unresolved=({
-                "kind": "sv", "event_id": summary["event_id"],
-                "status": summary.get("status", "unresolved"),
-                "reason": summary.get("budget_exceeded") or summary.get("resolution_mode") or "no_sv_views",
-                **control,
-            },),
+            unresolved=(unresolved_row,),
         )
+    confirmed_ids = {c.candidate_id for c in rna_resolved_sv_coding_candidates(item)}
     for view in summary["views"]:
         native = candidates_from_result(view)
-        if control:
-            native = replace(
-                native,
-                candidates=tuple(replace(c, origin={**c.origin, **control}) for c in native),
-                unresolved=tuple({**row, **control} for row in native.unresolved),
-            )
+        native = replace(
+            native,
+            candidates=tuple(
+                replace(
+                    c,
+                    origin={
+                        **c.origin,
+                        **control,
+                        "rna_resolved_coding_change": c.candidate_id in confirmed_ids,
+                    },
+                )
+                for c in native
+            ),
+            unresolved=tuple({**row, **control} for row in native.unresolved) if control else native.unresolved,
+        )
         yield replace(native, limitations=native.limitations + limits)
 
 

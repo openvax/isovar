@@ -1127,7 +1127,6 @@ def test_sv_review_requires_direct_counts_on_changed_coding_path(tmp_path, monke
     from varcode.effects import Unresolved
 
     from isovar import sv_candidates_for_review
-    from isovar.dataframe_helpers import sv_review_dataframe
 
     genome = _make_fake_genome()
     tx = genome.transcript_by_id("ENST_DONOR1")
@@ -1139,6 +1138,9 @@ def test_sv_review_requires_direct_counts_on_changed_coding_path(tmp_path, monke
     assert not sv_candidates_for_review(result)  # Missing prediction.
     assert not sv_candidates_for_review(result.clone_with_updates(
         predicted_effect=SimpleNamespace(modifies_protein_sequence=False)))
+    # First-class RNA-resolved coding status is independent of DNA prediction gaps.
+    assert result.has_rna_resolved_protein_change is True
+    assert result.rna_resolved_coding_status == "rna_confirmed_protein_change"
 
     result = result.clone_with_updates(predicted_effect=Unresolved(
         result.variant, tx, "structural_transcript", "No complete spliced sequence is available"))
@@ -1156,24 +1158,35 @@ def test_sv_review_requires_direct_counts_on_changed_coding_path(tmp_path, monke
     before = dict(result.filter_values)
     candidates = sv_candidates_for_review(result)
     assert [c.origin["path_id"] for c in candidates] == [path["path_id"], "other-context"]
+    assert [c.origin["path_id"] for c in result.rna_resolved_coding_candidates] == [
+        path["path_id"],
+        "other-context",
+    ]
     assert all(c.rna_support.fragments == 3 and c.amino_acids == EXPECTED_CHIMERIC_AA for c in candidates)
     assert dict(result.filter_values) == before and not result.passes_all_filters
     assert result.has_protein_changing_predicted_effect is None
+    assert result.has_rna_resolved_protein_change is True
+    assert result.rna_resolved_coding_status == "rna_confirmed_protein_change"
     tx.protein_sequence = EXPECTED_CHIMERIC_AA
     assert not sv_candidates_for_review(result)
+    assert result.has_rna_resolved_protein_change is False
+    assert result.rna_resolved_coding_status == "no_confirmed_coding_change"
     tx.protein_sequence = "MAEGSKVLRPAA"
     result.sv_rna_result["junction_thresholds"] = {"min_num_alt_reads": 4}
     assert not sv_candidates_for_review(result)
+    assert result.has_rna_resolved_protein_change is False
     result.sv_rna_result["junction_thresholds"] = {}
     for p in [path, repeated]:
         p["junctions"][0]["direct_support"]["fragments"] = 1
     assert result.num_alt_fragments == 3
     assert not sv_candidates_for_review(result)
+    assert result.has_rna_resolved_protein_change is False
     result.sv_rna_result["budget_exceeded"] = "timeout"
-    assert sv_review_dataframe([result]).status.tolist() == ["unassessed"]
+    assert result.rna_resolved_coding_status == "unassessed"
+    assert isovar_results_to_dataframe([result])["sv_rna_coding_status"].tolist() == ["unassessed"]
 
 
-def test_sv_review_cli_reports_direct_support_and_respects_minima(tmp_path, monkeypatch):
+def test_run_cli_reports_rna_resolved_coding_status_and_respects_minima(tmp_path, monkeypatch):
     from varcode.effects import EffectCollection, Unresolved
 
     genome = _make_fake_genome()
@@ -1183,17 +1196,21 @@ def test_sv_review_cli_reports_direct_support_and_respects_minima(tmp_path, monk
         Unresolved(v, tx, "structural_transcript", "Unresolved join")]))
     monkeypatch.setattr("varcode.reference.infer_genome", lambda name: (genome, False))
     monkeypatch.setattr("varcode.vcf.infer_genome", lambda name: (genome, False))
-    table = tmp_path / "review.tsv"
-    args = ["run", "--sv-review", "--genome", "GRCh38", "--vcf", str(_write_sv_vcf(tmp_path)),
+    table = tmp_path / "run_sv.tsv"
+    args = ["run", "--genome", "GRCh38", "--vcf", str(_write_sv_vcf(tmp_path)),
             "--bam", str(_write_chimeric_bam(tmp_path)), "--output", str(table), "--log-level", "ERROR"]
     commands.run(args)
     df = pd.read_csv(table, sep="\t")
-    assert df.status.tolist() == ["review"]
-    assert df.direct_fragments.tolist() == [3]
-    assert df.amino_acids.tolist() == [EXPECTED_CHIMERIC_AA]
-    assert df.failed_filters.tolist() == ["has_protein_changing_predicted_effect"]
+    assert df["has_rna_resolved_protein_change"].tolist() == [True]
+    assert df["sv_rna_coding_status"].tolist() == ["rna_confirmed_protein_change"]
+    assert df["num_alt_fragments"].tolist() == [3]
+    assert df["protein_sequence"].tolist() == [EXPECTED_CHIMERIC_AA]
+    assert df["filter:has_protein_changing_predicted_effect"].tolist() == [False]
+    assert df["passes_all_filters"].tolist() == [False]
     commands.run(args + ["--min-alt-rna-fragments", "4"])
-    assert pd.read_csv(table, sep="\t").status.tolist() == ["no_review_candidate"]
+    df_strict = pd.read_csv(table, sep="\t")
+    assert df_strict["has_rna_resolved_protein_change"].tolist() == [False]
+    assert df_strict["sv_rna_coding_status"].tolist() == ["no_confirmed_coding_change"]
 
 
 def _indel_bam(tmp_path, cigar, sequence):
@@ -1452,10 +1469,10 @@ def test_run_isovar_samples_and_manifest_cli_preserve_vcf_ids_and_info(tmp_path,
         assert info_list[0].get("CUSTOM_TAG") == "keep_me"
         assert info_list[0].get("MATEID") == ["BND_ACC2"]
 
-    # Manifest-based CLI preserves the VCF record ID too.
+    # Manifest-based CLI preserves the VCF record ID in the unified run table too.
     manifest_tsv = tmp_path / "samples.tsv"
     manifest_tsv.write_text(f"sample_id\tpath\nA\t{bam_a.name}\nB\t{bam_b.name}\n")
-    review_out = tmp_path / "manifest_sv_review.csv"
+    manifest_out = tmp_path / "manifest_sv_run.csv"
     commands.run(
         [
             "run",
@@ -1463,14 +1480,13 @@ def test_run_isovar_samples_and_manifest_cli_preserve_vcf_ids_and_info(tmp_path,
             "--genome", "GRCh38",
             "--sample-manifest", str(manifest_tsv),
             "--soft-clips", "raw",
-            "--sv-review",
-            "--output", str(review_out),
+            "--output", str(manifest_out),
             "--log-level", "ERROR",
         ]
     )
-    review_df = pd.read_csv(review_out)
-    assert list(review_df["sample_id"]) == ["A", "B"]
-    assert list(review_df["sv_event_id"]) == ["BND_DONOR1_ACC2", "BND_DONOR1_ACC2"]
+    manifest_df = pd.read_csv(manifest_out)
+    assert list(manifest_df["sample_id"]) == ["A", "B"]
+    assert list(manifest_df["sv_event_id"]) == ["BND_DONOR1_ACC2", "BND_DONOR1_ACC2"]
 
 
 def test_run_isovar_samples_replays_one_shot_sv_and_variant_iterators(tmp_path, monkeypatch):
